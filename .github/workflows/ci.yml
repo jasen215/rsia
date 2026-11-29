@@ -35,10 +35,14 @@ jobs:
             exit 1
           fi
       # libdbus-sys (via keyring -> dbus-secret-service) needs the dbus dev
-      # headers and pkg-config to compile on linux.
+      # headers and pkg-config to compile on linux. Ubuntu 24.04 runners
+      # restrict unprivileged user namespaces via AppArmor, which breaks
+      # `unshare -rn` in scripts/with-net-denied, so lift the restriction.
       - name: install linux system dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap pkg-config libdbus-1-dev
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update && sudo apt-get install -y bubblewrap pkg-config libdbus-1-dev
       - run: just ci
       # Proves the sandbox in `just test` really blocks egress. Runs outside
       # the sandbox by design, so it is a separate step rather than part of ci.
