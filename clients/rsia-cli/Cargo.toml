@@ -1,0 +1,37 @@
+[package]
+name = "rsia-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rsia"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+jiff = { version = "0.2", default-features = false, features = ["std"] }
+rsia-client = { path = "../../crates/rsia-client" }
+rsia-provider = { path = "../../crates/rsia-provider" }
+rsia-protocol = { path = "../../crates/rsia-protocol" }
+rsia-tui = { path = "../rsia-tui" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+tokio = { workspace = true, features = ["io-std"] }
+toml_edit = { workspace = true }
+ulid = { workspace = true }
+unicode-normalization = { workspace = true }
+
+[dev-dependencies]
+rsia-extension = { path = "../../crates/rsia-extension" }
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+rustix = { version = "1", features = ["fs", "stdio", "termios", "process"] }
+
+[lints]
+workspace = true

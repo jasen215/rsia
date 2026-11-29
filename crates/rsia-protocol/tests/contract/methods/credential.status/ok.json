@@ -1,0 +1,1 @@
+{"entries":[{"consumer":"channel:telegram/work","secret_ref":"store:channels/telegram/work","state":"present"},{"consumer":"mcp:github","secret_ref":"keychain:github","state":"absent"},{"consumer":"provider:main","secret_ref":"keychain:main","state":"present"}]}

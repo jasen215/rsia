@@ -1,0 +1,6 @@
+ *
+typeevent*
+
+message_id	om_single*
+seq0*
+sum12none:application/jsonB{"header":{"event_id":"evt_2"}}

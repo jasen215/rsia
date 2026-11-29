@@ -1,0 +1,1156 @@
+//! `rsia doctor`: honest check states, exit codes, and secret hygiene.
+
+#![cfg(unix)]
+
+mod support;
+
+use std::path::PathBuf;
+use std::process::Output;
+use std::time::{Duration, Instant};
+
+use rsia_cli::cli::GlobalArgs;
+use rsia_cli::commands::doctor::local_checks;
+use rsia_protocol::ErrorCode;
+use serde_json::{Value, json};
+use support::fake_daemon::{FakeDaemon, Reply, Script};
+
+const BIN: &str = env!("CARGO_BIN_EXE_rsia");
+
+/// A fake daemon with a `config.toml` holding secret material, answering
+/// `daemon.health`.
+struct RunningDaemon {
+    daemon: FakeDaemon,
+    _dir: tempfile::TempDir,
+}
+
+impl RunningDaemon {
+    fn root(&self) -> PathBuf {
+        self.daemon.root()
+    }
+}
+
+fn doctor_daemon(mcp: Option<Value>) -> RunningDaemon {
+    doctor_daemon_with(mcp, None, "full")
+}
+
+/// A daemon whose sandbox probe reports `enforcement` and, when `egress` is
+/// set, that `network_egress` policy.
+fn doctor_daemon_with(
+    mcp: Option<Value>,
+    egress: Option<&str>,
+    enforcement: &str,
+) -> RunningDaemon {
+    doctor_daemon_full(mcp, egress, enforcement, &[])
+}
+
+/// A daemon whose `daemon.health` reports these workspaces as over budget.
+fn doctor_daemon_with_over_budget(over: &[&str]) -> RunningDaemon {
+    doctor_daemon_full(None, None, "full", over)
+}
+
+fn doctor_daemon_full(
+    mcp: Option<Value>,
+    egress: Option<&str>,
+    enforcement: &str,
+    over_budget: &[&str],
+) -> RunningDaemon {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "api_key = \"sk-secret-123\"\n",
+    )
+    .unwrap();
+
+    let over_budget: Vec<String> = over_budget.iter().map(|id| (*id).to_string()).collect();
+    let mut script = Script::new();
+    script.on("daemon.health", move |_, _| {
+        Reply::Value(json!({
+            "protocol_version": "1.0",
+            "uptime_ms": 1,
+            "workspace_memory_over_budget": over_budget.clone()
+        }))
+    });
+    let mut payload = json!({
+        "engaged": false,
+        "scope": "global",
+        "sandbox": {
+            "requested": "auto",
+            "selected": "bubblewrap",
+            "enforcement": enforcement,
+            "dimensions": {"files": "full", "network": enforcement, "sockets": enforcement, "process": "full"},
+            "fallback": false,
+            "reasons": ["selftest_passed", "covers_shell_only"],
+            "probed_at": 1793232000000i64
+        }
+    });
+    if let Some(egress) = egress {
+        payload["sandbox"]["network_egress"] = json!(egress);
+    }
+    if let Some(mcp) = mcp {
+        payload["mcp"] = mcp;
+    }
+    script.on("security.status", move |_, _| Reply::Value(payload.clone()));
+    // The scheduler is absent from this fake daemon. Answer at once instead of
+    // leaving `cron.status` unscripted, so the check reports its unavailable
+    // verdict without waiting out the client's request timeout.
+    script.on("cron.status", |_, _| Reply::Error {
+        code: ErrorCode::MethodNotFound,
+        message: ErrorCode::MethodNotFound.default_message().to_string(),
+    });
+    let daemon = script.start(dir.path());
+    RunningDaemon { daemon, _dir: dir }
+}
+
+/// A daemon whose sandbox is only `partial`, reporting `egress`.
+fn doctor_daemon_with_egress(egress: &str, enforcement: &str) -> RunningDaemon {
+    doctor_daemon_with(None, Some(egress), enforcement)
+}
+
+/// A daemon that answers `credential.status` with `entries`.
+fn credential_daemon(entries: Vec<Value>) -> RunningDaemon {
+    let dir = tempfile::tempdir().unwrap();
+    let mut script = Script::new();
+    script.on("daemon.health", |_, _| {
+        Reply::Value(json!({"protocol_version": "1.0", "uptime_ms": 1}))
+    });
+    script.on("security.status", |_, _| {
+        Reply::Value(json!({"engaged": false, "scope": "global"}))
+    });
+    script.on("cron.status", |_, _| Reply::Error {
+        code: ErrorCode::MethodNotFound,
+        message: ErrorCode::MethodNotFound.default_message().to_string(),
+    });
+    script.on("credential.status", move |_, _| {
+        Reply::Value(json!({"entries": entries.clone()}))
+    });
+    let daemon = script.start(dir.path());
+    RunningDaemon { daemon, _dir: dir }
+}
+
+/// A daemon whose `credential.status` answers an error.
+fn credential_error_daemon(code: ErrorCode, message: String) -> RunningDaemon {
+    let dir = tempfile::tempdir().unwrap();
+    let mut script = Script::new();
+    script.on("daemon.health", |_, _| {
+        Reply::Value(json!({"protocol_version": "1.0", "uptime_ms": 1}))
+    });
+    script.on("security.status", |_, _| {
+        Reply::Value(json!({"engaged": false, "scope": "global"}))
+    });
+    script.on("cron.status", |_, _| Reply::Error {
+        code: ErrorCode::MethodNotFound,
+        message: ErrorCode::MethodNotFound.default_message().to_string(),
+    });
+    script.on("credential.status", move |_, _| Reply::Error {
+        code,
+        message: message.clone(),
+    });
+    let daemon = script.start(dir.path());
+    RunningDaemon { daemon, _dir: dir }
+}
+
+/// A daemon whose `proxy` sandbox reports bridge facts.
+///
+/// `step` is the preflight step a failed bridge stopped at; the probe records it
+/// as a reason and selects the unsandboxed fallback instead.
+fn doctor_daemon_with_bridge(ready: bool, step: Option<&str>) -> RunningDaemon {
+    let dir = tempfile::tempdir().unwrap();
+    let mut script = Script::new();
+    script.on("daemon.health", |_, _| {
+        Reply::Value(json!({
+            "protocol_version": "1.0",
+            "uptime_ms": 1,
+            "workspace_memory_over_budget": []
+        }))
+    });
+    let (enforcement, selected, fallback) = match step {
+        Some(_) => ("unavailable", "none", true),
+        None => ("partial", "bubblewrap", false),
+    };
+    let reasons = match step {
+        Some(step) => json!([format!("proxy_bridge_unavailable: {step}")]),
+        None => json!(["selftest_passed", "covers_shell_only"]),
+    };
+    let payload = json!({
+        "engaged": false,
+        "scope": "global",
+        "sandbox": {
+            "requested": "auto",
+            "selected": selected,
+            "enforcement": enforcement,
+            "dimensions": {
+                "files": enforcement,
+                "network": enforcement,
+                "sockets": enforcement,
+                "process": enforcement
+            },
+            "fallback": fallback,
+            "reasons": reasons,
+            "probed_at": 1793232000000i64,
+            "network_egress": "proxy",
+            "network_proxy": {
+                "listening": true,
+                "bridge": { "listen": "127.0.0.1:3128", "ready": ready }
+            }
+        }
+    });
+    script.on("security.status", move |_, _| Reply::Value(payload.clone()));
+    let daemon = script.start(dir.path());
+    RunningDaemon { daemon, _dir: dir }
+}
+
+/// Run the `rsia` binary with `args` and capture its output.
+async fn run_binary(args: &[&str]) -> Output {
+    let bin = BIN.to_string();
+    let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    tokio::task::spawn_blocking(move || {
+        std::process::Command::new(bin)
+            .args(argv)
+            .output()
+            .expect("spawn rsia")
+    })
+    .await
+    .expect("join spawn_blocking")
+}
+
+#[test]
+fn local_checks_never_report_absent_features_as_healthy() {
+    let root = tempfile::tempdir().unwrap();
+    let checks = local_checks(root.path(), &root.path().join("config.toml"));
+    assert!(
+        !checks
+            .iter()
+            .any(|check| check.name == "keychain" || check.name == "secrets"),
+        "{checks:?}"
+    );
+}
+
+#[test]
+fn local_checks_no_longer_claim_sandbox_is_absent() {
+    let root = tempfile::tempdir().unwrap();
+    let checks = local_checks(root.path(), &root.path().join("config.toml"));
+    assert!(!checks.iter().any(|check| check.name == "sandbox"));
+}
+
+#[tokio::test]
+async fn doctor_reports_the_sandbox_view_from_security_status() {
+    let daemon = doctor_daemon(None);
+    let root = daemon.root();
+    let output = run_binary(&["doctor", "--json", "--root", root.to_str().unwrap()]).await;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("\"sandbox\""));
+    assert!(text.contains("bubblewrap"));
+    assert!(text.contains("shell only"));
+    let _ = daemon;
+}
+
+#[tokio::test]
+async fn doctor_names_files_enforced_and_network_not_isolated_when_egress_is_allowed() {
+    let daemon = doctor_daemon_with_egress("allow", "partial");
+    let text = run_doctor_text(&daemon).await;
+    assert!(text.contains("files enforced"));
+    assert!(text.contains("network not isolated"));
+    assert!(!text.contains("refused commands"));
+}
+
+#[tokio::test]
+async fn doctor_keeps_the_refusal_wording_when_egress_is_denied() {
+    let daemon = doctor_daemon_with_egress("deny", "partial");
+    let text = run_doctor_text(&daemon).await;
+    assert!(text.contains("refused commands"));
+}
+
+#[tokio::test]
+async fn doctor_names_the_bridge_endpoint_and_its_failure_step() {
+    let daemon = doctor_daemon_with_bridge(true, None);
+    let text = run_doctor_text(&daemon).await;
+    assert!(text.contains("bridge 127.0.0.1:3128"), "{text}");
+    assert!(!text.contains("not ready"), "{text}");
+
+    let daemon = doctor_daemon_with_bridge(false, Some("userns"));
+    let text = run_doctor_text(&daemon).await;
+    assert!(text.contains("proxy bridge unavailable: userns"), "{text}");
+}
+
+#[tokio::test]
+async fn a_failing_check_exits_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("does-not-exist");
+    let output = run_binary(&["doctor", "--json", "--root", missing.to_str().unwrap()]).await;
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
+    assert!(
+        json["data"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["status"] == "fail"),
+        "checks: {}",
+        json["data"]["checks"]
+    );
+}
+
+#[tokio::test]
+async fn an_unreachable_daemon_is_unavailable_not_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let connection = GlobalArgs {
+        root: Some(dir.path().to_path_buf()),
+        ..GlobalArgs::default()
+    };
+    assert_eq!(rsia_cli::commands::doctor::run(connection).await, 3);
+}
+
+#[tokio::test]
+async fn a_version_mismatch_fails_with_both_versions() {
+    let daemon = doctor_daemon(None);
+    let root = daemon.root();
+    std::fs::write(
+        root.join("daemon.lock"),
+        r#"{"pid":1,"started_at":1,"version":"9.9.9","socket":"/tmp/s","layout_version":1}"#,
+    )
+    .unwrap();
+    let output = run_binary(&["doctor", "--root", root.to_str().unwrap()]).await;
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.lines().any(|line| line.starts_with("fail version ")),
+        "{text}"
+    );
+    assert!(text.contains("client 0.1.0"), "{text}");
+    assert!(text.contains("daemon 9.9.9"), "{text}");
+}
+
+#[tokio::test]
+async fn a_missing_lock_record_leaves_version_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_binary(&["doctor", "--root", dir.path().to_str().unwrap()]).await;
+    assert_eq!(output.status.code(), Some(3));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("unavailable version ")),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_matching_lock_record_reports_version_ok() {
+    let daemon = doctor_daemon(None);
+    let root = daemon.root();
+    std::fs::write(
+        root.join("daemon.lock"),
+        format!(
+            r#"{{"pid":1,"started_at":1,"version":"{}","socket":"/tmp/s","layout_version":1}}"#,
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+    .unwrap();
+    let text = run_doctor_text(&daemon).await;
+    assert!(
+        text.lines().any(|line| line.starts_with("ok version ")),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn an_unparseable_config_names_the_validate_command() {
+    let daemon = doctor_daemon(None);
+    let root = daemon.root();
+    std::fs::write(root.join("config.toml"), "not = [valid").unwrap();
+    let output = run_binary(&["doctor", "--root", root.to_str().unwrap()]).await;
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.lines().any(|line| line.starts_with("fail config ")),
+        "{text}"
+    );
+    assert!(text.contains("rsia config validate"), "{text}");
+}
+
+#[tokio::test]
+async fn an_unreachable_socket_names_the_start_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_binary(&["doctor", "--root", dir.path().to_str().unwrap()]).await;
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("unavailable socket ")),
+        "{text}"
+    );
+    assert!(text.contains("`rsia daemon start`"), "{text}");
+}
+
+#[tokio::test]
+async fn a_failed_keychain_entry_names_the_login_command() {
+    let daemon = credential_daemon(vec![json!({
+        "secret_ref": "keychain:provider-main",
+        "consumer": "provider:main",
+        "state": "absent"
+    })]);
+    let text = run_doctor_text(&daemon).await;
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("warn keychain "))
+        .unwrap_or_else(|| panic!("no warn keychain line: {text}"));
+    assert!(line.contains("rsia provider login"), "{line}");
+}
+
+#[tokio::test]
+async fn an_unwritable_data_dir_names_the_chmod_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+    }
+    let output = run_binary(&["doctor", "--root", locked.to_str().unwrap()]).await;
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.lines().any(|line| line.starts_with("fail data_dir ")),
+        "{text}"
+    );
+    assert!(text.contains("chmod u+rwx"), "{text}");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn doctor_output_contains_no_secret_material() {
+    let daemon = doctor_daemon(None);
+    let root = daemon.root();
+    let output = run_binary(&["doctor", "--root", root.to_str().unwrap()]).await;
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(!text.contains("sk-secret-123"));
+    assert!(!text.contains("api_key"));
+    assert!(!text.contains("sk-"));
+}
+
+#[tokio::test]
+async fn doctor_reports_the_daemon_view() {
+    let daemon = credential_daemon(vec![json!({
+        "secret_ref": "keychain:provider-main",
+        "consumer": "provider:main",
+        "state": "unavailable"
+    })]);
+    let text = run_doctor_text(&daemon).await;
+    assert!(!text.contains("main=present"), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("unavailable keychain ")),
+        "{text}"
+    );
+    assert!(
+        text.lines().any(|line| line.starts_with("ok disk ")),
+        "{text}"
+    );
+    assert!(text.contains("provider:main=unavailable"), "{text}");
+
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "keychain");
+    assert_eq!(check["status"], "unavailable");
+    assert!(
+        check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("provider:main=unavailable"),
+        "{json}"
+    );
+}
+
+#[tokio::test]
+async fn doctor_reports_daemon_unreachable() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[[providers]]\nprovider_id = \"main\"\n\
+         secret_ref = \"keychain:provider-main\"\n",
+    )
+    .unwrap();
+
+    let output = run_binary(&["doctor", "--json", "--root", dir.path().to_str().unwrap()]).await;
+    let json: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
+    for name in ["keychain", "secrets"] {
+        let check = json_check(&json, name);
+        assert_eq!(check["status"], "unavailable", "{json}");
+        assert_eq!(check["detail"], "daemon unreachable", "{json}");
+        assert!(
+            !check["detail"].as_str().unwrap().contains("main"),
+            "the local entry name must not leak: {json}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_legacy_denied_names_the_remediation() {
+    let daemon = credential_daemon(vec![json!({
+        "secret_ref": "keychain:provider-main",
+        "consumer": "provider:main",
+        "state": "denied"
+    })]);
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "keychain");
+    assert_eq!(check["status"], "warn", "{json}");
+    let detail = check["detail"].as_str().unwrap();
+    assert!(detail.contains("authorize"), "{detail}");
+    assert!(
+        detail.contains("security delete-generic-password"),
+        "{detail}"
+    );
+}
+
+#[tokio::test]
+async fn secrets_names_only_store_entries() {
+    let daemon = credential_daemon(vec![
+        json!({
+            "secret_ref": "store:providers/a",
+            "consumer": "provider:a",
+            "state": "present"
+        }),
+        json!({
+            "secret_ref": "keychain:provider-b",
+            "consumer": "provider:b",
+            "state": "absent"
+        }),
+    ]);
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "secrets");
+    assert_eq!(check["status"], "ok", "{json}");
+    let detail = check["detail"].as_str().unwrap();
+    assert!(detail.contains("provider:a=present"), "{detail}");
+    assert!(!detail.contains("provider:b"), "{detail}");
+
+    let text = run_doctor_text(&daemon).await;
+    assert!(
+        text.lines().any(|line| line.starts_with("ok secrets ")),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn secrets_warns_for_an_absent_store_entry() {
+    let daemon = credential_daemon(vec![
+        json!({
+            "secret_ref": "store:providers/a",
+            "consumer": "provider:a",
+            "state": "absent"
+        }),
+        json!({
+            "secret_ref": "keychain:provider-b",
+            "consumer": "provider:b",
+            "state": "present"
+        }),
+    ]);
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "secrets");
+    assert_eq!(check["status"], "warn", "{json}");
+    let detail = check["detail"].as_str().unwrap();
+    assert!(detail.contains("provider:a=absent"), "{detail}");
+    assert!(!detail.contains("provider:b"), "{detail}");
+
+    let text = run_doctor_text(&daemon).await;
+    assert!(
+        text.lines().any(|line| line.starts_with("warn secrets ")),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn an_old_daemon_is_not_called_unreachable() {
+    let daemon = credential_error_daemon(
+        ErrorCode::MethodNotFound,
+        ErrorCode::MethodNotFound.default_message().to_string(),
+    );
+    let json = run_doctor_json(&daemon).await;
+    for name in ["keychain", "secrets"] {
+        let check = json_check(&json, name);
+        assert_eq!(check["status"], "unavailable", "{json}");
+        let detail = check["detail"].as_str().unwrap();
+        assert!(detail.contains("restart"), "{detail}");
+        assert!(!detail.contains("daemon unreachable"), "{detail}");
+    }
+}
+
+#[tokio::test]
+async fn a_credential_server_error_keeps_the_daemon_message() {
+    let daemon = credential_error_daemon(ErrorCode::InternalError, "backend exploded".to_string());
+    let json = run_doctor_json(&daemon).await;
+    for name in ["keychain", "secrets"] {
+        let check = json_check(&json, name);
+        assert_eq!(check["status"], "unavailable", "{json}");
+        assert_eq!(check["detail"], "backend exploded", "{json}");
+    }
+}
+
+fn mcp_server(name: &str, state: &str, tool_count: usize) -> Value {
+    json!({"name": name, "state": state, "tool_count": tool_count})
+}
+
+/// Run the binary in text mode and return stdout.
+async fn run_doctor_text(daemon: &RunningDaemon) -> String {
+    let root = daemon.root();
+    let output = run_binary(&["doctor", "--root", root.to_str().unwrap()]).await;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Run the binary in JSON mode and return the parsed envelope.
+async fn run_doctor_json(daemon: &RunningDaemon) -> Value {
+    let root = daemon.root();
+    let output = run_binary(&["doctor", "--json", "--root", root.to_str().unwrap()]).await;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("json stdout")
+}
+
+/// The detail of the text line whose second field is `name`.
+fn text_detail(stdout: &str, name: &str) -> String {
+    stdout
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let _status = fields.next()?;
+            let field = fields.next()?;
+            (field == name).then(|| fields.collect::<Vec<_>>().join(" "))
+        })
+        .unwrap_or_else(|| panic!("no text line for {name}: {stdout}"))
+}
+
+/// The JSON check object named `name`.
+fn json_check<'a>(json: &'a Value, name: &str) -> &'a Value {
+    json["data"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == name)
+        .unwrap_or_else(|| panic!("missing check {name}: {json}"))
+}
+
+#[tokio::test]
+async fn mcp_is_not_configured_when_security_status_omits_it() {
+    let daemon = doctor_daemon(None);
+    let text = run_doctor_text(&daemon).await;
+    assert_eq!(text_detail(&text, "mcp"), "not configured");
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("unavailable mcp ")),
+        "{text}"
+    );
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "mcp");
+    assert_eq!(check["status"], "unavailable");
+    assert_eq!(check["detail"], "not configured");
+}
+
+#[tokio::test]
+async fn cron_is_unavailable_and_runs_after_mcp() {
+    let daemon = doctor_daemon(None);
+    let started = Instant::now();
+    let json = run_doctor_json(&daemon).await;
+    // A missing method is a refusal, not a timeout: a run anywhere near the
+    // 30 s request budget means the fake daemon stopped answering.
+    assert!(
+        started.elapsed() < Duration::from_secs(25),
+        "cron.status waited instead of failing fast: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        daemon.daemon.requests_named("cron.status").len(),
+        1,
+        "{json}"
+    );
+    let check = json_check(&json, "cron");
+    assert_eq!(check["status"], "unavailable");
+    assert_eq!(check["detail"], "cron.status failed");
+
+    let checks = json["data"]["checks"].as_array().expect("checks");
+    let position = |name: &str| {
+        checks
+            .iter()
+            .position(|check| check["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name}: {json}"))
+    };
+    assert!(
+        position("cron") > position("mcp"),
+        "cron must follow mcp: {json}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_failed_and_unavailable_servers_warn_without_failing() {
+    let daemon = doctor_daemon(Some(json!([
+        mcp_server("github", "failed", 0),
+        mcp_server("npm", "unavailable", 7),
+    ])));
+    let text = run_doctor_text(&daemon).await;
+    assert_eq!(text_detail(&text, "mcp"), "github:failed,npm:unavailable");
+    assert!(
+        text.lines().any(|line| line.starts_with("warn mcp ")),
+        "{text}"
+    );
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "mcp");
+    assert_eq!(check["status"], "warn");
+    assert_eq!(check["detail"], "github:failed,npm:unavailable");
+    // run_doctor_* already assert exit 0: a failed MCP server never fails.
+}
+
+#[tokio::test]
+async fn mcp_starting_server_is_unavailable() {
+    let daemon = doctor_daemon(Some(json!([mcp_server("github", "starting", 0)])));
+    let text = run_doctor_text(&daemon).await;
+    assert_eq!(text_detail(&text, "mcp"), "starting: github");
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "mcp");
+    assert_eq!(check["status"], "unavailable");
+    assert_eq!(check["detail"], "starting: github");
+}
+
+#[tokio::test]
+async fn mcp_all_disabled_is_unavailable_not_ok() {
+    let daemon = doctor_daemon(Some(json!([
+        mcp_server("github", "disabled", 0),
+        mcp_server("npm", "disabled", 0),
+    ])));
+    let text = run_doctor_text(&daemon).await;
+    assert_eq!(text_detail(&text, "mcp"), "all disabled");
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "mcp");
+    assert_eq!(check["status"], "unavailable");
+    assert_eq!(check["detail"], "all disabled");
+}
+
+#[tokio::test]
+async fn mcp_ready_servers_report_counts() {
+    let daemon = doctor_daemon(Some(json!([
+        mcp_server("github", "ready", 2),
+        mcp_server("npm", "ready", 3),
+    ])));
+    let text = run_doctor_text(&daemon).await;
+    assert_eq!(text_detail(&text, "mcp"), "2 servers, 5 tools");
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "mcp");
+    assert_eq!(check["status"], "ok");
+    assert_eq!(check["detail"], "2 servers, 5 tools");
+}
+
+#[tokio::test]
+async fn mcp_failures_win_over_starting_and_details_truncate() {
+    let daemon = doctor_daemon(Some(json!([
+        mcp_server("a", "failed", 0),
+        mcp_server("b", "failed", 0),
+        mcp_server("c", "failed", 0),
+        mcp_server("d", "failed", 0),
+        mcp_server("e", "starting", 0),
+    ])));
+    let text = run_doctor_text(&daemon).await;
+    assert_eq!(text_detail(&text, "mcp"), "a:failed,b:failed,c:failed,+1");
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "mcp");
+    assert_eq!(check["status"], "warn");
+    assert_eq!(check["detail"], "a:failed,b:failed,c:failed,+1");
+}
+
+#[tokio::test]
+async fn doctor_warns_and_names_the_login_command_for_auth_required_servers() {
+    let daemon = doctor_daemon(Some(json!([mcp_server("github", "auth_required", 0)])));
+    let text = run_doctor_text(&daemon).await;
+    assert_eq!(
+        text_detail(&text, "mcp"),
+        "login required: github (rsia mcp login github)"
+    );
+    assert!(
+        text.lines().any(|line| line.starts_with("warn mcp ")),
+        "{text}"
+    );
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "mcp");
+    assert_eq!(check["status"], "warn");
+    assert_eq!(
+        check["detail"],
+        "login required: github (rsia mcp login github)"
+    );
+}
+
+#[tokio::test]
+async fn mcp_failures_win_over_auth_required() {
+    let daemon = doctor_daemon(Some(json!([
+        mcp_server("npm", "failed", 0),
+        mcp_server("github", "auth_required", 0),
+    ])));
+    let text = run_doctor_text(&daemon).await;
+    assert_eq!(text_detail(&text, "mcp"), "npm:failed");
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "mcp");
+    assert_eq!(check["status"], "warn");
+    assert_eq!(check["detail"], "npm:failed");
+}
+
+#[tokio::test]
+async fn mcp_auth_required_details_truncate() {
+    let daemon = doctor_daemon(Some(json!([
+        mcp_server("a", "auth_required", 0),
+        mcp_server("b", "auth_required", 0),
+        mcp_server("c", "auth_required", 0),
+        mcp_server("d", "auth_required", 0),
+    ])));
+    let detail =
+        "login required: a (rsia mcp login a),b (rsia mcp login b),c (rsia mcp login c),+1";
+    let text = run_doctor_text(&daemon).await;
+    assert_eq!(text_detail(&text, "mcp"), detail);
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "mcp");
+    assert_eq!(check["status"], "warn");
+    assert_eq!(check["detail"], detail);
+}
+
+#[tokio::test]
+async fn mcp_starting_details_truncate() {
+    let daemon = doctor_daemon(Some(json!([
+        mcp_server("a", "starting", 0),
+        mcp_server("b", "starting", 0),
+        mcp_server("c", "starting", 0),
+        mcp_server("d", "starting", 0),
+    ])));
+    let text = run_doctor_text(&daemon).await;
+    assert_eq!(text_detail(&text, "mcp"), "starting: a, b, c, +1");
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "mcp");
+    assert_eq!(check["status"], "unavailable");
+    assert_eq!(check["detail"], "starting: a, b, c, +1");
+}
+
+const STANDARD_PRESET: &str = "01JCE7Y8Z6QK4M2N8V3T5B9X20";
+const OTHER_PRESET: &str = "01JCE7Y8Z6QK4M2N8V3T5B9X21";
+
+/// A daemon that answers `daemon.health`, `security.status`, and `agent.get`
+/// with `presets`. `preset.list` is deliberately not scripted: the daemon has
+/// no handler for it, so the check must use the wired `agent.get`.
+fn agents_daemon(root: &std::path::Path, presets: Vec<Value>) -> FakeDaemon {
+    let mut script = Script::new();
+    script.on("daemon.health", |_, _| {
+        Reply::Value(json!({"protocol_version": "1.0", "uptime_ms": 1}))
+    });
+    script.on("security.status", |_, _| {
+        Reply::Value(json!({"engaged": false, "scope": "global"}))
+    });
+    script.on("agent.get", move |request, _| {
+        Reply::Value(json!({
+            "agent_id": request.params["agent_id"].clone(),
+            "name": "Scout",
+            "default_preset_id": STANDARD_PRESET,
+            "preset_generation": 1,
+            "root": "/project",
+            "presets": presets.clone()
+        }))
+    });
+    script.start(root)
+}
+
+fn preset_summary(preset_id: &str) -> Value {
+    json!({
+        "preset_id": preset_id,
+        "generation": 1,
+        "prompt_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "capability_count": 0
+    })
+}
+
+#[tokio::test]
+async fn doctor_reports_a_workspace_memory_over_budget() {
+    let daemon = doctor_daemon_with_over_budget(&["article"]);
+    let root = daemon.root();
+
+    let output = run_binary(&["doctor", "--json", "--root", root.to_str().unwrap()]).await;
+    let json: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
+    let check = json_check(&json, "workspace_memory_over_budget");
+    assert_eq!(check["status"], "warn", "{json}");
+    let detail = check["detail"].as_str().unwrap();
+    assert!(detail.contains("article"), "{json}");
+    assert!(detail.contains("compress"), "{json}");
+}
+
+#[tokio::test]
+async fn doctor_reports_a_dangling_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[agents.agent-a]\nworkspace_mode = \"follow\"\n\
+         default_workspace_id = \"workspace-a\"\n",
+    )
+    .unwrap();
+    let _daemon = agents_daemon(dir.path(), Vec::new());
+
+    let output = run_binary(&["doctor", "--json", "--root", dir.path().to_str().unwrap()]).await;
+    let json: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
+    let check = json_check(&json, "agents");
+    assert_eq!(check["status"], "warn", "{json}");
+    assert!(
+        check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("dangling_workspace agent-a workspace-a"),
+        "{json}"
+    );
+}
+
+#[tokio::test]
+async fn doctor_reports_a_dangling_preset() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        format!(
+            "[agents.agent-a]\nworkspace_mode = \"follow\"\n\
+                 default_preset_id = \"{STANDARD_PRESET}\"\n"
+        ),
+    )
+    .unwrap();
+    // The registered set omits the configured preset.
+    let daemon = agents_daemon(dir.path(), vec![preset_summary(OTHER_PRESET)]);
+
+    let output = run_binary(&["doctor", "--json", "--root", dir.path().to_str().unwrap()]).await;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
+    let check = json_check(&json, "agents");
+    assert_eq!(check["status"], "warn", "{json}");
+    assert!(
+        check["detail"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("dangling_preset agent-a {STANDARD_PRESET}")),
+        "{json}"
+    );
+    // The check must use the wired `agent.get`, never the unimplemented
+    // `preset.list`.
+    assert_eq!(daemon.requests_named("agent.get").len(), 1);
+    assert!(daemon.requests_named("preset.list").is_empty());
+}
+
+#[tokio::test]
+async fn doctor_reports_a_dangling_allowed_preset() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[agents.agent-a]\nworkspace_mode = \"follow\"\n\
+         allowed_preset_ids = [\"01JCE7Y8Z6QK4M2N8V3T5B9X22\"]\n",
+    )
+    .unwrap();
+    let daemon = agents_daemon(dir.path(), vec![preset_summary(STANDARD_PRESET)]);
+
+    let output = run_binary(&["doctor", "--json", "--root", dir.path().to_str().unwrap()]).await;
+    let json: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
+    let check = json_check(&json, "agents");
+    assert_eq!(check["status"], "warn", "{json}");
+    assert!(
+        check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("dangling_preset agent-a 01JCE7Y8Z6QK4M2N8V3T5B9X22"),
+        "{json}"
+    );
+    assert_eq!(daemon.requests_named("agent.get").len(), 1);
+    assert!(daemon.requests_named("preset.list").is_empty());
+}
+
+#[tokio::test]
+async fn doctor_keeps_workspace_findings_when_the_daemon_is_unreachable() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        format!(
+            "[agents.agent-a]\nworkspace_mode = \"follow\"\n\
+             default_workspace_id = \"workspace-a\"\n\
+             default_preset_id = \"{STANDARD_PRESET}\"\n"
+        ),
+    )
+    .unwrap();
+
+    // No daemon socket exists under this root.
+    let output = run_binary(&["doctor", "--json", "--root", dir.path().to_str().unwrap()]).await;
+    let json: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
+    let check = json_check(&json, "agents");
+    assert_eq!(check["status"], "unavailable", "{json}");
+    let detail = check["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("dangling_workspace agent-a workspace-a"),
+        "{json}"
+    );
+    assert!(detail.contains("daemon unreachable"), "{json}");
+}
+
+#[tokio::test]
+async fn doctor_reports_the_configured_agent_count() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[agents.agent-a]\nworkspace_mode = \"follow\"\n",
+    )
+    .unwrap();
+    let _daemon = agents_daemon(dir.path(), Vec::new());
+
+    let output = run_binary(&["doctor", "--json", "--root", dir.path().to_str().unwrap()]).await;
+    let json: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
+    let check = json_check(&json, "agents");
+    assert_eq!(check["status"], "ok", "{json}");
+    assert_eq!(check["detail"], "1 agent", "{json}");
+}
+
+/// Write `workspaces/workspace_list.json` with one entry per
+/// `(workspace_id, primary_root, default_agent_id)` triple.
+fn write_workspace_list(root: &std::path::Path, entries: &[(&str, &str, Option<&str>)]) {
+    let workspaces: Vec<Value> = entries
+        .iter()
+        .map(|(workspace_id, primary_root, default_agent_id)| {
+            json!({
+                "workspace_id": workspace_id,
+                "name": workspace_id,
+                "primary_root": primary_root,
+                "roots": [{"path": primary_root, "mode": "rw", "primary": true}],
+                "default_agent_id": default_agent_id,
+                "generation": 1,
+                "created_at": 0,
+            })
+        })
+        .collect();
+    std::fs::create_dir_all(root.join("workspaces")).unwrap();
+    std::fs::write(
+        root.join("workspaces/workspace_list.json"),
+        json!({"version": 1, "revision": 1, "workspaces": workspaces}).to_string(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn doctor_warns_when_the_two_defaults_disagree() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[agents.agent-a]\nworkspace_mode = \"follow\"\n\
+         default_workspace_id = \"workspace-a\"\n\n\
+         [agents.agent-b]\nworkspace_mode = \"follow\"\n\
+         default_workspace_id = \"workspace-b\"\n",
+    )
+    .unwrap();
+    let project_a = dir.path().join("project-a").display().to_string();
+    let project_b = dir.path().join("project-b").display().to_string();
+    write_workspace_list(
+        dir.path(),
+        &[
+            ("workspace-a", &project_a, Some("agent-b")),
+            ("workspace-b", &project_b, None),
+        ],
+    );
+    let _daemon = agents_daemon(dir.path(), Vec::new());
+
+    let output = run_binary(&["doctor", "--json", "--root", dir.path().to_str().unwrap()]).await;
+    let json: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
+    let check = json_check(&json, "agents");
+    assert_eq!(check["status"], "warn", "{json}");
+    let detail = check["detail"].as_str().unwrap();
+    assert!(
+        detail.contains(
+            "default_mismatch agent agent-a workspace workspace-a workspace-default agent-b"
+        ),
+        "{json}"
+    );
+    assert!(!detail.contains("dangling_workspace"), "{json}");
+    assert!(
+        detail.contains(
+            "default_mismatch workspace workspace-a agent agent-b agent-default workspace-b"
+        ),
+        "{json}"
+    );
+}
+
+#[tokio::test]
+async fn doctor_ignores_an_unbound_agent_when_comparing_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[agents.agent-b]\nworkspace_mode = \"follow\"\n",
+    )
+    .unwrap();
+    let project_a = dir.path().join("project-a").display().to_string();
+    write_workspace_list(dir.path(), &[("workspace-a", &project_a, Some("agent-b"))]);
+    let _daemon = agents_daemon(dir.path(), Vec::new());
+
+    let output = run_binary(&["doctor", "--json", "--root", dir.path().to_str().unwrap()]).await;
+    let json: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
+    let check = json_check(&json, "agents");
+    assert_eq!(check["status"], "ok", "{json}");
+    let detail = check["detail"].as_str().unwrap();
+    assert!(!detail.contains("default_mismatch"), "{json}");
+    assert_eq!(detail, "1 agent", "{json}");
+}
+
+#[tokio::test]
+async fn doctor_warns_about_a_dangling_default_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[agent]\ndefault_agent = \"reviewer\"\n\n[agents.agent-a]\nworkspace_mode = \"follow\"\n",
+    )
+    .unwrap();
+    let _daemon = agents_daemon(dir.path(), Vec::new());
+
+    let output = run_binary(&["doctor", "--json", "--root", dir.path().to_str().unwrap()]).await;
+    let json: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
+    let check = json_check(&json, "agents");
+    assert_eq!(check["status"], "warn", "{json}");
+    assert_eq!(check["detail"], "dangling_default_agent reviewer", "{json}");
+}
+
+#[tokio::test]
+async fn doctor_reports_zero_agents_when_the_config_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = agents_daemon(dir.path(), Vec::new());
+
+    let output = run_binary(&["doctor", "--json", "--root", dir.path().to_str().unwrap()]).await;
+    let json: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
+    let check = json_check(&json, "agents");
+    assert_eq!(check["status"], "ok", "{json}");
+    assert_eq!(check["detail"], "0 agents", "{json}");
+}
+
+#[tokio::test]
+async fn doctor_agents_is_unavailable_on_a_parse_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[agents.agent-a]\nworkspace_mode = \"sometimes\"\n",
+    )
+    .unwrap();
+    let _daemon = agents_daemon(dir.path(), Vec::new());
+
+    let output = run_binary(&["doctor", "--json", "--root", dir.path().to_str().unwrap()]).await;
+    let json: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
+    let check = json_check(&json, "agents");
+    assert_eq!(check["status"], "unavailable", "{json}");
+}

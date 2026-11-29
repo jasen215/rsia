@@ -1,0 +1,644 @@
+//! Policy adapters the turn's tooling bundle registers with the gate.
+//!
+//! These are small adapters over the daemon's log, clock, and shell
+//! preconditions. They live beside [`super`] so the per-turn construction file
+//! stays within its production-line budget.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rsia_core::context::turn_context::TurnContext;
+use rsia_core::permissions::EffectiveRoots;
+use rsia_core::sandbox::{SandboxAuditEvent, SandboxAuditSink};
+use rsia_core::tools::fs::{
+    FS_EDIT_ID, FS_LIST_ID, FS_READ_ID, FsEditArgs, FsListArgs, FsReadArgs,
+};
+use rsia_core::tools::policy::{
+    Access, ApprovalAllowedFacts, ApprovalRequestFacts, DispatchBudget, PathCheck, PolicyClock,
+    PolicyError, PolicyObserver, PreExecutionPolicy,
+};
+use rsia_core::tools::shell::{
+    CommandCapture, CommandExecutor, ExecRequest, SHELL_EXEC_ID, ShellAuditEvent, ShellAuditSink,
+    ShellError, ShellPreExecution,
+};
+use rsia_core::turn::{Clock, Meter};
+use rsia_extension::{CancelToken, SeamFuture, ToolCall, ToolId, ToolSpec};
+use rsia_protocol::{
+    ApprovalStatus, Budget, GroupToolProfile, PeerId, SessionId, Timestamp, ToolCallId, TurnId,
+    TurnUsage, UserShellRunId,
+};
+
+use crate::approval_history::{self, ApprovalEvent};
+use crate::log::DaemonLog;
+use crate::permissions::ApprovalMetrics;
+use crate::session_events::SessionEventWriter;
+
+/// The finding id the wrapper counter tracks.
+const WRAPPER_UNVERIFIED: &str = "shell.risk.wrapper_unverified";
+
+/// The frozen facts every audited group tool call carries (spec 110.2 §3.3).
+///
+/// The sender is kept raw here so the log line can hash it; no line ever
+/// renders it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupAuditFacts {
+    /// The posture the turn runs under.
+    pub profile: GroupToolProfile,
+    /// The peer whose message started the turn.
+    ///
+    /// `None` for a local client, which has no peer to attribute the call to.
+    pub sender: Option<PeerId>,
+    /// The turn the call belongs to.
+    pub turn_id: TurnId,
+}
+
+/// The one `channel.tool` line a group tool decision produces.
+///
+/// `path_hash` is present only when the call names a path, and it is a digest
+/// prefix, never the argument. The sender is hashed for the same reason: a log
+/// line never carries a raw peer id, a body, or an absolute path.
+#[must_use]
+pub fn audit_line(
+    facts: &GroupAuditFacts,
+    tool: &ToolId,
+    path_hash: Option<&str>,
+    result: &str,
+) -> String {
+    audit_line_named(facts, tool.as_str(), path_hash, result)
+}
+
+/// The one `channel.tool` line for a call whose name is not a frozen id.
+///
+/// `tool` must already be sanitized: it comes from model output for an
+/// unresolved or skipped call.
+#[must_use]
+pub(crate) fn audit_line_named(
+    facts: &GroupAuditFacts,
+    tool: &str,
+    path_hash: Option<&str>,
+    result: &str,
+) -> String {
+    let mut line = format!(
+        "channel.tool profile={} tool={}",
+        facts.profile.as_str(),
+        tool,
+    );
+    if let Some(sender) = facts.sender.as_ref() {
+        line.push_str(&format!(
+            " sender_hash={}",
+            rsia_channel::feishu::event::peer_hash(sender)
+        ));
+    }
+    if let Some(path_hash) = path_hash {
+        line.push_str(&format!(" path_hash={path_hash}"));
+    }
+    line.push_str(&format!(" turn={} result={result}", facts.turn_id));
+    line
+}
+
+/// Reports a tool result the gate dropped after its deadline.
+pub(crate) struct DaemonPolicyObserver {
+    pub(crate) log: Arc<DaemonLog>,
+    pub(crate) metrics: Arc<ApprovalMetrics>,
+    pub(crate) writer: Arc<SessionEventWriter>,
+}
+
+impl PolicyObserver for DaemonPolicyObserver {
+    fn late_result_dropped(&self, tool_id: &rsia_extension::ToolId, tool_call_id: ToolCallId) {
+        self.log.line(&format!(
+            "tool.late_result_dropped tool={} call={}",
+            tool_id.as_str(),
+            tool_call_id
+        ));
+    }
+
+    fn approval_requested(&self, session_id: SessionId, facts: &ApprovalRequestFacts<'_>) {
+        let key = facts.key.map_or_else(|| "-".to_owned(), |key| key.hex());
+        let rule = facts
+            .rule_id
+            .map_or_else(|| "-".to_owned(), |id| id.to_string());
+        let rule_ids = render_rule_ids(facts.rule_ids);
+        let suggestion = facts.suggestion.unwrap_or("-");
+        let containment = facts.containment.unwrap_or("-");
+        let capabilities = facts.capabilities.unwrap_or("-");
+        self.log.line(&format!(
+            "approval.audit event=request session={session_id} approval={} key={key} rule={rule} \
+             rule_ids={rule_ids} suggestion={suggestion} suggestions={} \
+             can_remember={} can_remember_session={} reason={} containment={containment} \
+             capabilities={capabilities}",
+            facts.approval_id,
+            facts.suggestions,
+            facts.can_remember,
+            facts.can_remember_session,
+            facts.reason
+        ));
+        let key = facts.key.map(|key| key.hex());
+        approval_history::append(
+            &self.writer,
+            &self.log,
+            ApprovalEvent {
+                session: session_id,
+                approval_id: facts.approval_id,
+                status: ApprovalStatus::Pending,
+                key: key.as_deref(),
+                host: None,
+                rule_ids: facts.rule_ids,
+                reason: None,
+                targets: facts.targets,
+            },
+        );
+        self.metrics.record_approval_requested();
+        self.count_wrapper_unverified(facts.rule_ids);
+    }
+
+    fn approval_allowed(&self, session_id: SessionId, facts: &ApprovalAllowedFacts<'_>) {
+        let rule_ids = render_rule_ids(facts.rule_ids);
+        let containment = facts.containment.unwrap_or("-");
+        let capabilities = facts.capabilities.unwrap_or("-");
+        self.log.line(&format!(
+            "approval.audit event=allowed session={session_id} reason={} \
+             rule_ids={rule_ids} containment={containment} grant={} fingerprint={} \
+             capabilities={capabilities}",
+            facts.reason, facts.grant, facts.fingerprint
+        ));
+        if facts.reason == "contained" {
+            self.metrics.record_contained();
+        }
+        self.count_wrapper_unverified(facts.rule_ids);
+    }
+
+    fn approval_denied(
+        &self,
+        session_id: SessionId,
+        facts: &rsia_core::tools::policy::ApprovalDeniedFacts<'_>,
+    ) {
+        let key = facts.key.unwrap_or("-");
+        let expired =
+            facts.reason == rsia_core::tools::policy::ApprovalDenyReason::Timeout.as_str();
+        let event_word = if expired { "expired" } else { "denied" };
+        let status = if expired {
+            ApprovalStatus::Expired
+        } else {
+            ApprovalStatus::Denied
+        };
+        self.log.line(&format!(
+            "approval.audit event={event_word} session={session_id} reason={} approval={} key={key}",
+            facts.reason, facts.approval_id
+        ));
+        approval_history::append(
+            &self.writer,
+            &self.log,
+            ApprovalEvent {
+                session: session_id,
+                approval_id: facts.approval_id,
+                status,
+                key: facts.key,
+                host: None,
+                rule_ids: facts.rule_ids,
+                reason: Some(facts.reason),
+                targets: facts.targets,
+            },
+        );
+    }
+}
+
+impl DaemonPolicyObserver {
+    /// Counts a decision whose verdict carried an unverified wrapper.
+    fn count_wrapper_unverified(&self, rule_ids: &[String]) {
+        if rule_ids.iter().any(|id| id == WRAPPER_UNVERIFIED) {
+            self.metrics.record_wrapper_unverified();
+        }
+    }
+}
+
+/// Renders rule ids the way the audit lines spell an empty list.
+fn render_rule_ids(rule_ids: &[String]) -> String {
+    if rule_ids.is_empty() {
+        "-".to_owned()
+    } else {
+        rule_ids.join(",")
+    }
+}
+
+/// Charges each dispatched call against the strict turn `tool_calls` budget.
+///
+/// A zero limit means unlimited. The check runs before the increment, so a
+/// refused call is never charged and the meter's `tool_calls` always equals
+/// the number of calls the gate dispatched.
+pub(crate) struct TurnDispatchBudget {
+    pub(crate) meter: Arc<dyn Meter>,
+    pub(crate) turn_id: TurnId,
+    pub(crate) limits: Budget,
+}
+
+impl DispatchBudget for TurnDispatchBudget {
+    fn charge_tool_call(&self) -> Result<(), PolicyError> {
+        let used = self.meter.usage(self.turn_id).budget.tool_calls;
+        if self.limits.tool_calls != 0 && used.saturating_add(1) > self.limits.tool_calls {
+            return Err(PolicyError::BudgetExceeded {
+                message: "tool_calls budget exceeded".to_string(),
+            });
+        }
+        self.meter.record(
+            self.turn_id,
+            &TurnUsage {
+                budget: Budget {
+                    tool_calls: 1,
+                    ..Budget::default()
+                },
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                estimated: false,
+            },
+        );
+        Ok(())
+    }
+}
+
+/// The path check for the fs tools whose targets the older gate never saw.
+///
+/// Without these, an external `fs.read` never reaches the rule layer and is
+/// silently allowed. `fs.write` is routed through its own hook, so it is
+/// absent here.
+pub(crate) fn fs_path_checks(tool_id: &str, call: &ToolCall) -> Option<Vec<PathCheck>> {
+    match tool_id {
+        FS_READ_ID => Some(string_path_check::<FsReadArgs>(call, Access::Read)),
+        FS_LIST_ID => Some(list_check(call)),
+        FS_EDIT_ID => Some(string_path_check::<FsEditArgs>(call, Access::Write)),
+        _ => None,
+    }
+}
+
+/// The single string `path` argument a `fs.read` or `fs.edit` call carries.
+trait ArgsPath {
+    fn path(&self) -> &str;
+}
+
+impl ArgsPath for FsReadArgs {
+    fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+impl ArgsPath for FsEditArgs {
+    fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+/// The path check for an fs tool whose target is a required string.
+///
+/// A malformed call yields no check: args validation rejects it before the
+/// executor runs, and the hook never fails.
+fn string_path_check<T>(call: &ToolCall, access: Access) -> Vec<PathCheck>
+where
+    T: serde::de::DeserializeOwned + ArgsPath,
+{
+    match serde_json::from_value::<T>(call.args.clone()) {
+        Ok(args) => vec![PathCheck {
+            path: args.path().to_owned(),
+            access,
+            escalated: false,
+        }],
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The path check for `fs.list`, whose target defaults to the cwd.
+fn list_check(call: &ToolCall) -> Vec<PathCheck> {
+    match serde_json::from_value::<FsListArgs>(call.args.clone()) {
+        Ok(args) => vec![PathCheck {
+            path: args.path.unwrap_or_else(|| ".".to_owned()),
+            access: Access::Read,
+            escalated: false,
+        }],
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Runs the shell precondition before approval; every other tool allows.
+pub(crate) struct DaemonPreExecution {
+    pub(crate) shell: ShellPreExecution,
+}
+
+impl PreExecutionPolicy for DaemonPreExecution {
+    fn check(
+        &self,
+        call: &ToolCall,
+        spec: &ToolSpec,
+        ctx: &TurnContext,
+    ) -> Result<(), PolicyError> {
+        if call.tool_id.as_str() == SHELL_EXEC_ID {
+            self.shell.check(call, spec, ctx)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_with_roots(
+        &self,
+        call: &ToolCall,
+        spec: &ToolSpec,
+        ctx: &TurnContext,
+        roots: &EffectiveRoots,
+    ) -> Result<(), PolicyError> {
+        if call.tool_id.as_str() == SHELL_EXEC_ID {
+            self.shell.check_with_roots(call, spec, ctx, roots)
+        } else {
+            self.check(call, spec, ctx)
+        }
+    }
+}
+
+/// The daemon clock the approval broker waits against.
+pub(crate) struct DaemonPolicyClock {
+    pub(crate) clock: Arc<dyn Clock>,
+}
+
+impl PolicyClock for DaemonPolicyClock {
+    fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
+    fn sleep_until(&self, deadline: Timestamp) -> SeamFuture<'_, ()> {
+        let millis = deadline
+            .as_millis()
+            .saturating_sub(self.clock.now().as_millis())
+            .max(0);
+        let millis = u64::try_from(millis).unwrap_or(u64::MAX);
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(millis)).await;
+        })
+    }
+}
+
+/// The executor an unavailable sandbox hands to the shell tool.
+pub(crate) struct UnavailableExecutor;
+
+impl CommandExecutor for UnavailableExecutor {
+    fn execute(
+        &self,
+        _request: ExecRequest,
+        _cancel: CancelToken,
+    ) -> SeamFuture<'_, Result<CommandCapture, ShellError>> {
+        Box::pin(async { Err(ShellError::SandboxUnavailable) })
+    }
+}
+
+/// Writes sandbox and shell audit events to the daemon log.
+pub(crate) struct DaemonSandboxAudit {
+    pub(crate) log: Arc<DaemonLog>,
+    /// The model turn this audit belongs to, or `None` for a user shell run.
+    pub(crate) turn_id: Option<TurnId>,
+    pub(crate) session_id: SessionId,
+    /// The user shell run that produced the audit, when there is no turn.
+    pub(crate) run_id: Option<UserShellRunId>,
+}
+
+/// The turn fields of an audit line.
+///
+/// A model tool keeps its `turn=<id>` spelling byte for byte. A user shell run
+/// has no turn, so it names its origin and run id instead.
+fn turn_fields(turn_id: Option<TurnId>, run_id: Option<UserShellRunId>) -> String {
+    match (turn_id, run_id) {
+        (Some(turn), _) => format!("turn={turn}"),
+        (None, Some(run)) => format!("turn=- origin=user_shell run={run}"),
+        (None, None) => "turn=-".to_owned(),
+    }
+}
+
+/// The daemon log a session proxy's lifecycle events go to.
+pub(crate) struct ProxyAuditLog {
+    pub(crate) log: Arc<DaemonLog>,
+}
+
+impl SandboxAuditSink for ProxyAuditLog {
+    fn record(&self, event: SandboxAuditEvent) {
+        self.log.line(&format!(
+            "sandbox.audit kind={} session={} requested={} selected={} reasons={}",
+            event.kind.as_str(),
+            event
+                .session_id
+                .map(|session| session.to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+            event.requested.as_str(),
+            event.selected.as_str(),
+            event.reasons.join(",")
+        ));
+    }
+}
+
+impl SandboxAuditSink for DaemonSandboxAudit {
+    fn record(&self, event: SandboxAuditEvent) {
+        self.log.line(&format!(
+            "sandbox.audit kind={} {} session={} requested={} selected={} reasons={}",
+            event.kind.as_str(),
+            turn_fields(self.turn_id, self.run_id),
+            self.session_id,
+            event.requested.as_str(),
+            event.selected.as_str(),
+            event.reasons.join(",")
+        ));
+    }
+}
+
+impl ShellAuditSink for DaemonSandboxAudit {
+    fn record(&self, event: ShellAuditEvent) {
+        self.log.line(&format!(
+            "shell.audit kind={:?} {} session={} level={} ruleset={} rule_ids={} fingerprint={}",
+            event.kind,
+            turn_fields(self.turn_id, self.run_id),
+            self.session_id,
+            event.level.as_str(),
+            event.ruleset,
+            event.rule_ids.join(","),
+            event.fingerprint
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use rsia_core::tools::policy::{ApprovalDeniedFacts, ApprovalRequestFacts, PolicyObserver};
+    use rsia_core::turn::Clock;
+    use rsia_core::{EventStore, StorageError};
+    use rsia_protocol::{ApprovalId, ApprovalStatus, Event, SessionEvent, SessionId, Timestamp};
+
+    use super::DaemonPolicyObserver;
+    use crate::log::DaemonLog;
+    use crate::permissions::ApprovalMetrics;
+    use crate::session_events::SessionEventWriter;
+
+    #[derive(Default)]
+    struct CaptureStore {
+        events: Mutex<Vec<Event>>,
+    }
+
+    impl CaptureStore {
+        fn events(&self) -> Vec<Event> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    impl EventStore for CaptureStore {
+        fn append(&self, event: Event) -> Result<u64, StorageError> {
+            let seq = event.seq;
+            self.events.lock().unwrap().push(event);
+            Ok(seq)
+        }
+
+        fn read_from(
+            &self,
+            _session: SessionId,
+            _seq: u64,
+            _limit: usize,
+        ) -> Result<Vec<Event>, StorageError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct FixedClock;
+
+    impl Clock for FixedClock {
+        fn now(&self) -> Timestamp {
+            Timestamp::from_millis(1)
+        }
+    }
+
+    #[test]
+    fn the_observer_writes_pending_and_expired_lines_and_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = std::sync::Arc::new(DaemonLog::open(dir.path()).unwrap());
+        let store = std::sync::Arc::new(CaptureStore::default());
+        let writer = std::sync::Arc::new(SessionEventWriter::new(
+            store.clone(),
+            std::sync::Arc::new(FixedClock),
+        ));
+        let observer = DaemonPolicyObserver {
+            log: log.clone(),
+            metrics: std::sync::Arc::new(ApprovalMetrics::default()),
+            writer,
+        };
+        let session = SessionId::new();
+        let approval_id = ApprovalId::new();
+        let rule_ids = vec!["rule.a".to_owned()];
+        let targets = vec!["/outside".to_owned()];
+
+        observer.approval_requested(
+            session,
+            &ApprovalRequestFacts {
+                approval_id,
+                key: None,
+                rule_id: None,
+                rule_ids: &rule_ids,
+                targets: &targets,
+                suggestion: None,
+                suggestions: 0,
+                can_remember: false,
+                can_remember_session: false,
+                reason: "shell_risk",
+                containment: None,
+                capabilities: None,
+            },
+        );
+        observer.approval_denied(
+            session,
+            &ApprovalDeniedFacts {
+                approval_id,
+                reason: "timeout",
+                key: Some("ab"),
+                rule_ids: &rule_ids,
+                targets: &targets,
+            },
+        );
+        log.flush();
+
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert!(
+            text.contains(&format!(
+                "approval.audit event=request session={session} approval={approval_id}"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "approval.audit event=expired session={session} reason=timeout approval={approval_id} key=ab"
+            )),
+            "{text}"
+        );
+
+        let events = store.events();
+        assert_eq!(events.len(), 2);
+        let SessionEvent::Approval {
+            approval_id: pending_id,
+            status: ApprovalStatus::Pending,
+            key: None,
+            host: None,
+            rule_ids: pending_rules,
+            reason: None,
+            targets: pending_targets,
+        } = &events[0].event
+        else {
+            panic!("a pending approval event");
+        };
+        assert_eq!(pending_id, &approval_id);
+        assert_eq!(pending_rules, &rule_ids);
+        assert_eq!(pending_targets, &targets);
+
+        let SessionEvent::Approval {
+            status: ApprovalStatus::Expired,
+            key,
+            reason,
+            ..
+        } = &events[1].event
+        else {
+            panic!("an expired approval event");
+        };
+        assert_eq!(key.as_deref(), Some("ab"));
+        assert_eq!(reason.as_deref(), Some("timeout"));
+    }
+
+    #[test]
+    fn a_cancelled_no_decision_still_writes_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = std::sync::Arc::new(DaemonLog::open(dir.path()).unwrap());
+        let store = std::sync::Arc::new(CaptureStore::default());
+        let writer = std::sync::Arc::new(SessionEventWriter::new(
+            store.clone(),
+            std::sync::Arc::new(FixedClock),
+        ));
+        let observer = DaemonPolicyObserver {
+            log: log.clone(),
+            metrics: std::sync::Arc::new(ApprovalMetrics::default()),
+            writer,
+        };
+        let session = SessionId::new();
+        let approval_id = ApprovalId::new();
+        observer.approval_denied(
+            session,
+            &ApprovalDeniedFacts {
+                approval_id,
+                reason: "cancelled",
+                key: None,
+                rule_ids: &[],
+                targets: &[],
+            },
+        );
+        log.flush();
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert!(text.contains(&format!(
+            "approval.audit event=denied session={session} reason=cancelled approval={approval_id} key=-"
+        )));
+        let SessionEvent::Approval {
+            status: ApprovalStatus::Denied,
+            reason,
+            ..
+        } = &store.events()[0].event
+        else {
+            panic!("a denied approval event");
+        };
+        assert_eq!(reason.as_deref(), Some("cancelled"));
+    }
+}

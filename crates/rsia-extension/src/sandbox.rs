@@ -1,0 +1,249 @@
+//! The `Sandbox` trait and its execution payloads.
+//!
+//! A sandbox runs one command in an operating-system isolation boundary and
+//! reports how much isolation it actually enforces. The trait has exactly those
+//! two questions: `execute` and `enforcement`. Backend probing, backend
+//! selection, execution mechanics, and output/time limits belong to feature 53
+//! and the kernel, not to this module.
+//!
+//! `SandboxOutput` keeps `stdout` and `stderr` as bytes so
+//! `Limits::max_output_bytes` is measured in bytes, not characters, and
+//! non-UTF-8 output is preserved for the caller to decide how to render.
+
+use std::fmt;
+use std::net::IpAddr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ctx::CallCtx;
+use crate::error::SandboxError;
+use crate::future::SeamFuture;
+
+/// How completely a sandbox can isolate a command.
+///
+/// A closed set: a wire value outside the set is a deserialization error,
+/// never a fallback. `Partial` means some isolation is in place but not the
+/// full file-and-network policy, so a caller requiring full isolation fails
+/// closed rather than treating it as complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxEnforcement {
+    /// File and network access are both restricted.
+    Full,
+    /// Some isolation is enforced, but not the full policy.
+    Partial,
+    /// No isolation could be established.
+    Unavailable,
+}
+
+impl SandboxEnforcement {
+    /// Every variant, in declaration order.
+    pub const ALL: [Self; 3] = [Self::Full, Self::Partial, Self::Unavailable];
+
+    /// The `snake_case` wire name of this variant.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Partial => "partial",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+impl fmt::Display for SandboxEnforcement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The loopback endpoint of the per-execution sandbox proxy.
+///
+/// Non-exhaustive like the payloads around it: a later feature may add a
+/// transport or credential field without breaking extension code. It is built
+/// through [`ProxyEndpoint::new`] because a non-exhaustive struct cannot be
+/// constructed with a struct literal outside this crate.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyEndpoint {
+    /// The address the proxy listens on. Always loopback today.
+    pub host: IpAddr,
+    /// The kernel-assigned port.
+    pub port: u16,
+}
+
+impl ProxyEndpoint {
+    /// Builds an endpoint from its address and port.
+    #[must_use]
+    pub const fn new(host: IpAddr, port: u16) -> Self {
+        Self { host, port }
+    }
+}
+
+/// Where a sandboxed execution came from.
+///
+/// The origin travels with the request so a backend, a proxy gate, or a log
+/// can treat an unattended cron run differently from a session turn without
+/// guessing from the command line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxOrigin {
+    /// A session turn or a tool call made during one.
+    #[default]
+    Turn,
+    /// A cron shell job running without a session.
+    Cron,
+}
+
+impl SandboxOrigin {
+    /// The frozen wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Turn => "turn",
+            Self::Cron => "cron",
+        }
+    }
+}
+
+/// One command to run in a sandbox.
+///
+/// Non-exhaustive: the kernel may add fields such as stdin or a resource
+/// policy without breaking extension code, which builds this type through
+/// [`SandboxRequest::new`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxRequest {
+    /// The program and its arguments; `argv[0]` is the program.
+    pub argv: Vec<String>,
+    /// The working directory the command runs in.
+    pub cwd: String,
+    /// The environment the command sees, in addition to the backend's baseline.
+    pub env: Vec<(String, String)>,
+    /// The proxy endpoint this execution is confined to, when the egress
+    /// policy is `proxy`. Absent for every other policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxyEndpoint>,
+    /// Who started this execution.
+    #[serde(default)]
+    pub origin: SandboxOrigin,
+}
+
+impl SandboxRequest {
+    /// Builds a request with an empty environment.
+    #[must_use]
+    pub fn new(argv: Vec<String>, cwd: impl Into<String>) -> Self {
+        Self {
+            argv,
+            cwd: cwd.into(),
+            env: Vec::new(),
+            proxy: None,
+            origin: SandboxOrigin::Turn,
+        }
+    }
+
+    /// Attaches the proxy endpoint this execution must use.
+    #[must_use]
+    pub fn with_proxy(mut self, proxy: ProxyEndpoint) -> Self {
+        self.proxy = Some(proxy);
+        self
+    }
+
+    /// Marks who started this execution.
+    #[must_use]
+    pub fn with_origin(mut self, origin: SandboxOrigin) -> Self {
+        self.origin = origin;
+        self
+    }
+}
+
+/// The whole-stream byte counts for both streams, including bytes dropped
+/// outside the retained window.
+///
+/// The backend is the producer: it fills these from its own capture, never by
+/// inferring them from the returned window. Truncation and exactness are not
+/// part of this struct; they are derived by comparing a count with its window
+/// length.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxCaptureTotals {
+    /// The whole-stream stdout byte count.
+    pub stdout_bytes: u64,
+    /// The whole-stream stderr byte count.
+    pub stderr_bytes: u64,
+}
+
+impl SandboxCaptureTotals {
+    /// Builds the totals from the whole-stream counts of both streams.
+    #[must_use]
+    pub const fn new(stdout_bytes: u64, stderr_bytes: u64) -> Self {
+        Self {
+            stdout_bytes,
+            stderr_bytes,
+        }
+    }
+}
+
+/// The outcome of one sandboxed command.
+///
+/// Non-exhaustive: the kernel may add fields without breaking extension code,
+/// which builds this type through [`SandboxOutput::new`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxOutput {
+    /// The process exit status.
+    pub status: i32,
+    /// The captured standard output, byte for byte.
+    pub stdout: Vec<u8>,
+    /// The captured standard error, byte for byte.
+    pub stderr: Vec<u8>,
+    /// The exact whole-stream counts for both streams. `None` means the
+    /// implementation cannot vouch for the counts on this call, so consumers
+    /// fall back to the approximate path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<SandboxCaptureTotals>,
+}
+
+impl SandboxOutput {
+    /// Builds an output from its status and captured streams.
+    #[must_use]
+    pub fn new(status: i32, stdout: Vec<u8>, stderr: Vec<u8>) -> Self {
+        Self {
+            status,
+            stdout,
+            stderr,
+            capture: None,
+        }
+    }
+
+    /// Attaches the exact whole-stream counts the backend guarantees.
+    #[must_use]
+    pub fn with_capture(mut self, capture: SandboxCaptureTotals) -> Self {
+        self.capture = Some(capture);
+        self
+    }
+}
+
+/// An implementation that runs commands inside an OS isolation boundary.
+///
+/// The trait is exactly two methods: `execute` runs one command, `enforcement`
+/// reports how much isolation this implementation actually provides. The
+/// kernel owns backend selection, limits, and the decision to refuse a call
+/// when the reported enforcement is insufficient.
+pub trait Sandbox: Send + Sync {
+    /// Runs one command and returns its captured output.
+    ///
+    /// # Errors
+    ///
+    /// Returns `SandboxError` when the command cannot produce an outcome, for
+    /// example no backend is available, the call was cancelled, the call
+    /// exceeded its deadline, or the implementation failed.
+    fn execute(
+        &self,
+        req: SandboxRequest,
+        ctx: &CallCtx<'_>,
+    ) -> SeamFuture<'_, Result<SandboxOutput, SandboxError>>;
+
+    /// Reports how completely this sandbox isolates a command.
+    fn enforcement(&self) -> SandboxEnforcement;
+}

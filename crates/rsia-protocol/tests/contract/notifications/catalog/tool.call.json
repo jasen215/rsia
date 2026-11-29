@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"tool.call","params":{"created_at":1793232000000,"event_id":"01JCE7Y8Z6QK4M2N8V3T5B9X1C","payload":{"args_preview":"ls","tool_call_id":"01JCE7Y8Z6QK4M2N8V3T5B9X1K","tool_id":"shell","turn_id":"01JCE7Y8Z6QK4M2N8V3T5B9X1T"},"protocol_version":"1.0","scope":"session","seq":1,"session_id":"01JCE7Y8Z6QK4M2N8V3T5B9X1B"}}

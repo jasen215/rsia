@@ -1,0 +1,26 @@
+[package]
+name = "rsia-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rsia-core = { path = "../rsia-core" }
+rsia-extension = { path = "../rsia-extension" }
+rsia-protocol = { path = "../rsia-protocol" }
+rsia-provider = { path = "../rsia-provider" }
+rsia-runtime = { path = "../rsia-runtime", optional = true }
+rsia-storage = { path = "../rsia-storage" }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+serde_json = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true, features = ["io-util"] }
+
+[features]
+default = []
+harness = ["dep:rsia-runtime"]
+
+[lints]
+workspace = true

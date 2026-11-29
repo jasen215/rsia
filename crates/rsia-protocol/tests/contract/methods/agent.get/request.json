@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"req-1","method":"agent.get","params":{"agent_id":"agent-a","protocol_version":"1.0"}}

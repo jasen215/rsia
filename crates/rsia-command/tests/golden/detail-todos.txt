@@ -1,0 +1,6 @@
+/todos
+  open the todo panel
+  usage: /todos
+  execution: client-local
+  surfaces: tui
+  example: /todos

@@ -1,0 +1,38 @@
+{
+  "workspace_members": [
+    "path+file:///ws/crates/rsia-protocol",
+    "path+file:///ws/crates/rsia-keymap",
+    "path+file:///ws/crates/rsia-command",
+    "path+file:///ws/crates/rsia-ui-model",
+    "path+file:///ws/crates/rsia-client",
+    "path+file:///ws/crates/rsia-core",
+    "path+file:///ws/crates/rsia-runtime",
+    "path+file:///ws/crates/rsia-storage",
+    "path+file:///ws/crates/rsia-extension",
+    "path+file:///ws/crates/rsia-provider",
+    "path+file:///ws/crates/rsia-channel",
+    "path+file:///ws/crates/rsia-testkit",
+    "path+file:///ws/services/rsia-daemon",
+    "path+file:///ws/clients/rsia-cli",
+    "path+file:///ws/clients/rsia-tui",
+    "path+file:///ws/xtask"
+  ],
+  "packages": [
+    {"id":"path+file:///ws/crates/rsia-protocol","name":"rsia-protocol","dependencies":[{"name":"serde","kind":null}]},
+    {"id":"path+file:///ws/crates/rsia-keymap","name":"rsia-keymap","dependencies":[]},
+    {"id":"path+file:///ws/crates/rsia-command","name":"rsia-command","dependencies":[]},
+    {"id":"path+file:///ws/crates/rsia-ui-model","name":"rsia-ui-model","dependencies":[{"name":"rsia-protocol","kind":null}]},
+    {"id":"path+file:///ws/crates/rsia-client","name":"rsia-client","dependencies":[{"name":"rsia-protocol","kind":null}]},
+    {"id":"path+file:///ws/crates/rsia-core","name":"rsia-core","dependencies":[{"name":"rsia-protocol","kind":null}]},
+    {"id":"path+file:///ws/crates/rsia-runtime","name":"rsia-runtime","dependencies":[{"name":"rsia-core","kind":null},{"name":"rsia-extension","kind":null},{"name":"rsia-protocol","kind":null}]},
+    {"id":"path+file:///ws/crates/rsia-storage","name":"rsia-storage","dependencies":[{"name":"rsia-core","kind":null},{"name":"rsia-protocol","kind":null}]},
+    {"id":"path+file:///ws/crates/rsia-extension","name":"rsia-extension","dependencies":[{"name":"rsia-protocol","kind":null}]},
+    {"id":"path+file:///ws/crates/rsia-provider","name":"rsia-provider","dependencies":[{"name":"rsia-core","kind":null},{"name":"rsia-extension","kind":null},{"name":"rsia-protocol","kind":null}]},
+    {"id":"path+file:///ws/crates/rsia-channel","name":"rsia-channel","dependencies":[{"name":"rsia-core","kind":null},{"name":"rsia-extension","kind":null},{"name":"rsia-protocol","kind":null}]},
+    {"id":"path+file:///ws/crates/rsia-testkit","name":"rsia-testkit","dependencies":[]},
+    {"id":"path+file:///ws/services/rsia-daemon","name":"rsia-daemon","dependencies":[{"name":"rsia-channel","kind":null},{"name":"rsia-core","kind":null},{"name":"rsia-extension","kind":null},{"name":"rsia-protocol","kind":null},{"name":"rsia-storage","kind":null}]},
+    {"id":"path+file:///ws/clients/rsia-cli","name":"rsia-cli","dependencies":[{"name":"rsia-client","kind":null},{"name":"rsia-protocol","kind":null}]},
+    {"id":"path+file:///ws/clients/rsia-tui","name":"rsia-tui","dependencies":[{"name":"rsia-protocol","kind":null},{"name":"rsia-ui-model","kind":null}]},
+    {"id":"path+file:///ws/xtask","name":"xtask","dependencies":[]}
+  ]
+}

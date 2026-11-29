@@ -1,0 +1,175 @@
+//! The collaborators a caching service is assembled from.
+//!
+//! [`SystemBuilders`] is the production builder factory. The remaining types
+//! never touch the host file system, so the cache and probe-order tests do not
+//! depend on an installed backend.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use rsia_extension::{
+    CallCtx, Sandbox, SandboxEnforcement, SandboxError, SandboxOutput, SandboxRequest, SeamFuture,
+};
+
+use super::backend::{CandidateBuilder, SystemCandidateBuilder};
+use super::bridge::locate_supervisor;
+use super::launcher::{Launcher, LauncherKind, Locator, RejectReason};
+use super::platform::Platform;
+use super::{RuleSet, SandboxBackend, SandboxConfig, SandboxPaths};
+
+/// Builds the candidate builder for one configuration.
+///
+/// A service derives a child per session configuration; the factory lets the
+/// child rebuild the production collaborators against its own config while
+/// sharing the process-wide seams.
+pub(super) trait BuilderFactory: Send + Sync {
+    /// Build the candidate builder for `config`.
+    fn build(&self, config: &SandboxConfig) -> Arc<dyn CandidateBuilder>;
+}
+
+/// The production builder factory.
+pub(super) struct SystemBuilders {
+    pub(super) platform: Platform,
+    pub(super) locator: Arc<dyn Locator>,
+    pub(super) paths: SandboxPaths,
+    pub(super) workspace_cwd: PathBuf,
+    pub(super) supervisor: Option<PathBuf>,
+}
+
+impl SystemBuilders {
+    pub(super) fn new(platform: Platform, locator: Arc<dyn Locator>, paths: SandboxPaths) -> Self {
+        Self {
+            platform,
+            locator,
+            paths,
+            workspace_cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+            supervisor: locate_supervisor(),
+        }
+    }
+}
+
+impl BuilderFactory for SystemBuilders {
+    fn build(&self, config: &SandboxConfig) -> Arc<dyn CandidateBuilder> {
+        let supervisor = if config.network_egress == super::NetworkEgress::Proxy {
+            self.supervisor.clone()
+        } else {
+            None
+        };
+        Arc::new(SystemCandidateBuilder {
+            platform: self.platform,
+            workspace_cwd: self.workspace_cwd.clone(),
+            locator: Arc::clone(&self.locator),
+            data_root: self.paths.data_root.clone(),
+            probe_timeout_ms: config.probe_timeout_ms,
+            supervisor,
+        })
+    }
+}
+
+/// A factory that ignores the configuration and returns one fixed builder.
+pub(super) struct FixedBuilderFactory(pub(super) Arc<dyn CandidateBuilder>);
+
+impl BuilderFactory for FixedBuilderFactory {
+    fn build(&self, _config: &SandboxConfig) -> Arc<dyn CandidateBuilder> {
+        Arc::clone(&self.0)
+    }
+}
+
+/// A locator that always finds the launcher, for tests.
+pub(super) struct AlwaysLocator;
+
+impl Locator for AlwaysLocator {
+    fn locate(
+        &self,
+        backend: SandboxBackend,
+        _platform: Platform,
+        _cwd: &std::path::Path,
+        _timeout_ms: u64,
+    ) -> Result<Launcher, RejectReason> {
+        Ok(Launcher {
+            path: PathBuf::from("/usr/bin/bwrap"),
+            kind: kind_of(backend),
+            version: Some("0.9.0".to_owned()),
+        })
+    }
+}
+
+/// A locator that resolves exactly one configured launcher path.
+pub(super) struct FixedLauncherLocator {
+    path: PathBuf,
+}
+
+impl FixedLauncherLocator {
+    /// Resolve exactly `path`, whatever the backend asks for.
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Locator for FixedLauncherLocator {
+    fn locate(
+        &self,
+        backend: SandboxBackend,
+        _platform: Platform,
+        _cwd: &std::path::Path,
+        _timeout_ms: u64,
+    ) -> Result<Launcher, RejectReason> {
+        Ok(Launcher {
+            path: self.path.clone(),
+            kind: kind_of(backend),
+            version: None,
+        })
+    }
+}
+
+/// The launcher kind a backend pairs with.
+const fn kind_of(backend: SandboxBackend) -> LauncherKind {
+    match backend {
+        SandboxBackend::Seatbelt => LauncherKind::Seatbelt,
+        _ => LauncherKind::Bubblewrap,
+    }
+}
+
+/// A builder whose sandbox answers the self-test canaries correctly, for tests.
+pub(super) struct SelfTestPassBuilder;
+
+impl CandidateBuilder for SelfTestPassBuilder {
+    fn build(
+        &self,
+        _backend: SandboxBackend,
+        _ruleset: &RuleSet,
+        _config: &SandboxConfig,
+    ) -> Result<Arc<dyn Sandbox>, RejectReason> {
+        Ok(Arc::new(SelfTestPassSandbox))
+    }
+}
+
+/// A sandbox that passes the self-test (including the spec 139 egress leg)
+/// without isolating anything.
+struct SelfTestPassSandbox;
+
+impl Sandbox for SelfTestPassSandbox {
+    fn execute(
+        &self,
+        req: SandboxRequest,
+        _ctx: &CallCtx<'_>,
+    ) -> SeamFuture<'_, Result<SandboxOutput, SandboxError>> {
+        // The allow canary is the only leg whose path names `allowed`. The
+        // egress leg (spec 139) runs `/usr/bin/perl -e <loopback script>`, so
+        // recognise it by its launcher and report the round trip completed.
+        // Without this a `NetworkEgress::Allow` probe rejects every candidate
+        // and reports `Unavailable` instead of the file-only promise it models.
+        let launcher = req.argv.first().map(String::as_str).unwrap_or_default();
+        let target = req.argv.get(1).cloned().unwrap_or_default();
+        let output = if target.contains("allowed") || launcher == "/usr/bin/perl" {
+            SandboxOutput::new(0, b"canary\n".to_vec(), Vec::new())
+        } else {
+            SandboxOutput::new(1, Vec::new(), b"Permission denied".to_vec())
+        };
+        Box::pin(async move { Ok(output) })
+    }
+
+    fn enforcement(&self) -> SandboxEnforcement {
+        SandboxEnforcement::Full
+    }
+}

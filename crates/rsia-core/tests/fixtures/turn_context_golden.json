@@ -1,0 +1,17 @@
+{
+  "spec": "p37",
+  "safety_version": "rsia.safety/v1",
+  "inputs": {
+    "prompt_mode": "composed",
+    "agent_file": { "logical_path": "workspaces/workspace-a/SOUL.md", "content": "Follow the workspace conventions." },
+    "skill": { "name": "build", "description": "Build the project", "scope": "global", "body": "cargo build" },
+    "tools": ["skill_manage"],
+    "system_caps": { "base_prompt": 8000, "agent_instructions": 8000, "preset_instructions": 4000, "skill_catalog": 2000 }
+  },
+  "hashes": {
+    "prompt_inputs_hash": "93bfdea8a69b1726a0dbcc7087199f19bbe8329517037591bcc4201e6913241d",
+    "system_prompt_hash": "c93b9725f8dd02f55ea070cb3f8c15c93600db723d7d7ac714dd3678add98357",
+    "skill_snapshot_hash": "5b2a2eb40ea4553cec4c4d39b8ea34005636ecbce90aaf779d7c4ae47422f9f8",
+    "tool_policy_hash": "0c8f5a0ffc35fdc4c85c06e99a72c9af40bb8bb78c5fd916feff26a709615a43"
+  }
+}

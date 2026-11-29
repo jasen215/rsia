@@ -1,0 +1,21 @@
+{
+  "context_window": 8192,
+  "reserved_output_tokens": 2048,
+  "model_max_output_tokens": 2048,
+  "config_total": 100000,
+  "tool_table_tokens": 1280,
+  "fixed_other_tokens": 720,
+  "mandatory_tail_tokens": 300,
+  "system": [["agent_instructions", 900], ["preset_instructions", 200], ["skill_catalog", 200]],
+  "snapshot": [["policy_context", 200], ["compaction_summary", 400], ["runtime_context", 120], ["external_knowledge", 300], ["experience", 200], ["workspace_memory", 300], ["user_memory", 480]],
+  "dropped_history_messages": 5,
+  "expected": {
+    "total": 5120,
+    "system_tokens": 1300,
+    "snapshot_tokens": 1520,
+    "history_tokens": 300,
+    "tokens_estimated": 5120,
+    "kept_snapshot": ["policy_context", "compaction_summary", "runtime_context", "external_knowledge", "experience", "workspace_memory"],
+    "dropped_snapshot": ["user_memory"]
+  }
+}

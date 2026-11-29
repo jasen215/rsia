@@ -1,0 +1,14 @@
+help	?	[command]	true	optional_one	client_local	help	show help for keys and commands
+new	clear	-	false	none	protocol	session	start a new session
+resume	sessions	-	false	none	protocol	session	choose a session to resume
+todos	-	-	false	none	client_local	view	open the todo panel
+status	-	-	false	none	client_local	view	show session status
+model	-	[alias]	true	optional_one	protocol	config	switch model by alias, or open the picker
+config	-	-	false	none	protocol	config	show configuration status
+permissions	-	list|add|revoke ...	true	one_or_more	protocol	config	list, add, or revoke permission rules
+quit	exit	-	false	none	client_local	app	exit the client
+copy	-	[message|code]	true	optional_one	client_local	view	copy a message or its last code block
+attach	-	<path>	true	one_or_more	protocol	session	attach a local file to the next message
+skill	-	<name> [instruction...]	true	one_or_more	protocol	skill	use a skill with an instruction
+effort	-	[off|low|medium|high]	true	optional_one	protocol	config	choose the reasoning effort
+theme	-	[auto|dark|light]	true	optional_one	client_local	view	show or set the color theme

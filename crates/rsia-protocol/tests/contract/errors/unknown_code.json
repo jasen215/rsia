@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"req-1","error":{"code":9999,"message":"future error","data":{"class":"storage","code":"future_error","message":"future error","retryable":true}}}

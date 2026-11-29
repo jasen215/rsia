@@ -1,0 +1,33 @@
+{
+  "schema": "2.0",
+  "header": {
+    "event_id": "evt_3",
+    "event_type": "im.message.receive_v1",
+    "create_time": "1793232002000",
+    "token": "verification-token",
+    "app_id": "cli_a1b2c3",
+    "tenant_key": "tenant_1"
+  },
+  "event": {
+    "sender": {
+      "sender_id": {
+        "union_id": "on_bob",
+        "user_id": "uid_bob",
+        "open_id": "ou_bob"
+      },
+      "sender_type": "user",
+      "tenant_key": "tenant_1"
+    },
+    "message": {
+      "message_id": "om_3",
+      "root_id": "om_3",
+      "parent_id": "om_3",
+      "create_time": "1793232002000",
+      "chat_id": "oc_group_eng",
+      "chat_type": "group",
+      "msg_type": "text",
+      "content": "{\"text\":\"good morning everyone\"}",
+      "mentions": []
+    }
+  }
+}

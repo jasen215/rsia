@@ -1,0 +1,44 @@
+{
+  "schema": "2.0",
+  "header": {
+    "event_id": "evt_2",
+    "event_type": "im.message.receive_v1",
+    "create_time": "1793232001000",
+    "token": "verification-token",
+    "app_id": "cli_a1b2c3",
+    "tenant_key": "tenant_1"
+  },
+  "event": {
+    "sender": {
+      "sender_id": {
+        "union_id": "on_alice",
+        "user_id": "uid_alice",
+        "open_id": "ou_alice"
+      },
+      "sender_type": "user",
+      "tenant_key": "tenant_1"
+    },
+    "message": {
+      "message_id": "om_2",
+      "root_id": "om_2",
+      "parent_id": "om_2",
+      "create_time": "1793232001000",
+      "chat_id": "oc_p2p_alice",
+      "chat_type": "p2p",
+      "msg_type": "text",
+      "content": "{\"text\":\"@_user_1 hello\"}",
+      "mentions": [
+        {
+          "key": "@_user_1",
+          "id": {
+            "union_id": "on_alice",
+            "user_id": "uid_alice",
+            "open_id": "ou_alice"
+          },
+          "name": "Alice",
+          "tenant_key": "tenant_1"
+        }
+      ]
+    }
+  }
+}

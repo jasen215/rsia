@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"session.model","params":{"created_at":1793232000000,"event_id":"01JCE7Y8Z6QK4M2N8V3T5B9X1C","payload":{"model":"m1","provider_id":"p"},"protocol_version":"1.0","scope":"session","seq":1,"session_id":"01JCE7Y8Z6QK4M2N8V3T5B9X1B"}}

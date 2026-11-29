@@ -1,0 +1,251 @@
+use rsia_core::config::CatalogTrust;
+use rsia_core::context::budget::ContextBudgetError;
+use rsia_core::context::model_limits::{
+    CatalogDiagnostic, CatalogModelLimits, EndpointFamily, LimitsInput, ModelCalibration,
+    ModelLimitSource, ModelLimits, ObservedHeaders, resolve_model_limits,
+};
+
+fn limits(window: u32, output: u32, cap: Option<u32>, output_counts: bool) -> ModelLimits {
+    ModelLimits {
+        context_window: window,
+        model_max_output_tokens: output,
+        max_input_tokens: cap,
+        output_counts_in_window: output_counts,
+        turn_output_reservation: output,
+        input_limit: cap.unwrap_or(window),
+        window_source: ModelLimitSource::Config,
+        input_source: ModelLimitSource::Config,
+        fallback: false,
+    }
+}
+
+#[test]
+fn a_catalog_input_cap_is_not_reduced_by_output_twice() {
+    let limits = limits(1_000_000, 8192, Some(200_000), true);
+    assert_eq!(limits.call_input_limit(4096), 200_000);
+    assert_eq!(limits.call_input_limit(0), 200_000);
+}
+
+#[test]
+fn a_call_recovers_output_it_did_not_reserve() {
+    let limits = limits(1_000_000, 8192, None, true);
+    assert_eq!(limits.call_input_limit(4096), 995_904);
+    assert_eq!(limits.call_input_limit(0), 991_808);
+}
+
+#[test]
+fn output_outside_the_window_is_not_subtracted() {
+    let limits = limits(1_000_000, 8192, None, false);
+    assert_eq!(limits.call_input_limit(4096), 1_000_000);
+}
+
+#[test]
+fn calibration_uses_ema_and_only_shrinks_after_three_samples() {
+    let mut calibration = ModelCalibration::default();
+    calibration.record_success(120_000, 100_000);
+    assert_eq!(calibration.samples, 1);
+    assert!((calibration.estimate_ratio - 1.04).abs() < 1e-9);
+    assert!((calibration.estimate_factor() - 1.092).abs() < 1e-9);
+
+    let mut shrunk = ModelCalibration::default();
+    for _ in 0..3 {
+        shrunk.record_success(50_000, 100_000);
+    }
+    assert!((shrunk.estimate_factor() - 0.8).abs() < 1e-9);
+}
+
+#[test]
+fn observed_max_above_the_window_is_a_diagnostic_not_a_window_change() {
+    let mut calibration = ModelCalibration::default();
+    calibration.record_success(1_200_000, 1_000_000);
+    assert!(calibration.observed_above_window(1_000_000));
+    assert_eq!(calibration.observed_input_max, Some(1_200_000));
+}
+
+#[test]
+fn a_missing_usage_report_is_not_a_zero_token_sample() {
+    let mut calibration = ModelCalibration::default();
+    calibration.record_success(0, 1_000);
+    assert_eq!(calibration.samples, 0);
+    assert_eq!(calibration.observed_input_min, None);
+    assert_eq!(calibration.observed_input_max, None);
+    assert_eq!(calibration.estimate_ratio, 1.0);
+}
+
+fn catalog(window: u32, input: Option<u32>, output: Option<u32>) -> CatalogModelLimits {
+    CatalogModelLimits {
+        context_window: Some(window),
+        max_input_tokens: input,
+        max_completion_tokens: output,
+    }
+}
+
+#[test]
+fn authoritative_catalog_overrides_a_larger_config() {
+    let resolved = resolve_model_limits(LimitsInput {
+        config_window: 1_000_000,
+        config_max_output_tokens: 8192,
+        catalog: Some(&catalog(131_072, Some(131_072), Some(8192))),
+        catalog_trust: CatalogTrust::Authoritative,
+        output_counts_in_window: true,
+        header: None,
+        endpoint_family: EndpointFamily::Remote,
+    })
+    .expect("limits resolve");
+    assert_eq!(resolved.limits.context_window, 131_072);
+    assert_eq!(resolved.limits.input_limit, 131_072);
+    assert_eq!(resolved.limits.window_source, ModelLimitSource::Catalog);
+    assert_eq!(resolved.limits.input_source, ModelLimitSource::Catalog);
+    assert!(
+        resolved
+            .diagnostics
+            .contains(&CatalogDiagnostic::CatalogShrink)
+    );
+}
+
+#[test]
+fn advisory_catalog_never_overrides_an_explicit_config() {
+    let resolved = resolve_model_limits(LimitsInput {
+        config_window: 1_000_000,
+        config_max_output_tokens: 8192,
+        catalog: Some(&catalog(131_072, Some(131_072), Some(8192))),
+        catalog_trust: CatalogTrust::Advisory,
+        output_counts_in_window: true,
+        header: None,
+        endpoint_family: EndpointFamily::Remote,
+    })
+    .expect("limits resolve");
+    assert_eq!(resolved.limits.context_window, 1_000_000);
+    assert_eq!(resolved.limits.input_limit, 991_808);
+    assert_eq!(resolved.limits.window_source, ModelLimitSource::Config);
+    assert!(
+        resolved
+            .diagnostics
+            .contains(&CatalogDiagnostic::CatalogShrinkIgnored)
+    );
+}
+
+#[test]
+fn zero_config_without_any_source_uses_the_family_default() {
+    for (family, expected) in [
+        (EndpointFamily::Remote, 128_000),
+        (EndpointFamily::LocalOpenAiCompatible, 32_768),
+        (EndpointFamily::Ollama, 4_096),
+    ] {
+        let resolved = resolve_model_limits(LimitsInput {
+            config_window: 0,
+            config_max_output_tokens: 2_048,
+            catalog: None,
+            catalog_trust: CatalogTrust::Authoritative,
+            output_counts_in_window: true,
+            header: None,
+            endpoint_family: family,
+        })
+        .expect("limits resolve");
+        assert_eq!(resolved.limits.context_window, expected);
+        assert_eq!(resolved.limits.window_source, ModelLimitSource::Static);
+        assert!(resolved.limits.fallback);
+    }
+}
+
+#[test]
+fn static_fallback_without_input_room_is_a_budget_error() {
+    let resolved = resolve_model_limits(LimitsInput {
+        config_window: 0,
+        config_max_output_tokens: 8192,
+        catalog: None,
+        catalog_trust: CatalogTrust::Authoritative,
+        output_counts_in_window: true,
+        header: None,
+        endpoint_family: EndpointFamily::Ollama,
+    });
+    assert!(matches!(
+        resolved,
+        Err(ContextBudgetError::ContextBudgetTooSmall(_))
+    ));
+}
+
+#[test]
+fn a_header_only_raises_the_window() {
+    let raised = resolve_model_limits(LimitsInput {
+        config_window: 128_000,
+        config_max_output_tokens: 8192,
+        catalog: None,
+        catalog_trust: CatalogTrust::Authoritative,
+        output_counts_in_window: true,
+        header: Some(&ObservedHeaders {
+            context_window: Some(1_000_000),
+            max_completion_tokens: None,
+            models_etag: None,
+            invalid: Vec::new(),
+        }),
+        endpoint_family: EndpointFamily::Remote,
+    })
+    .expect("limits resolve");
+    assert_eq!(raised.limits.context_window, 1_000_000);
+    assert_eq!(raised.limits.window_source, ModelLimitSource::Header);
+
+    let ignored = resolve_model_limits(LimitsInput {
+        config_window: 1_000_000,
+        config_max_output_tokens: 8192,
+        catalog: None,
+        catalog_trust: CatalogTrust::Authoritative,
+        output_counts_in_window: true,
+        header: Some(&ObservedHeaders {
+            context_window: Some(64_000),
+            max_completion_tokens: None,
+            models_etag: None,
+            invalid: Vec::new(),
+        }),
+        endpoint_family: EndpointFamily::Remote,
+    })
+    .expect("limits resolve");
+    assert_eq!(ignored.limits.context_window, 1_000_000);
+    assert!(
+        ignored
+            .diagnostics
+            .contains(&CatalogDiagnostic::HeaderShrinkIgnored)
+    );
+}
+
+#[test]
+fn a_catalog_input_cap_sets_the_turn_input_limit() {
+    let resolved = resolve_model_limits(LimitsInput {
+        config_window: 1_000_000,
+        config_max_output_tokens: 8192,
+        catalog: Some(&catalog(1_000_000, Some(200_000), Some(8192))),
+        catalog_trust: CatalogTrust::Authoritative,
+        output_counts_in_window: true,
+        header: None,
+        endpoint_family: EndpointFamily::Remote,
+    })
+    .expect("limits resolve");
+    assert_eq!(resolved.limits.max_input_tokens, Some(200_000));
+    assert_eq!(resolved.limits.input_limit, 200_000);
+    assert_eq!(resolved.limits.input_source, ModelLimitSource::Catalog);
+}
+
+#[test]
+fn impossible_output_or_input_is_a_budget_error() {
+    let output = resolve_model_limits(LimitsInput {
+        config_window: 1_000_000,
+        config_max_output_tokens: 0,
+        catalog: None,
+        catalog_trust: CatalogTrust::Authoritative,
+        output_counts_in_window: true,
+        header: None,
+        endpoint_family: EndpointFamily::Remote,
+    });
+    assert!(output.is_err());
+
+    let input = resolve_model_limits(LimitsInput {
+        config_window: 4096,
+        config_max_output_tokens: 4096,
+        catalog: None,
+        catalog_trust: CatalogTrust::Authoritative,
+        output_counts_in_window: true,
+        header: None,
+        endpoint_family: EndpointFamily::Remote,
+    });
+    assert!(input.is_err());
+}

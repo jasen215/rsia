@@ -1,0 +1,673 @@
+use std::collections::BTreeSet;
+
+use rsia_protocol::methods::*;
+use rsia_protocol::{
+    AgentId, BlobRef, Disposition, ErrorCode, ErrorObject, MessageId, MessageRole, PresetId,
+    Request, SessionId, SessionMessage, SkillName, SkillsList, TurnId, WorkspaceId,
+};
+use serde_json::{Value, json};
+
+const METHODS_TXT: &str = include_str!("contract/methods/methods.txt");
+const METHODS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/contract/methods");
+
+fn read_text(dir: &str, file: &str) -> String {
+    std::fs::read_to_string(format!("{dir}/{file}"))
+        .unwrap()
+        .trim_end_matches('\n')
+        .to_string()
+}
+
+fn read_json(dir: &str, file: &str) -> Value {
+    serde_json::from_str(&read_text(dir, file)).unwrap()
+}
+
+fn expected_notifications() -> Vec<&'static str> {
+    vec![
+        "turn.started",
+        "message.created",
+        "message.delta",
+        "message.completed",
+        "tool.call",
+        "tool.result",
+        "turn.finished",
+        "session.warning",
+        "approval.requested",
+        "approval.decided",
+        "todo.updated",
+        "notice.appended",
+        "compaction.created",
+        "event.appended",
+        "attachment.opened",
+        "attachment.closed",
+        "daemon.warning",
+        "security.state_changed",
+        "cron.changed",
+        "session.model",
+        "session.effort",
+        "shell.user_finished",
+    ]
+}
+
+fn user_message() -> SessionMessage {
+    serde_json::from_value(json!({
+        "id": "01JCE7Y8Z6QK4M2N8V3T5B9X1M",
+        "role": "user",
+        "content": [{"type": "text", "text": "hello"}],
+        "source": {"producer": "client"},
+        "is_error": false,
+        "created_at": 1793232000000i64
+    }))
+    .unwrap()
+}
+
+#[test]
+fn ac3_a_missing_required_field_names_the_field_path() {
+    let error = validate_params::<SessionIdParams>(&json!({})).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidParams);
+    assert_eq!(error.details.unwrap()["path"], "params.session_id");
+}
+
+#[test]
+fn unknown_key_is_invalid_params_naming_the_key() {
+    let error = validate_params::<SessionIdParams>(&json!({"sessionId": "x"})).unwrap_err();
+    assert_eq!(error.details.unwrap()["path"], "params.sessionId");
+}
+
+#[test]
+fn reserved_keys_are_removed_before_unknown_key_checks() {
+    let value = json!({
+        "session_id": "01JCE7Y8Z6QK4M2N8V3T5B9X1B",
+        "protocol_version": "1.0",
+        "idempotency_key": "k"
+    });
+    validate_params::<SessionIdParams>(&value).unwrap();
+    let (reserved, body) = split_reserved(&value);
+    assert_eq!(reserved.protocol_version.as_deref(), Some("1.0"));
+    assert_eq!(reserved.idempotency_key.as_deref(), Some("k"));
+    assert!(body.get("idempotency_key").is_none());
+    assert!(body.get("protocol_version").is_none());
+}
+
+#[test]
+fn daemon_capabilities_accepts_an_optional_client_name() {
+    let named: DaemonCapabilitiesParams =
+        validate_params(&json!({"client_name": "rsia-cli"})).unwrap();
+    assert_eq!(named.client_name.as_deref(), Some("rsia-cli"));
+    assert_eq!(
+        validate_params::<DaemonCapabilitiesParams>(&json!({}))
+            .unwrap()
+            .client_name,
+        None
+    );
+}
+
+#[test]
+fn workspace_methods_match_the_new_catalog() {
+    let names = Method::names();
+    assert!(names.contains(&"workspace.remove"));
+    assert!(names.contains(&"workspace.reorder"));
+    assert!(!names.contains(&"workspace.delete"));
+    let list = Method::find("workspace.list").unwrap();
+    assert_eq!(list.result_type, "WorkspaceListValue");
+    let reorder = Method::find("workspace.reorder").unwrap();
+    assert_eq!(reorder.params_type, "WorkspaceReorderParams");
+}
+
+#[test]
+fn workspace_list_params_have_no_include_archived() {
+    let canonical =
+        canonical_params::<WorkspaceListParams>(&json!({"include_archived": true})).unwrap_err();
+    assert_eq!(canonical.code, ErrorCode::InvalidParams);
+    let canonical = canonical_params::<WorkspaceListParams>(&json!({})).unwrap();
+    assert_eq!(canonical, json!({}));
+}
+
+#[test]
+fn session_create_accepts_cwd_without_workspace_id() {
+    let parsed = validate_params::<SessionCreateParams>(&json!({
+        "agent_id": "agent-a",
+        "cwd": "/Users/me/rsia",
+        "client_id": "01JCE7Y8Z6QK4M2N8V3T5B9X1X"
+    }))
+    .unwrap();
+    assert_eq!(parsed.workspace_id, None);
+    assert_eq!(parsed.cwd.as_deref(), Some("/Users/me/rsia"));
+}
+
+#[test]
+fn workspace_summary_has_no_archived_field() {
+    let value = serde_json::to_value(WorkspaceSummary {
+        handle: "workspace-a".into(),
+        name: "rsia".into(),
+        roots: vec![],
+    })
+    .unwrap();
+    assert!(value.get("archived").is_none());
+    assert_eq!(value.as_object().unwrap().len(), 3);
+}
+
+#[test]
+fn session_handle_carries_workspace_id() {
+    let handle = SessionHandle {
+        session_id: SessionId::parse("01JCE7Y8Z6QK4M2N8V3T5B9X1B").unwrap(),
+        workspace_id: WorkspaceId::parse("workspace-a").unwrap(),
+        preset_id: PresetId::parse("01JCE7Y8Z6QK4M2N8V3T5B9X1P").unwrap(),
+        preset_generation: 1,
+        preset_prompt_hash: BlobRef::parse(&"0".repeat(64)).unwrap(),
+        workspace_generation: 1,
+        last_seq: 0,
+    };
+    let value = serde_json::to_value(&handle).unwrap();
+    assert_eq!(value["workspace_id"], "workspace-a");
+}
+
+#[test]
+fn workspace_update_distinguishes_omitted_from_null_default_agent() {
+    let omitted: WorkspaceUpdateParams = validate_params(&json!({"handle": "h"})).unwrap();
+    let cleared: WorkspaceUpdateParams =
+        validate_params(&json!({"handle": "h", "default_agent": null})).unwrap();
+    let set: WorkspaceUpdateParams =
+        validate_params(&json!({"handle": "h", "default_agent": "agent-a"})).unwrap();
+    assert_eq!(omitted.default_agent, None);
+    assert_eq!(cleared.default_agent, Some(None));
+    assert_eq!(
+        set.default_agent,
+        Some(Some(AgentId::parse("agent-a").unwrap()))
+    );
+    let wire = serde_json::to_value(&cleared).unwrap();
+    assert!(wire.get("default_agent").is_some());
+    assert!(wire["default_agent"].is_null());
+    assert!(
+        serde_json::to_value(&omitted)
+            .unwrap()
+            .get("default_agent")
+            .is_none()
+    );
+}
+
+#[test]
+fn turn_input_rejects_a_non_user_role() {
+    let mut message = user_message();
+    message.role = MessageRole::Assistant;
+    let error = validate_params::<TurnInput>(&json!({
+        "request_id": "r", "message": message, "attachments": []
+    }))
+    .unwrap_err();
+    assert_eq!(error.code, crate::ErrorCode::Validation_);
+    assert_eq!(error.details.unwrap()["reason"], "input_not_user");
+}
+
+#[test]
+fn skill_names_validate_and_skills_list_has_one_wire_shape() {
+    assert!(SkillName::parse("foo").is_ok());
+    assert!(SkillName::parse("foo-bar2").is_ok());
+    for bad in [
+        "",
+        "Foo",
+        "foo_bar",
+        "-foo",
+        "foo-",
+        "foo--bar",
+        "foo bar",
+        &"a".repeat(65),
+    ] {
+        assert!(SkillName::parse(bad).is_err(), "{bad:?}");
+    }
+    let list = SkillsList {
+        names: vec![
+            SkillName::parse("alpha").unwrap(),
+            SkillName::parse("beta").unwrap(),
+        ],
+    };
+    assert_eq!(
+        serde_json::to_value(&list).unwrap(),
+        json!({"names": ["alpha", "beta"]})
+    );
+    let back: SkillsList = serde_json::from_value(json!({"names": ["alpha", "beta"]})).unwrap();
+    assert_eq!(back, list);
+    assert!(serde_json::from_value::<SkillsList>(json!({"names": ["Bad"]})).is_err());
+    let method = Method::find("skills.list").unwrap();
+    assert_eq!(method.kind, MethodKind::Query);
+    assert_eq!(method.params_type, "NoParams");
+    assert_eq!(method.result_type, "SkillsList");
+}
+
+#[test]
+fn method_names_match_the_spec_table_in_order() {
+    let expected = [
+        "daemon.health",
+        "daemon.capabilities",
+        "client.capabilities",
+        "agent.list",
+        "agent.get",
+        "workspace.list",
+        "workspace.get",
+        "workspace.add",
+        "workspace.update",
+        "workspace.remove",
+        "workspace.reorder",
+        "preset.list",
+        "preset.get",
+        "preset.resolve",
+        "session.create",
+        "session.attach",
+        "session.detach",
+        "session.list",
+        "session.ui_page",
+        "session.cancel",
+        "session.rewind",
+        "session.delete",
+        "session.restore",
+        "blob.put",
+        "blob.get",
+        "stream.close",
+        "turn.start",
+        "turn.cancel",
+        "config.get",
+        "config.status",
+        "config.models",
+        "config.apply",
+        "provider.test",
+        "credential.put",
+        "credential.delete",
+        "credential.status",
+        "security.status",
+        "security.estop",
+        "security.resume",
+        "approval.respond",
+        "approval.rules.list",
+        "approval.rules.add",
+        "approval.rules.revoke",
+        "audit.query",
+        "skills.list",
+        "channel.status",
+        "channel.bindings",
+        "channel.bindings.set_memory",
+        "channel.bindings.set_tools",
+        "channel.pair.pending",
+        "channel.pair.approve",
+        "channel.pair.deny",
+        "channel.unbind",
+        "channel.member.list",
+        "channel.member.add",
+        "channel.member.remove",
+        "channel.member.set_role",
+        "cron.list",
+        "cron.get",
+        "cron.create",
+        "cron.update",
+        "cron.delete",
+        "cron.run",
+        "cron.runs",
+        "cron.status",
+        "session.model",
+        "session.effort",
+        "session.goal.get",
+        "session.goal.clear",
+        "mcp.login",
+        "shell.user_exec",
+        "shell.user_cancel",
+        "log.record",
+    ];
+    assert_eq!(Method::names(), expected);
+}
+
+#[test]
+fn methods_txt_is_byte_stable() {
+    let generated: String = Method::ALL
+        .iter()
+        .map(|m| {
+            format!(
+                "{}\t{}\t{}\t{}\n",
+                m.name,
+                m.kind.as_str(),
+                m.params_type,
+                m.result_type
+            )
+        })
+        .collect();
+    assert_eq!(generated, METHODS_TXT);
+}
+
+#[test]
+fn ac1_every_method_has_a_fixture_directory() {
+    let on_disk: BTreeSet<String> = std::fs::read_dir(METHODS_DIR)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().into_string().unwrap())
+        .collect();
+    let catalogued: BTreeSet<String> = Method::names().into_iter().map(str::to_string).collect();
+    assert_eq!(on_disk, catalogued);
+}
+
+#[test]
+fn ac5_request_and_result_fixtures_are_canonical() {
+    for method in Method::ALL {
+        let dir = format!("{METHODS_DIR}/{}", method.name);
+        let request_text = read_text(&dir, "request.json");
+        let parsed = Request::parse(&format!("{request_text}\n")).unwrap();
+        assert_eq!(parsed.method, method.name);
+        assert_eq!(
+            serde_json::to_string(&parsed).unwrap(),
+            request_text,
+            "{} request bytes",
+            method.name
+        );
+        let (_, body) = split_reserved(&parsed.params);
+        let canonical = (method.params_canonical)(&body).unwrap();
+        assert_eq!(canonical, body, "{} params", method.name);
+        let ok_text = read_text(&dir, "ok.json");
+        let ok = read_json(&dir, "ok.json");
+        assert_eq!(
+            serde_json::to_string(&ok).unwrap(),
+            ok_text,
+            "{} result bytes",
+            method.name
+        );
+        assert_eq!(
+            (method.result_canonical)(&ok).unwrap(),
+            ok,
+            "{} result",
+            method.name
+        );
+        let error = read_json(&dir, "error.json");
+        let error: ErrorObject = serde_json::from_value(error).unwrap();
+        assert_ne!(
+            error.code_enum(),
+            ErrorCode::InternalError,
+            "{}",
+            method.name
+        );
+    }
+}
+
+#[test]
+fn ac6_turn_start_result_is_a_receipt_only() {
+    let ok = read_json(&format!("{METHODS_DIR}/turn.start"), "ok.json");
+    let keys: BTreeSet<&str> = ok.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, BTreeSet::from(["disposition", "turn_id"]));
+}
+
+#[test]
+fn ac8_list_results_are_pages() {
+    for method in Method::ALL
+        .iter()
+        .filter(|method| method.result_type.starts_with("Page<"))
+    {
+        let ok = read_json(&format!("{METHODS_DIR}/{}", method.name), "ok.json");
+        let keys: BTreeSet<&str> = ok.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from(["has_more", "items", "next_cursor"]),
+            "{}",
+            method.name
+        );
+    }
+}
+
+#[test]
+fn daemon_capabilities_lists_every_method_and_notification() {
+    let caps = daemon_capabilities("1.0");
+    assert_eq!(caps.methods, Method::names());
+    assert_eq!(caps.notifications, expected_notifications());
+    assert_eq!(caps.capabilities, Capability::ALL.to_vec());
+}
+
+#[test]
+fn daemon_capabilities_golden_lists_the_catalog_methods() {
+    let golden = read_json(&format!("{METHODS_DIR}/daemon.capabilities"), "ok.json");
+    assert_eq!(
+        golden["methods"],
+        serde_json::to_value(daemon_capabilities("1.0").methods).unwrap()
+    );
+}
+
+#[test]
+fn unknown_method_is_method_not_found() {
+    assert!(Method::find("workspace.rename").is_none());
+    assert_eq!(ErrorCode::MethodNotFound.number(), -32601);
+}
+
+#[test]
+fn ac9_ack_replay_differs_only_in_idempotent_replay() {
+    let first = Ack {
+        accepted: true,
+        idempotent_replay: false,
+    };
+    let replay = Ack {
+        accepted: true,
+        idempotent_replay: true,
+    };
+    let a = serde_json::to_value(first).unwrap();
+    let b = serde_json::to_value(replay).unwrap();
+    assert_eq!(a["accepted"], b["accepted"]);
+    assert_eq!(a["idempotent_replay"], false);
+    assert_eq!(b["idempotent_replay"], true);
+    assert_eq!(a.as_object().unwrap().len(), 2);
+}
+
+#[test]
+fn ac9_turn_start_replay_uses_disposition() {
+    let first = TurnReceipt {
+        turn_id: TurnId::parse("01JCE7Y8Z6QK4M2N8V3T5B9X1T").unwrap(),
+        disposition: Disposition::Started,
+        provider: None,
+        model: None,
+        message_id: None,
+        queue_depth: 0,
+    };
+    let replay = TurnReceipt {
+        turn_id: first.turn_id,
+        disposition: Disposition::Replayed,
+        provider: None,
+        model: None,
+        message_id: None,
+        queue_depth: 0,
+    };
+    let a = serde_json::to_value(&first).unwrap();
+    let b = serde_json::to_value(&replay).unwrap();
+    assert_eq!(a["turn_id"], b["turn_id"]);
+    assert_eq!(a["disposition"], "started");
+    assert_eq!(b["disposition"], "replayed");
+}
+
+#[test]
+fn ac12_cursor_is_opaque_and_both_cursor_errors_exist() {
+    let error =
+        validate_params::<AgentListParams>(&json!({"cursor": {"tampered": true}})).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidParams);
+    assert_eq!(ErrorCode::CursorInvalid.number(), 1036);
+    assert_eq!(ErrorCode::ResyncRequired.number(), 1034);
+    assert_ne!(
+        ErrorCode::CursorInvalid.as_str(),
+        ErrorCode::ResyncRequired.as_str()
+    );
+}
+
+#[test]
+fn a_null_result_is_an_internal_error() {
+    let error = canonical_result::<Ack>(&json!(null)).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InternalError);
+    assert_eq!(error.details.unwrap()["path"], "result");
+}
+
+#[test]
+fn session_list_accepts_include_archived() {
+    let params = json!({
+        "agent_id": "agent-a",
+        "include_archived": true
+    });
+    validate_params::<SessionListParams>(&params).unwrap();
+    let parsed: SessionListParams = serde_json::from_value(params).unwrap();
+    assert_eq!(parsed.include_archived, Some(true));
+}
+
+#[test]
+fn session_list_omits_include_archived_when_absent() {
+    let params = json!({ "agent_id": "agent-a" });
+    let parsed: SessionListParams = validate_params(&params).unwrap();
+    assert_eq!(parsed.include_archived, None);
+    let wire = serde_json::to_value(&parsed).unwrap();
+    assert!(wire.get("include_archived").is_none());
+}
+
+#[test]
+fn every_command_accepts_an_idempotency_key() {
+    for method in Method::ALL
+        .iter()
+        .filter(|method| method.kind == MethodKind::Command)
+    {
+        let request = read_json(&format!("{METHODS_DIR}/{}", method.name), "request.json");
+        let mut parsed = Request::parse(&format!("{request}\n")).unwrap();
+        parsed.params["idempotency_key"] = json!("idem-extra");
+        let (_, body) = split_reserved(&parsed.params);
+        (method.params_canonical)(&body).unwrap();
+    }
+}
+
+#[test]
+fn no_catalog_method_renames_an_id() {
+    assert!(
+        Method::ALL
+            .iter()
+            .all(|method| !method.name.ends_with(".rename")),
+        "ids are immutable; a rename method must not enter the catalog"
+    );
+}
+
+#[test]
+fn turn_input_defaults_steer_when_busy_to_false() {
+    let value = json!({
+        "request_id": "r",
+        "message": user_message(),
+        "attachments": []
+    });
+    let input = validate_params::<TurnInput>(&value).unwrap();
+    assert!(!input.steer_when_busy);
+    let explicit = json!({
+        "request_id": "r",
+        "message": user_message(),
+        "attachments": [],
+        "steer_when_busy": true
+    });
+    assert!(
+        validate_params::<TurnInput>(&explicit)
+            .unwrap()
+            .steer_when_busy
+    );
+}
+
+#[test]
+fn turn_receipt_omits_empty_queue_fields_and_decodes_old_payloads() {
+    let receipt = TurnReceipt {
+        turn_id: TurnId::new(),
+        disposition: Disposition::Started,
+        provider: None,
+        model: None,
+        message_id: None,
+        queue_depth: 0,
+    };
+    let wire = serde_json::to_value(&receipt).unwrap();
+    assert!(wire.get("message_id").is_none());
+    assert!(wire.get("queue_depth").is_none());
+
+    let old: TurnReceipt =
+        serde_json::from_value(json!({"turn_id": TurnId::new(), "disposition": "started"}))
+            .unwrap();
+    assert!(old.message_id.is_none());
+    assert_eq!(old.queue_depth, 0);
+
+    let queued = TurnReceipt {
+        turn_id: TurnId::new(),
+        disposition: Disposition::Queued,
+        provider: None,
+        model: None,
+        message_id: Some(MessageId::new()),
+        queue_depth: 3,
+    };
+    let wire = serde_json::to_value(&queued).unwrap();
+    assert_eq!(wire["disposition"], "queued");
+    assert_eq!(wire["queue_depth"], 3);
+    assert!(wire.get("message_id").is_some());
+}
+
+#[test]
+fn mcp_login_binds_its_params_and_view() {
+    let m = Method::find("mcp.login").unwrap();
+    assert_eq!(m.kind, MethodKind::Command);
+    assert_eq!(m.params_type, "McpLoginParams");
+    assert_eq!(m.result_type, "McpLoginView");
+}
+
+#[test]
+fn mcp_login_rejects_a_callback_without_login_id() {
+    let error = validate_params::<McpLoginParams>(
+        &json!({"server": "s", "callback_url": "http://127.0.0.1:1455/callback?code=c&state=s"}),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Validation_);
+}
+
+#[test]
+fn the_alias_request_golden_is_canonical() {
+    let text = read_text(
+        &format!("{METHODS_DIR}/session.model"),
+        "request-alias.json",
+    );
+    let request = Request::parse(&format!("{text}\n")).unwrap();
+    assert_eq!(serde_json::to_string(&request).unwrap(), text);
+    let (_, body) = split_reserved(&request.params);
+    assert_eq!(canonical_params::<SessionModelParams>(&body).unwrap(), body);
+}
+
+#[test]
+fn credential_methods_are_in_the_catalog() {
+    let put = Method::find("credential.put").unwrap();
+    assert_eq!(put.kind, MethodKind::Command);
+    assert_eq!(put.params_type, "CredentialPutParams");
+    assert_eq!(put.result_type, "CredentialPutView");
+    let delete = Method::find("credential.delete").unwrap();
+    assert_eq!(delete.kind, MethodKind::Command);
+    let status = Method::find("credential.status").unwrap();
+    assert_eq!(status.kind, MethodKind::Query);
+    assert_eq!(status.params_type, "NoParams");
+    assert_eq!(status.result_type, "CredentialStatusView");
+}
+
+#[test]
+fn credential_states_are_the_eight_frozen_words() {
+    for (state, word) in [
+        (CredentialStateView::Present, "present"),
+        (CredentialStateView::Absent, "absent"),
+        (CredentialStateView::Unsupported, "unsupported"),
+        (CredentialStateView::Unavailable, "unavailable"),
+        (CredentialStateView::Denied, "denied"),
+        (CredentialStateView::Corrupt, "corrupt"),
+        (CredentialStateView::Insecure, "insecure"),
+        (CredentialStateView::Backend, "backend"),
+    ] {
+        assert_eq!(state.as_str(), word);
+        assert_eq!(serde_json::to_value(state).unwrap(), word);
+    }
+}
+
+#[test]
+fn credential_put_rejects_an_empty_or_oversized_value_without_echoing_it() {
+    // `CredentialPutParams` deliberately has no `Debug`, so `unwrap_err` cannot
+    // be used here: its `T: Debug` bound would leak the value into the panic.
+    let empty = validate_params::<CredentialPutParams>(&json!({
+        "secret_ref": "keychain:main", "value": ""
+    }))
+    .err()
+    .expect("empty credential value must be rejected");
+    assert_eq!(empty.code, ErrorCode::InvalidParams);
+    let oversized = "x".repeat(MAX_CREDENTIAL_BYTES + 1);
+    let error = validate_params::<CredentialPutParams>(&json!({
+        "secret_ref": "keychain:main", "value": oversized
+    }))
+    .err()
+    .expect("oversized credential value must be rejected");
+    assert_eq!(error.code, ErrorCode::InvalidParams);
+    assert_eq!(error.details.unwrap()["path"], "params.value");
+}

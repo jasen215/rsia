@@ -1,0 +1,547 @@
+//! The shell execution seam and its sandbox-backed implementation
+//! (spec 130.1 §4.1, §4.3).
+//!
+//! A cron shell job resolves the global sandbox at execution time, runs
+//! `sh -c <command>` in the data root with a five-second SIGTERM grace, and
+//! reports a short failure code. There is no fallback: a gate refusal or a
+//! missing backend is `sandbox_unavailable`, never an unsandboxed run. The
+//! cron proxy carries no approver, so an `ask` policy denies rather than
+//! hanging an unattended tick.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Instant;
+
+use rsia_core::domain::WorkspaceRoot;
+use rsia_core::sandbox::{
+    BRIDGE_SOCKET_ENV, Classified, GateOutcome, NetworkEgress, ProbeReport, ProxySession,
+    SandboxBackend, SandboxConfig, SandboxService, classify, gate,
+};
+use rsia_core::tools::shell::SHELL_EXEC_ID as SHELL_TOOL_ID;
+use rsia_extension::{
+    CallCtx, CancelToken, Limits, Sandbox, SandboxError, SandboxOrigin, SandboxOutput,
+    SandboxRequest,
+};
+use rsia_protocol::{CronJobId, RootMode, SandboxMode, Timestamp};
+use rsia_storage::DataPaths;
+
+use crate::sandbox_proxy::SandboxProxyRegistry;
+
+/// The SIGTERM-to-SIGKILL grace a cron shell run uses.
+pub const SHELL_TERMINATE_GRACE_MS: u64 = 5_000;
+
+/// One command a shell job asks to run.
+pub struct ShellRunRequest {
+    /// The job whose command is running.
+    pub job_id: CronJobId,
+    /// The command passed verbatim to `sh -c`.
+    pub command: String,
+    /// The per-job timeout.
+    pub timeout_seconds: u32,
+    /// The archive-side capture cap per stream.
+    pub capture_max_bytes: usize,
+    /// When the run was claimed, for proxy denial counting.
+    pub started_at: Timestamp,
+    /// The tick's cancellation token.
+    pub cancel: CancelToken,
+}
+
+/// What one shell run produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellRunOutcome {
+    /// The exit status, or `None` when no process ran.
+    pub status: Option<i32>,
+    /// Captured stdout, already bounded by the capture cap.
+    pub stdout: Vec<u8>,
+    /// Captured stderr, already bounded by the capture cap.
+    pub stderr: Vec<u8>,
+    /// Whether the deadline stopped the process.
+    pub timed_out: bool,
+    /// Whether the sandbox or proxy refused the command.
+    pub denied: bool,
+    /// Whether stdout lost bytes to the capture cap.
+    pub stdout_truncated: bool,
+    /// Whether stderr lost bytes to the capture cap.
+    pub stderr_truncated: bool,
+    /// Wall-clock duration.
+    pub duration_ms: u64,
+    /// One short failure code, when the run did not complete ordinarily.
+    pub error: Option<String>,
+}
+
+impl ShellRunOutcome {
+    fn failure(code: &str) -> Self {
+        Self {
+            status: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            timed_out: false,
+            denied: false,
+            stdout_truncated: false,
+            stderr_truncated: false,
+            duration_ms: 0,
+            error: Some(code.to_owned()),
+        }
+    }
+}
+
+/// The seam a cron shell delivery calls.
+pub trait ShellExecutor: Send + Sync {
+    /// Run one command.
+    fn run<'a>(
+        &'a self,
+        request: ShellRunRequest,
+    ) -> Pin<Box<dyn Future<Output = ShellRunOutcome> + Send + 'a>>;
+}
+
+/// The sandbox, proxy, and paths one execution needs.
+pub struct PreparedShellSandbox {
+    /// The resolved global configuration.
+    pub config: SandboxConfig,
+    /// The probe report the gate checks.
+    pub report: Arc<ProbeReport>,
+    /// The selected backend.
+    pub sandbox: Arc<dyn Sandbox>,
+    /// The cron proxy, when the egress policy needs one.
+    pub proxy: Option<Arc<dyn rsia_core::sandbox::proxy::SessionProxy>>,
+    /// The working directory, always the data root.
+    pub cwd: PathBuf,
+}
+
+/// Where the executor gets its sandbox.
+pub trait SandboxGateway: Send + Sync {
+    /// Resolve and prepare the global sandbox for one job.
+    fn prepare<'a>(
+        &'a self,
+        job_id: CronJobId,
+    ) -> Pin<Box<dyn Future<Output = Result<PreparedShellSandbox, String>> + Send + 'a>>;
+}
+
+/// The production gateway over the process-wide sandbox and proxy registry.
+pub struct SystemSandboxGateway {
+    sandbox: Arc<SandboxService>,
+    proxy_registry: Arc<SandboxProxyRegistry>,
+    paths: DataPaths,
+}
+
+impl SystemSandboxGateway {
+    /// Build the gateway from the daemon's collaborators.
+    #[must_use]
+    pub fn new(
+        sandbox: Arc<SandboxService>,
+        proxy_registry: Arc<SandboxProxyRegistry>,
+        paths: DataPaths,
+    ) -> Self {
+        Self {
+            sandbox,
+            proxy_registry,
+            paths,
+        }
+    }
+}
+
+impl SandboxGateway for SystemSandboxGateway {
+    fn prepare<'a>(
+        &'a self,
+        job_id: CronJobId,
+    ) -> Pin<Box<dyn Future<Output = Result<PreparedShellSandbox, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let config = self.sandbox.config().clone();
+            let proxy: Option<Arc<dyn rsia_core::sandbox::proxy::SessionProxy>> =
+                if config.network_egress == NetworkEgress::Proxy {
+                    let policy = config.policy.as_ref().ok_or("sandbox_unavailable")?;
+                    let handle = self
+                        .proxy_registry
+                        .ensure_cron(job_id, policy)
+                        .map_err(|_| "sandbox_unavailable".to_owned())?;
+                    Some(handle)
+                } else {
+                    None
+                };
+            let roots = [WorkspaceRoot {
+                path: self.paths.root.clone(),
+                mode: RootMode::Rw,
+                primary: true,
+            }];
+            let session = self
+                .sandbox
+                .prepare_with_proxy(
+                    &roots,
+                    SandboxMode::WorkspaceWrite,
+                    proxy.as_ref().map(|proxy| ProxySession {
+                        endpoint: proxy.endpoint(),
+                        bridge_socket: proxy.bridge_socket(),
+                    }),
+                )
+                .await
+                .map_err(|_| "sandbox_unavailable".to_owned())?;
+            if !matches!(
+                gate::check(
+                    &session.report,
+                    &config,
+                    SHELL_TOOL_ID,
+                    SandboxMode::WorkspaceWrite
+                ),
+                GateOutcome::Permitted
+            ) {
+                return Err("sandbox_unavailable".to_owned());
+            }
+            let sandbox = session
+                .sandbox
+                .clone()
+                .ok_or_else(|| "sandbox_unavailable".to_owned())?;
+            Ok(PreparedShellSandbox {
+                config,
+                report: session.report,
+                sandbox,
+                proxy,
+                cwd: self.paths.root.clone(),
+            })
+        })
+    }
+}
+
+/// The executor that runs every shell job through the global sandbox.
+pub struct SandboxShellExecutor {
+    gateway: Arc<dyn SandboxGateway>,
+}
+
+impl SandboxShellExecutor {
+    /// Build the executor over `gateway`.
+    #[must_use]
+    pub fn new(gateway: Arc<dyn SandboxGateway>) -> Self {
+        Self { gateway }
+    }
+}
+
+impl ShellExecutor for SandboxShellExecutor {
+    fn run<'a>(
+        &'a self,
+        request: ShellRunRequest,
+    ) -> Pin<Box<dyn Future<Output = ShellRunOutcome> + Send + 'a>> {
+        Box::pin(async move {
+            let prepared = match self.gateway.prepare(request.job_id).await {
+                Ok(prepared) => prepared,
+                Err(code) => return ShellRunOutcome::failure(&code),
+            };
+            let mut sandbox_request = shell_sandbox_request(&request.command, &prepared.cwd);
+            if prepared.config.network_egress == NetworkEgress::Proxy
+                && let Some(proxy) = &prepared.proxy
+            {
+                sandbox_request.proxy = Some(proxy.endpoint());
+                if prepared.report.selected == SandboxBackend::Bubblewrap
+                    && let Some(socket) = proxy.bridge_socket()
+                {
+                    sandbox_request
+                        .env
+                        .push((BRIDGE_SOCKET_ENV.to_owned(), socket.display().to_string()));
+                }
+            }
+            let timeout_ms = u64::from(request.timeout_seconds).saturating_mul(1_000);
+            let limits = Limits::new(timeout_ms, request.capture_max_bytes)
+                .with_terminate_grace_ms(SHELL_TERMINATE_GRACE_MS);
+            let ctx = CallCtx::new(None, None, &limits, &request.cancel);
+            let started = Instant::now();
+            let result = prepared.sandbox.execute(sandbox_request, &ctx).await;
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            match result {
+                Ok(output) => outcome_from_output(
+                    &prepared,
+                    &output,
+                    request.capture_max_bytes,
+                    request.started_at,
+                    duration_ms,
+                ),
+                Err(SandboxError::SandboxTimeout) => ShellRunOutcome {
+                    status: Some(124),
+                    timed_out: true,
+                    duration_ms,
+                    error: Some("cron_shell_timeout".to_owned()),
+                    ..ShellRunOutcome::failure("cron_shell_timeout")
+                },
+                Err(SandboxError::Cancelled) => ShellRunOutcome {
+                    duration_ms,
+                    ..ShellRunOutcome::failure("cancelled")
+                },
+                Err(SandboxError::SandboxUnavailable)
+                | Err(SandboxError::ProxyUnavailable)
+                | Err(SandboxError::ProxyFailure) => ShellRunOutcome {
+                    duration_ms,
+                    ..ShellRunOutcome::failure("sandbox_unavailable")
+                },
+                Err(SandboxError::InternalError) => ShellRunOutcome {
+                    duration_ms,
+                    ..ShellRunOutcome::failure("sandbox_internal")
+                },
+            }
+        })
+    }
+}
+
+/// The request every cron shell run builds: `sh -c` and the command verbatim.
+#[must_use]
+pub fn shell_sandbox_request(command: &str, cwd: &Path) -> SandboxRequest {
+    SandboxRequest::new(
+        vec!["/bin/sh".to_owned(), "-c".to_owned(), command.to_owned()],
+        cwd.to_string_lossy(),
+    )
+    .with_origin(SandboxOrigin::Cron)
+}
+
+fn outcome_from_output(
+    prepared: &PreparedShellSandbox,
+    output: &SandboxOutput,
+    capture_max_bytes: usize,
+    started_at: Timestamp,
+    duration_ms: u64,
+) -> ShellRunOutcome {
+    let (stdout_truncated, stderr_truncated) = match &output.capture {
+        Some(totals) => (
+            totals.stdout_bytes > output.stdout.len() as u64,
+            totals.stderr_bytes > output.stderr.len() as u64,
+        ),
+        None => (
+            output.stdout.len() >= capture_max_bytes,
+            output.stderr.len() >= capture_max_bytes,
+        ),
+    };
+    let mut outcome = ShellRunOutcome {
+        status: Some(output.status),
+        stdout: output.stdout.clone(),
+        stderr: output.stderr.clone(),
+        timed_out: false,
+        denied: false,
+        stdout_truncated,
+        stderr_truncated,
+        duration_ms,
+        error: None,
+    };
+    match classify(prepared.report.selected, output.status, &output.stderr) {
+        Classified::RunnerFault { .. } => outcome.error = Some("sandbox_unavailable".to_owned()),
+        Classified::Spawn { .. } => outcome.error = Some("spawn_failed".to_owned()),
+        Classified::Denied => {
+            outcome.denied = true;
+            outcome.error = Some("sandbox_denied".to_owned());
+        }
+        Classified::Ordinary => {}
+    }
+    if let Some(proxy) = &prepared.proxy
+        && !proxy.denials_since(started_at).is_empty()
+    {
+        outcome.denied = true;
+        outcome.error = Some("sandbox_denied".to_owned());
+    }
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use rsia_core::cron::SHELL_ARCHIVE_MAX_BYTES;
+    use rsia_core::sandbox::{
+        BackendPreference, DimensionState, ProbeAttempt, ProbeReport, SandboxDimensions,
+    };
+    use rsia_extension::{SandboxEnforcement, SeamFuture};
+    use rsia_protocol::{BlobRef, RootMode};
+
+    use super::*;
+
+    fn report() -> Arc<ProbeReport> {
+        Arc::new(ProbeReport {
+            requested: BackendPreference::Auto,
+            selected: SandboxBackend::None,
+            enforcement: SandboxEnforcement::Unavailable,
+            dimensions: SandboxDimensions {
+                files: DimensionState::Unavailable,
+                network: DimensionState::Unavailable,
+                sockets: DimensionState::Unavailable,
+                process: DimensionState::Unavailable,
+            },
+            attempts: Vec::<ProbeAttempt>::new(),
+            fallback: false,
+            abi: None,
+            kernel: None,
+            platform: "test".to_owned(),
+            probed_at: Timestamp::from_millis(0),
+            config_hash: BlobRef::parse(&"0".repeat(64)).unwrap(),
+            network_egress: NetworkEgress::Deny,
+            bridge: None,
+        })
+    }
+
+    fn config() -> SandboxConfig {
+        SandboxConfig {
+            network_egress: NetworkEgress::Deny,
+            ..SandboxConfig::default()
+        }
+    }
+
+    struct CaptureSandbox {
+        output: Result<SandboxOutput, SandboxError>,
+        request: Mutex<Option<SandboxRequest>>,
+        limits: Mutex<Option<Limits>>,
+    }
+
+    impl CaptureSandbox {
+        fn new(output: SandboxOutput) -> Arc<Self> {
+            Arc::new(Self {
+                output: Ok(output),
+                request: Mutex::new(None),
+                limits: Mutex::new(None),
+            })
+        }
+
+        fn with_error(error: SandboxError) -> Arc<Self> {
+            Arc::new(Self {
+                output: Err(error),
+                request: Mutex::new(None),
+                limits: Mutex::new(None),
+            })
+        }
+    }
+
+    impl Sandbox for CaptureSandbox {
+        fn execute(
+            &self,
+            request: SandboxRequest,
+            ctx: &CallCtx<'_>,
+        ) -> SeamFuture<'_, Result<SandboxOutput, SandboxError>> {
+            *self.request.lock().unwrap() = Some(request);
+            *self.limits.lock().unwrap() = Some(*ctx.limits);
+            let output = self.output.clone();
+            Box::pin(async move { output })
+        }
+
+        fn enforcement(&self) -> rsia_extension::SandboxEnforcement {
+            rsia_extension::SandboxEnforcement::Partial
+        }
+    }
+
+    struct FakeGateway {
+        report: Arc<ProbeReport>,
+        sandbox: Arc<dyn Sandbox>,
+    }
+
+    impl SandboxGateway for FakeGateway {
+        fn prepare<'a>(
+            &'a self,
+            _job_id: CronJobId,
+        ) -> Pin<Box<dyn Future<Output = Result<PreparedShellSandbox, String>> + Send + 'a>>
+        {
+            let report = Arc::clone(&self.report);
+            let sandbox = Arc::clone(&self.sandbox);
+            Box::pin(async move {
+                Ok(PreparedShellSandbox {
+                    config: config(),
+                    report,
+                    sandbox,
+                    proxy: None,
+                    cwd: PathBuf::from("/data"),
+                })
+            })
+        }
+    }
+
+    fn runner(sandbox: Arc<dyn Sandbox>) -> SandboxShellExecutor {
+        SandboxShellExecutor::new(Arc::new(FakeGateway {
+            report: report(),
+            sandbox,
+        }))
+    }
+
+    async fn run_once(executor: &SandboxShellExecutor, command: &str) -> ShellRunOutcome {
+        executor
+            .run(ShellRunRequest {
+                job_id: CronJobId::new(),
+                command: command.to_owned(),
+                timeout_seconds: 30,
+                capture_max_bytes: SHELL_ARCHIVE_MAX_BYTES,
+                started_at: Timestamp::from_millis(0),
+                cancel: CancelToken::new(),
+            })
+            .await
+    }
+
+    #[test]
+    fn the_sandbox_request_is_marked_cron_and_keeps_the_command_verbatim() {
+        let request = shell_sandbox_request("echo 'a  b' && printf 'x\\n'", Path::new("/data"));
+        assert_eq!(request.origin, SandboxOrigin::Cron);
+        assert_eq!(
+            request.argv,
+            ["/bin/sh", "-c", "echo 'a  b' && printf 'x\\n'"]
+        );
+        assert_eq!(request.cwd, "/data");
+    }
+
+    #[tokio::test]
+    async fn the_runner_passes_a_five_second_grace_and_returns_the_capture() {
+        let capture = CaptureSandbox::new(SandboxOutput::new(0, b"ok\n".to_vec(), Vec::new()));
+        let executor = runner(capture.clone());
+        let outcome = run_once(&executor, "echo ok").await;
+        assert_eq!(outcome.status, Some(0));
+        assert_eq!(outcome.stdout, b"ok\n");
+        let limits = capture.limits.lock().unwrap().unwrap();
+        assert_eq!(limits.terminate_grace_ms, SHELL_TERMINATE_GRACE_MS);
+        assert_eq!(limits.timeout_ms, 30_000);
+        assert_eq!(
+            capture.request.lock().unwrap().as_ref().unwrap().origin,
+            SandboxOrigin::Cron
+        );
+        assert_eq!(
+            capture.request.lock().unwrap().as_ref().unwrap().argv[0],
+            "/bin/sh"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_failure_is_a_short_code_not_an_exit() {
+        let executor = runner(CaptureSandbox::with_error(SandboxError::SandboxUnavailable));
+        let outcome = run_once(&executor, "echo ok").await;
+        assert_eq!(outcome.status, None);
+        assert_eq!(outcome.error.as_deref(), Some("sandbox_unavailable"));
+    }
+
+    #[tokio::test]
+    async fn a_denial_is_sandbox_denied_not_exit_code_one() {
+        let capture = CaptureSandbox::new(SandboxOutput::new(
+            1,
+            Vec::new(),
+            b"Operation not permitted".to_vec(),
+        ));
+        let outcome = run_once(&runner(capture), "curl http://x").await;
+        assert_eq!(outcome.status, Some(1));
+        assert!(outcome.denied);
+        assert_eq!(outcome.error.as_deref(), Some("sandbox_denied"));
+    }
+
+    #[tokio::test]
+    async fn a_timeout_and_a_cancel_are_distinct() {
+        let timeout = run_once(
+            &runner(CaptureSandbox::with_error(SandboxError::SandboxTimeout)),
+            "sleep 999",
+        )
+        .await;
+        assert!(timeout.timed_out);
+        assert_eq!(timeout.status, Some(124));
+        assert_eq!(timeout.error.as_deref(), Some("cron_shell_timeout"));
+
+        let cancel = run_once(
+            &runner(CaptureSandbox::with_error(SandboxError::Cancelled)),
+            "sleep 999",
+        )
+        .await;
+        assert!(!cancel.timed_out);
+        assert_eq!(cancel.error.as_deref(), Some("cancelled"));
+    }
+
+    #[test]
+    fn the_request_helper_does_not_touch_the_command() {
+        let request = shell_sandbox_request("  echo hi  ", Path::new("/data"));
+        assert_eq!(request.argv[2], "  echo hi  ");
+        assert_eq!(request.origin.as_str(), "cron");
+        let _ = RootMode::Rw;
+    }
+}

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"req-1","method":"blob.get","params":{"hash":"0000000000000000000000000000000000000000000000000000000000000000","limit":524288,"offset":0,"protocol_version":"1.0"}}

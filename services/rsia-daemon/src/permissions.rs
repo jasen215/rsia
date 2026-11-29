@@ -1,0 +1,982 @@
+//! The daemon's permission-rule service and the per-turn evaluator seam
+//! (spec 45.2 §3.2, §3.8).
+//!
+//! Exactly one [`RuleFileStore`] lives in the process. It caches each rule file
+//! by `(modified, len)`, so `generation` is per store and a snapshot that sees
+//! no file change returns the same generation. Every turn reads a fresh
+//! snapshot through [`TurnPermissionEvaluator`], which is why a rule written by
+//! `a` takes effect on the very next call.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rsia_core::permissions::{
+    OneShotRoot, PathAccess, PermissionDefaults, PermissionEffect, PermissionMatcher,
+    PermissionRule, PermissionScope, PermissionSnapshot, RuleAuthor, RuleEnvironment,
+    RuleFileError, RuleValidationError, SessionGrant, SessionGrantKey, is_expired, render_matcher,
+    validate_rule,
+};
+use rsia_core::tools::policy::{ApprovalSuggestion, PermissionEvaluator};
+use rsia_extension::ToolId;
+use rsia_protocol::{
+    ErrorCode, EventId, NotificationEnvelope, PermissionEffect as WireEffect, PermissionRuleId,
+    PermissionRuleView, PermissionScope as WireScope, PermissionsStatusView, RootMode,
+    RulesAddParams, SessionId, Timestamp, WorkspaceId,
+};
+use rsia_storage::permissions::{RuleEnvironmentOwned, RuleFileStore, RuleStoreError};
+
+use crate::connection::ConnectionSenders;
+use crate::log::DaemonLog;
+use crate::publication::ConfigService;
+
+/// The file name of the user-scope rule file at the data root.
+const USER_FILE: &str = "permissions.toml";
+
+/// The maximum number of live session grants one approval root may hold
+/// (spec 142 §3.5).
+pub const SESSION_GRANT_LIMIT: usize = 256;
+
+/// A session-grant insertion was refused because its root is full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionGrantLimit {
+    /// The approval root that holds [`SESSION_GRANT_LIMIT`] grants.
+    pub approval_root: SessionId,
+}
+
+impl std::fmt::Display for SessionGrantLimit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the session grant store holds at most {SESSION_GRANT_LIMIT} grants per root"
+        )
+    }
+}
+
+impl std::error::Error for SessionGrantLimit {}
+
+/// Why a rule operation failed before it reached the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermError {
+    /// The rule (or its target) is forbidden by the hard line.
+    Forbidden(String),
+    /// The request is malformed or names no rule.
+    Validation(String),
+    /// The named rule does not exist.
+    NotFound(String),
+    /// The rule file could not be read or written.
+    Io(String),
+}
+
+impl PermError {
+    /// Maps the failure onto the frozen protocol error.
+    #[must_use]
+    pub fn into_error(self) -> rsia_protocol::DomainError {
+        match self {
+            Self::Forbidden(message) => {
+                rsia_protocol::DomainError::new(ErrorCode::Forbidden, message)
+            }
+            Self::Validation(message) => {
+                rsia_protocol::DomainError::new(ErrorCode::Validation_, message)
+            }
+            Self::NotFound(message) => {
+                rsia_protocol::DomainError::new(ErrorCode::NotFound_, message)
+            }
+            Self::Io(message) => rsia_protocol::DomainError::new(
+                ErrorCode::InternalError,
+                format!("permission rule file: {message}"),
+            ),
+        }
+    }
+}
+
+impl From<RuleStoreError> for PermError {
+    fn from(error: RuleStoreError) -> Self {
+        match error {
+            RuleStoreError::MissingProject => {
+                Self::Validation("a project rule requires a workspace".to_owned())
+            }
+            RuleStoreError::InvalidRule { detail } => {
+                if detail.contains("forbidden") {
+                    Self::Forbidden(detail)
+                } else {
+                    Self::Validation(detail)
+                }
+            }
+            RuleStoreError::UnusableFile { path, detail } => Self::Validation(format!(
+                "rule file {} cannot be updated: {detail}",
+                path.display()
+            )),
+            RuleStoreError::Io { path, detail } => {
+                Self::Io(format!("{}: {detail}", path.display()))
+            }
+        }
+    }
+}
+
+/// The approval counters `security.status.permissions` reports.
+///
+/// They live beside the rule service so the status method reads them from the
+/// one service the turn layer already shares (spec 142 §3.8).
+#[derive(Debug, Default)]
+pub struct ApprovalMetrics {
+    approval_requests: AtomicU64,
+    approval_suppressed_contained: AtomicU64,
+    session_grants: AtomicU64,
+    wrapper_unverified: AtomicU64,
+}
+
+impl ApprovalMetrics {
+    /// Counts one `approval.audit event=request` line.
+    pub fn record_approval_requested(&self) {
+        self.approval_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts one prompt the sandbox contained instead of asking.
+    pub fn record_contained(&self) {
+        self.approval_suppressed_contained
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts one request or allow whose verdict carried an unverified
+    /// wrapper.
+    pub fn record_wrapper_unverified(&self) {
+        self.wrapper_unverified.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The number of prompts the gate asked for.
+    #[must_use]
+    pub fn approval_requests(&self) -> u64 {
+        self.approval_requests.load(Ordering::Relaxed)
+    }
+
+    /// The number of prompts containment suppressed.
+    #[must_use]
+    pub fn approval_suppressed_contained(&self) -> u64 {
+        self.approval_suppressed_contained.load(Ordering::Relaxed)
+    }
+
+    /// The live session grants across every approval root (spec 142 §3.5).
+    #[must_use]
+    pub fn session_grants(&self) -> u64 {
+        self.session_grants.load(Ordering::Relaxed)
+    }
+
+    /// Records the number of live session grants.
+    pub fn set_session_grants(&self, count: u64) {
+        self.session_grants.store(count, Ordering::Relaxed);
+    }
+
+    /// The number of decisions that carried `shell.risk.wrapper_unverified`.
+    #[must_use]
+    pub fn wrapper_unverified(&self) -> u64 {
+        self.wrapper_unverified.load(Ordering::Relaxed)
+    }
+}
+
+/// The process-wide rule service. One store, one generation counter.
+pub struct PermissionService {
+    store: RuleFileStore,
+    env: RuleEnvironmentOwned,
+    config: Option<Arc<ConfigService>>,
+    log: Option<Arc<DaemonLog>>,
+    metrics: Arc<ApprovalMetrics>,
+    seen_errors: Mutex<BTreeSet<(PathBuf, String)>>,
+    seen_warnings: Mutex<BTreeSet<(PathBuf, String)>>,
+    /// Every live connection, attached once after startup built this service.
+    connections: OnceLock<Arc<ConnectionSenders>>,
+    /// The in-memory session grants, bucketed by approval root
+    /// (spec 142 §3.5).
+    session_grants: Mutex<HashMap<SessionId, Vec<SessionGrant>>>,
+}
+
+impl PermissionService {
+    /// The service over `data_root` and the `<data_root>/workspaces` directory.
+    #[must_use]
+    pub fn new(data_root: PathBuf, projects: PathBuf, config: Arc<ConfigService>) -> Self {
+        Self::build(data_root, projects, Some(config))
+    }
+
+    /// The same store with no published configuration; tests use it when they
+    /// only need the rule-file semantics.
+    #[must_use]
+    pub fn for_test(data_root: PathBuf, projects: PathBuf) -> Self {
+        Self::build(data_root, projects, None)
+    }
+
+    fn build(data_root: PathBuf, projects: PathBuf, config: Option<Arc<ConfigService>>) -> Self {
+        let env = RuleEnvironmentOwned {
+            data_root: data_root.clone(),
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            workspace_roots: Vec::new(),
+        };
+        let store = RuleFileStore::new(data_root.join(USER_FILE), projects, env.clone());
+        Self {
+            store,
+            env,
+            config,
+            log: None,
+            metrics: Arc::new(ApprovalMetrics::default()),
+            seen_errors: Mutex::new(BTreeSet::new()),
+            seen_warnings: Mutex::new(BTreeSet::new()),
+            connections: OnceLock::new(),
+            session_grants: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Record unreadable rule files in the process log once per `(path,
+    /// signature)`.
+    #[must_use]
+    pub fn with_log(mut self, log: Arc<DaemonLog>) -> Self {
+        self.log = Some(log);
+        self
+    }
+
+    /// Attaches the live connection registry so an unreadable rule file can
+    /// broadcast `security.state_changed` (spec 45.2 §3.2 rule 4).
+    ///
+    /// Startup builds this service before the connection registry exists, so
+    /// the attachment is a one-time setter after both are available.
+    pub fn attach_connections(&self, connections: Arc<ConnectionSenders>) {
+        let _ = self.connections.set(connections);
+    }
+
+    /// The data root the store validates against.
+    #[must_use]
+    pub fn data_root(&self) -> &Path {
+        &self.env.data_root
+    }
+
+    /// The approval counters this service shares with the turn observers.
+    #[must_use]
+    pub fn metrics(&self) -> Arc<ApprovalMetrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    /// The user's home directory, when known.
+    #[must_use]
+    pub fn home(&self) -> Option<&Path> {
+        self.env.home.as_deref()
+    }
+
+    /// The current rules visible to `workspace`.
+    #[must_use]
+    pub fn snapshot(&self, workspace: Option<WorkspaceId>) -> Arc<PermissionSnapshot> {
+        let snapshot = self.store.load(workspace);
+        self.record_new_errors(&snapshot.errors);
+        self.record_warnings(&snapshot.warnings);
+        Arc::new(snapshot)
+    }
+
+    /// The published `[permissions]` defaults, or the defaults when absent.
+    #[must_use]
+    pub fn defaults(&self) -> PermissionDefaults {
+        self.config
+            .as_ref()
+            .and_then(|config| {
+                config
+                    .snapshot()
+                    .0
+                    .deployment
+                    .permissions
+                    .as_ref()
+                    .and_then(|table| table.resolve().ok())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether a suggested matcher passes creation-time validation.
+    ///
+    /// This is the same validation `add` runs, so a suggestion the UI offers is
+    /// exactly a rule the store accepts. The full environment check (data
+    /// root, home, credentials, protected workspace files) runs here; the
+    /// suggestion generator alone only checks the stateless hard line.
+    #[must_use]
+    pub fn suggestion_allowed(&self, suggestion: &ApprovalSuggestion) -> bool {
+        let rule = PermissionRule {
+            id: PermissionRuleId::new(),
+            effect: PermissionEffect::Allow,
+            matcher: suggestion.matcher.clone(),
+            scope: suggestion.scope,
+            created_at: Timestamp::from_millis(0),
+            created_by: RuleAuthor::User,
+            source_session: None,
+            expires_at: None,
+        };
+        validate_rule(&rule, &self.env.as_borrowed()).is_ok()
+    }
+
+    /// The suggestion rewritten to the matcher `add` will persist.
+    ///
+    /// A read of one file is stored as its parent directory because the fs
+    /// tools root a call at a directory (spec 45.2 §3.7). The `a` label and the
+    /// one-shot mount use this form, so the approver sees the exact rule.
+    #[must_use]
+    pub fn stored_suggestion(&self, suggestion: &ApprovalSuggestion) -> ApprovalSuggestion {
+        let matcher = store_matcher(suggestion.matcher.clone());
+        if matcher == suggestion.matcher {
+            return suggestion.clone();
+        }
+        ApprovalSuggestion {
+            scope: suggestion.scope,
+            summary: rsia_core::permissions::suggestion_summary(&matcher),
+            matcher,
+        }
+    }
+
+    /// Record one in-memory session grant for `approval_root` (spec 142 §3.5).
+    ///
+    /// Re-adding an equal `(cwd, matcher)` returns the id the first add
+    /// produced, so a retried approval response is idempotent. A root that
+    /// already holds [`SESSION_GRANT_LIMIT`] grants refuses the new one and
+    /// records `security.state_changed reason=session_grant_limit`; the caller
+    /// then fails the asking call closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionGrantLimit`] when the root is full.
+    pub fn add_session_grant(
+        &self,
+        approval_root: SessionId,
+        workspace: WorkspaceId,
+        cwd: PathBuf,
+        matcher: PermissionMatcher,
+        created_at: Timestamp,
+    ) -> Result<PermissionRuleId, SessionGrantLimit> {
+        let mut store = self
+            .session_grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let grants = store.entry(approval_root).or_default();
+        if let Some(existing) = grants
+            .iter()
+            .find(|grant| grant.key.cwd == cwd && grant.key.matcher == matcher)
+        {
+            return Ok(existing.rule_id);
+        }
+        if grants.len() >= SESSION_GRANT_LIMIT {
+            if let Some(log) = self.log.as_ref() {
+                log.warn(&format!(
+                    "security.state_changed reason=session_grant_limit area=permissions \
+                     root={} cwd={} grants={}",
+                    approval_root,
+                    cwd.display(),
+                    grants.len()
+                ));
+            }
+            return Err(SessionGrantLimit { approval_root });
+        }
+        let rule_id = PermissionRuleId::new();
+        grants.push(SessionGrant {
+            key: SessionGrantKey {
+                approval_root,
+                workspace,
+                cwd,
+                matcher,
+            },
+            rule_id,
+            created_at,
+        });
+        self.metrics
+            .set_session_grants(count_grants(store.values().map(Vec::len)));
+        Ok(rule_id)
+    }
+
+    /// The live session grants `approval_root` holds.
+    #[must_use]
+    pub fn session_grants(&self, approval_root: SessionId) -> Vec<SessionGrant> {
+        self.session_grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&approval_root)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Whether `approval_root` may record one more session grant.
+    ///
+    /// The approval surface uses this before offering `s`, so the grant the
+    /// approver would choose is one [`Self::add_session_grant`] accepts.
+    #[must_use]
+    pub fn session_grant_has_capacity(&self, approval_root: SessionId) -> bool {
+        self.session_grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&approval_root)
+            .is_none_or(|grants| grants.len() < SESSION_GRANT_LIMIT)
+    }
+
+    /// Every live session grant recorded for `workspace`, oldest first.
+    ///
+    /// The store buckets grants by approval root, so a listing that names no
+    /// root has to flatten the buckets and filter by the workspace the grant
+    /// was made in (spec 142 §3.5).
+    #[must_use]
+    pub fn session_grants_for_workspace(&self, workspace: WorkspaceId) -> Vec<SessionGrant> {
+        let store = self
+            .session_grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut grants: Vec<SessionGrant> = store
+            .values()
+            .flatten()
+            .filter(|grant| grant.key.workspace == workspace)
+            .cloned()
+            .collect();
+        grants.sort_by_key(|grant| (grant.created_at, grant.rule_id));
+        grants
+    }
+
+    /// Drop every grant one root holds, or every grant when `None`.
+    pub fn clear_session_grants(&self, approval_root: Option<SessionId>) {
+        let mut store = self
+            .session_grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match approval_root {
+            Some(root) => {
+                store.remove(&root);
+            }
+            None => store.clear(),
+        }
+        self.metrics
+            .set_session_grants(count_grants(store.values().map(Vec::len)));
+    }
+
+    /// Validate one `rsia ask --add-dir` root.
+    ///
+    /// This runs exactly the creation-time path rules (`validate_rule` on a
+    /// `Path` matcher): the path must be absolute and existing, and it may not
+    /// cover the data root, home, a credential directory, a system root, or a
+    /// protected workspace file. Nothing is written to a rule file.
+    ///
+    /// A read of a single file falls back to its parent directory, matching
+    /// the one-shot mount an `o` approval builds.
+    ///
+    /// # Errors
+    ///
+    /// [`RuleValidationError::Invalid`] for a relative or missing path, and
+    /// [`RuleValidationError::Forbidden`] for a protected target.
+    pub fn add_dir_root(
+        &self,
+        path: &Path,
+        write: bool,
+    ) -> Result<OneShotRoot, RuleValidationError> {
+        if !path.is_absolute() {
+            return Err(RuleValidationError::Invalid {
+                field: "path".to_owned(),
+                detail: format!("{} is not absolute", path.display()),
+            });
+        }
+        let access = if write {
+            PathAccess::Write
+        } else {
+            PathAccess::Read
+        };
+        let candidate = PermissionRule {
+            id: PermissionRuleId::new(),
+            effect: PermissionEffect::Allow,
+            matcher: PermissionMatcher::Path {
+                path: path.to_path_buf(),
+                access,
+            },
+            scope: PermissionScope::Project,
+            created_at: Timestamp::from_millis(0),
+            created_by: RuleAuthor::User,
+            source_session: None,
+            expires_at: None,
+        };
+        let normalized = validate_rule(&candidate, &self.env.as_borrowed())?;
+        let PermissionMatcher::Path { path, .. } = normalized.matcher else {
+            // The candidate above is a Path matcher; validate_rule preserves
+            // the matcher kind, so this branch names a broken invariant.
+            return Err(RuleValidationError::Invalid {
+                field: "path".to_owned(),
+                detail: "the validated matcher changed shape".to_owned(),
+            });
+        };
+        let path = if !write && path.is_file() {
+            path.parent().map_or(path.clone(), Path::to_path_buf)
+        } else {
+            path
+        };
+        Ok(OneShotRoot {
+            path,
+            mode: if write { RootMode::Rw } else { RootMode::Ro },
+        })
+    }
+
+    /// Validate and persist one rule, returning the stored form.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PermError::Validation`] for a project rule without a
+    /// workspace, [`PermError::Forbidden`] for a hard-line target, and
+    /// [`PermError::Io`] when the file cannot be written.
+    pub fn add(
+        &self,
+        workspace: Option<WorkspaceId>,
+        request: RulesAddParams,
+    ) -> Result<PermissionRule, PermError> {
+        self.add_for_session(workspace, request, None)
+    }
+
+    /// [`Self::add`] with the approval that produced the rule recorded.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::add`].
+    pub fn add_for_session(
+        &self,
+        workspace: Option<WorkspaceId>,
+        request: RulesAddParams,
+        source_session: Option<rsia_protocol::SessionId>,
+    ) -> Result<PermissionRule, PermError> {
+        self.add_in(workspace, &[], request, source_session)
+    }
+
+    /// [`Self::add_for_session`] with the workspace's roots.
+    ///
+    /// The roots make the protected-file check live: a write rule that would
+    /// cover `WORKSPACE.md`, `AGENT.md`, or `PERMISSIONS.toml` is refused with
+    /// the real workspace layout instead of the name check alone (spec 45.2
+    /// §3.7 rule 4).
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::add`].
+    pub fn add_in(
+        &self,
+        workspace: Option<WorkspaceId>,
+        workspace_roots: &[PathBuf],
+        request: RulesAddParams,
+        source_session: Option<rsia_protocol::SessionId>,
+    ) -> Result<PermissionRule, PermError> {
+        let scope = core_scope(request.scope);
+        if scope == PermissionScope::Project && workspace.is_none() {
+            return Err(PermError::Validation(
+                "a project rule requires a workspace".to_owned(),
+            ));
+        }
+        let matcher = store_matcher(core_matcher(&request.matcher)?);
+        let candidate = PermissionRule {
+            id: PermissionRuleId::new(),
+            effect: core_effect(request.effect),
+            matcher,
+            scope,
+            created_at: Timestamp::from_millis(now_millis()),
+            created_by: RuleAuthor::User,
+            source_session,
+            expires_at: request.expires_at,
+        };
+        let snapshot =
+            self.store
+                .add_with_roots(scope, workspace, candidate.clone(), workspace_roots)?;
+        let env = RuleEnvironment {
+            data_root: &self.env.data_root,
+            home: self.env.home.as_deref(),
+            workspace_roots,
+        };
+        let normalized = validate_rule(&candidate, &env)
+            .map(|rule| rule.matcher)
+            .unwrap_or_else(|_| candidate.matcher.clone());
+        snapshot
+            .user
+            .iter()
+            .chain(snapshot.project.iter())
+            .find(|rule| rule.id == candidate.id || rule.matcher == normalized)
+            .cloned()
+            .ok_or_else(|| PermError::Io("the written rule was not readable back".to_owned()))
+    }
+
+    /// Revoke one rule id, every rule in a scope, or the newest rule.
+    ///
+    /// `all` wins over `rule_id`; with neither, the most recently created rule
+    /// in `scope` is removed (`rsia permissions revoke last`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PermError::Validation`] when the target cannot be resolved and
+    /// [`PermError::Io`] when the file cannot be written.
+    pub fn revoke(
+        &self,
+        workspace: Option<WorkspaceId>,
+        rule_id: Option<PermissionRuleId>,
+        scope: Option<WireScope>,
+        all: bool,
+    ) -> Result<u32, PermError> {
+        let snapshot = self.snapshot(workspace.clone());
+        let scope = match scope {
+            Some(scope) => core_scope(scope),
+            None => match rule_id {
+                Some(id) => find_rule_scope(&snapshot, id)
+                    .ok_or_else(|| PermError::NotFound("permission rule not found".to_owned()))?,
+                None => {
+                    return Err(PermError::Validation(
+                        "a revoke requires a rule id or all".to_owned(),
+                    ));
+                }
+            },
+        };
+        if scope == PermissionScope::Project && workspace.is_none() {
+            return Err(PermError::Validation(
+                "a project rule requires a workspace".to_owned(),
+            ));
+        }
+
+        if all {
+            return self
+                .store
+                .revoke_all(scope, workspace)
+                .map_err(PermError::from);
+        }
+
+        let id = match rule_id {
+            Some(id) => id,
+            None => newest_rule(&snapshot, scope)
+                .map(|rule| rule.id)
+                .ok_or_else(|| PermError::NotFound("no permission rule to revoke".to_owned()))?,
+        };
+        let removed = self.store.revoke(scope, workspace, id)?;
+        if removed {
+            Ok(1)
+        } else {
+            Err(PermError::NotFound("permission rule not found".to_owned()))
+        }
+    }
+
+    /// The rules in `scope` as wire views, with the store's generation.
+    #[must_use]
+    pub fn list(
+        &self,
+        workspace: Option<WorkspaceId>,
+        scope: Option<WireScope>,
+        read_only_roots: &[PathBuf],
+    ) -> (Arc<PermissionSnapshot>, Vec<PermissionRuleView>) {
+        let snapshot = self.snapshot(workspace);
+        let rules = snapshot
+            .user
+            .iter()
+            .chain(snapshot.project.iter())
+            .filter(|rule| scope.is_none_or(|scope| core_scope(scope) == rule.scope))
+            .map(|rule| self.rule_view(rule, read_only_roots))
+            .collect();
+        (snapshot, rules)
+    }
+
+    /// Counts for `security.status.permissions`.
+    #[must_use]
+    pub fn status(
+        &self,
+        workspace: Option<WorkspaceId>,
+        read_only_roots: &[PathBuf],
+    ) -> PermissionsStatusView {
+        // The gauge is refreshed from the store here, so `security.status`
+        // always reports the live count even if a mutation path missed it.
+        self.metrics.set_session_grants(count_grants(
+            self.session_grants
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .map(Vec::len),
+        ));
+        let snapshot = self.snapshot(workspace);
+        let active_rules = snapshot
+            .user
+            .iter()
+            .chain(snapshot.project.iter())
+            .filter(|rule| rule_is_active(&rule.matcher, read_only_roots))
+            .count();
+        PermissionsStatusView {
+            user_rules: to_u32(snapshot.user.len()),
+            project_rules: to_u32(snapshot.project.len()),
+            active_rules: to_u32(active_rules),
+            errors: to_u32(snapshot.errors.len()),
+            generation: snapshot.generation,
+            approval_requests: self.metrics.approval_requests(),
+            approval_suppressed_contained: self.metrics.approval_suppressed_contained(),
+            session_grants: u32::try_from(self.metrics.session_grants()).unwrap_or(u32::MAX),
+            wrapper_unverified: self.metrics.wrapper_unverified(),
+        }
+    }
+
+    /// One rule view; `active` is display-only and never widens the gate.
+    #[must_use]
+    pub fn rule_view(
+        &self,
+        rule: &PermissionRule,
+        read_only_roots: &[PathBuf],
+    ) -> PermissionRuleView {
+        PermissionRuleView {
+            id: rule.id,
+            effect: wire_effect(rule.effect),
+            scope: wire_scope(rule.scope),
+            matcher: wire_matcher(&rule.matcher),
+            created_at: rule.created_at,
+            expires_at: rule.expires_at,
+            active: !is_expired(rule) && rule_is_active(&rule.matcher, read_only_roots),
+            summary: render_matcher(&rule.matcher),
+        }
+    }
+
+    /// Log one line and broadcast one notification per unseen
+    /// `(path, message)` pair.
+    ///
+    /// The signature is the error's path plus its code and message, so a file
+    /// that stays broken does not spam: only a new failure or a changed one
+    /// emits again.
+    fn record_new_errors(&self, errors: &[RuleFileError]) {
+        self.for_each_new_diagnostic(&self.seen_errors, errors, |error, total| {
+            if let Some(log) = self.log.as_ref() {
+                log.warn(&format!(
+                    "permission.state_changed area=permissions path={} code={} errors={}",
+                    error.path.display(),
+                    error.code,
+                    total
+                ));
+            }
+            if let Some(connections) = self.connections.get() {
+                let envelope = NotificationEnvelope::daemon(
+                    "security.state_changed",
+                    crate::config::DAEMON_PROTOCOL_VERSION.to_string(),
+                    EventId::new(),
+                    Timestamp::from_millis(now_millis()),
+                    serde_json::json!({
+                        "engaged": false,
+                        "scope": "global",
+                        "reason": "permission rule file unreadable",
+                        "area": "permissions",
+                        "path": error.path.display().to_string(),
+                        "code": error.code,
+                    }),
+                );
+                connections.broadcast(envelope.to_notification());
+            }
+        });
+    }
+
+    /// Log a dropped legacy rule once; the file loaded, so this is not a
+    /// security-state change.
+    fn record_warnings(&self, warnings: &[RuleFileError]) {
+        self.for_each_new_diagnostic(&self.seen_warnings, warnings, |warning, _total| {
+            if let Some(log) = self.log.as_ref() {
+                log.warn(&format!(
+                    "permission.migration_warning path={} message={}",
+                    warning.path.display(),
+                    warning.message
+                ));
+            }
+        });
+    }
+
+    /// Calls `render` once for each `(path, code:message)` not seen before.
+    fn for_each_new_diagnostic(
+        &self,
+        seen: &Mutex<BTreeSet<(PathBuf, String)>>,
+        items: &[RuleFileError],
+        mut render: impl FnMut(&RuleFileError, usize),
+    ) {
+        let mut seen = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for item in items {
+            let key = (item.path.clone(), format!("{}:{}", item.code, item.message));
+            if seen.insert(key) {
+                render(item, items.len());
+            }
+        }
+    }
+}
+
+/// The per-turn evaluator: one workspace and the published defaults.
+pub struct TurnPermissionEvaluator {
+    service: Arc<PermissionService>,
+    workspace: WorkspaceId,
+    defaults: PermissionDefaults,
+}
+
+impl TurnPermissionEvaluator {
+    /// An evaluator reading `service` for `workspace`.
+    #[must_use]
+    pub fn new(service: Arc<PermissionService>, workspace: WorkspaceId) -> Self {
+        let defaults = service.defaults();
+        Self {
+            service,
+            workspace,
+            defaults,
+        }
+    }
+}
+
+impl PermissionEvaluator for TurnPermissionEvaluator {
+    fn snapshot(&self) -> Arc<PermissionSnapshot> {
+        self.service.snapshot(Some(self.workspace.clone()))
+    }
+
+    fn defaults(&self) -> PermissionDefaults {
+        self.defaults
+    }
+
+    fn suggestion_allowed(&self, suggestion: &ApprovalSuggestion) -> bool {
+        self.service.suggestion_allowed(suggestion)
+    }
+
+    fn stored_suggestion(&self, suggestion: &ApprovalSuggestion) -> ApprovalSuggestion {
+        self.service.stored_suggestion(suggestion)
+    }
+
+    fn session_grants(&self, root: SessionId) -> Vec<SessionGrant> {
+        self.service.session_grants(root)
+    }
+
+    fn session_grant_has_capacity(&self, root: SessionId) -> bool {
+        self.service.session_grant_has_capacity(root)
+    }
+}
+
+/// The total number of grants across every root.
+fn count_grants(lengths: impl Iterator<Item = usize>) -> u64 {
+    lengths.fold(0u64, |total, len| {
+        total.saturating_add(u64::try_from(len).unwrap_or(u64::MAX))
+    })
+}
+
+fn core_scope(scope: WireScope) -> PermissionScope {
+    match scope {
+        WireScope::Project => PermissionScope::Project,
+        WireScope::User => PermissionScope::User,
+    }
+}
+
+fn wire_scope(scope: PermissionScope) -> WireScope {
+    match scope {
+        PermissionScope::Project => WireScope::Project,
+        PermissionScope::User => WireScope::User,
+    }
+}
+
+fn core_effect(effect: WireEffect) -> PermissionEffect {
+    match effect {
+        WireEffect::Allow => PermissionEffect::Allow,
+        WireEffect::Ask => PermissionEffect::Ask,
+        WireEffect::Deny => PermissionEffect::Deny,
+    }
+}
+
+fn wire_effect(effect: PermissionEffect) -> WireEffect {
+    match effect {
+        PermissionEffect::Allow => WireEffect::Allow,
+        PermissionEffect::Ask => WireEffect::Ask,
+        PermissionEffect::Deny => WireEffect::Deny,
+    }
+}
+
+fn core_matcher(
+    matcher: &rsia_protocol::PermissionMatcherView,
+) -> Result<PermissionMatcher, PermError> {
+    use rsia_protocol::PermissionMatcherView;
+    Ok(match matcher {
+        PermissionMatcherView::Tool { tool_id } => PermissionMatcher::Tool {
+            tool_id: ToolId::new(tool_id.clone())
+                .map_err(|error| PermError::Validation(error.to_string()))?,
+        },
+        PermissionMatcherView::CommandPrefix { argv } => {
+            PermissionMatcher::CommandPrefix { argv: argv.clone() }
+        }
+        PermissionMatcherView::Path { path, access } => PermissionMatcher::Path {
+            path: PathBuf::from(path),
+            access: match access {
+                rsia_protocol::PathAccess::Read => PathAccess::Read,
+                rsia_protocol::PathAccess::Write => PathAccess::Write,
+            },
+        },
+    })
+}
+
+fn wire_matcher(matcher: &PermissionMatcher) -> rsia_protocol::PermissionMatcherView {
+    use rsia_protocol::{PathAccess as WireAccess, PermissionMatcherView};
+    match matcher {
+        PermissionMatcher::Tool { tool_id } => PermissionMatcherView::Tool {
+            tool_id: tool_id.as_str().to_owned(),
+        },
+        PermissionMatcher::CommandPrefix { argv } => {
+            PermissionMatcherView::CommandPrefix { argv: argv.clone() }
+        }
+        PermissionMatcher::Path { path, access } => PermissionMatcherView::Path {
+            path: path.to_string_lossy().into_owned(),
+            access: match access {
+                PathAccess::Read => WireAccess::Read,
+                PathAccess::Write => WireAccess::Write,
+            },
+        },
+    }
+}
+
+/// The matcher the daemon's directory-rooted tools can actually honor.
+///
+/// The fs tools root a call at a directory (`read_file_beneath` opens the root
+/// as a `Dir`), so a read rule that names one file is stored as that file's
+/// parent directory read-only. This is the backend fallback spec 45.2 §3.7
+/// allows when single-file binding is unavailable; the rule still matches the
+/// same read and the mount is the narrowest directory the tool can use.
+fn store_matcher(matcher: PermissionMatcher) -> PermissionMatcher {
+    match matcher {
+        PermissionMatcher::Path {
+            path,
+            access: PathAccess::Read,
+        } if path.is_file() => PermissionMatcher::Path {
+            path: path
+                .parent()
+                .map_or(path.clone(), std::path::Path::to_path_buf),
+            access: PathAccess::Read,
+        },
+        other => other,
+    }
+}
+
+/// Whether a rule can still authorize anything (spec 45.2 §5).
+fn rule_is_active(matcher: &PermissionMatcher, read_only_roots: &[PathBuf]) -> bool {
+    match matcher {
+        PermissionMatcher::Path { path, access } => {
+            if !path.exists() {
+                return false;
+            }
+            !(*access == PathAccess::Write
+                && read_only_roots.iter().any(|root| path.starts_with(root)))
+        }
+        PermissionMatcher::Tool { .. } | PermissionMatcher::CommandPrefix { .. } => true,
+    }
+}
+
+fn find_rule_scope(snapshot: &PermissionSnapshot, id: PermissionRuleId) -> Option<PermissionScope> {
+    if snapshot.user.iter().any(|rule| rule.id == id) {
+        return Some(PermissionScope::User);
+    }
+    snapshot
+        .project
+        .iter()
+        .any(|rule| rule.id == id)
+        .then_some(PermissionScope::Project)
+}
+
+fn newest_rule(snapshot: &PermissionSnapshot, scope: PermissionScope) -> Option<&PermissionRule> {
+    let rules = match scope {
+        PermissionScope::User => &snapshot.user,
+        PermissionScope::Project => &snapshot.project,
+    };
+    rules.iter().max_by_key(|rule| rule.created_at)
+}
+
+fn to_u32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
+}

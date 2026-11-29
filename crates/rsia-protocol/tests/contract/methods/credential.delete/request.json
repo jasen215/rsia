@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"req-credential-delete","method":"credential.delete","params":{"secret_ref":"keychain:main"}}

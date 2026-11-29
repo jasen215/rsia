@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"req-01JCE7Y8Z6","error":{"code":-32001,"message":"protocol version mismatch","data":{"class":"protocol","code":"version_mismatch","details":{"supported":{"major":1,"max_minor":null,"min_minor":0}},"message":"protocol version mismatch","retryable":false}}}

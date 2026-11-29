@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"req-1","method":"workspace.update","params":{"expected_generation":3,"handle":"proj","idempotency_key":"idem-1","name":"renamed","protocol_version":"1.0"}}

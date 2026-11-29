@@ -1,0 +1,1 @@
+{"code":1027,"data":{"class":"config","code":"config_invalid","message":"invalid configuration","retryable":false,"details":{"secret_ref":"keychain:main","state":"corrupt"}},"message":"invalid configuration"}

@@ -1,0 +1,955 @@
+//! The fixed command table, hardline rules, and redirection classification
+//! (spec 52 rules 6-13). Wrapper expansion lives in [`super::unwrap`].
+
+use std::path::{Path, PathBuf};
+
+use crate::permissions::RiskKind;
+
+use super::parse::{ParsedScript, Redirect, RedirectKind, Segment, parse_command};
+use super::paths::is_device;
+use super::types::{
+    Access, CommandPolicy, RiskFinding, RiskLevel, SAFE_SINKS, SYSTEM_WRITE_PREFIXES,
+};
+use super::unwrap::{UnwrapEnv, Unwrapped, basename, process_env, unwrap_segment_in};
+
+/// The finding id that marks an opaque profile or wrapper resolution.
+pub const OPAQUE_RULE_ID: &str = "shell.risk.opaque";
+
+/// The coarse family a program belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandClass {
+    /// Provably read-only.
+    ReadOnly,
+    /// Bounded writes.
+    LowWrite,
+    /// Destructive writes.
+    Destructive,
+    /// Permission or metadata changes.
+    Permission,
+    /// Package or environment changes.
+    Package,
+    /// Interpreter or script runner.
+    Interpreter,
+    /// Elevation wrapper.
+    Elevation,
+    /// Network fetch.
+    RemoteFetch,
+    /// Unknown program.
+    Unknown,
+}
+
+/// A path argument and how the command uses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathArg {
+    /// The path text.
+    pub value: String,
+    /// Whether it is read or written.
+    pub access: Access,
+    /// True when the model declared this root through `escalate` (spec 45.7).
+    pub escalated: bool,
+}
+
+/// The coarse class of a program basename.
+#[must_use]
+pub fn class_of(program: &str) -> CommandClass {
+    match basename(program).as_str() {
+        "ls" | "cat" | "head" | "tail" | "wc" | "grep" | "rg" | "find" | "pwd" | "echo"
+        | "printf" | "which" | "whereis" | "stat" | "file" | "du" | "df" | "tree" | "diff"
+        | "cmp" | "sort" | "uniq" | "cut" | "tr" | "sed" | "git" => CommandClass::ReadOnly,
+        "touch" | "mkdir" | "cp" | "mv" | "ln" | "tee" => CommandClass::LowWrite,
+        "rm" | "rmdir" | "shred" | "truncate" => CommandClass::Destructive,
+        "chmod" | "chown" | "setfacl" | "xattr" => CommandClass::Permission,
+        "npm" | "pnpm" | "yarn" | "cargo" | "pip" | "pip3" | "apt" | "apt-get" | "brew" | "dnf" => {
+            CommandClass::Package
+        }
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "pwsh" | "cmd" | "python" | "python3"
+        | "node" | "perl" | "ruby" | "php" => CommandClass::Interpreter,
+        "sudo" | "doas" | "su" => CommandClass::Elevation,
+        "curl" | "wget" | "iwr" => CommandClass::RemoteFetch,
+        "mkfs" => CommandClass::Destructive,
+        _ => CommandClass::Unknown,
+    }
+}
+
+/// Classifies one program and its arguments.
+#[must_use]
+pub fn classify_program(program: &str, args: &[String]) -> (RiskLevel, Vec<RiskFinding>) {
+    classify_program_at(program, args, None)
+}
+
+/// Classifies one program, using `cwd` for the git operations whose risk
+/// depends on the working tree (spec 45.7 §3.5).
+#[must_use]
+pub fn classify_program_at(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+) -> (RiskLevel, Vec<RiskFinding>) {
+    let program = basename(program);
+    let mut findings = Vec::new();
+    let mut level = RiskLevel::Safe;
+
+    if is_system_command(&program) {
+        findings.push(finding("shell.hardline.system_command", "system command"));
+        return (RiskLevel::Deny, findings);
+    }
+
+    match class_of(&program) {
+        CommandClass::ReadOnly => {
+            if program == "git" {
+                return classify_git(args, cwd);
+            }
+            if program == "find" && has_flag(args, &["-delete", "-exec"]) {
+                findings.push(finding_kind(
+                    RiskKind::Destructive,
+                    "shell.risk.destructive",
+                    "find deleting files",
+                ));
+                level = RiskLevel::Confirm;
+                return (level, findings);
+            }
+            if program == "sed" && has_prefix(args, &["-i", "--in-place"]) {
+                findings.push(finding_kind(
+                    RiskKind::Destructive,
+                    "shell.risk.in_place_edit",
+                    "in-place edit",
+                ));
+                level = RiskLevel::Confirm;
+            } else {
+                findings.push(finding("shell.risk.read_only", "read-only command"));
+            }
+        }
+        CommandClass::LowWrite => {
+            findings.push(finding("shell.risk.bounded_write", "bounded write"));
+            level = RiskLevel::Low;
+        }
+        CommandClass::Destructive => {
+            findings.push(finding_kind(
+                RiskKind::Destructive,
+                "shell.risk.destructive",
+                "destructive command",
+            ));
+            level = RiskLevel::Confirm;
+        }
+        CommandClass::Permission => {
+            findings.push(finding("shell.risk.permission", "permission change"));
+            level = RiskLevel::Confirm;
+        }
+        CommandClass::Package => {
+            let (level, finding) = classify_package(&program, args);
+            return (level, finding);
+        }
+        CommandClass::Interpreter => {
+            if is_bare_version(args) {
+                findings.push(finding("shell.risk.read_only", "version probe"));
+            } else {
+                findings.push(finding_kind(
+                    RiskKind::Interpreter,
+                    "shell.risk.interpreter",
+                    "interpreter or script",
+                ));
+                level = RiskLevel::Confirm;
+            }
+        }
+        CommandClass::Elevation => {
+            findings.push(finding_kind(
+                RiskKind::Operator,
+                "shell.hardline.elevation",
+                "elevation wrapper",
+            ));
+            level = RiskLevel::Deny;
+        }
+        CommandClass::RemoteFetch => {
+            findings.push(finding_kind(
+                RiskKind::Network,
+                "shell.risk.read_only",
+                "remote fetch to stdout",
+            ));
+        }
+        CommandClass::Unknown => {
+            findings.push(finding_kind(
+                RiskKind::Unknown,
+                "shell.risk.unknown",
+                "unknown command",
+            ));
+            level = RiskLevel::Confirm;
+        }
+    }
+    (level, findings)
+}
+
+/// The path arguments a command uses.
+#[must_use]
+pub fn path_args(program: &str, args: &[String]) -> Vec<PathArg> {
+    let program = basename(program);
+    match program.as_str() {
+        "rm" | "rmdir" | "shred" | "truncate" | "mkdir" | "touch" | "chmod" | "chown"
+        | "setfacl" => values(args)
+            .into_iter()
+            .map(|value| path_arg(value, Access::Write))
+            .collect(),
+        "cp" | "mv" | "ln" => {
+            if let Some(destination) = value_after_flag(args, &["-t", "--target-directory"])
+                .or_else(|| attached_value(args, &["--target-directory"]))
+            {
+                let mut paths: Vec<PathArg> = values(args)
+                    .into_iter()
+                    .filter(|value| value != &destination)
+                    .map(|value| path_arg(value, Access::Read))
+                    .collect();
+                paths.push(path_arg(destination, Access::Write));
+                return paths;
+            }
+            let mut values = values(args);
+            let Some(destination) = values.pop() else {
+                return Vec::new();
+            };
+            let mut paths: Vec<PathArg> = values
+                .into_iter()
+                .map(|value| path_arg(value, Access::Read))
+                .collect();
+            paths.push(path_arg(destination, Access::Write));
+            paths
+        }
+        "tee" => values(args)
+            .into_iter()
+            .map(|value| path_arg(value, Access::Write))
+            .collect(),
+        "sed" => {
+            if !has_prefix(args, &["-i", "--in-place"]) {
+                return Vec::new();
+            }
+            let mut paths = Vec::new();
+            let mut skip_script = !has_flag(args, &["-e", "--expression"]);
+            for arg in args {
+                if arg.starts_with('-') {
+                    continue;
+                }
+                if skip_script {
+                    skip_script = false;
+                    continue;
+                }
+                paths.push(path_arg(arg.clone(), Access::Write));
+            }
+            paths
+        }
+        "dd" => {
+            let mut paths = Vec::new();
+            for arg in args {
+                if let Some(value) = arg.strip_prefix("if=") {
+                    paths.push(path_arg(value.to_owned(), Access::Read));
+                } else if let Some(value) = arg.strip_prefix("of=") {
+                    paths.push(path_arg(value.to_owned(), Access::Write));
+                }
+            }
+            paths
+        }
+        "find" => {
+            let delete = has_flag(args, &["-delete"]) || args.iter().any(|arg| arg == "-exec");
+            let mut paths = Vec::new();
+            for arg in args {
+                if arg.starts_with('-') {
+                    break;
+                }
+                paths.push(path_arg(
+                    arg.clone(),
+                    if delete { Access::Write } else { Access::Read },
+                ));
+            }
+            for flag in ["-fprint", "-fprint0", "-fprintf"] {
+                if let Some(value) = value_after_flag(args, &[flag]) {
+                    paths.push(path_arg(value, Access::Write));
+                }
+            }
+            paths
+        }
+        "sort" => value_after_flag(args, &["-o", "--output"])
+            .or_else(|| attached_value(args, &["--output"]))
+            .map_or_else(Vec::new, |value| vec![path_arg(value, Access::Write)]),
+        "uniq" => {
+            let values = values(args);
+            values.get(1).map_or_else(Vec::new, |value| {
+                vec![path_arg(value.clone(), Access::Write)]
+            })
+        }
+        "git" => {
+            if args.first().is_some_and(|arg| arg == "add") {
+                values(&args[1..])
+                    .into_iter()
+                    .map(|value| path_arg(value, Access::Write))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        }
+        "curl" => values_after(args, &["-o", "--output"])
+            .into_iter()
+            .map(|value| path_arg(value, Access::Write))
+            .collect(),
+        "wget" => values_after(args, &["-O", "--output-document"])
+            .into_iter()
+            .map(|value| path_arg(value, Access::Write))
+            .collect(),
+        "cat" | "head" | "tail" | "wc" | "stat" | "file" | "du" | "df" | "tree" | "diff"
+        | "cmp" | "ls" => values(args)
+            .into_iter()
+            .map(|value| path_arg(value, Access::Read))
+            .collect(),
+        "grep" | "rg" => {
+            let mut values = values(args);
+            if !values.is_empty() {
+                values.remove(0); // the pattern
+            }
+            values
+                .into_iter()
+                .map(|value| path_arg(value, Access::Read))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Classifies one redirection target.
+#[must_use]
+pub fn classify_redirect(redirect: &Redirect) -> (RiskLevel, Vec<RiskFinding>) {
+    match redirect.kind {
+        RedirectKind::Read | RedirectKind::Duplicate => (RiskLevel::Safe, Vec::new()),
+        RedirectKind::Write | RedirectKind::Append => {
+            let target = Path::new(&redirect.target);
+            if SAFE_SINKS.iter().any(|sink| target == Path::new(sink)) {
+                return (RiskLevel::Safe, Vec::new());
+            }
+            if is_device(target) || target.parent().is_none() || system_write_target(target) {
+                return (
+                    RiskLevel::Deny,
+                    vec![finding(
+                        "shell.hardline.system_write",
+                        "refusing to write a system or device target",
+                    )],
+                );
+            }
+            (
+                RiskLevel::Low,
+                vec![finding("shell.risk.redirect", "write redirect")],
+            )
+        }
+    }
+}
+
+/// Hardline findings across every parsed segment and substitution.
+#[must_use]
+pub fn hardline_script(
+    script: &ParsedScript,
+    policy: &CommandPolicy,
+) -> Vec<(RiskLevel, RiskFinding)> {
+    let env = process_env(true);
+    let env = env.borrow();
+    let unwrapped: Vec<Unwrapped> = script
+        .segments
+        .iter()
+        .map(|segment| unwrap_segment_in(segment, policy, &env))
+        .collect();
+    hardline_script_with(script, &unwrapped, policy, &env)
+}
+
+/// Hardline findings over an already-unwrapped segment list.
+#[must_use]
+pub fn hardline_script_with(
+    script: &ParsedScript,
+    unwrapped: &[Unwrapped],
+    policy: &CommandPolicy,
+    env: &UnwrapEnv<'_>,
+) -> Vec<(RiskLevel, RiskFinding)> {
+    let mut findings = Vec::new();
+    for (segment, unwrapped) in script.segments.iter().zip(unwrapped) {
+        if unwrapped.forced == Some(RiskLevel::Deny) {
+            findings.push((
+                RiskLevel::Deny,
+                finding_kind(
+                    RiskKind::Operator,
+                    "shell.hardline.elevation",
+                    "elevation is not permitted",
+                ),
+            ));
+        }
+        for item in &unwrapped.findings {
+            if item.rule_id.starts_with("shell.hardline") {
+                findings.push((RiskLevel::Deny, item.clone()));
+            }
+        }
+        if is_fork_bomb(segment) {
+            findings.push((
+                RiskLevel::Deny,
+                finding("shell.hardline.fork_bomb", "fork bomb"),
+            ));
+        }
+        hardline_program(unwrapped, &mut findings);
+        check_find_exec(segment, policy, env, &mut findings);
+    }
+    for substitution in &script.substitutions {
+        if substitution.contains("curl") || substitution.contains("wget") {
+            let has_remote_eval = script.segments.iter().any(|segment| {
+                segment
+                    .words
+                    .first()
+                    .is_some_and(|word| matches!(basename(word).as_str(), "eval" | "source"))
+            });
+            if has_remote_eval {
+                findings.push((
+                    RiskLevel::Deny,
+                    finding_kind(
+                        RiskKind::Operator,
+                        "shell.hardline.remote_eval",
+                        "remote command substitution",
+                    ),
+                ));
+            }
+        }
+    }
+    findings
+}
+
+fn check_find_exec(
+    segment: &Segment,
+    policy: &CommandPolicy,
+    env: &UnwrapEnv<'_>,
+    findings: &mut Vec<(RiskLevel, RiskFinding)>,
+) {
+    let Some(position) = segment
+        .words
+        .iter()
+        .position(|word| matches!(word.as_str(), "-exec" | "-execdir"))
+    else {
+        return;
+    };
+    let payload = segment.words[position + 1..]
+        .iter()
+        .take_while(|word| word.as_str() != ";" && word.as_str() != "+")
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if payload.is_empty() {
+        return;
+    }
+    if let Ok(inner) = parse_command(&payload, super::types::DEFAULT_MAX_COMMAND_BYTES) {
+        for inner_segment in &inner.segments {
+            let unwrapped = unwrap_segment_in(inner_segment, policy, env);
+            hardline_program(&unwrapped, findings);
+        }
+    }
+}
+
+/// Findings that arise from one pipeline's shape.
+#[must_use]
+pub fn pipeline_findings(
+    script: &ParsedScript,
+    policy: &CommandPolicy,
+) -> Vec<(RiskLevel, RiskFinding)> {
+    let env = process_env(true);
+    let env = env.borrow();
+    let unwrapped: Vec<Unwrapped> = script
+        .segments
+        .iter()
+        .map(|segment| unwrap_segment_in(segment, policy, &env))
+        .collect();
+    pipeline_findings_with(script, &unwrapped)
+}
+
+/// Pipeline findings over an already-unwrapped segment list.
+#[must_use]
+pub fn pipeline_findings_with(
+    script: &ParsedScript,
+    unwrapped: &[Unwrapped],
+) -> Vec<(RiskLevel, RiskFinding)> {
+    let mut findings = Vec::new();
+    for (start, end) in super::parse::split_pipeline_ranges(script) {
+        let group = &script.segments[start..=end];
+        let group_unwrapped = &unwrapped[start..=end];
+        let Some(first) = group_unwrapped.first() else {
+            continue;
+        };
+        let Some(last) = group_unwrapped.last() else {
+            continue;
+        };
+        let first_program = &first.program;
+        let last_program = &last.program;
+        if group.len() > 1
+            && matches!(first_program.as_str(), "curl" | "wget" | "iwr")
+            && matches!(
+                last_program.as_str(),
+                "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "pwsh" | "iex"
+            )
+        {
+            findings.push((
+                RiskLevel::Deny,
+                finding_kind(
+                    RiskKind::Network,
+                    "shell.hardline.remote_pipe",
+                    "remote script pipe",
+                ),
+            ));
+        }
+        let destructive = group_unwrapped
+            .iter()
+            .skip(1)
+            .any(|unwrapped| matches!(unwrapped.program.as_str(), "rm" | "shred" | "rmdir"));
+        if destructive {
+            findings.push((
+                RiskLevel::Confirm,
+                finding_kind(
+                    RiskKind::Destructive,
+                    "shell.risk.destructive_pipe",
+                    "pipe into a destructive command",
+                ),
+            ));
+        }
+        if group.len() > 1 {
+            findings.push((
+                RiskLevel::Confirm,
+                finding_kind(RiskKind::Operator, "shell.risk.pipeline", "pipeline"),
+            ));
+        }
+    }
+    findings
+}
+
+fn hardline_program(unwrapped: &Unwrapped, findings: &mut Vec<(RiskLevel, RiskFinding)>) {
+    let program = unwrapped.program.as_str();
+    let args = &unwrapped.args;
+    if program == "rm" {
+        let recursive = has_flag(args, &["-r", "-R", "--recursive"]) || has_short(args, 'r');
+        let force = has_flag(args, &["-f", "--force"]) || has_short(args, 'f');
+        if recursive && force && args.iter().any(|arg| is_root_path(arg)) {
+            findings.push((
+                RiskLevel::Deny,
+                finding(
+                    "shell.hardline.root_remove",
+                    "recursive removal of the root",
+                ),
+            ));
+        }
+    }
+    if program == "dd"
+        && args.iter().any(|arg| {
+            arg.strip_prefix("of=")
+                .is_some_and(|of| of.starts_with("/dev/"))
+        })
+    {
+        findings.push((
+            RiskLevel::Deny,
+            finding("shell.hardline.device_write", "raw device write"),
+        ));
+    }
+    if program == "chmod"
+        && (has_flag(args, &["-R", "--recursive"]) || has_short(args, 'R'))
+        && args.iter().any(|arg| arg == "777")
+        && args.iter().any(|arg| is_root_path(arg))
+    {
+        findings.push((
+            RiskLevel::Deny,
+            finding(
+                "shell.hardline.permission_root",
+                "recursive permission change of the root",
+            ),
+        ));
+    }
+    if program == "chown"
+        && (has_flag(args, &["-R", "--recursive"]) || has_short(args, 'R'))
+        && args.iter().any(|arg| is_root_path(arg))
+    {
+        findings.push((
+            RiskLevel::Deny,
+            finding(
+                "shell.hardline.permission_root",
+                "recursive ownership change of the root",
+            ),
+        ));
+    }
+    if is_system_command(program) {
+        findings.push((
+            RiskLevel::Deny,
+            finding("shell.hardline.system_command", "system command"),
+        ));
+    }
+}
+
+/// The subcommand and remaining arguments after `git` global options.
+fn git_after_globals(args: &[String]) -> &[String] {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if matches!(
+            arg,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path"
+        ) {
+            index += 2;
+            continue;
+        }
+        if arg.starts_with("--git-dir=")
+            || arg.starts_with("--work-tree=")
+            || arg.starts_with("--namespace=")
+            || arg.starts_with("--exec-path=")
+        {
+            index += 1;
+            continue;
+        }
+        if matches!(
+            arg,
+            "--no-pager"
+                | "--paginate"
+                | "-p"
+                | "-P"
+                | "--bare"
+                | "--literal-pathspecs"
+                | "--no-replace-objects"
+                | "--version"
+                | "-h"
+                | "--help"
+        ) {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    &args[index.min(args.len())..]
+}
+
+fn classify_git(args: &[String], cwd: Option<&Path>) -> (RiskLevel, Vec<RiskFinding>) {
+    let rest = git_after_globals(args);
+    let subcommand = rest.first().map(String::as_str).unwrap_or("");
+    let destructive_flag = rest.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "--delete" | "--move" | "--copy"
+        )
+    });
+    let read_only = match subcommand {
+        "" | "status" | "diff" | "log" | "show" | "rev-parse" => true,
+        "branch" => !destructive_flag,
+        "worktree" => rest.get(1).is_none_or(|arg| arg == "list"),
+        "remote" => rest
+            .get(1)
+            .is_none_or(|arg| matches!(arg.as_str(), "-v" | "--verbose" | "show" | "get-url")),
+        "config" => rest.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--get" | "--get-all" | "--list" | "-l" | "--show-origin"
+            )
+        }),
+        _ => false,
+    };
+    if read_only {
+        return (
+            RiskLevel::Safe,
+            vec![finding("shell.risk.read_only", "read-only git")],
+        );
+    }
+    // Worktree and branch changes lose at most one linked worktree's
+    // uncommitted state, and git refuses to overwrite a registered path; the
+    // object database is untouched (spec 45.7 §3.5).
+    if matches!(subcommand, "add" | "commit" | "branch" | "worktree") {
+        return (
+            RiskLevel::Low,
+            vec![finding("shell.risk.bounded_write", "git write")],
+        );
+    }
+    if subcommand == "reset" {
+        let options = &rest[1..];
+        let hard = options.iter().any(|arg| arg == "--hard");
+        let soft = options
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--soft" | "--mixed"));
+        // `git reset [<commit>]` without a mode is `--mixed`.
+        let mode_known = hard || soft || !options.iter().any(|arg| arg.starts_with('-'));
+        if mode_known && !hard {
+            return (
+                RiskLevel::Low,
+                vec![finding("shell.risk.bounded_write", "git reset")],
+            );
+        }
+        // `--hard` discards uncommitted work. It is recoverable only inside the
+        // repository's `.worktrees` convention; the main checkout keeps the
+        // prompt (spec 45.7 §3.5, review focus 7). `-C`/`--work-tree` redirect
+        // the operation, so every directory the command names must qualify:
+        // `git -C ../main reset --hard` from a worktree is a main-checkout
+        // reset.
+        if hard && a_hard_reset_stays_in_a_worktree(args, cwd) {
+            return (
+                RiskLevel::Low,
+                vec![finding(
+                    "shell.risk.bounded_write",
+                    "git reset in a worktree",
+                )],
+            );
+        }
+        return (
+            RiskLevel::Confirm,
+            vec![finding_kind(
+                RiskKind::Destructive,
+                "shell.risk.destructive",
+                "git mutation",
+            )],
+        );
+    }
+    if matches!(
+        subcommand,
+        "clean" | "restore" | "checkout" | "push" | "pull" | "fetch" | "config" | "remote"
+    ) {
+        return (
+            RiskLevel::Confirm,
+            vec![finding_kind(
+                RiskKind::Destructive,
+                "shell.risk.destructive",
+                "git mutation",
+            )],
+        );
+    }
+    (
+        RiskLevel::Confirm,
+        vec![finding_kind(
+            RiskKind::Unknown,
+            "shell.risk.unknown",
+            "unknown git subcommand",
+        )],
+    )
+}
+
+fn in_linked_worktree(cwd: &Path) -> bool {
+    cwd.components()
+        .any(|component| component.as_os_str() == ".worktrees")
+}
+
+/// Whether a `git reset --hard` only touches a linked worktree.
+///
+/// `-C` and `--work-tree` change which checkout the command operates on, so
+/// the last directory the argv names wins over `cwd`; with neither, there is
+/// no recoverable scope and the caller keeps the prompt. A relative value is
+/// resolved against `cwd`; with no `cwd` it stays lexical, so a value that does
+/// not itself name `.worktrees` fails closed.
+fn a_hard_reset_stays_in_a_worktree(args: &[String], cwd: Option<&Path>) -> bool {
+    let mut directory: Option<PathBuf> = cwd.map(Path::to_path_buf);
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        let value = match arg {
+            "-C" | "--work-tree" => {
+                index += 1;
+                args.get(index).map(String::as_str)
+            }
+            _ => match arg
+                .strip_prefix("--work-tree=")
+                .or_else(|| arg.strip_prefix("-C="))
+            {
+                Some(value) => Some(value),
+                None if arg.starts_with('-') => {
+                    index += 1;
+                    continue;
+                }
+                None => break,
+            },
+        };
+        let Some(value) = value else {
+            return false;
+        };
+        let named = Path::new(value);
+        directory = Some(match &directory {
+            Some(current) => current.join(named),
+            None => named.to_path_buf(),
+        });
+        index += 1;
+    }
+    directory.as_deref().is_some_and(in_linked_worktree)
+}
+
+fn classify_package(program: &str, args: &[String]) -> (RiskLevel, Vec<RiskFinding>) {
+    if is_bare_version(args) {
+        return (
+            RiskLevel::Safe,
+            vec![finding("shell.risk.read_only", "version probe")],
+        );
+    }
+    let subcommand = args.first().map(String::as_str).unwrap_or("");
+    if program == "cargo" && subcommand.is_empty() {
+        return (
+            RiskLevel::Low,
+            vec![finding("shell.risk.bounded_write", "cargo usage")],
+        );
+    }
+    let changing = match program {
+        "cargo" => {
+            if matches!(
+                subcommand,
+                "build" | "check" | "test" | "fmt" | "clippy" | "doc" | "metadata"
+            ) {
+                return (
+                    RiskLevel::Low,
+                    vec![finding("shell.risk.bounded_write", "cargo build output")],
+                );
+            }
+            matches!(
+                subcommand,
+                "" | "add" | "install" | "remove" | "run" | "publish"
+            )
+        }
+        "pip" | "pip3" => matches!(subcommand, "install" | "uninstall"),
+        "apt" | "apt-get" | "brew" | "dnf" => !matches!(subcommand, "list" | "show" | "info"),
+        "npm" | "pnpm" | "yarn" => {
+            !matches!(subcommand, "list" | "ls" | "view" | "info" | "outdated")
+        }
+        _ => true,
+    };
+    if changing {
+        (
+            RiskLevel::Confirm,
+            vec![finding_kind(
+                RiskKind::Package,
+                "shell.risk.package",
+                "package or environment change",
+            )],
+        )
+    } else {
+        (
+            RiskLevel::Safe,
+            vec![finding("shell.risk.read_only", "read-only package query")],
+        )
+    }
+}
+
+fn values(args: &[String]) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--" {
+            values.extend(args[index + 1..].iter().cloned());
+            break;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            index += 1;
+            continue;
+        }
+        values.push(arg.clone());
+        index += 1;
+    }
+    values
+}
+
+fn values_after(args: &[String], flags: &[&str]) -> Vec<String> {
+    let mut values = Vec::new();
+    for (index, arg) in args.iter().enumerate() {
+        if flags.contains(&arg.as_str()) {
+            if let Some(value) = args.get(index + 1) {
+                values.push(value.clone());
+            }
+            continue;
+        }
+        for flag in flags {
+            if let Some(value) = arg.strip_prefix(&format!("{flag}=")) {
+                values.push(value.to_owned());
+                break;
+            }
+            if flag.len() == 2 && arg.starts_with(flag) && arg.len() > flag.len() {
+                values.push(arg[flag.len()..].to_owned());
+                break;
+            }
+        }
+    }
+    values
+}
+
+fn value_after_flag(args: &[String], flags: &[&str]) -> Option<String> {
+    args.iter().enumerate().find_map(|(index, arg)| {
+        flags
+            .contains(&arg.as_str())
+            .then(|| args.get(index + 1).cloned())
+            .flatten()
+    })
+}
+
+fn attached_value(args: &[String], flags: &[&str]) -> Option<String> {
+    for arg in args {
+        for flag in flags {
+            if arg == flag {
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix(&format!("{flag}=")) {
+                return Some(value.to_owned());
+            }
+            if flag.len() == 2 && arg.starts_with(flag) && arg.len() > flag.len() {
+                return Some(arg[flag.len()..].to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn has_flag(args: &[String], flags: &[&str]) -> bool {
+    args.iter().any(|arg| flags.contains(&arg.as_str()))
+}
+
+fn has_prefix(args: &[String], flags: &[&str]) -> bool {
+    args.iter().any(|arg| {
+        flags.iter().any(|flag| {
+            arg == flag
+                || arg.strip_prefix(flag).is_some_and(|rest| {
+                    // `-i.bak` is in-place; `--in-place=.bak` is in-place.
+                    rest.starts_with('.') || rest.starts_with('=')
+                })
+        })
+    })
+}
+
+fn has_short(args: &[String], flag: char) -> bool {
+    args.iter().any(|arg| {
+        arg.starts_with('-') && !arg.starts_with("--") && arg.chars().skip(1).any(|c| c == flag)
+    })
+}
+
+fn is_bare_version(args: &[String]) -> bool {
+    !args.is_empty()
+        && args
+            .iter()
+            .all(|arg| matches!(arg.as_str(), "--version" | "-V" | "-v" | "version"))
+}
+
+fn is_root_path(value: &str) -> bool {
+    let normalized = super::paths::normalize_lexical(Path::new(value));
+    normalized.parent().is_none()
+}
+
+fn system_write_target(path: &Path) -> bool {
+    SYSTEM_WRITE_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+}
+
+fn is_system_command(program: &str) -> bool {
+    program.starts_with("mkfs") || matches!(program, "shutdown" | "reboot" | "halt" | "poweroff")
+}
+
+fn is_fork_bomb(segment: &Segment) -> bool {
+    segment
+        .words
+        .first()
+        .is_some_and(|word| word.contains(":(){"))
+}
+
+fn path_arg(value: String, access: Access) -> PathArg {
+    PathArg {
+        value,
+        access,
+        escalated: false,
+    }
+}
+
+fn finding(rule_id: &str, reason: &str) -> RiskFinding {
+    finding_kind(RiskKind::Other, rule_id, reason)
+}
+
+fn finding_kind(kind: RiskKind, rule_id: &str, reason: &str) -> RiskFinding {
+    RiskFinding {
+        rule_id: rule_id.to_owned(),
+        reason: reason.to_owned(),
+        kind,
+    }
+}

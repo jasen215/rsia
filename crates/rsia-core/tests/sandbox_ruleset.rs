@@ -1,0 +1,811 @@
+use std::path::PathBuf;
+
+use rsia_core::domain::WorkspaceRoot;
+use rsia_core::sandbox::{
+    DenyKind, EnvView, NetworkEgress, PathAccess, ProbeCanaries, RuleSet, SandboxConfig,
+    SandboxPaths,
+};
+use rsia_protocol::{RootMode, SandboxMode};
+
+struct FakeEnv {
+    home: PathBuf,
+    path: Vec<PathBuf>,
+    vars: Vec<(String, PathBuf)>,
+}
+
+impl EnvView for FakeEnv {
+    fn var_os(&self, name: &str) -> Option<std::ffi::OsString> {
+        self.vars
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone().into())
+    }
+
+    fn home(&self) -> Option<PathBuf> {
+        Some(self.home.clone())
+    }
+
+    fn path_entries(&self) -> Vec<PathBuf> {
+        self.path.clone()
+    }
+}
+
+fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, FakeEnv) {
+    let root = tempfile::tempdir().unwrap();
+    let rw = root.path().join("rw");
+    let ro = root.path().join("ro");
+    std::fs::create_dir_all(&rw).unwrap();
+    std::fs::create_dir_all(&ro).unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    let env = FakeEnv {
+        home: home.clone(),
+        path: vec![],
+        vars: vec![],
+    };
+    (root, rw, ro, env)
+}
+
+#[test]
+fn roots_follow_the_mode_and_the_spec_mapping() {
+    let (root, rw, ro, env) = fixture();
+    let roots = vec![
+        WorkspaceRoot {
+            path: rw.clone(),
+            mode: RootMode::Rw,
+            primary: true,
+        },
+        WorkspaceRoot {
+            path: ro.clone(),
+            mode: RootMode::Ro,
+            primary: false,
+        },
+    ];
+    let paths = SandboxPaths {
+        data_root: root.path().join("data"),
+        socket: root.path().join("data/run/daemon.sock"),
+    };
+    let config = SandboxConfig::default();
+    let set = RuleSet::build(&config, &roots, SandboxMode::WorkspaceWrite, &paths, &env).unwrap();
+    assert!(set.write.contains(&std::fs::canonicalize(&rw).unwrap()));
+    assert!(!set.write.contains(&std::fs::canonicalize(&ro).unwrap()));
+    assert!(set.read.contains(&std::fs::canonicalize(&ro).unwrap()));
+    assert_eq!(set.temp_root, paths.data_root.join("tmp"));
+}
+
+#[test]
+fn read_only_mode_removes_every_write_root() {
+    let (root, rw, _ro, env) = fixture();
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let paths = SandboxPaths {
+        data_root: root.path().join("data"),
+        socket: root.path().join("s.sock"),
+    };
+    let set = RuleSet::build(
+        &SandboxConfig::default(),
+        &roots,
+        SandboxMode::ReadOnly,
+        &paths,
+        &env,
+    )
+    .unwrap();
+    assert!(set.write.is_empty());
+    assert!(set.read.iter().any(|path| path.ends_with("rw")));
+}
+
+#[test]
+fn a_missing_write_root_is_a_config_error() {
+    let (root, _, _, env) = fixture();
+    let missing = root.path().join("missing");
+    let roots = vec![WorkspaceRoot {
+        path: missing,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let paths = SandboxPaths {
+        data_root: root.path().join("data"),
+        socket: root.path().join("s.sock"),
+    };
+    let error = RuleSet::build(
+        &SandboxConfig::default(),
+        &roots,
+        SandboxMode::WorkspaceWrite,
+        &paths,
+        &env,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        rsia_core::sandbox::ProbeError::ConfigInvalid { .. }
+    ));
+}
+
+#[test]
+fn the_deny_set_covers_credentials_daemon_state_and_the_socket() {
+    let (root, rw, _, env) = fixture();
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let paths = SandboxPaths {
+        data_root: root.path().join("data"),
+        socket: root.path().join("data/run/daemon.sock"),
+    };
+    for dir in ["secrets", "sessions", "logs", "run"] {
+        std::fs::create_dir_all(paths.data_root.join(dir)).unwrap();
+    }
+    std::fs::write(&paths.socket, b"").unwrap();
+    let set = RuleSet::build(
+        &SandboxConfig::default(),
+        &roots,
+        SandboxMode::WorkspaceWrite,
+        &paths,
+        &env,
+    )
+    .unwrap();
+    let denied: Vec<&PathBuf> = set.deny.iter().map(|entry| &entry.path).collect();
+    assert!(denied.iter().any(|path| path.ends_with(".ssh")));
+    assert!(denied.iter().any(|path| path.ends_with("secrets")));
+    assert!(denied.iter().any(|path| path.ends_with("daemon.sock")));
+    assert!(denied.iter().any(|path| path.ends_with("sessions")));
+    assert!(denied.iter().any(|path| path.ends_with("logs")));
+    assert!(matches!(
+        set.deny
+            .iter()
+            .find(|entry| entry.path.ends_with(".ssh"))
+            .map(|entry| entry.kind),
+        Some(DenyKind::Dir)
+    ));
+}
+
+#[test]
+fn extra_read_cannot_reopen_the_deny_set() {
+    let (root, rw, _, env) = fixture();
+    let ssh = std::fs::canonicalize(env.home.join(".ssh")).unwrap();
+    let config = SandboxConfig {
+        network_egress: NetworkEgress::Deny,
+        extra_read_paths: vec![ssh.clone()],
+        ..SandboxConfig::default()
+    };
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let paths = SandboxPaths {
+        data_root: root.path().join("data"),
+        socket: root.path().join("data/run/daemon.sock"),
+    };
+    let set = RuleSet::build(&config, &roots, SandboxMode::WorkspaceWrite, &paths, &env).unwrap();
+    assert_eq!(set.access(&ssh.join("id_rsa")), PathAccess::Denied);
+}
+
+#[test]
+fn sanitize_drops_the_frozen_secret_and_runtime_variables() {
+    let tmp = PathBuf::from("/sandbox/tmp");
+    let input = vec![
+        ("PATH".to_owned(), "/usr/bin".to_owned()),
+        ("SSH_AUTH_SOCK".to_owned(), "/tmp/agent".to_owned()),
+        (
+            "DOCKER_HOST".to_owned(),
+            "unix:///var/run/docker.sock".to_owned(),
+        ),
+        ("LD_PRELOAD".to_owned(), "/evil.so".to_owned()),
+        ("DYLD_INSERT_LIBRARIES".to_owned(), "/evil.dylib".to_owned()),
+        ("RSIA_HOME".to_owned(), "/home/u/.rsia".to_owned()),
+        ("XDG_RUNTIME_DIR".to_owned(), "/run/user/1".to_owned()),
+    ];
+    let output = rsia_core::sandbox::env::sanitize(&input, &tmp, None);
+    let keys: Vec<&str> = output.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec![
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME"
+        ]
+    );
+    assert_eq!(output[1].1, "/sandbox/tmp");
+}
+
+#[test]
+fn a_sanitized_key_in_the_passthrough_list_is_an_error() {
+    let error = rsia_core::sandbox::env::validate_passthrough(&[
+        "PATH".to_owned(),
+        "SSH_AUTH_SOCK".to_owned(),
+    ])
+    .unwrap_err();
+    assert_eq!(error.key, "SSH_AUTH_SOCK");
+}
+
+#[test]
+fn version_manager_roots_are_discovered_from_known_roots_and_path() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    for relative in [".pyenv", ".nvm", ".asdf", ".cargo"] {
+        std::fs::create_dir_all(home.join(relative)).unwrap();
+    }
+    let mise = root.path().join("mise");
+    std::fs::create_dir_all(&mise).unwrap();
+    let node_prefix = home.join(".local/share/mise/installs/node/20");
+    std::fs::create_dir_all(node_prefix.join("bin")).unwrap();
+    std::fs::create_dir_all(node_prefix.join("lib")).unwrap();
+    let env = FakeEnv {
+        home: home.clone(),
+        path: vec![mise.join("installs/node/20/bin"), node_prefix.join("bin")],
+        vars: vec![("MISE_DATA_DIR".to_owned(), mise.clone())],
+    };
+    let roots = rsia_core::sandbox::roots::version_manager_roots(&env);
+    assert!(roots.contains(&home.join(".pyenv")));
+    assert!(roots.contains(&home.join(".nvm")));
+    assert!(roots.contains(&home.join(".asdf")));
+    assert!(roots.contains(&home.join(".cargo")));
+    assert!(roots.contains(&mise));
+    assert!(
+        roots.contains(&node_prefix),
+        "a version-manager bin entry grants its install prefix, not just bin"
+    );
+}
+
+#[test]
+fn a_plain_home_bin_entry_is_not_promoted_to_home() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let env = FakeEnv {
+        home: home.clone(),
+        path: vec![bin.clone()],
+        vars: vec![],
+    };
+    let roots = rsia_core::sandbox::roots::version_manager_roots(&env);
+    assert!(!roots.contains(&home), "$HOME/bin must not expose $HOME");
+    assert!(!roots.contains(&bin), "a plain bin is not a version root");
+}
+
+#[test]
+fn a_pyenv_bin_entry_is_promoted_to_its_version_root() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let version = home.join(".pyenv/versions/3.12");
+    let bin = version.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let env = FakeEnv {
+        home: home.clone(),
+        path: vec![bin.clone()],
+        vars: vec![],
+    };
+    let roots = rsia_core::sandbox::roots::version_manager_roots(&env);
+    assert!(roots.contains(&version));
+    assert!(!roots.contains(&bin), "the prefix, not bin, is the root");
+}
+
+#[test]
+fn a_home_name_containing_a_marker_does_not_promote_home_bin() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("mise-home");
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let env = FakeEnv {
+        home: home.clone(),
+        path: vec![bin],
+        vars: vec![],
+    };
+    let roots = rsia_core::sandbox::roots::version_manager_roots(&env);
+    assert!(
+        !roots.contains(&home),
+        "a marker in the home path is not a marker component below it"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_deny_path_is_canonical_and_covers_its_target() {
+    let root = tempfile::tempdir().unwrap();
+    let real = root.path().join("real-ssh");
+    std::fs::create_dir_all(real.join("keys")).unwrap();
+    std::fs::write(real.join("keys/id_rsa"), b"").unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::os::unix::fs::symlink(&real, home.join(".ssh")).unwrap();
+    let rw = root.path().join("rw");
+    std::fs::create_dir_all(&rw).unwrap();
+
+    let env = FakeEnv {
+        home,
+        path: vec![],
+        vars: vec![],
+    };
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let paths = SandboxPaths {
+        data_root: root.path().join("data"),
+        socket: root.path().join("s.sock"),
+    };
+    let config = SandboxConfig {
+        network_egress: NetworkEgress::Deny,
+        extra_read_paths: vec![env.home.join(".ssh")],
+        ..SandboxConfig::default()
+    };
+    let set = RuleSet::build(&config, &roots, SandboxMode::WorkspaceWrite, &paths, &env).unwrap();
+
+    let canonical_real = std::fs::canonicalize(&real).unwrap();
+    let target = std::fs::canonicalize(real.join("keys/id_rsa")).unwrap();
+    let entry = set
+        .deny
+        .iter()
+        .find(|entry| entry.path == canonical_real)
+        .expect("the symlinked credential directory is denied at its target");
+    assert_eq!(entry.kind, DenyKind::Dir);
+    assert_eq!(set.access(&target), PathAccess::Denied);
+    assert_eq!(
+        set.access(&env.home.join(".ssh").join("keys/id_rsa")),
+        PathAccess::Denied
+    );
+}
+
+#[test]
+fn probe_canaries_add_the_allowed_read_and_the_denied_file() {
+    let (root, rw, _, env) = fixture();
+    let dir = root.path().join("data/tmp/probe/nonce");
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["allowed", "denied"] {
+        std::fs::write(dir.join(name), b"").unwrap();
+    }
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let paths = SandboxPaths {
+        data_root: root.path().join("data"),
+        socket: root.path().join("s.sock"),
+    };
+    let set = RuleSet::build(
+        &SandboxConfig::default(),
+        &roots,
+        SandboxMode::WorkspaceWrite,
+        &paths,
+        &env,
+    )
+    .unwrap();
+    let canaries = ProbeCanaries {
+        allowed: dir.join("allowed"),
+        denied: dir.join("denied"),
+    };
+    let probed = set.with_probe_canaries(&canaries);
+    assert_eq!(
+        probed.access(&std::fs::canonicalize(canaries.allowed).unwrap()),
+        PathAccess::Read
+    );
+    assert_eq!(
+        probed.access(&std::fs::canonicalize(canaries.denied).unwrap()),
+        PathAccess::Denied
+    );
+}
+
+#[test]
+fn deny_overrides_a_writable_root() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("ws");
+    let data_root = workspace.join("data");
+    std::fs::create_dir_all(data_root.join("secrets")).unwrap();
+    std::fs::write(data_root.join("secrets/token"), b"secret").unwrap();
+    let ordinary = workspace.join("ordinary.txt");
+    std::fs::write(&ordinary, b"ordinary").unwrap();
+    let env = FakeEnv {
+        home: root.path().join("home"),
+        path: vec![],
+        vars: vec![],
+    };
+    let roots = vec![WorkspaceRoot {
+        path: workspace.clone(),
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let paths = SandboxPaths {
+        data_root: data_root.clone(),
+        socket: data_root.join("s.sock"),
+    };
+    let set = RuleSet::build(
+        &SandboxConfig::default(),
+        &roots,
+        SandboxMode::WorkspaceWrite,
+        &paths,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        set.access(&std::fs::canonicalize(data_root.join("secrets/token")).unwrap()),
+        PathAccess::Denied
+    );
+    assert_eq!(
+        set.access(&std::fs::canonicalize(&ordinary).unwrap()),
+        PathAccess::Write
+    );
+}
+
+#[test]
+fn extra_write_paths_cannot_reopen_the_deny_set_in_read_only() {
+    let (root, rw, _, env) = fixture();
+    let ssh = std::fs::canonicalize(env.home.join(".ssh")).unwrap();
+    let config = SandboxConfig {
+        network_egress: NetworkEgress::Deny,
+        extra_write_paths: vec![ssh.clone()],
+        ..SandboxConfig::default()
+    };
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let paths = SandboxPaths {
+        data_root: root.path().join("data"),
+        socket: root.path().join("s.sock"),
+    };
+    let set = RuleSet::build(&config, &roots, SandboxMode::ReadOnly, &paths, &env).unwrap();
+    assert!(set.write.is_empty());
+    assert_eq!(set.access(&ssh.join("id_rsa")), PathAccess::Denied);
+}
+
+#[test]
+fn sanitize_drops_every_credential_and_runtime_hook() {
+    let tmp = PathBuf::from("/sandbox/tmp");
+    let sanitized = [
+        "DBUS_SESSION_BUS_ADDRESS",
+        "GIT_ASKPASS",
+        "LD_LIBRARY_PATH",
+        "SSH_AUTH_SOCK",
+        "DOCKER_HOST",
+    ];
+    let mut input = vec![("PATH".to_owned(), "/usr/bin".to_owned())];
+    input.extend(
+        sanitized
+            .iter()
+            .map(|key| ((*key).to_owned(), "/hostile".to_owned())),
+    );
+    let output = rsia_core::sandbox::env::sanitize(&input, &tmp, None);
+    for key in sanitized {
+        assert!(!output.iter().any(|(name, _)| name == key));
+        let error = rsia_core::sandbox::env::validate_passthrough(&[key.to_owned()]).unwrap_err();
+        assert_eq!(error.key, key);
+    }
+}
+
+#[test]
+fn the_sanitized_keys_stay_sanitized() {
+    let tmp = PathBuf::from("/sandbox/tmp");
+    let input = vec![
+        ("SSH_AUTH_SOCK".to_owned(), "/tmp/agent.sock".to_owned()),
+        (
+            "DOCKER_HOST".to_owned(),
+            "unix:///var/run/docker.sock".to_owned(),
+        ),
+        ("PATH".to_owned(), "/usr/bin".to_owned()),
+    ];
+    let output = rsia_core::sandbox::env::sanitize(&input, &tmp, None);
+    assert!(!output.iter().any(|(key, _)| key == "SSH_AUTH_SOCK"));
+    assert!(!output.iter().any(|(key, _)| key == "DOCKER_HOST"));
+    assert!(output.iter().any(|(key, _)| key == "PATH"));
+}
+
+#[test]
+fn the_most_specific_root_decides_access() {
+    let (root, rw, _, env) = fixture();
+    let secret = rw.join("secret");
+    std::fs::create_dir_all(secret.join("x")).unwrap();
+    std::fs::write(rw.join("x"), b"x").unwrap();
+    let roots = vec![WorkspaceRoot {
+        path: rw.clone(),
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let external = vec![rsia_core::permissions::ExternalRoot {
+        path: std::fs::canonicalize(&secret).unwrap(),
+        mode: RootMode::Ro,
+        rule_id: rsia_protocol::PermissionRuleId::new(),
+    }];
+    let paths = SandboxPaths {
+        data_root: root.path().join("data"),
+        socket: root.path().join("s.sock"),
+    };
+    let set = RuleSet::build_with_external(
+        &SandboxConfig::default(),
+        &roots,
+        &external,
+        SandboxMode::WorkspaceWrite,
+        &paths,
+        &env,
+    )
+    .unwrap();
+    assert_eq!(
+        set.access(&std::fs::canonicalize(secret.join("x")).unwrap()),
+        PathAccess::Read
+    );
+    assert_eq!(
+        set.access(&std::fs::canonicalize(rw.join("x")).unwrap()),
+        PathAccess::Write
+    );
+    assert!(set.is_writable(&std::fs::canonicalize(&rw).unwrap(), &set.write));
+    assert!(!set.is_writable(&std::fs::canonicalize(&secret).unwrap(), &set.write));
+}
+
+#[test]
+fn a_proxy_endpoint_injects_every_proxy_variable_and_empty_no_proxy() {
+    let endpoint = rsia_extension::ProxyEndpoint::new("127.0.0.1".parse().unwrap(), 41000);
+    let output = rsia_core::sandbox::env::sanitize(
+        &[],
+        std::path::Path::new("/tmp/rsia-exec"),
+        Some(endpoint),
+    );
+    let names: Vec<&str> = output[5..].iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "WS_PROXY",
+            "WSS_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "ws_proxy",
+            "wss_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ]
+    );
+    for (_, value) in &output[5..15] {
+        assert_eq!(value, "http://127.0.0.1:41000");
+    }
+    assert_eq!(output.last().unwrap().1, "");
+}
+
+#[test]
+fn without_an_endpoint_no_proxy_variable_is_injected() {
+    let output =
+        rsia_core::sandbox::env::sanitize(&[], std::path::Path::new("/tmp/rsia-exec"), None);
+    assert!(!output.iter().any(|(key, _)| key.contains("PROXY")));
+}
+
+#[test]
+fn an_inherited_proxy_variable_cannot_survive_sanitize() {
+    let input = vec![("HTTP_PROXY".to_owned(), "http://evil.example:1".to_owned())];
+    let output =
+        rsia_core::sandbox::env::sanitize(&input, std::path::Path::new("/tmp/rsia-exec"), None);
+    assert!(!output.iter().any(|(key, _)| key == "HTTP_PROXY"));
+}
+
+#[test]
+fn a_nested_read_root_under_a_write_root_is_not_reported_writable() {
+    let (root, rw, _, env) = fixture();
+    let secret = rw.join("secret");
+    std::fs::create_dir_all(&secret).unwrap();
+    let roots = vec![WorkspaceRoot {
+        path: rw.clone(),
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let external = vec![rsia_core::permissions::ExternalRoot {
+        path: std::fs::canonicalize(&secret).unwrap(),
+        mode: RootMode::Ro,
+        rule_id: rsia_protocol::PermissionRuleId::new(),
+    }];
+    let paths = SandboxPaths {
+        data_root: root.path().join("data"),
+        socket: root.path().join("s.sock"),
+    };
+    let ruleset = RuleSet::build_with_external(
+        &SandboxConfig::default(),
+        &roots,
+        &external,
+        SandboxMode::WorkspaceWrite,
+        &paths,
+        &env,
+    )
+    .unwrap();
+    assert!(!ruleset.is_writable(&std::fs::canonicalize(&secret).unwrap(), &ruleset.write));
+}
+
+fn paths_for(root: &tempfile::TempDir) -> SandboxPaths {
+    SandboxPaths {
+        data_root: root.path().join("data"),
+        socket: root.path().join("s.sock"),
+    }
+}
+
+#[test]
+fn a_missing_external_root_is_skipped_instead_of_failing_the_ruleset() {
+    let (root, rw, _, env) = fixture();
+    let missing = root.path().join("gone").join("dataset");
+    let external = vec![rsia_core::permissions::ExternalRoot {
+        path: missing.clone(),
+        mode: RootMode::Ro,
+        rule_id: rsia_protocol::PermissionRuleId::new(),
+    }];
+    let roots = vec![WorkspaceRoot {
+        path: rw.clone(),
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let ruleset = RuleSet::build_with_external(
+        &SandboxConfig::default(),
+        &roots,
+        &external,
+        SandboxMode::WorkspaceWrite,
+        &paths_for(&root),
+        &env,
+    )
+    .expect("one stale external root must not fail every shell call");
+    assert!(
+        !ruleset.read.iter().any(|path| path == &missing),
+        "the missing root grants no mount"
+    );
+    let rw_canonical = std::fs::canonicalize(&rw).expect("rw exists");
+    assert!(ruleset.read.iter().any(|path| path == &rw_canonical));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_at_the_stored_external_path_is_skipped() {
+    use std::os::unix::fs::symlink;
+
+    let (root, rw, _, env) = fixture();
+    let target = root.path().join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let stored = root.path().join("stored");
+    symlink(&target, &stored).unwrap();
+    let external = vec![rsia_core::permissions::ExternalRoot {
+        path: stored.clone(),
+        mode: RootMode::Rw,
+        rule_id: rsia_protocol::PermissionRuleId::new(),
+    }];
+    let roots = vec![WorkspaceRoot {
+        path: rw.clone(),
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let ruleset = RuleSet::build_with_external(
+        &SandboxConfig::default(),
+        &roots,
+        &external,
+        SandboxMode::WorkspaceWrite,
+        &paths_for(&root),
+        &env,
+    )
+    .expect("a symlinked external root is skipped, not fatal");
+    assert!(!ruleset.read.iter().any(|path| path == &stored));
+    assert!(!ruleset.write.iter().any(|path| path == &stored));
+    assert!(
+        !ruleset.read.iter().any(|path| path == &target),
+        "the symlink target must not be mounted through the stored path"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_escalated_tmp_root_folds_to_the_physical_path() {
+    let (root, rw, _, env) = fixture();
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    for (spelled, physical) in [("/tmp", "/private/tmp"), ("/var/tmp", "/private/var/tmp")] {
+        let external = vec![rsia_core::permissions::ExternalRoot {
+            path: PathBuf::from(spelled),
+            mode: RootMode::Rw,
+            rule_id: rsia_protocol::PermissionRuleId::new(),
+        }];
+        let ruleset = RuleSet::build_with_external(
+            &SandboxConfig::default(),
+            &roots,
+            &external,
+            SandboxMode::WorkspaceWrite,
+            &paths_for(&root),
+            &env,
+        )
+        .unwrap();
+        assert!(
+            ruleset.write.contains(&PathBuf::from(physical)),
+            "{spelled} must fold to {physical}: {:?}",
+            ruleset.write
+        );
+        assert!(!ruleset.write.contains(&PathBuf::from(spelled)));
+        assert!(ruleset.read.contains(&PathBuf::from(physical)));
+    }
+}
+
+#[test]
+fn an_extra_read_path_that_is_a_symlink_keeps_the_link_and_its_target() {
+    let (root, rw, _, env) = fixture();
+    let target = root.path().join("toolchain");
+    std::fs::create_dir_all(&target).unwrap();
+    let link = root.path().join("select_link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let paths = SandboxPaths {
+        data_root: root.path().join("data"),
+        socket: root.path().join("data/run/daemon.sock"),
+    };
+    let config = SandboxConfig {
+        network_egress: NetworkEgress::Deny,
+        extra_read_paths: vec![link.clone()],
+        ..SandboxConfig::default()
+    };
+    let set = RuleSet::build(&config, &roots, SandboxMode::WorkspaceWrite, &paths, &env).unwrap();
+    let link_node = std::fs::canonicalize(link.parent().unwrap())
+        .unwrap()
+        .join(link.file_name().unwrap());
+    assert!(
+        set.read.contains(&link_node),
+        "the link node itself must stay readable so `readlink` works"
+    );
+    assert!(set.read.contains(&std::fs::canonicalize(&target).unwrap()));
+}
+
+#[test]
+fn a_host_upstream_credential_never_reaches_the_sandbox_environment() {
+    use rsia_extension::ProxyEndpoint;
+
+    let input = vec![
+        (
+            "HTTPS_PROXY".to_owned(),
+            "http://user:secret@proxy.corp:3128".to_owned(),
+        ),
+        (
+            "ALL_PROXY".to_owned(),
+            "http://user:secret@proxy.corp:3128".to_owned(),
+        ),
+    ];
+    let endpoint = ProxyEndpoint::new(std::net::IpAddr::from([127, 0, 0, 1]), 4555);
+    let tmp = std::env::temp_dir().join("rsia-upstream-env-test");
+    let output = rsia_core::sandbox::env::sanitize(&input, &tmp, Some(endpoint));
+
+    assert!(
+        output
+            .iter()
+            .all(|(_, value)| !value.contains("secret") && !value.contains("proxy.corp"))
+    );
+    assert_eq!(
+        output
+            .iter()
+            .find(|(key, _)| key == "HTTPS_PROXY")
+            .map(|(_, value)| value.as_str()),
+        Some("http://127.0.0.1:4555")
+    );
+    assert_eq!(
+        output
+            .iter()
+            .find(|(key, _)| key == "NO_PROXY")
+            .map(|(_, value)| value.as_str()),
+        Some("")
+    );
+}
+
+#[test]
+fn the_tmpdir_redirect_survives_scratch() {
+    let redirects =
+        rsia_core::sandbox::env::sanitize(&[], std::path::Path::new("/data/tmp/exec/1"), None);
+    let tmpdir = redirects
+        .iter()
+        .find(|(key, _)| key == "TMPDIR")
+        .map(|(_, value)| value.as_str());
+    assert_eq!(tmpdir, Some("/data/tmp/exec/1"));
+}

@@ -1,0 +1,83 @@
+# Single entry point for local runs and CI. CI calls `just ci` and nothing else
+# (spec 12 §4.2), so a green laptop and a green PR mean the same thing.
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+default:
+    @just --list
+
+fmt:
+    @echo "==> fmt"
+    cargo fmt --all -- --check
+
+lint:
+    @echo "==> lint"
+    cargo clippy --all-targets -- -D warnings
+    cargo clippy -p xtask --all-targets -- -D warnings
+    # Production targets only. Clippy's `allow-*-in-tests` covers `#[cfg(test)]`
+    # modules but not `tests/` crates, so the panic gate would otherwise flag
+    # every assertion in the integration suite. See AGENTS.md "Rust conventions".
+    cargo clippy --lib --bins -- -D warnings -D clippy::panic
+
+test:
+    @echo "==> test"
+    # Some suites cannot run inside `scripts/with-net-denied`:
+    # - macOS cannot nest Seatbelt (`sandbox_apply: Operation not permitted`),
+    #   so the runtime backend suites (`sandbox_root_read`, `sandbox_rebind`,
+    #   `sandbox_runtime_*`, `sandbox_proxy_acceptance`) run outside the
+    #   wrapper. Each applies its own profile, which denies network
+    #   (`bubblewrap --unshare-net`, Seatbelt `(deny default)`), so the
+    #   property they assert still holds.
+    # - `sandbox_proxy`, `sandbox_session_policies`, `sandbox_proxy_upstream`,
+    #   and the MCP HTTP suites bind loopback TCP, which the wrapper denies,
+    #   and so do single tests that bind loopback inside otherwise network-free
+    #   binaries: seven start a session proxy, one bounds the upstream CONNECT
+    #   handshake against a stalled listener. MCP unit tests also serve loopback
+    #   HTTP (metadata, refused/unauthorized URLs, OAuth callbacks), so the whole
+    #   `mcp::` module runs outside the wrapper. The OAuth suites bind loopback
+    #   directly: `provider_oauth_cli` serves the token/revocation endpoints,
+    #   `oauth_login` opens the loopback callback, and `oauth_tokens` serves its
+    #   transport and redirect fixtures.
+    # Every other test still runs network-denied.
+    scripts/with-net-denied cargo nextest run --no-tests=warn -E 'not binary(sandbox_root_read) and not binary(sandbox_rebind) and not binary(sandbox_runtime_linux) and not binary(sandbox_runtime_macos) and not binary(sandbox_proxy) and not binary(sandbox_proxy_acceptance) and not binary(sandbox_proxy_upstream) and not binary(sandbox_session_policies) and not binary(mcp_http) and not binary(mcp_oauth) and not binary(mcp_http_process) and not binary(oauth_tokens) and not binary(oauth_login) and not binary(provider_oauth_cli) and not test(delete_stops_the_sessions_proxy) and not test(an_ask_proxy_turn_installs_and_clears_its_network_approver) and not test(a_stalled_upstream_fails_the_handshake_bound) and not test(security_status_uses_the_attached_sessions_snapshot) and not test(each_build_uses_the_sandbox_snapshot_it_is_given) and not test(ac2_a_proxy_bounded_pipeline_is_contained_and_logged) and not test(ac7_a_proxy_bounded_escalate_asks_once_and_runs_once) and not test(a_second_ensure_returns_the_running_proxy) and not test(/^mcp::/)'
+    cargo nextest run --no-tests=warn -E 'binary(sandbox_root_read) or binary(sandbox_rebind) or binary(sandbox_runtime_linux) or binary(sandbox_runtime_macos) or binary(sandbox_proxy) or binary(sandbox_proxy_acceptance) or binary(sandbox_proxy_upstream) or binary(sandbox_session_policies) or binary(mcp_http) or binary(mcp_oauth) or binary(mcp_http_process) or binary(oauth_tokens) or binary(oauth_login) or binary(provider_oauth_cli) or test(delete_stops_the_sessions_proxy) or test(an_ask_proxy_turn_installs_and_clears_its_network_approver) or test(a_stalled_upstream_fails_the_handshake_bound) or test(security_status_uses_the_attached_sessions_snapshot) or test(each_build_uses_the_sandbox_snapshot_it_is_given) or test(ac2_a_proxy_bounded_pipeline_is_contained_and_logged) or test(ac7_a_proxy_bounded_escalate_asks_once_and_runs_once) or test(a_second_ensure_returns_the_running_proxy) or test(/^mcp::/)'
+    scripts/with-net-denied cargo test --doc --workspace
+
+net-negative:
+    @echo "==> net-negative"
+    scripts/net-negative
+
+bound:
+    @echo "==> bound"
+    cargo xtask check-boundaries
+
+audit:
+    @echo "==> audit"
+    cargo deny check licenses bans sources
+    cargo machete
+
+# The declared MSRV gets its own verification: CI installs exactly this
+# toolchain (see the msrv job in .github/workflows/ci.yml) and this recipe
+# compiles the workspace on it. Keep the version in sync with `rust-version`
+# in Cargo.toml. `--locked` also proves Cargo.lock itself resolves at the MSRV.
+msrv:
+    @echo "==> msrv"
+    RUSTUP_TOOLCHAIN=1.93.0 cargo check --workspace --all-targets --locked
+
+ci: fmt lint test bound audit
+
+provider-smoke:
+    @echo "==> provider-smoke"
+    cargo nextest run -p rsia-provider --run-ignored only real_endpoint
+
+provider-keychain-smoke:
+    @echo "==> provider-keychain-smoke"
+    cargo nextest run -p rsia-provider --run-ignored only secret_keychain_real
+
+# Remove incremental dirs and dead build artifacts (all rebuildable). The
+# deps cleanup runs through `cargo xtask clean-gc` so the hash-attribution
+# logic lives in one place.
+clean-cache:
+    @echo "==> clean-cache"
+    rm -rf "${CARGO_TARGET_DIR:-target}/debug/incremental"
+    cargo xtask clean-gc
+    du -sh "${CARGO_TARGET_DIR:-target}" 2>/dev/null || true

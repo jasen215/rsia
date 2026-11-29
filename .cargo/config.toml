@@ -1,0 +1,13 @@
+# Personal, machine-local overrides (git-ignored). `optional = true` is the only
+# form that silently skips a missing file instead of failing the build.
+include = [{ path = "config.local.toml", optional = true }]
+
+# Daily-use shortcuts. `fmt` and `test` cannot be used as alias names: `test` is a
+# cargo built-in (a shadowing alias is silently ignored) and `fmt` would be a
+# recursive alias over the external `cargo-fmt`. Hence `fmt-all` and `test-all`.
+[alias]
+xtask = "run --package xtask --"
+fmt-all = "fmt --all"
+lint = "clippy --all-targets -- -D warnings"
+test-all = "test --workspace --all-targets"
+bound = "xtask check-boundaries"

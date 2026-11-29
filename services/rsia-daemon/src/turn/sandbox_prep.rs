@@ -1,0 +1,214 @@
+//! Preparing one turn's sandbox, including its session proxy (spec 139.1).
+
+use std::sync::Arc;
+
+use rsia_core::config::DeploymentConfig;
+use rsia_core::domain::WorkspaceRoot;
+use rsia_core::sandbox::proxy::SessionProxy;
+use rsia_core::sandbox::{
+    NetworkEgress, ProbeReport, ProxySession, SandboxAuditSink, SandboxService, SandboxSession,
+};
+use rsia_core::tools::shell::{CommandExecutor, ExecutorAudit, SandboxExecutor};
+use rsia_protocol::{LogSource, SandboxMode, SessionId, TurnId};
+use rsia_provider::config::derived_allow;
+use rsia_storage::LogRecord;
+
+use crate::log::{DaemonLog, LogLevel};
+use crate::sandbox_proxy::{ProxyHandle, SandboxProxyRegistry};
+use crate::turn::tooling_hooks::UnavailableExecutor;
+
+/// Everything one turn's sandbox preparation reads.
+pub(super) struct SandboxPrep<'a> {
+    pub(super) service: &'a SandboxService,
+    pub(super) roots: &'a [WorkspaceRoot],
+    pub(super) mode: SandboxMode,
+    pub(super) audit: Arc<dyn SandboxAuditSink>,
+    pub(super) log: &'a DaemonLog,
+    pub(super) context: ExecutorAudit,
+    pub(super) registry: &'a SandboxProxyRegistry,
+    /// The deployment whose provider, MCP, and channel URLs feed the derived
+    /// allowlist.
+    pub(super) deployment: &'a DeploymentConfig,
+}
+
+/// Prepares the sandbox exactly once and returns the turn's view of it.
+///
+/// The session is kept beside the executor so a later rebind can reuse the
+/// probed report and rebuild the sandbox for external roots.
+pub(super) async fn prepare_sandbox(
+    prep: SandboxPrep<'_>,
+) -> (
+    Option<SandboxSession>,
+    Arc<dyn CommandExecutor>,
+    Option<Arc<ProxyHandle>>,
+) {
+    let config = prep.service.config();
+    // `prep.context` moves into the executor on the success path, so the scope
+    // every failure record needs is copied first.
+    let scope_session = prep.context.session_id;
+    let scope_turn = prep.context.turn_id;
+    // The handle is returned even when the probe later fails: the turn installs
+    // and clears its approval seam through it, and that seam must not depend on
+    // a sandbox backend being available (spec 45.5 §3.4).
+    let handle = if config.network_egress == NetworkEgress::Proxy {
+        let Some(policy) = config.policy.as_ref() else {
+            sandbox_unavailable(
+                prep.log,
+                scope_session,
+                scope_turn,
+                "proxy_unavailable",
+                "missing network policy",
+            );
+            return (None, unavailable(), None);
+        };
+        let effective = effective_policy(policy, prep.deployment);
+        match prep.registry.ensure(prep.context.session_id, &effective) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                sandbox_unavailable(
+                    prep.log,
+                    scope_session,
+                    scope_turn,
+                    "proxy_unavailable",
+                    error,
+                );
+                return (None, unavailable(), None);
+            }
+        }
+    } else {
+        None
+    };
+    let prepared = prep
+        .service
+        .prepare_with_proxy(
+            prep.roots,
+            prep.mode,
+            handle.as_ref().map(|handle| ProxySession {
+                endpoint: handle.endpoint(),
+                bridge_socket: handle.bridge_socket(),
+            }),
+        )
+        .await;
+    match prepared {
+        Ok(session) => {
+            let report: Arc<ProbeReport> = Arc::clone(&session.report);
+            let built = SandboxExecutor::new(
+                report,
+                config,
+                prep.mode,
+                session.sandbox.clone(),
+                Arc::clone(&prep.audit),
+                prep.context,
+            );
+            let built = match (built, handle.as_ref()) {
+                (Ok(executor), Some(handle)) => {
+                    Ok(executor.with_proxy(Arc::clone(handle) as Arc<dyn SessionProxy>))
+                }
+                (Ok(executor), None) => Ok(executor),
+                (Err(error), _) => Err(error),
+            };
+            match built {
+                Ok(executor) => (
+                    Some(session),
+                    Arc::new(executor) as Arc<dyn CommandExecutor>,
+                    handle,
+                ),
+                Err(error) => {
+                    sandbox_unavailable(
+                        prep.log,
+                        scope_session,
+                        scope_turn,
+                        "executor_refused",
+                        format!("{error:?}"),
+                    );
+                    (None, unavailable(), handle)
+                }
+            }
+        }
+        Err(error) => {
+            sandbox_unavailable(prep.log, scope_session, scope_turn, "prepare_failed", error);
+            (None, unavailable(), handle)
+        }
+    }
+}
+
+/// The manual proxy policy with the deployment-derived exact hosts merged in.
+///
+/// The manual policy is left untouched, so the sandbox config hash and every
+/// later reader still see the operator's own list.
+fn effective_policy(
+    policy: &rsia_core::sandbox::NetworkPolicy,
+    deployment: &DeploymentConfig,
+) -> rsia_core::sandbox::NetworkPolicy {
+    let hosts: Vec<String> = derived_allow(deployment)
+        .into_iter()
+        .map(|entry| entry.host)
+        .collect();
+    policy.merged_with_allow(&hosts)
+}
+
+/// Report one sandbox preparation failure to both sinks.
+///
+/// The text line keeps the existing operator contract; the record adds the
+/// scope and the structured fields.
+fn sandbox_unavailable(
+    log: &DaemonLog,
+    session: SessionId,
+    turn: Option<TurnId>,
+    reason: &str,
+    error: impl std::fmt::Display,
+) {
+    let error = error.to_string();
+    let text = format!("turn.sandbox_unavailable reason={reason} error={error}");
+    log.line(&text);
+    let mut record = LogRecord::new(
+        LogLevel::Warn,
+        LogSource::Sandbox,
+        "turn.sandbox_unavailable",
+        text,
+    )
+    .field("reason", reason)
+    .field("error", error)
+    .session(session);
+    if let Some(turn) = turn {
+        record = record.turn(turn);
+    }
+    log.record(record);
+}
+
+/// The closed state: a sandbox that never runs anything.
+pub(super) fn unavailable() -> Arc<dyn CommandExecutor> {
+    Arc::new(UnavailableExecutor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_policy;
+    use rsia_core::sandbox::NetworkPolicy;
+    use rsia_provider::config::load_deployment;
+
+    #[test]
+    fn effective_policy_merges_derived_hosts_without_mutating_the_manual_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            r#"
+[[providers]]
+provider_id = "p"
+kind = "openai_compatible"
+base_url = "https://api.example.test/v1"
+
+[[providers.models]]
+model = "m"
+context_window = 128000
+max_output_tokens = 1024
+"#,
+        )
+        .unwrap();
+        let deployment = load_deployment(dir.path()).unwrap();
+        let manual = NetworkPolicy::default();
+        let effective = effective_policy(&manual, &deployment);
+        assert!(effective.allow.contains(&"api.example.test".to_owned()));
+        assert!(manual.allow.is_empty());
+    }
+}

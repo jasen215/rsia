@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"req-1","method":"log.record","params":{"protocol_version":"1.0","records":[{"category":"client.ui","fields":{"client":"rsia-tui"},"level":"info","message":"connected","source":"client"}]}}

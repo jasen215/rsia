@@ -1,0 +1,1 @@
+{"schema":"2.0","config":{"wide_screen_mode":true},"header":{"template":"green","title":{"tag":"plain_text","content":"Approval allowed"}},"body":{"elements":[{"tag":"markdown","content":"run_command ls -la\n\nValid until 12:30\n\nAllowed"}]}}

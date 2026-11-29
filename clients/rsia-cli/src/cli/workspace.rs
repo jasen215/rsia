@@ -1,0 +1,229 @@
+//! Parsing for `rsia workspace ...` (spec 40 §4).
+
+use std::path::PathBuf;
+
+use rsia_protocol::{AgentId, RootMode};
+
+use super::UsageError;
+use super::connection::{GlobalArgs, parse_mode};
+use super::entry::unknown_argument;
+use super::global::{OutputMode, duplicate, flag_once, one};
+use super::tree;
+
+/// One `workspace` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceCommand {
+    List {
+        current: bool,
+        json: bool,
+        connection: GlobalArgs,
+    },
+    Add {
+        path: PathBuf,
+        to: Option<String>,
+        id: Option<String>,
+        name: Option<String>,
+        mode: Option<RootMode>,
+        marker: bool,
+        json: bool,
+        connection: GlobalArgs,
+    },
+    Update {
+        handle: String,
+        workspace_root: Option<PathBuf>,
+        mode: Option<RootMode>,
+        default_agent: Option<AgentId>,
+        json: bool,
+        connection: GlobalArgs,
+    },
+    Remove {
+        handle: String,
+        json: bool,
+        connection: GlobalArgs,
+    },
+    Name {
+        handle: String,
+        new_name: String,
+        json: bool,
+        connection: GlobalArgs,
+    },
+    Reorder {
+        handles: Vec<String>,
+        json: bool,
+        connection: GlobalArgs,
+    },
+}
+
+/// The usage line for a bare or mistyped `workspace` command.
+pub(crate) fn usage() -> UsageError {
+    UsageError::new("usage: rsia workspace <list|add|update|remove|reorder|name> ...")
+}
+
+/// Resolve a declared `workspace` subtree into its semantic command.
+pub(crate) fn resolve(
+    args: tree::WorkspaceArgs,
+    connection: GlobalArgs,
+) -> Result<WorkspaceCommand, UsageError> {
+    let Some(command) = args.command else {
+        return Err(usage());
+    };
+    from_tree(command, connection)
+}
+
+/// Turn a parsed `workspace` subcommand into the CLI's [`WorkspaceCommand`].
+pub(crate) fn from_tree(
+    command: tree::WorkspaceTree,
+    connection: GlobalArgs,
+) -> Result<WorkspaceCommand, UsageError> {
+    match command {
+        tree::WorkspaceTree::List(args) => {
+            let connection = finish(connection)?;
+            let current = flag_once(args.current, "--current")?;
+            if let Some(word) = args.words.first() {
+                return Err(unknown_argument(word));
+            }
+            let json = connection.output.mode == OutputMode::Json;
+            Ok(WorkspaceCommand::List {
+                current,
+                json,
+                connection,
+            })
+        }
+        tree::WorkspaceTree::Add(args) => {
+            let connection = finish(connection)?;
+            let to = one(args.to, "--to")?;
+            let id = one(args.id, "--id")?;
+            let name = one(args.name, "--name")?;
+            let mode = one_mode(args.mode)?;
+            let marker = flag_once(args.marker, "--marker")?;
+            if id.is_some() && to.is_some() {
+                return Err(UsageError::new("--id and --to are mutually exclusive"));
+            }
+            let mut words = args.words.into_iter();
+            let Some(path) = words.next() else {
+                return Err(UsageError::new("missing <path>"));
+            };
+            if let Some(word) = words.next() {
+                return Err(unexpected_argument(&word));
+            }
+            let json = connection.output.mode == OutputMode::Json;
+            Ok(WorkspaceCommand::Add {
+                path: PathBuf::from(path),
+                to,
+                id,
+                name,
+                mode,
+                marker,
+                json,
+                connection,
+            })
+        }
+        tree::WorkspaceTree::Update(args) => {
+            let connection = finish(connection)?;
+            let workspace_root = one(args.workspace_root, "--workspace-root")?.map(PathBuf::from);
+            let mode = one_mode(args.mode)?;
+            let default_agent = one_agent(args.default_agent)?;
+            let mut words = args.words.into_iter();
+            let Some(handle) = words.next() else {
+                return Err(UsageError::new("missing <handle>"));
+            };
+            if let Some(word) = words.next() {
+                return Err(unexpected_argument(&word));
+            }
+            let json = connection.output.mode == OutputMode::Json;
+            Ok(WorkspaceCommand::Update {
+                handle,
+                workspace_root,
+                mode,
+                default_agent,
+                json,
+                connection,
+            })
+        }
+        tree::WorkspaceTree::Remove(args) => {
+            let connection = finish(connection)?;
+            let mut words = args.words.into_iter();
+            let Some(handle) = words.next() else {
+                return Err(UsageError::new("missing <handle>"));
+            };
+            if let Some(word) = words.next() {
+                return Err(unexpected_argument(&word));
+            }
+            let json = connection.output.mode == OutputMode::Json;
+            Ok(WorkspaceCommand::Remove {
+                handle,
+                json,
+                connection,
+            })
+        }
+        tree::WorkspaceTree::Reorder(args) => {
+            let connection = finish(connection)?;
+            if args.words.is_empty() {
+                return Err(UsageError::new("usage: rsia workspace reorder <handle>..."));
+            }
+            let json = connection.output.mode == OutputMode::Json;
+            Ok(WorkspaceCommand::Reorder {
+                handles: args.words,
+                json,
+                connection,
+            })
+        }
+        tree::WorkspaceTree::Name(args) => {
+            let connection = finish(connection)?;
+            let [handle, new_name] = <[String; 2]>::try_from(args.words)
+                .map_err(|_| UsageError::new("usage: rsia workspace name <handle> <new-name>"))?;
+            let json = connection.output.mode == OutputMode::Json;
+            Ok(WorkspaceCommand::Name {
+                handle,
+                new_name,
+                json,
+                connection,
+            })
+        }
+    }
+}
+
+/// Reject `--ndjson` and a conflicting `--socket`/`--root` pair.
+///
+/// Both refusals happen while parsing, before any request is sent.
+fn finish(connection: GlobalArgs) -> Result<GlobalArgs, UsageError> {
+    if connection.output.mode == OutputMode::Ndjson {
+        return Err(UsageError::new(
+            "--ndjson is not supported for workspace commands",
+        ));
+    }
+    connection.validate()?;
+    Ok(connection)
+}
+
+/// One repeatable `--mode` value, parsed in order so a bad value still names
+/// the root mode before a repeat is reported.
+fn one_mode(values: Vec<String>) -> Result<Option<RootMode>, UsageError> {
+    let mut parsed = Vec::with_capacity(values.len());
+    for text in values {
+        parsed.push(parse_mode(&text)?);
+    }
+    if parsed.len() > 1 {
+        return Err(duplicate("--mode"));
+    }
+    Ok(parsed.into_iter().next())
+}
+
+/// One repeatable `--default-agent` value, parsed in order so a bad id still
+/// names the agent before a repeat is reported.
+fn one_agent(values: Vec<String>) -> Result<Option<AgentId>, UsageError> {
+    let mut parsed = Vec::with_capacity(values.len());
+    for text in values {
+        let agent = AgentId::parse(&text)
+            .map_err(|_| UsageError::new(format!("invalid agent id: {text}")))?;
+        parsed.push(agent);
+    }
+    if parsed.len() > 1 {
+        return Err(duplicate("--default-agent"));
+    }
+    Ok(parsed.into_iter().next())
+}
+
+fn unexpected_argument(word: &str) -> UsageError {
+    UsageError::new(format!("unexpected argument: {word}"))
+}

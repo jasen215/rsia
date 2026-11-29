@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Prove the network sandbox actually blocks egress (feature 12).
+#
+# The same canary must fail inside the sandbox and succeed outside. It does not
+# import rsia-testkit, so feature 12 can land before feature 23.
+set -euo pipefail
+
+CANARY_URL="https://1.1.1.1/"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+if ! command -v curl >/dev/null 2>&1; then
+  echo "error: net-negative needs curl" >&2
+  exit 1
+fi
+
+canary() {
+  curl --silent --show-error --max-time 3 --insecure --noproxy '*' \
+    --output /dev/null "$CANARY_URL"
+}
+
+case "$(uname -s)" in
+  Linux)
+    command -v unshare >/dev/null 2>&1 || {
+      echo "error: network sandbox tool missing: unshare" >&2
+      exit 1
+    }
+    ;;
+  Darwin)
+    command -v sandbox-exec >/dev/null 2>&1 || {
+      echo "error: network sandbox tool missing: sandbox-exec" >&2
+      exit 1
+    }
+    ;;
+  *)
+    echo "error: network sandbox unsupported on $(uname -s)" >&2
+    exit 1
+    ;;
+esac
+
+if "$ROOT/scripts/with-net-denied" bash -c 'curl --silent --show-error --max-time 3 --insecure --noproxy "*" --output /dev/null https://1.1.1.1/'; then
+  echo "net-negative: sandbox did not block egress" >&2
+  exit 1
+fi
+
+if canary; then
+  echo "net-negative: sandbox blocks egress"
+  exit 0
+fi
+
+echo "skipped: runner has no egress"
+exit 0

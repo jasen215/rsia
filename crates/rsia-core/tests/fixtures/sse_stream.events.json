@@ -1,0 +1,50 @@
+[
+  {
+    "event": "delta",
+    "id": "42",
+    "retry": 250,
+    "comment": true,
+    "data": "first line\nsecond line",
+    "has_data": true
+  },
+  {
+    "event": null,
+    "id": null,
+    "retry": null,
+    "comment": false,
+    "data": "你好",
+    "has_data": true
+  },
+  {
+    "event": null,
+    "id": null,
+    "retry": null,
+    "comment": true,
+    "data": "",
+    "has_data": false
+  },
+  {
+    "event": null,
+    "id": null,
+    "retry": null,
+    "comment": false,
+    "data": "",
+    "has_data": true
+  },
+  {
+    "event": null,
+    "id": null,
+    "retry": null,
+    "comment": false,
+    "data": "\ntail",
+    "has_data": true
+  },
+  {
+    "event": null,
+    "id": null,
+    "retry": null,
+    "comment": false,
+    "data": "",
+    "has_data": true
+  }
+]

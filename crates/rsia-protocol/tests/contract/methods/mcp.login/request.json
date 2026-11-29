@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"req-mcp-login","method":"mcp.login","params":{"manual":true,"server":"github"}}

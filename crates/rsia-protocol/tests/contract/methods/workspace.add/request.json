@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"req-1","method":"workspace.add","params":{"idempotency_key":"idem-1","marker":false,"mode":"rw","name":"proj","path":"/work/proj","protocol_version":"1.0"}}

@@ -1,0 +1,956 @@
+//! The `Deny` precondition and `Confirm` approval hook (spec 52 rules 10-11,
+//! 14, 20).
+
+mod support;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
+
+use rsia_core::permissions::{ExternalDefault, PermissionDefaults};
+use rsia_core::tools::policy::{
+    Access, ApprovalBroker, ApprovalCache, ApprovalDenyReason, ApprovalGrant, ApprovalNeed,
+    ApprovalNotice, ApprovalRouter, DenialBreaker, GateDeps, PathCheck, PathDenySet, PathGuard,
+    PolicyError, PolicyObserver, PreExecutionPolicy, RootsGuard, ToolDispatch, ToolGate,
+    ToolGateOutcome, ToolInvocation, ToolPolicyHook, WorkspaceRoots, approval_key,
+};
+use rsia_core::tools::shell::{
+    RiskLevel, SandboxCapabilities, ShellError, ShellPolicyHook, ShellPreExecution, ShellRequest,
+    ShellToolConfig, approval_summary, shell_exec_spec,
+};
+use rsia_core::turn::AbortCell;
+use rsia_extension::{
+    CallCtx, Limits, SeamFuture, ToolCall, ToolError, ToolId, ToolResult, ToolSpec,
+};
+use rsia_protocol::{ApprovalAction, ApprovalPolicy, ErrorCode, RootMode, Timestamp, ToolCallId};
+use serde_json::json;
+use support::fs::FixedClock;
+use support::gate_fixtures::FixedPermissions;
+use support::policy::{
+    RecordingSender, context_with_generation, context_with_session, policy, policy_at, turn_context,
+};
+use support::policy_clock::ManualClock;
+use support::shell::{RecordingAudit, RecordingExecutor, fixture, redaction};
+
+fn config() -> (ShellToolConfig, tempfile::TempDir) {
+    let fixture = fixture();
+    let config = ShellToolConfig {
+        policy: fixture.policy,
+        cwd: fixture.rw,
+        executor: Arc::new(RecordingExecutor::new(b"", b"")),
+        audit: Arc::new(RecordingAudit::default()),
+        redaction: redaction(),
+        roots: Vec::new(),
+        rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
+    };
+    (config, fixture.temp)
+}
+
+fn call(args: serde_json::Value) -> ToolCall {
+    ToolCall::new(ToolCallId::new(), ToolId::new("shell.exec").unwrap(), args)
+}
+
+fn spec() -> ToolSpec {
+    shell_exec_spec()
+}
+
+#[test]
+fn deny_is_returned_before_approval() {
+    let audit = Arc::new(RecordingAudit::default());
+    let fixture = fixture();
+    let mut config = ShellToolConfig {
+        policy: fixture.policy,
+        cwd: fixture.rw,
+        executor: Arc::new(RecordingExecutor::new(b"", b"")),
+        audit: audit.clone(),
+        redaction: redaction(),
+        roots: Vec::new(),
+        rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
+    };
+    config.policy.allow_shell_operators = true;
+    let precondition = ShellPreExecution::from_config(&config);
+    let error = precondition
+        .check(
+            &call(json!({"command": "echo x > /dev/sda"})),
+            &spec(),
+            &turn_context(),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::CommandBlocked);
+    let events = audit.take();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].kind,
+        rsia_core::tools::shell::ShellAuditKind::Blocked
+    );
+}
+
+#[test]
+fn a_confirm_command_asks_for_approval() {
+    let (bounded, _temp) = config();
+    let hook = ShellPolicyHook::from_config(&bounded);
+    let need = hook.approval_need(
+        &call(json!({"argv": ["rm", "-rf", "build"]})),
+        &turn_context(),
+    );
+    let ApprovalNeed::Required {
+        reason,
+        rememberable,
+    } = need
+    else {
+        panic!("rm must ask")
+    };
+    assert_eq!(reason.code, "shell_risk");
+    assert!(!rememberable);
+}
+
+#[test]
+fn a_safe_command_does_not_ask() {
+    let (config, _temp) = config();
+    let hook = ShellPolicyHook::from_config(&config);
+    assert_eq!(
+        hook.approval_need(&call(json!({"argv": ["ls"]})), &turn_context()),
+        ApprovalNeed::NotRequired
+    );
+}
+
+#[test]
+fn an_enforced_inline_interpreter_does_not_prompt() {
+    let (mut config, _temp) = config();
+    config.policy.capabilities = SandboxCapabilities::enforced();
+    let hook = ShellPolicyHook::from_config(&config);
+    assert_eq!(
+        hook.approval_need(
+            &call(json!({"argv": ["python3", "-c", "print(1)"]})),
+            &turn_context()
+        ),
+        ApprovalNeed::NotRequired
+    );
+}
+
+#[test]
+fn an_enforced_contained_verdict_reports_a_suppressed_prompt() {
+    let (mut config, _temp) = config();
+    config.policy.capabilities = SandboxCapabilities::enforced();
+    let hook = ShellPolicyHook::from_config(&config);
+    let facts = hook.hook_facts(
+        &call(json!({"argv": ["python3", "-c", "print(1)"]})),
+        &turn_context(),
+        &rsia_core::permissions::EffectiveRoots::default(),
+    );
+    let containment = facts.containment.expect("an enforced containment fact");
+    assert_eq!(containment.promise, "enforced");
+    assert_eq!(containment.capabilities, "files:full,network:isolated");
+    assert!(containment.suppressed);
+}
+
+#[test]
+fn write_approval_all_keeps_the_containment_fact_unsuppressed() {
+    let (mut config, _temp) = config();
+    config.policy.capabilities = SandboxCapabilities::enforced();
+    config.policy.write_approval = rsia_core::tools::shell::WriteApproval::All;
+    let hook = ShellPolicyHook::from_config(&config);
+    let facts = hook.hook_facts(
+        &call(json!({"argv": ["python3", "-c", "print(1)"]})),
+        &turn_context(),
+        &rsia_core::permissions::EffectiveRoots::default(),
+    );
+    let containment = facts.containment.expect("an enforced containment fact");
+    assert_eq!(containment.promise, "enforced");
+    assert_eq!(containment.capabilities, "files:full,network:isolated");
+    assert!(!containment.suppressed, "the gate still prompts");
+}
+
+#[test]
+fn low_is_approved_only_under_write_approval_all() {
+    let (bounded, _temp) = config();
+    let hook = ShellPolicyHook::from_config(&bounded);
+    assert_eq!(
+        hook.approval_need(&call(json!({"argv": ["touch", "a"]})), &turn_context()),
+        ApprovalNeed::NotRequired
+    );
+
+    let (mut all, _temp2) = config();
+    all.policy.write_approval = rsia_core::tools::shell::WriteApproval::All;
+    let hook = ShellPolicyHook::from_config(&all);
+    let need = hook.approval_need(&call(json!({"argv": ["touch", "a"]})), &turn_context());
+    assert!(matches!(need, ApprovalNeed::Required { .. }));
+}
+
+#[test]
+fn the_approval_summary_carries_level_ruleset_and_rule_ids() {
+    let (config, _temp) = config();
+    let request = ShellRequest {
+        argv: Some(vec!["rm".into(), "-rf".into(), "build".into()]),
+        command: None,
+        cwd: None,
+        timeout_ms: None,
+        escalate: None,
+    };
+    let plan =
+        rsia_core::tools::shell::evaluate(&request, &config.policy, &config.cwd, None).unwrap();
+    assert_eq!(plan.verdict.level, RiskLevel::Confirm);
+    let summary = approval_summary(&plan.verdict, &request, &config.cwd);
+    assert!(summary.contains("level=confirm"));
+    assert!(summary.contains("rsia.shell.risk.v2"));
+    assert!(summary.contains("shell.risk.destructive"));
+}
+
+#[test]
+fn approval_is_bound_to_the_exact_command_and_turn() {
+    let ctx = turn_context();
+    let tool_policy = policy(ApprovalPolicy::Ask, vec![]);
+    let id = ToolId::new("shell.exec").unwrap();
+    let build = json!({"argv": ["rm", "-rf", "build"]});
+    let src = json!({"argv": ["rm", "-rf", "src"]});
+    let key = |args: &serde_json::Value| approval_key(&ctx, &tool_policy, &id, args);
+    assert_ne!(key(&build), key(&src));
+
+    let other = context_with_session(rsia_protocol::SessionId::new());
+    let other_policy = policy_at(
+        other.session_id(),
+        other.tool_policy_hash().clone(),
+        ApprovalPolicy::Ask,
+    );
+    let other_key = approval_key(&other, &other_policy, &id, &build);
+    assert_ne!(key(&build), other_key);
+
+    let regenerated = context_with_generation(99);
+    let regenerated_key = approval_key(&regenerated, &tool_policy, &id, &build);
+    assert_ne!(key(&build), regenerated_key);
+}
+
+#[derive(Default)]
+struct CountingDispatch {
+    calls: AtomicUsize,
+}
+
+impl ToolDispatch for CountingDispatch {
+    fn invoke<'a>(
+        &'a self,
+        call: ToolCall,
+        _ctx: &'a CallCtx<'_>,
+        _roots: &'a rsia_core::permissions::EffectiveRoots,
+    ) -> SeamFuture<'a, Result<ToolResult, ToolError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { Ok(ToolResult::new(call.id, "ran", false)) })
+    }
+}
+
+struct NoopObserver;
+
+impl PolicyObserver for NoopObserver {}
+
+fn run_gate(args: serde_json::Value) -> (ToolGateOutcome, usize) {
+    run_gate_with_policy(args, ApprovalPolicy::Ask)
+}
+
+fn run_gate_with_policy(
+    args: serde_json::Value,
+    approval_policy: ApprovalPolicy,
+) -> (ToolGateOutcome, usize) {
+    let fixture = fixture();
+    let config = ShellToolConfig {
+        policy: fixture.policy,
+        cwd: fixture.rw,
+        executor: Arc::new(RecordingExecutor::new(b"", b"")),
+        audit: Arc::new(RecordingAudit::default()),
+        redaction: redaction(),
+        roots: Vec::new(),
+        rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
+    };
+    let hook = ShellPolicyHook::from_config(&config);
+    let precondition = ShellPreExecution::from_config(&config);
+    let paths = RootsGuard::new(WorkspaceRoots::default());
+    let dispatch = CountingDispatch::default();
+    let clock = FixedClock;
+    let observer = NoopObserver;
+    let sender = Arc::new(RecordingSender::new());
+    let router = Arc::new(ApprovalRouter::new());
+    let broker = Arc::new(ApprovalBroker::new(router, sender));
+    let gate = ToolGate::with_parts(
+        Arc::new(ApprovalCache::new()),
+        broker,
+        Arc::new(DenialBreaker::new()),
+    );
+    let deps = GateDeps {
+        hook: &hook,
+        paths: &paths,
+        preconditions: &precondition,
+        dispatch: &dispatch,
+        clock: &clock,
+        observer: &observer,
+        dispatch_budget: None,
+        permissions: None,
+        workspace_roots: &[],
+        add_dirs: &[],
+    };
+    let ctx = turn_context();
+    let spec = spec();
+    let tool_policy = rsia_core::tools::policy::ToolPolicy::new(
+        rsia_protocol::PresetId::new(),
+        1,
+        vec![rsia_extension::Capability::CodeExecute],
+        approval_policy,
+        Vec::new(),
+        rsia_core::tools::policy::ApprovalRoute::Connection,
+        60_000,
+        ctx.session_id(),
+        None,
+        ctx.tool_policy_hash().clone(),
+        None,
+    );
+    let inv = ToolInvocation {
+        call: call(args),
+        spec: &spec,
+        policy: &tool_policy,
+        turn_limits: Limits::new(u64::MAX, 0),
+        request_limits: None,
+        ctx: &ctx,
+        notice: ApprovalNotice {
+            session_id: ctx.session_id(),
+            seq: 1,
+            created_at: Timestamp::from_millis(1),
+        },
+    };
+    let abort = AbortCell::new();
+    let mut future = gate.invoke(&inv, &deps, &abort);
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let outcome = match future.as_mut().poll(&mut cx) {
+        Poll::Ready(outcome) => outcome,
+        Poll::Pending => panic!("gate did not resolve synchronously"),
+    };
+    (outcome, dispatch.calls.load(Ordering::SeqCst))
+}
+
+/// The same gate wiring as [`run_gate_with_policy`], with the rule layer
+/// installed and the approver router left empty.
+fn run_gate_with_rule_layer(
+    args: serde_json::Value,
+    defaults: PermissionDefaults,
+) -> (ToolGateOutcome, usize) {
+    let fixture = fixture();
+    let config = ShellToolConfig {
+        policy: fixture.policy,
+        cwd: fixture.rw,
+        executor: Arc::new(RecordingExecutor::new(b"", b"")),
+        audit: Arc::new(RecordingAudit::default()),
+        redaction: redaction(),
+        roots: Vec::new(),
+        rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
+    };
+    let hook = ShellPolicyHook::from_config(&config);
+    let precondition = ShellPreExecution::from_config(&config);
+    let paths = RootsGuard::new(WorkspaceRoots::default());
+    let dispatch = CountingDispatch::default();
+    let clock = FixedClock;
+    let observer = NoopObserver;
+    let sender = Arc::new(RecordingSender::new());
+    let router = Arc::new(ApprovalRouter::new());
+    let permissions = FixedPermissions::from_defaults(defaults);
+    let broker = Arc::new(ApprovalBroker::new(router, sender));
+    let gate = ToolGate::with_parts(
+        Arc::new(ApprovalCache::new()),
+        broker,
+        Arc::new(DenialBreaker::new()),
+    );
+    let deps = GateDeps {
+        hook: &hook,
+        paths: &paths,
+        preconditions: &precondition,
+        dispatch: &dispatch,
+        clock: &clock,
+        observer: &observer,
+        dispatch_budget: None,
+        permissions: Some(&permissions),
+        workspace_roots: &[],
+        add_dirs: &[],
+    };
+    let ctx = turn_context();
+    let spec = spec();
+    let tool_policy = rsia_core::tools::policy::ToolPolicy::new(
+        rsia_protocol::PresetId::new(),
+        1,
+        vec![rsia_extension::Capability::CodeExecute],
+        ApprovalPolicy::Ask,
+        Vec::new(),
+        rsia_core::tools::policy::ApprovalRoute::Connection,
+        60_000,
+        ctx.session_id(),
+        None,
+        ctx.tool_policy_hash().clone(),
+        None,
+    );
+    let inv = ToolInvocation {
+        call: call(args),
+        spec: &spec,
+        policy: &tool_policy,
+        turn_limits: Limits::new(u64::MAX, 0),
+        request_limits: None,
+        ctx: &ctx,
+        notice: ApprovalNotice {
+            session_id: ctx.session_id(),
+            seq: 1,
+            created_at: Timestamp::from_millis(1),
+        },
+    };
+    let abort = AbortCell::new();
+    let mut future = gate.invoke(&inv, &deps, &abort);
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let outcome = match future.as_mut().poll(&mut cx) {
+        Poll::Ready(outcome) => outcome,
+        Poll::Pending => panic!("gate did not resolve synchronously"),
+    };
+    (outcome, dispatch.calls.load(Ordering::SeqCst))
+}
+
+/// The frozen denial reason a refused outcome carries, if any.
+fn denial_reason(outcome: &ToolGateOutcome) -> Option<ApprovalDenyReason> {
+    let ToolGateOutcome::Failed(failure) = outcome else {
+        return None;
+    };
+    let reason = failure.details.get("reason")?.as_str()?;
+    [
+        ApprovalDenyReason::Denied,
+        ApprovalDenyReason::Timeout,
+        ApprovalDenyReason::Cancelled,
+        ApprovalDenyReason::NoApprover,
+        ApprovalDenyReason::RouteFailed,
+    ]
+    .into_iter()
+    .find(|candidate| candidate.as_str() == reason)
+}
+
+#[test]
+fn a_confirm_command_with_no_approver_is_denied_before_dispatch() {
+    let (outcome, calls) = run_gate(json!({"argv": ["rm", "-rf", "build"]}));
+    let ToolGateOutcome::Failed(failure) = outcome else {
+        panic!("confirm must fail without an approver")
+    };
+    assert_eq!(failure.code, ErrorCode::ApprovalDenied);
+    assert_eq!(calls, 0);
+}
+
+#[test]
+fn an_unknown_command_with_no_approver_is_denied_before_dispatch() {
+    let (outcome, calls) = run_gate(json!({"argv": ["definitely-unknown"]}));
+    let ToolGateOutcome::Failed(failure) = outcome else {
+        panic!("unknown must ask and then fail")
+    };
+    assert_eq!(failure.code, ErrorCode::ApprovalDenied);
+    assert_eq!(calls, 0);
+}
+
+#[test]
+fn deny_is_returned_before_approval_and_never_dispatches_in_the_gate() {
+    let (outcome, calls) = run_gate(json!({"command": "rm -rf /"}));
+    let ToolGateOutcome::Failed(failure) = outcome else {
+        panic!("hardline must fail")
+    };
+    assert_eq!(failure.code, ErrorCode::CommandBlocked);
+    assert_eq!(calls, 0);
+}
+
+#[test]
+fn a_safe_command_dispatches_without_approval_in_the_gate() {
+    let (outcome, calls) = run_gate_with_policy(json!({"argv": ["ls"]}), ApprovalPolicy::Never);
+    assert!(matches!(outcome, ToolGateOutcome::Executed(_)));
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn a_workspace_read_has_no_outside_finding() {
+    let fixture = fixture();
+    let plan = rsia_core::tools::shell::evaluate(
+        &ShellRequest {
+            argv: Some(vec!["ls".into(), "src".into()]),
+            command: None,
+            cwd: None,
+            timeout_ms: None,
+            escalate: None,
+        },
+        &fixture.policy,
+        &fixture.rw,
+        None,
+    )
+    .unwrap();
+    assert!(
+        plan.verdict
+            .rule_ids()
+            .iter()
+            .all(|id| !id.starts_with("shell.path.outside"))
+    );
+}
+
+#[test]
+fn a_deny_still_never_prompts() {
+    let (mut config, _temp) = config();
+    // Without operators the command would stop at `shell.risk.shell_operator`;
+    // enabling them drives the redirect to the device-write Deny.
+    config.policy.allow_shell_operators = true;
+    let request = ShellRequest {
+        argv: None,
+        command: Some("echo x > /dev/sda".into()),
+        cwd: None,
+        timeout_ms: None,
+        escalate: None,
+    };
+    let error = rsia_core::tools::shell::evaluate(&request, &config.policy, &config.cwd, None)
+        .expect_err("the device write is a Deny");
+    let ShellError::Blocked { verdict } = error else {
+        panic!("a device write must be blocked")
+    };
+    assert_eq!(verdict.level, RiskLevel::Deny);
+    assert!(
+        verdict
+            .rule_ids()
+            .iter()
+            .any(|id| id == "shell.path.device_write"),
+        "the denial is the device write, not the operator gate"
+    );
+    let hook = ShellPolicyHook::from_config(&config);
+    assert_eq!(
+        hook.approval_need(
+            &call(json!({"command": "echo x > /dev/sda"})),
+            &turn_context()
+        ),
+        ApprovalNeed::NotRequired
+    );
+}
+
+#[test]
+fn a_system_directory_read_is_denied_by_the_gate_deny_set() {
+    let fixture = fixture();
+    let guard = RootsGuard::with_deny_set(
+        WorkspaceRoots::new(vec![]),
+        PathDenySet::from_environment(fixture.temp.path(), None),
+    );
+    let error = guard
+        .classify(
+            &[PathCheck {
+                path: "/etc/hosts".into(),
+                access: Access::Read,
+                escalated: false,
+            }],
+            &turn_context(),
+        )
+        .unwrap_err();
+    assert!(matches!(error, PolicyError::PathEscaped { .. }));
+}
+
+#[test]
+fn an_external_ask_without_an_approver_is_no_approver() {
+    let (outcome, calls) = run_gate_with_rule_layer(
+        json!({"argv": ["cat", "/etc/hosts"]}),
+        PermissionDefaults {
+            external: ExternalDefault::Ask,
+            ..PermissionDefaults::default()
+        },
+    );
+    assert_eq!(
+        denial_reason(&outcome),
+        Some(ApprovalDenyReason::NoApprover)
+    );
+    assert_eq!(calls, 0);
+}
+
+/// AC-1: an `Allow` read rule for an external directory makes the shell gate
+/// mount it read-only and skip approval entirely, recording `reason=rule`.
+///
+/// This is the shell half of AC-1: the rule layer, not the sandbox, answers the
+/// call. The dispatch records the `EffectiveRoots` it received, the sender
+/// records any prompt (there must be none even with an approver registered),
+/// and the observer records the single `approval_allowed` audit line.
+#[test]
+fn ac1_a_shell_external_read_rule_mounts_and_skips_approval() {
+    use rsia_core::domain::WorkspaceRoot;
+    use rsia_core::permissions::{
+        PathAccess, PermissionEffect, PermissionMatcher, PermissionRule, PermissionScope,
+        PermissionSnapshot, RuleAuthor,
+    };
+    use rsia_protocol::{PermissionRuleId, RootMode};
+    use support::gate_fixtures::{FakeDispatch, RecordingObserver};
+
+    let fixture = fixture();
+    let outside_temp = tempfile::tempdir().expect("an external directory");
+    let outside =
+        std::fs::canonicalize(outside_temp.path()).expect("a canonical external directory");
+    std::fs::write(outside.join("note.txt"), "outside\n").expect("the external file");
+
+    let config = ShellToolConfig {
+        policy: fixture.policy.clone(),
+        cwd: fixture.rw.clone(),
+        executor: Arc::new(RecordingExecutor::new(b"", b"")),
+        audit: Arc::new(RecordingAudit::default()),
+        redaction: redaction(),
+        roots: Vec::new(),
+        rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
+    };
+    let hook = ShellPolicyHook::from_config(&config);
+    let precondition = ShellPreExecution::from_config(&config);
+    let workspace_roots = vec![WorkspaceRoot {
+        path: fixture.rw.clone(),
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let paths = RootsGuard::new(WorkspaceRoots::new(workspace_roots.clone()));
+
+    let rule = PermissionRule {
+        id: PermissionRuleId::new(),
+        effect: PermissionEffect::Allow,
+        matcher: PermissionMatcher::Path {
+            path: outside.clone(),
+            access: PathAccess::Read,
+        },
+        scope: PermissionScope::Project,
+        created_at: Timestamp::from_millis(1),
+        created_by: RuleAuthor::User,
+        source_session: None,
+        expires_at: None,
+    };
+    let snapshot = PermissionSnapshot {
+        generation: 1,
+        project: vec![rule.clone()],
+        ..PermissionSnapshot::default()
+    };
+    let permissions = FixedPermissions::new(snapshot, PermissionDefaults::default());
+
+    let dispatch = FakeDispatch::default();
+    let observer = RecordingObserver::default();
+    let clock = FixedClock;
+    let sender = Arc::new(RecordingSender::new());
+    let router = Arc::new(ApprovalRouter::new());
+    let ctx = turn_context();
+    // An approver exists and an answer is queued, so a prompt would be both
+    // deliverable and observable instead of failing as `no_approver`.
+    router.register_approver(ctx.session_id(), 1);
+    sender.answer_next(rsia_protocol::ApprovalDecision::Allow, false);
+    let sender_port: Arc<dyn rsia_core::tools::policy::ApprovalSender> =
+        Arc::clone(&sender) as Arc<dyn rsia_core::tools::policy::ApprovalSender>;
+    let broker = Arc::new(ApprovalBroker::new(Arc::clone(&router), sender_port));
+    let gate = ToolGate::with_parts(
+        Arc::new(ApprovalCache::new()),
+        broker,
+        Arc::new(DenialBreaker::new()),
+    );
+    let deps = GateDeps {
+        hook: &hook,
+        paths: &paths,
+        preconditions: &precondition,
+        dispatch: &dispatch,
+        clock: &clock,
+        observer: &observer,
+        dispatch_budget: None,
+        permissions: Some(&permissions),
+        workspace_roots: &workspace_roots,
+        add_dirs: &[],
+    };
+
+    let spec = spec();
+    let tool_policy = rsia_core::tools::policy::ToolPolicy::new(
+        rsia_protocol::PresetId::new(),
+        1,
+        vec![rsia_extension::Capability::CodeExecute],
+        ApprovalPolicy::Ask,
+        Vec::new(),
+        rsia_core::tools::policy::ApprovalRoute::Connection,
+        60_000,
+        ctx.session_id(),
+        None,
+        ctx.tool_policy_hash().clone(),
+        None,
+    );
+    let inv = ToolInvocation {
+        call: call(json!({"argv": ["ls", outside.display().to_string()]})),
+        spec: &spec,
+        policy: &tool_policy,
+        turn_limits: Limits::new(u64::MAX, 0),
+        request_limits: None,
+        ctx: &ctx,
+        notice: ApprovalNotice {
+            session_id: ctx.session_id(),
+            seq: 1,
+            created_at: Timestamp::from_millis(1),
+        },
+    };
+    let abort = AbortCell::new();
+    let mut future = gate.invoke(&inv, &deps, &abort);
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let outcome = match future.as_mut().poll(&mut cx) {
+        Poll::Ready(outcome) => outcome,
+        Poll::Pending => panic!("gate did not resolve synchronously"),
+    };
+
+    assert!(
+        matches!(outcome, ToolGateOutcome::Executed(_)),
+        "the rule allowed the call: {outcome:?}"
+    );
+    assert_eq!(dispatch.calls(), 1);
+    assert!(
+        sender.requests.lock().unwrap().is_empty(),
+        "the rule-decided call must send no approval.requested"
+    );
+    let roots = dispatch.roots();
+    assert_eq!(roots.len(), 1);
+    let mounted: Vec<_> = roots[0]
+        .external
+        .iter()
+        .filter(|root| root.path == outside)
+        .collect();
+    assert_eq!(
+        mounted.len(),
+        1,
+        "the external directory is mounted: {roots:?}"
+    );
+    assert_eq!(mounted[0].mode, RootMode::Ro);
+
+    let allowed = observer.allowed_lines();
+    assert_eq!(allowed.len(), 1, "exactly one allowed line: {allowed:?}");
+    let (reason, grant, rule_ids) = &allowed[0];
+    assert_eq!(reason, "rule");
+    assert_eq!(grant, "-");
+    assert_eq!(rule_ids, &vec![rule.id.to_string()]);
+}
+
+/// The outcome, prompt record, and dispatch roots of one escalated gate run.
+struct EscalationRun {
+    outcome: ToolGateOutcome,
+    sender: Arc<RecordingSender>,
+    dispatch: support::gate_fixtures::FakeDispatch,
+}
+
+/// The same wiring as [`run_gate_with_rule_layer`], with `Enforced`, a real
+/// deny set, and an optional one-shot grant queued for the prompt.
+fn run_gate_with_escalation(
+    make_args: impl FnOnce(&Path) -> serde_json::Value,
+    approve: Option<ApprovalGrant>,
+    home: Option<&Path>,
+) -> EscalationRun {
+    use rsia_core::domain::WorkspaceRoot;
+    use support::gate_fixtures::FakeDispatch;
+
+    let fixture = fixture();
+    let args = make_args(&fixture.rw);
+    let mut config = ShellToolConfig {
+        policy: fixture.policy,
+        cwd: fixture.rw.clone(),
+        executor: Arc::new(RecordingExecutor::new(b"", b"")),
+        audit: Arc::new(RecordingAudit::default()),
+        redaction: redaction(),
+        roots: Vec::new(),
+        rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
+    };
+    config.policy.capabilities = SandboxCapabilities::enforced();
+    let hook = ShellPolicyHook::from_config(&config);
+    let precondition = ShellPreExecution::from_config(&config);
+    let workspace_roots = vec![WorkspaceRoot {
+        path: fixture.rw.clone(),
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    // The workspace is not under the data root, so the deny set stays a pure
+    // system/credential set.
+    let data = tempfile::tempdir().expect("a data root");
+    let paths = RootsGuard::with_deny_set(
+        WorkspaceRoots::new(workspace_roots.clone()),
+        PathDenySet::from_environment(data.path(), home),
+    );
+    let dispatch = FakeDispatch::default();
+    let clock = ManualClock::new();
+    let observer = NoopObserver;
+    let sender = Arc::new(RecordingSender::new());
+    let router = Arc::new(ApprovalRouter::new());
+    let permissions = FixedPermissions::from_defaults(PermissionDefaults {
+        external: ExternalDefault::Ask,
+        ..PermissionDefaults::default()
+    });
+    let ctx = turn_context();
+    if let Some(grant) = approve {
+        router.register_approver(ctx.session_id(), 1);
+        sender.answer_next_grant(rsia_protocol::ApprovalDecision::Allow, grant);
+    }
+    let sender_port: Arc<dyn rsia_core::tools::policy::ApprovalSender> =
+        Arc::clone(&sender) as Arc<dyn rsia_core::tools::policy::ApprovalSender>;
+    let broker = Arc::new(ApprovalBroker::new(Arc::clone(&router), sender_port));
+    sender.wire(
+        Arc::downgrade(&broker),
+        rsia_core::tools::policy::Responder {
+            session_id: ctx.session_id(),
+            agent_id: ctx.agent_id(),
+        },
+    );
+    let gate = ToolGate::with_parts(
+        Arc::new(ApprovalCache::new()),
+        broker,
+        Arc::new(DenialBreaker::new()),
+    );
+    let deps = GateDeps {
+        hook: &hook,
+        paths: &paths,
+        preconditions: &precondition,
+        dispatch: &dispatch,
+        clock: &clock,
+        observer: &observer,
+        dispatch_budget: None,
+        permissions: Some(&permissions),
+        workspace_roots: &workspace_roots,
+        add_dirs: &[],
+    };
+    let spec = spec();
+    let tool_policy = rsia_core::tools::policy::ToolPolicy::new(
+        rsia_protocol::PresetId::new(),
+        1,
+        vec![rsia_extension::Capability::CodeExecute],
+        ApprovalPolicy::Ask,
+        Vec::new(),
+        rsia_core::tools::policy::ApprovalRoute::Connection,
+        60_000,
+        ctx.session_id(),
+        None,
+        ctx.tool_policy_hash().clone(),
+        None,
+    );
+    let inv = ToolInvocation {
+        call: call(args),
+        spec: &spec,
+        policy: &tool_policy,
+        turn_limits: Limits::new(u64::MAX, 0),
+        request_limits: None,
+        ctx: &ctx,
+        notice: ApprovalNotice {
+            session_id: ctx.session_id(),
+            seq: 1,
+            created_at: Timestamp::from_millis(1),
+        },
+    };
+    let abort = AbortCell::new();
+    let mut future = gate.invoke(&inv, &deps, &abort);
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let outcome = match future.as_mut().poll(&mut cx) {
+        Poll::Ready(outcome) => outcome,
+        Poll::Pending => panic!("gate did not resolve synchronously"),
+    };
+    drop(future);
+    EscalationRun {
+        outcome,
+        sender,
+        dispatch,
+    }
+}
+
+fn escalated_args(root: &str, access: &str) -> serde_json::Value {
+    json!({
+        "argv": ["python3", "-c", "print(1)"],
+        "escalate": {"root": root, "access": access}
+    })
+}
+
+#[test]
+fn ac2_an_escalated_read_asks_and_the_one_shot_mount_reaches_the_dispatch() {
+    use rsia_core::permissions::OneShotRoot;
+    use support::gate_fixtures::FakeDispatch;
+
+    let outside_temp = tempfile::tempdir().expect("an external directory");
+    let outside =
+        std::fs::canonicalize(outside_temp.path()).expect("a canonical external directory");
+    let run = run_gate_with_escalation(
+        |_| escalated_args(&outside.display().to_string(), "read"),
+        Some(ApprovalGrant {
+            remember: false,
+            session: false,
+            one_shot: vec![OneShotRoot {
+                path: outside.clone(),
+                mode: RootMode::Ro,
+            }],
+        }),
+        None,
+    );
+
+    let requests = run.sender.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1, "exactly one prompt");
+    let display = requests[0]
+        .1
+        .display
+        .clone()
+        .expect("the escalation card names its target");
+    assert_eq!(display.action, ApprovalAction::ReadFile);
+    assert_eq!(display.target, outside.display().to_string());
+    drop(requests);
+
+    assert!(
+        matches!(run.outcome, ToolGateOutcome::Executed(_)),
+        "{:?}",
+        run.outcome
+    );
+    let dispatch: &FakeDispatch = &run.dispatch;
+    assert_eq!(dispatch.calls(), 1);
+    let roots = dispatch.roots();
+    assert_eq!(roots.len(), 1);
+    assert!(
+        roots[0]
+            .one_shot
+            .iter()
+            .any(|root| root.path == outside && root.mode == RootMode::Ro),
+        "the one-shot read mount reaches the dispatch: {roots:?}"
+    );
+}
+
+#[test]
+fn ac6_a_denied_escalation_does_not_dispatch() {
+    let outside_temp = tempfile::tempdir().expect("an external directory");
+    let outside =
+        std::fs::canonicalize(outside_temp.path()).expect("a canonical external directory");
+    let run = run_gate_with_escalation(
+        |_| escalated_args(&outside.display().to_string(), "read"),
+        None,
+        None,
+    );
+    assert_eq!(
+        denial_reason(&run.outcome),
+        Some(ApprovalDenyReason::NoApprover)
+    );
+    assert_eq!(run.dispatch.calls(), 0);
+}
+
+#[test]
+fn ac9_an_escalation_inside_the_roots_does_not_ask() {
+    let run = run_gate_with_escalation(
+        |rw| escalated_args(&rw.display().to_string(), "read"),
+        None,
+        None,
+    );
+    assert!(run.sender.requests.lock().unwrap().is_empty());
+    assert!(
+        matches!(run.outcome, ToolGateOutcome::Executed(_)),
+        "{:?}",
+        run.outcome
+    );
+    assert_eq!(run.dispatch.calls(), 1);
+    assert!(
+        run.dispatch.roots()[0].one_shot.is_empty(),
+        "an authorized root mounts nothing extra"
+    );
+}
+
+#[test]
+fn an_escalation_that_hits_the_deny_set_is_refused_before_the_prompt() {
+    let home_temp = tempfile::tempdir().expect("a temporary home");
+    let home = std::fs::canonicalize(home_temp.path()).expect("a canonical home");
+    std::fs::create_dir_all(home.join(".ssh")).expect("a credential directory");
+    let run = run_gate_with_escalation(
+        |_| escalated_args(&home.join(".ssh").display().to_string(), "read"),
+        None,
+        Some(&home),
+    );
+    let ToolGateOutcome::Failed(failure) = &run.outcome else {
+        panic!("the credential root must be refused: {:?}", run.outcome)
+    };
+    assert_eq!(failure.code, ErrorCode::PathEscaped);
+    assert!(run.sender.requests.lock().unwrap().is_empty());
+    assert_eq!(run.dispatch.calls(), 0);
+}

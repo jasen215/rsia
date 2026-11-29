@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Print the full rtk command surface for manual profile maintenance.
+# Requires rtk on PATH. The builtins fixture is a policy table, not a
+# mechanical projection: rtk --help also lists every program proxy, so classify
+# each new name and update RTK_PROFILE plus the fixture by hand.
+set -euo pipefail
+{
+  rtk --help | awk '/^  [a-z]/ {print $1}'
+  # Hidden aliases the reference profile pins even though --help omits them.
+  printf '%s\n' proxy
+} | awk '!seen[$0]++' | sort

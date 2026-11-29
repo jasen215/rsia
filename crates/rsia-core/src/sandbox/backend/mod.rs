@@ -1,0 +1,858 @@
+//! Backend command construction and execution (spec 53 §4.6).
+//!
+//! Each backend turns a validated ruleset and one request into the argv a
+//! launcher receives. Construction is pure: nothing is spawned, and the only
+//! host reads are metadata lookups the profiles need. [`SandboxHandle`] owns
+//! execution: it creates the per-call private directory, runs the launcher,
+//! maps its outcome, and removes the directory on every path.
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rsia_extension::{
+    CallCtx, ProxyEndpoint, Sandbox, SandboxCaptureTotals, SandboxEnforcement, SandboxError,
+    SandboxOutput, SandboxRequest, SeamFuture,
+};
+use tokio::process::Command;
+
+use crate::process::capture::CapturedStream;
+use crate::process::exec::{self, ProcessError};
+
+use super::bridge::{
+    BRIDGE_FAILURE_EXIT, BRIDGE_PORT, BRIDGE_SOCKET_ENV, BRIDGE_SUBCOMMAND,
+    stderr_has_bridge_prefix,
+};
+use super::classify::{Classified, classify};
+use super::env;
+use super::launcher::{Launcher, Locator};
+use super::platform::Platform;
+use super::{
+    BackendCapabilities, NetworkEgress, NetworkOutbound, RejectReason, RuleSet, SandboxBackend,
+    SandboxConfig, SandboxDimensions, ScratchTmp,
+};
+
+pub mod bwrap;
+pub mod seatbelt;
+
+/// The sandbox temp path Bubblewrap binds each execution's private directory
+/// onto. Seatbelt needs no mount, so it uses the host directory instead.
+const EXEC_TMP: &str = bwrap::SELFTEST_TMP;
+
+/// Build the [`Sandbox`] a selected backend executes through.
+///
+/// The builder receives the launcher-independent ruleset a candidate must
+/// enforce. A backend with no usable launcher, or one this build cannot wire,
+/// returns a [`RejectReason`] and the probe records a `Rejected` attempt.
+pub trait CandidateBuilder: Send + Sync {
+    /// Build one candidate for `backend` under `ruleset`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RejectReason`] when the backend cannot be constructed.
+    fn build(
+        &self,
+        backend: SandboxBackend,
+        ruleset: &RuleSet,
+        config: &SandboxConfig,
+    ) -> Result<Arc<dyn Sandbox>, RejectReason>;
+}
+
+/// The production builder: resolve the launcher again, then build a handle.
+pub struct SystemCandidateBuilder {
+    /// The platform the launcher is validated against.
+    pub platform: Platform,
+    /// The working directory a launcher may not live under.
+    pub workspace_cwd: PathBuf,
+    /// Launcher resolution, shared with the cheap probe.
+    pub locator: Arc<dyn Locator>,
+    /// The instance data root; each execution gets a directory below it.
+    pub data_root: PathBuf,
+    /// The deadline for the launcher version check.
+    pub probe_timeout_ms: u64,
+    /// The `rsia` executable that runs the bridge supervisor, when the egress
+    /// policy needs one.
+    pub supervisor: Option<PathBuf>,
+}
+
+impl CandidateBuilder for SystemCandidateBuilder {
+    fn build(
+        &self,
+        backend: SandboxBackend,
+        ruleset: &RuleSet,
+        config: &SandboxConfig,
+    ) -> Result<Arc<dyn Sandbox>, RejectReason> {
+        let launcher = self.locator.locate(
+            backend,
+            self.platform,
+            &self.workspace_cwd,
+            self.probe_timeout_ms,
+        )?;
+        if backend == SandboxBackend::Bubblewrap
+            && config.network_egress == NetworkEgress::Proxy
+            && self.supervisor.is_none()
+        {
+            return Err(RejectReason {
+                code: "proxy_bridge_unavailable",
+                detail: "supervisor_missing".to_owned(),
+            });
+        }
+        Ok(Arc::new(SandboxHandle::new(
+            backend,
+            dimensions_for(backend, config),
+            Arc::new(ruleset.clone()),
+            launcher,
+            self.data_root.clone(),
+            config,
+            self.supervisor.clone(),
+        )))
+    }
+}
+
+/// The dimensions an executing backend reports (spec 53 §4.2).
+///
+/// The row is derived from the emitted argv or profile, never assumed:
+/// Bubblewrap reports `Full` only when the network plan emits `--unshare-net`
+/// and `--unshare-pid`; Seatbelt only when its allow profile grants no outbound
+/// network. The configured `allow` policy removes those network guarantees, so
+/// the row records the resulting `Unavailable` or `Partial` state instead.
+pub(crate) fn dimensions_for(backend: SandboxBackend, config: &SandboxConfig) -> SandboxDimensions {
+    SandboxDimensions::for_backend(backend, capabilities_for(backend, config))
+}
+
+/// The capabilities the backend's emitted argv or profile establishes.
+fn capabilities_for(backend: SandboxBackend, config: &SandboxConfig) -> BackendCapabilities {
+    let egress = config.network_egress;
+    match backend {
+        SandboxBackend::Bubblewrap => bwrap::capabilities(egress),
+        SandboxBackend::Seatbelt => seatbelt::capabilities(egress),
+        _ => BackendCapabilities {
+            unshare_net: false,
+            unshare_pid: false,
+            network_outbound: NetworkOutbound::Isolated,
+        },
+    }
+}
+
+/// One selected backend, ready to execute commands.
+pub struct SandboxHandle {
+    /// The backend this handle executes through.
+    pub backend: SandboxBackend,
+    /// The measured dimensions the probe reports.
+    pub dimensions: SandboxDimensions,
+    /// The ruleset the backend enforces.
+    pub ruleset: Arc<RuleSet>,
+    /// The resolved launcher.
+    pub launcher: Launcher,
+    /// The instance data root that holds per-execution directories.
+    pub data_root: PathBuf,
+    /// Whether the sandbox policy permits IP egress.
+    pub network_egress: NetworkEgress,
+    /// Whether the proxy policy permits the child to bind loopback TCP.
+    allow_local_bind: bool,
+    /// Whether the profile grants the host scratch roots (spec 178).
+    scratch_tmp: ScratchTmp,
+    /// The `rsia` executable that runs the bridge supervisor, when one is
+    /// needed.
+    supervisor: Option<PathBuf>,
+}
+
+/// One process the handle starts: a launcher directly, or the supervisor that
+/// hosts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxCommand {
+    /// The executable to spawn.
+    pub program: PathBuf,
+    /// Its argv, without the program name.
+    pub args: Vec<String>,
+    /// The bridge socket that must travel in the supervisor's environment.
+    pub bridge_socket: Option<String>,
+}
+
+impl SandboxHandle {
+    /// Build a handle for `backend` from explicit parts.
+    ///
+    /// The egress policy, and the loopback bind grant that goes with it, are
+    /// derived from `config` so the handle cannot carry a policy the
+    /// configuration does not.
+    fn new(
+        backend: SandboxBackend,
+        dimensions: SandboxDimensions,
+        ruleset: Arc<RuleSet>,
+        launcher: Launcher,
+        data_root: PathBuf,
+        config: &SandboxConfig,
+        supervisor: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            backend,
+            dimensions,
+            ruleset,
+            launcher,
+            data_root,
+            network_egress: config.network_egress,
+            allow_local_bind: config
+                .policy
+                .as_ref()
+                .is_some_and(|policy| policy.allow_local_bind),
+            scratch_tmp: config.scratch_tmp,
+            supervisor,
+        }
+    }
+
+    /// Attach or clear the bridge supervisor. A test hook and the builder's
+    /// only way to inject the resolved executable.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_supervisor(mut self, supervisor: Option<PathBuf>) -> Self {
+        self.supervisor = supervisor;
+        self
+    }
+
+    /// Build a handle for a test against an explicit launcher and ruleset.
+    ///
+    /// The dimensions row is derived from `network_egress`, so a test that
+    /// asserts the emitted argv also sees the matching capability row. Only
+    /// `network_egress` affects that row today; every other field keeps
+    /// [`SandboxConfig::default`].
+    #[must_use]
+    pub fn for_test(
+        backend: SandboxBackend,
+        launcher: Launcher,
+        ruleset: RuleSet,
+        data_root: PathBuf,
+        network_egress: NetworkEgress,
+    ) -> Self {
+        let config = SandboxConfig {
+            network_egress,
+            ..SandboxConfig::default()
+        };
+        Self::new(
+            backend,
+            dimensions_for(backend, &config),
+            Arc::new(ruleset),
+            launcher,
+            data_root,
+            &config,
+            None,
+        )
+    }
+
+    /// Build a handle for a test from an explicit configuration.
+    #[must_use]
+    pub fn for_test_with_config(
+        backend: SandboxBackend,
+        launcher: Launcher,
+        ruleset: RuleSet,
+        data_root: PathBuf,
+        config: &SandboxConfig,
+    ) -> Self {
+        Self::new(
+            backend,
+            dimensions_for(backend, config),
+            Arc::new(ruleset),
+            launcher,
+            data_root,
+            config,
+            None,
+        )
+    }
+
+    /// Create the private directory, run the launcher, and clean up.
+    async fn run(
+        &self,
+        request: SandboxRequest,
+        call_id: String,
+        timeout_ms: u64,
+        max_output_bytes: usize,
+        grace_ms: u64,
+        cancel: rsia_extension::CancelToken,
+    ) -> Result<SandboxOutput, SandboxError> {
+        let exec_dir = self.data_root.join("tmp").join("exec").join(call_id);
+        // Armed first: a failure after the directory exists must still remove it.
+        let _guard = ExecDir(exec_dir.clone());
+        create_private_dir(&exec_dir).map_err(|error| {
+            tracing::warn!(
+                path = %exec_dir.display(),
+                %error,
+                "could not create the private sandbox exec directory"
+            );
+            SandboxError::SandboxUnavailable
+        })?;
+        self.launch(
+            &request,
+            &exec_dir,
+            timeout_ms,
+            max_output_bytes,
+            grace_ms,
+            cancel,
+        )
+        .await
+    }
+
+    /// Run one launcher invocation and map its outcome.
+    async fn launch(
+        &self,
+        request: &SandboxRequest,
+        exec_dir: &Path,
+        timeout_ms: u64,
+        max_output_bytes: usize,
+        grace_ms: u64,
+        cancel: rsia_extension::CancelToken,
+    ) -> Result<SandboxOutput, SandboxError> {
+        let sandbox_tmp = self.sandbox_tmp(exec_dir)?;
+        let child_env = env::sanitize(
+            &request.env,
+            &sandbox_tmp,
+            self.child_proxy_endpoint(request),
+        );
+        let parts = self.command_parts(request, exec_dir, &child_env)?;
+        let mut command = Command::new(&parts.program);
+        command
+            .args(&parts.args)
+            .current_dir(&request.cwd)
+            .env_clear();
+        if let Some(socket) = &parts.bridge_socket {
+            command.env(BRIDGE_SOCKET_ENV, socket);
+        }
+        command
+            .envs(child_env)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let capture = exec::run(&mut command, timeout_ms, cancel, max_output_bytes, grace_ms)
+            .await
+            .map_err(map_process_error)?;
+        if capture.timed_out {
+            return Err(SandboxError::SandboxTimeout);
+        }
+        // `125` is the supervisor's reserved failure code. A payload can exit
+        // `125` too, so only the fixed stderr prefix makes it a bridge fault.
+        // spec 139.2 §3.2 与 §4.4 fixes the prefix and the exit code, not the line, and
+        // a process-level wrapper can write ahead of the supervisor's output.
+        if parts.bridge_socket.is_some()
+            && capture.status == BRIDGE_FAILURE_EXIT
+            && stderr_has_bridge_prefix(&capture.stderr.tail)
+        {
+            return Err(SandboxError::SandboxUnavailable);
+        }
+        if matches!(
+            classify(self.backend, capture.status, &capture.stderr.tail),
+            Classified::RunnerFault { .. }
+        ) {
+            return Err(SandboxError::SandboxUnavailable);
+        }
+        let totals = exact_capture_totals(&capture.stdout, &capture.stderr);
+        let mut output =
+            SandboxOutput::new(capture.status, capture.stdout.tail, capture.stderr.tail);
+        if let Some(totals) = totals {
+            output = output.with_capture(totals);
+        }
+        Ok(output)
+    }
+
+    /// The proxy endpoint the payload's environment names.
+    ///
+    /// A bridged bubblewrap execution reaches the fixed sandbox-side endpoint,
+    /// not the host proxy's kernel-assigned port.
+    fn child_proxy_endpoint(&self, request: &SandboxRequest) -> Option<ProxyEndpoint> {
+        match (self.backend, self.network_egress) {
+            (SandboxBackend::Bubblewrap, NetworkEgress::Proxy) => Some(ProxyEndpoint::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                BRIDGE_PORT,
+            )),
+            _ => request.proxy,
+        }
+    }
+
+    /// The path the child sees as its private directory.
+    fn sandbox_tmp(&self, exec_dir: &Path) -> Result<PathBuf, SandboxError> {
+        match self.backend {
+            SandboxBackend::Bubblewrap => Ok(PathBuf::from(EXEC_TMP)),
+            SandboxBackend::Seatbelt => Ok(exec_dir.to_path_buf()),
+            _ => Err(SandboxError::SandboxUnavailable),
+        }
+    }
+
+    /// The program and argv one execution starts.
+    ///
+    /// A bubblewrap `proxy` execution is wrapped in the hidden supervisor
+    /// subcommand: the supervisor owns the network namespace and the listener,
+    /// and bwrap shares them. The socket path travels in the supervisor's
+    /// environment, never in argv.
+    ///
+    /// # Errors
+    ///
+    /// Returns `SandboxUnavailable` when a bridged execution is missing its
+    /// supervisor or its socket path.
+    pub fn command_parts(
+        &self,
+        request: &SandboxRequest,
+        exec_dir: &Path,
+        child_env: &[(String, String)],
+    ) -> Result<SandboxCommand, SandboxError> {
+        let args = self.backend_arguments(request, exec_dir, child_env)?;
+        if self.backend != SandboxBackend::Bubblewrap || self.network_egress != NetworkEgress::Proxy
+        {
+            return Ok(SandboxCommand {
+                program: self.launcher.path.clone(),
+                args,
+                bridge_socket: None,
+            });
+        }
+        let socket = request
+            .env
+            .iter()
+            .find(|(key, _)| key == BRIDGE_SOCKET_ENV)
+            .map(|(_, value)| value.clone());
+        let (Some(socket), Some(supervisor)) = (socket, self.supervisor.clone()) else {
+            return Err(SandboxError::SandboxUnavailable);
+        };
+        let mut bridged = vec![
+            BRIDGE_SUBCOMMAND.to_owned(),
+            "--port".to_owned(),
+            BRIDGE_PORT.to_string(),
+            "--".to_owned(),
+            self.launcher.path.to_string_lossy().into_owned(),
+        ];
+        bridged.extend(args);
+        Ok(SandboxCommand {
+            program: supervisor,
+            args: bridged,
+            bridge_socket: Some(socket),
+        })
+    }
+
+    /// The launcher argv for this backend.
+    ///
+    /// `child_env` is the already sanitized environment, redirects included.
+    /// Bubblewrap rebuilds the payload environment from `--setenv`, so it must
+    /// receive the sanitized list as the request environment; otherwise the
+    /// payload would see none of the redirects.
+    /// The launcher argv for one execution request.
+    ///
+    /// Public so an integration test can assert the emitted argv without
+    /// spawning a launcher.
+    ///
+    /// # Errors
+    ///
+    /// Returns `SandboxUnavailable` when the request and policy disagree, for
+    /// example a proxy execution without an endpoint.
+    pub fn backend_arguments(
+        &self,
+        request: &SandboxRequest,
+        exec_dir: &Path,
+        child_env: &[(String, String)],
+    ) -> Result<Vec<String>, SandboxError> {
+        let egress = self.network_egress;
+        match self.backend {
+            SandboxBackend::Bubblewrap => {
+                let mut sandboxed = request.clone();
+                sandboxed.env = child_env.to_vec();
+                let mut args =
+                    bwrap::arguments(&self.launcher, &self.ruleset, &sandboxed, EXEC_TMP, egress);
+                bwrap::insert_exec_bind(&mut args, exec_dir, EXEC_TMP);
+                Ok(args)
+            }
+            SandboxBackend::Seatbelt => {
+                // Seatbelt has no mount namespace, so the private directory is
+                // used at its host path and its profile allows that path.
+                if egress == NetworkEgress::Proxy && request.proxy.is_none() {
+                    return Err(SandboxError::SandboxUnavailable);
+                }
+                let host_tmp = exec_dir.to_string_lossy();
+                let profile = seatbelt::write_profile(
+                    exec_dir,
+                    &self.ruleset,
+                    &host_tmp,
+                    egress,
+                    request.proxy,
+                    self.allow_local_bind,
+                    self.scratch_tmp,
+                )
+                .map_err(|error| {
+                    tracing::warn!(
+                        path = %exec_dir.display(),
+                        %error,
+                        "could not write the Seatbelt profile"
+                    );
+                    SandboxError::SandboxUnavailable
+                })?;
+                Ok(seatbelt::arguments(&profile.to_string_lossy(), request))
+            }
+            _ => Err(SandboxError::SandboxUnavailable),
+        }
+    }
+}
+
+impl Sandbox for SandboxHandle {
+    fn execute(
+        &self,
+        req: SandboxRequest,
+        ctx: &CallCtx<'_>,
+    ) -> SeamFuture<'_, Result<SandboxOutput, SandboxError>> {
+        let call_id = call_id(ctx);
+        let timeout_ms = ctx.limits.timeout_ms;
+        let max_output_bytes = ctx.limits.max_output_bytes;
+        let grace_ms = ctx.limits.terminate_grace_ms;
+        let cancel = ctx.cancel.clone();
+        Box::pin(async move {
+            self.run(req, call_id, timeout_ms, max_output_bytes, grace_ms, cancel)
+                .await
+        })
+    }
+
+    fn enforcement(&self) -> SandboxEnforcement {
+        self.dimensions.enforcement()
+    }
+}
+
+/// A counter that makes the id of a call without a tool-call id unique.
+static EXEC_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// The private directory name for one call.
+fn call_id(ctx: &CallCtx<'_>) -> String {
+    let Some(id) = &ctx.tool_call_id else {
+        return nonce_id();
+    };
+    let sanitized = sanitize_component(&id.to_string());
+    if sanitized.is_empty() {
+        nonce_id()
+    } else {
+        sanitized
+    }
+}
+
+/// The nonce name for a call that has no usable tool-call id.
+fn nonce_id() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        EXEC_NONCE.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Constrain a call id to one safe path component: `[A-Za-z0-9-]`.
+///
+/// `ToolCallId` is a ULID today and cannot carry a separator, but the exec
+/// directory must not depend on that: every other byte, including `_` and `.`,
+/// is encoded as `_XX` so the component can never be `.`, `..`, or contain a
+/// path separator. `_` itself is encoded, which keeps the encoding injective.
+fn sanitize_component(id: &str) -> String {
+    let mut out = String::with_capacity(id.len());
+    for byte in id.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' {
+            out.push(char::from(byte));
+        } else {
+            out.push('_');
+            out.push_str(&format!("{byte:02x}"));
+        }
+    }
+    out
+}
+
+/// Map a process failure onto the sandbox error a caller sees.
+fn map_process_error(error: ProcessError) -> SandboxError {
+    match error {
+        ProcessError::Spawn { .. } | ProcessError::Io { .. } => SandboxError::SandboxUnavailable,
+        ProcessError::Cancelled => SandboxError::Cancelled,
+    }
+}
+
+/// Create `dir` and, on Unix, restrict it to the owner.
+///
+/// The directory holds `HOME` and the XDG redirects for one call, so another
+/// local user must not be able to enter or list it.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Removes one private execution directory when it drops.
+struct ExecDir(PathBuf);
+
+impl Drop for ExecDir {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %self.0.display(),
+                %error,
+                "could not remove the private sandbox exec directory"
+            );
+        }
+    }
+}
+
+/// Builds the reported counts only when both streams reached EOF.
+///
+/// Presence encodes that contract: if either stream stopped short of EOF its
+/// count is inexact, so no facts are attached at all.
+fn exact_capture_totals(
+    stdout: &CapturedStream,
+    stderr: &CapturedStream,
+) -> Option<SandboxCaptureTotals> {
+    if stdout.bytes_seen_exact && stderr.bytes_seen_exact {
+        Some(SandboxCaptureTotals::new(stdout.total, stderr.total))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::{DimensionState, LauncherKind, NetworkOutbound};
+    use rsia_protocol::SandboxMode;
+
+    fn ruleset() -> RuleSet {
+        RuleSet {
+            read: Vec::new(),
+            write: Vec::new(),
+            deny: Vec::new(),
+            temp_root: PathBuf::from("/tmp"),
+            mode: SandboxMode::WorkspaceWrite,
+        }
+    }
+
+    #[test]
+    fn the_bubblewrap_row_is_full_only_with_both_namespace_flags() {
+        let emitted = bwrap::capabilities(NetworkEgress::Deny);
+        assert!(emitted.unshare_net && emitted.unshare_pid);
+        assert_eq!(
+            dimensions_for(SandboxBackend::Bubblewrap, &SandboxConfig::default()),
+            SandboxDimensions::full()
+        );
+        for (unshare_net, unshare_pid) in [(false, true), (true, false), (false, false)] {
+            let dimensions = SandboxDimensions::for_backend(
+                SandboxBackend::Bubblewrap,
+                BackendCapabilities {
+                    unshare_net,
+                    unshare_pid,
+                    network_outbound: NetworkOutbound::Isolated,
+                },
+            );
+            assert_eq!(
+                dimensions.files,
+                DimensionState::Full,
+                "{unshare_net} {unshare_pid}"
+            );
+            assert_eq!(dimensions.network, DimensionState::Unavailable);
+            assert_eq!(dimensions.sockets, DimensionState::Unavailable);
+            let process = if unshare_pid {
+                DimensionState::Full
+            } else {
+                DimensionState::Unavailable
+            };
+            assert_eq!(dimensions.process, process);
+            assert_eq!(
+                dimensions.enforcement(),
+                rsia_extension::SandboxEnforcement::Partial
+            );
+        }
+    }
+
+    #[test]
+    fn the_seatbelt_row_is_full_without_an_ip_outbound_allow() {
+        let emitted = seatbelt::capabilities(NetworkEgress::Deny);
+        assert_eq!(
+            emitted.network_outbound,
+            NetworkOutbound::Isolated,
+            "the MVP profile grants no network"
+        );
+        assert_eq!(
+            dimensions_for(SandboxBackend::Seatbelt, &SandboxConfig::default()),
+            SandboxDimensions::full()
+        );
+        let profile = seatbelt::profile(
+            &ruleset(),
+            EXEC_TMP,
+            NetworkEgress::Deny,
+            None,
+            false,
+            ScratchTmp::Deny,
+        );
+        assert!(
+            !profile.contains("remote ip")
+                && !profile.contains("local ip")
+                && !profile.contains("network-inbound"),
+            "the emitted profile must not grant IP access"
+        );
+        let degraded = SandboxDimensions::for_backend(
+            SandboxBackend::Seatbelt,
+            BackendCapabilities {
+                unshare_net: false,
+                unshare_pid: false,
+                network_outbound: NetworkOutbound::IpOnly,
+            },
+        );
+        assert_eq!(degraded.network, DimensionState::Partial);
+        assert_eq!(degraded.sockets, DimensionState::Partial);
+        assert_eq!(
+            degraded.enforcement(),
+            rsia_extension::SandboxEnforcement::Partial
+        );
+    }
+
+    #[test]
+    fn the_bubblewrap_row_keeps_process_isolation_when_network_is_not_unshared() {
+        let config = SandboxConfig {
+            network_egress: NetworkEgress::Allow,
+            ..SandboxConfig::default()
+        };
+        assert_eq!(
+            dimensions_for(SandboxBackend::Bubblewrap, &config),
+            SandboxDimensions {
+                files: DimensionState::Full,
+                network: DimensionState::Unavailable,
+                sockets: DimensionState::Unavailable,
+                process: DimensionState::Full,
+            }
+        );
+    }
+
+    #[test]
+    fn the_exec_dir_component_never_carries_a_separator_or_dot_segment() {
+        for hostile in ["../../etc/passwd", "..", ".", "a/b", "/", "id\0"] {
+            let component = super::sanitize_component(hostile);
+            assert!(
+                component
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'),
+                "{hostile:?} produced {component:?}"
+            );
+            assert!(!component.contains('/'), "{hostile:?}");
+            assert!(!component.contains('.'), "{hostile:?}");
+            assert_ne!(component, "..");
+            assert_ne!(component, ".");
+        }
+    }
+
+    #[test]
+    fn the_exec_dir_component_encoding_is_injective() {
+        assert_eq!(super::sanitize_component("Ab-9"), "Ab-9");
+        // `_` is encoded too, so a literal escape sequence cannot collide.
+        assert_ne!(
+            super::sanitize_component("a/b"),
+            super::sanitize_component("a_2fb")
+        );
+        let ulid = rsia_protocol::ToolCallId::new().to_string();
+        assert_eq!(super::sanitize_component(&ulid), ulid);
+    }
+
+    #[test]
+    fn bwrap_receives_the_sanitized_environment_as_setenv_pairs() {
+        let handle = SandboxHandle::for_test(
+            SandboxBackend::Bubblewrap,
+            Launcher {
+                path: PathBuf::from("/usr/bin/bwrap"),
+                kind: LauncherKind::Bubblewrap,
+                version: Some("0.9.0".to_owned()),
+            },
+            ruleset(),
+            PathBuf::from("/data"),
+            NetworkEgress::Deny,
+        );
+        let mut request = SandboxRequest::new(vec!["/bin/echo".to_owned()], "/");
+        request.env = vec![("TMPDIR".to_owned(), "/host-tmp".to_owned())];
+        let child_env = env::sanitize(&request.env, Path::new(EXEC_TMP), request.proxy);
+        let args = handle
+            .backend_arguments(&request, Path::new("/data/tmp/exec/1"), &child_env)
+            .unwrap();
+        let text = args.join("\n");
+        for key in [
+            "HOME",
+            "TMPDIR",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+        ] {
+            assert!(
+                text.contains(&format!("--setenv\n{key}\n/tmp/rsia-exec")),
+                "{key} must reach the payload"
+            );
+        }
+        assert!(!text.contains("/host-tmp"));
+    }
+
+    #[cfg(unix)]
+    fn proxy_handle_with_script(body: &str) -> (tempfile::TempDir, SandboxHandle) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("supervisor");
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let handle = SandboxHandle::for_test(
+            SandboxBackend::Bubblewrap,
+            Launcher {
+                path: PathBuf::from("/usr/bin/bwrap"),
+                kind: LauncherKind::Bubblewrap,
+                version: Some("0.9.0".to_owned()),
+            },
+            ruleset(),
+            dir.path().to_path_buf(),
+            NetworkEgress::Proxy,
+        )
+        .with_supervisor(Some(script));
+        (dir, handle)
+    }
+
+    #[cfg(unix)]
+    fn proxy_request() -> SandboxRequest {
+        let mut request = SandboxRequest::new(vec!["/bin/true".to_owned()], "/");
+        request.env = vec![(
+            super::BRIDGE_SOCKET_ENV.to_owned(),
+            "/tmp/rsia-bridge-test.sock".to_owned(),
+        )];
+        request
+    }
+
+    #[cfg(unix)]
+    async fn execute(
+        handle: &SandboxHandle,
+        request: SandboxRequest,
+    ) -> Result<SandboxOutput, SandboxError> {
+        let limits = rsia_extension::Limits::new(2_000, 4096);
+        let cancel = rsia_extension::CancelToken::new();
+        let ctx = CallCtx::new(None, None, &limits, &cancel);
+        handle.execute(request, &ctx).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_prefixed_supervisor_failure_is_sandbox_unavailable() {
+        let (_dir, handle) = proxy_handle_with_script(
+            "#!/bin/sh\necho 'rsia-bridge: bind: Address already in use' >&2\nexit 125\n",
+        );
+        let error = execute(&handle, proxy_request()).await.unwrap_err();
+        assert_eq!(error, SandboxError::SandboxUnavailable);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_payload_exit_125_without_the_prefix_is_a_command_failure() {
+        let (_dir, handle) = proxy_handle_with_script("#!/bin/sh\nexit 125\n");
+        let output = execute(&handle, proxy_request()).await.unwrap();
+        assert_eq!(output.status, 125);
+    }
+
+    #[test]
+    fn a_stream_that_was_not_fully_observed_withholds_the_counts() {
+        let exact = crate::process::capture::StreamCapture::from_bytes(b"hi".to_vec(), 8);
+        let missing = crate::process::capture::CapturedStream::unobserved();
+        assert_eq!(
+            exact_capture_totals(&exact, &exact),
+            Some(SandboxCaptureTotals::new(2, 2))
+        );
+        assert_eq!(exact_capture_totals(&exact, &missing), None);
+        assert_eq!(exact_capture_totals(&missing, &exact), None);
+    }
+}

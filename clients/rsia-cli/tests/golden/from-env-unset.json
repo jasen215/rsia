@@ -1,0 +1,1 @@
+{"error":{"class":"validation","code":"validation","message":"--from-env RSIA_P33_GOLDEN_UNSET: variable RSIA_P33_GOLDEN_UNSET is not set; set it in this shell or pass --api-key","retryable":false},"ok":false,"schema_version":1}

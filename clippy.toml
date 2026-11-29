@@ -1,0 +1,11 @@
+# Clippy thresholds and test exemptions.
+#
+# `allow-*-in-tests` keeps the panic-family lints (`unwrap_used`, `expect_used`,
+# `panic`) enabled for production code while letting test modules and the
+# `tests/` crates fail loudly, which is the behavior tests want. The workspace
+# lint table in `Cargo.toml` turns those lints on; see `just lint`.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true

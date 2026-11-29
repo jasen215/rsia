@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"req-1","method":"channel.pair.approve","params":{"bot_id":"pa","code":"ABCD-EFGH","protocol_version":"1.0"}}

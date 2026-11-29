@@ -1,0 +1,250 @@
+//! Environment sanitation for sandboxed shell execution (spec 53 §4.3).
+//!
+//! The child environment is not inherited. It is rebuilt from the p52
+//! passthrough list, with credential and runtime hooks removed, and with the
+//! home and XDG locations redirected into the per-execution sandbox directory.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use thiserror::Error;
+
+use crate::process::env::PASSTHROUGH;
+use rsia_extension::ProxyEndpoint;
+
+use super::roots::{TOOLCHAIN_HOME_VARS, toolchain_env_roots};
+
+/// Exact variable names removed from every sandboxed child.
+const SANITIZED_KEYS: &[&str] = &[
+    "SSH_AUTH_SOCK",
+    "DOCKER_HOST",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "GIT_ASKPASS",
+];
+
+/// Whole variable families removed from every sandboxed child.
+const SANITIZED_PREFIXES: &[&str] = &["DYLD_", "RSIA_"];
+
+/// The redirects every child receives, in this fixed trailing order.
+const REDIRECTS: &[&str] = &[
+    "HOME",
+    "TMPDIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+];
+
+/// The proxy variables every proxied child receives, in this fixed order.
+///
+/// Both cases are set because tools disagree about which they read. They are
+/// not passthrough keys, so an inherited value can never survive.
+const PROXY_KEYS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "WS_PROXY",
+    "WSS_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "ws_proxy",
+    "wss_proxy",
+];
+
+/// `NO_PROXY` is explicitly empty: any host in it would form a bypass.
+const NO_PROXY_KEYS: &[&str] = &["NO_PROXY", "no_proxy"];
+
+/// Whether one key belongs to the frozen sanitized set.
+///
+/// A passthrough list that names a sanitized key is a configuration error, not
+/// a silently ignored entry, so the shell path and the sandbox path cannot
+/// disagree about what a child receives.
+#[must_use]
+pub fn is_sanitized(key: &str) -> bool {
+    SANITIZED_KEYS.contains(&key)
+        || SANITIZED_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+}
+
+/// Error for a passthrough allowlist that names a sanitized key.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("`{key}` is sanitized and cannot appear in the passthrough list")]
+pub struct EnvError {
+    /// The offending key.
+    pub key: String,
+}
+
+/// Reject a passthrough allowlist that names a sanitized key.
+///
+/// # Errors
+///
+/// Returns the first sanitized key in declaration order.
+pub fn validate_passthrough(keys: &[String]) -> Result<(), EnvError> {
+    match keys.iter().find(|key| is_sanitized(key)) {
+        Some(key) => Err(EnvError { key: key.clone() }),
+        None => Ok(()),
+    }
+}
+
+/// Rebuild the child environment from a cleaned passthrough list.
+///
+/// Only p52's [`PASSTHROUGH`] keys survive, minus the sanitized set and minus
+/// the redirects. The kept entries are sorted by key and deduplicated.
+/// Toolchain names are then read from the whole `env` slice (including keys
+/// outside `PASSTHROUGH`), inherited values of those names are dropped, and
+/// the resolver re-derives them; those roots are injected before the redirects.
+/// The five redirects are appended in their fixed order, all pointing at
+/// `sandbox_tmp`.
+#[must_use]
+pub fn sanitize(
+    env: &[(String, String)],
+    sandbox_tmp: &Path,
+    proxy: Option<ProxyEndpoint>,
+) -> Vec<(String, String)> {
+    let mut kept: Vec<(String, String)> = env
+        .iter()
+        .filter(|(key, _)| PASSTHROUGH.contains(&key.as_str()))
+        .filter(|(key, _)| !is_sanitized(key))
+        .filter(|(key, _)| !REDIRECTS.contains(&key.as_str()))
+        .cloned()
+        .collect();
+    kept.sort_by(|left, right| left.0.cmp(&right.0));
+    kept.dedup_by(|left, right| left.0 == right.0);
+    // None of these names is in `PASSTHROUGH` today, so the filter above
+    // already drops them. Keep the sweep as defence in depth: a later
+    // passthrough change must not let a parent value survive.
+    kept.retain(|(key, _)| {
+        !TOOLCHAIN_HOME_VARS
+            .iter()
+            .any(|(name, _)| *name == key.as_str())
+    });
+    kept.extend(
+        toolchain_env_roots(&PassthroughEnv { pairs: env })
+            .into_iter()
+            .map(|(name, path)| (name, path.to_string_lossy().into_owned())),
+    );
+    kept.sort_by(|left, right| left.0.cmp(&right.0));
+    let tmp = sandbox_tmp.to_string_lossy().into_owned();
+    kept.extend(REDIRECTS.iter().map(|key| ((*key).to_owned(), tmp.clone())));
+    if let Some(endpoint) = proxy {
+        let url = format!("http://{}:{}", endpoint.host, endpoint.port);
+        kept.extend(
+            PROXY_KEYS
+                .iter()
+                .map(|key| ((*key).to_owned(), url.clone())),
+        );
+        kept.extend(
+            NO_PROXY_KEYS
+                .iter()
+                .map(|key| ((*key).to_owned(), String::new())),
+        );
+    }
+    kept
+}
+
+/// [`EnvView`] over the parent environment pairs handed to [`sanitize`].
+///
+/// The adapter sees the caller's whole input slice, including keys outside
+/// `PASSTHROUGH`: a valid absolute toolchain root found there is re-derived
+/// after the inherited value is dropped. `HOME` is still the pre-redirect host
+/// home, which is what the fallback candidates are built from.
+struct PassthroughEnv<'a> {
+    pairs: &'a [(String, String)],
+}
+
+impl EnvView for PassthroughEnv<'_> {
+    fn var_os(&self, name: &str) -> Option<OsString> {
+        self.pairs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| OsString::from(value))
+    }
+
+    fn home(&self) -> Option<PathBuf> {
+        self.var_os(home_key()).map(PathBuf::from)
+    }
+
+    fn path_entries(&self) -> Vec<PathBuf> {
+        split_path_entries(self.var_os("PATH"))
+    }
+}
+
+/// The platform variable that names the user's home directory.
+fn home_key() -> &'static str {
+    if cfg!(windows) { "USERPROFILE" } else { "HOME" }
+}
+
+/// Split a `PATH` value into entries; an absent value contributes none.
+fn split_path_entries(value: Option<OsString>) -> Vec<PathBuf> {
+    value
+        .map(|value| std::env::split_paths(&value).collect())
+        .unwrap_or_default()
+}
+
+/// Read-only view of the host environment.
+///
+/// The ruleset builder never touches the process environment directly, so tests
+/// can substitute a deterministic map and the production path can read the real
+/// one.
+pub trait EnvView: Send + Sync {
+    /// The raw value of one variable.
+    fn var_os(&self, name: &str) -> Option<OsString>;
+    /// The user's home directory, when the platform provides one.
+    fn home(&self) -> Option<PathBuf>;
+    /// The entries of `PATH`, in order.
+    fn path_entries(&self) -> Vec<PathBuf>;
+}
+
+/// The production [`EnvView`], backed by the process environment.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemEnv;
+
+impl EnvView for SystemEnv {
+    fn var_os(&self, name: &str) -> Option<OsString> {
+        std::env::var_os(name)
+    }
+
+    fn home(&self) -> Option<PathBuf> {
+        self.var_os(home_key()).map(PathBuf::from)
+    }
+
+    fn path_entries(&self) -> Vec<PathBuf> {
+        split_path_entries(self.var_os("PATH"))
+    }
+}
+
+/// A deterministic [`EnvView`] for tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapEnv {
+    home: PathBuf,
+    vars: Vec<(String, PathBuf)>,
+}
+
+impl MapEnv {
+    /// Build a map with one home directory and a fixed variable list.
+    #[must_use]
+    pub fn from_pairs(home: PathBuf, vars: Vec<(String, PathBuf)>) -> Self {
+        Self { home, vars }
+    }
+}
+
+impl EnvView for MapEnv {
+    fn var_os(&self, name: &str) -> Option<OsString> {
+        self.vars
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone().into())
+    }
+
+    fn home(&self) -> Option<PathBuf> {
+        Some(self.home.clone())
+    }
+
+    fn path_entries(&self) -> Vec<PathBuf> {
+        split_path_entries(self.var_os("PATH"))
+    }
+}

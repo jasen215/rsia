@@ -1,0 +1,61 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: ci (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,nextest,cargo-deny,cargo-machete
+      # The bracket expression keeps the forbidden literal out of this file
+      # while still failing the job if someone inlines a tool command.
+      - name: workflow calls just only
+        run: |
+          if grep -Eq 'cargo[[:space:]]' .github/workflows/ci.yml; then
+            echo "::error::this workflow must call just, never an inline tool command"
+            exit 1
+          fi
+      - name: install sandbox backend (linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - run: just ci
+      # Proves the sandbox in `just test` really blocks egress. Runs outside
+      # the sandbox by design, so it is a separate step rather than part of ci.
+      - run: just net-negative
+
+  # The declared MSRV must be compiled, not merely declared. This job installs
+  # exactly the toolchain named below and runs the workspace check on it. It
+  # stays out of `just ci`, which runs on the toolchain pinned by
+  # rust-toolchain.toml: the MSRV floor and the dev pin are separate policies.
+  # Keep the installed version in sync with `rust-version` in Cargo.toml and
+  # the msrv recipe in the justfile.
+  msrv:
+    name: msrv
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.93.0 --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - run: just msrv

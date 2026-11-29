@@ -1,0 +1,1 @@
+{"error":{"class":"config","code":"config_invalid","message":"providers: duplicate provider_id. the credential was not written; fix the definition and re-run the same command","retryable":false},"ok":false,"schema_version":1}

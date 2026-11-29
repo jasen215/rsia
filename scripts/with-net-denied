@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Run a command with no network access (feature 12).
+#
+# Linux uses a new user/network namespace; macOS uses sandbox-exec. A missing
+# sandbox tool is a hard failure: running the command unprotected would make
+# the "no network" test guarantee silently false.
+set -euo pipefail
+
+if [ "$#" -eq 0 ]; then
+  echo "usage: $0 <command...>" >&2
+  exit 2
+fi
+
+export RSIA_TEST_NET_DENIED=1
+
+case "$(uname -s)" in
+  Linux)
+    if ! command -v unshare >/dev/null 2>&1; then
+      echo "error: network sandbox tool missing: unshare" >&2
+      exit 1
+    fi
+    exec unshare -rn "$@"
+    ;;
+  Darwin)
+    if ! command -v sandbox-exec >/dev/null 2>&1; then
+      echo "error: network sandbox tool missing: sandbox-exec" >&2
+      exit 1
+    fi
+    # `deny network*` also blocks AF_UNIX. Re-allow only local binds and unix
+    # connects so UDS tests keep working while every IP path stays denied.
+    exec sandbox-exec -p \
+      '(version 1)(allow default)(deny network*)(allow network-bind)(allow network-outbound (local unix-socket))' \
+      "$@"
+    ;;
+  *)
+    echo "error: network sandbox unsupported on $(uname -s)" >&2
+    exit 1
+    ;;
+esac

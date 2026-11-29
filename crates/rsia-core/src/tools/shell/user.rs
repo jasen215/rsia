@@ -1,0 +1,211 @@
+//! The user-originated shell kernel (spec 147 §4.4).
+//!
+//! A `!` command runs the same evaluate, executor, merge, and process
+//! pipeline as `shell.exec`, but it belongs to no turn: the caller supplies a
+//! cancel token and receives plain data for the local UI card.
+
+use std::time::Instant;
+
+use rsia_extension::tool::output::{DEFAULT_MAX_LINES, OutputLimits, Retention};
+use rsia_protocol::SandboxMode;
+
+use super::audit::{ShellAuditEvent, ShellAuditKind, fingerprint};
+use super::capture::{STDERR_HEADER, STDOUT_HEADER, merge_captures};
+use super::error::ShellError;
+use super::exec::ExecRequest;
+use super::policy::evaluate;
+use super::provider::SHELL_MAX_OUTPUT_BYTES;
+use super::tool::ShellToolConfig;
+use super::types::{
+    MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES, RULESET_V2, ShellRequest,
+};
+use crate::tools::output::process;
+
+/// The short denial sentence a user shell card shows.
+pub const SANDBOX_DENIED_NOTICE: &str = "the sandbox denied this operation";
+
+/// The placeholder shown instead of output that contains a NUL byte.
+pub const BINARY_OUTPUT_PLACEHOLDER: &str = "[binary output omitted]";
+
+/// What one user shell run reports back to the local UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserShellOutcome {
+    /// Exit code, or `128 + signal` on Unix; `None` when nothing ran.
+    pub exit_code: Option<i32>,
+    /// Wall-clock duration of the execution attempt.
+    pub duration_ms: u64,
+    /// The session working directory the command started in.
+    pub cwd: String,
+    /// The sandbox mode the run inherited from the session preset.
+    pub sandbox: SandboxMode,
+    /// The bounded, header-free output tail.
+    pub output_tail: String,
+    /// Whether the output tail was cut by the p46 limits.
+    pub truncated: bool,
+    /// Whether the caller's cancel token stopped the run.
+    pub cancelled: bool,
+    /// The short denial reason, when policy refused or the sandbox blocked.
+    pub denial: Option<String>,
+    /// The frozen error code spelling, when the run failed.
+    pub error: Option<&'static str>,
+}
+
+impl UserShellOutcome {
+    /// A minimal failure outcome for callers that fail before execution.
+    #[must_use]
+    pub fn failed(mode: SandboxMode, cwd: impl Into<String>, error: &'static str) -> Self {
+        Self {
+            exit_code: None,
+            duration_ms: 0,
+            cwd: cwd.into(),
+            sandbox: mode,
+            output_tail: String::new(),
+            truncated: false,
+            cancelled: false,
+            denial: None,
+            error: Some(error),
+        }
+    }
+}
+
+/// Runs one user-originated shell command outside any turn.
+pub async fn execute_user_shell(
+    config: &ShellToolConfig,
+    mode: SandboxMode,
+    command: &str,
+    cancel: rsia_extension::CancelToken,
+) -> UserShellOutcome {
+    let request = ShellRequest {
+        argv: None,
+        command: Some(command.to_owned()),
+        cwd: None,
+        timeout_ms: None,
+        escalate: None,
+    };
+    let cwd = config.cwd.display().to_string();
+    let plan = match evaluate(&request, &config.policy, &config.cwd, None) {
+        Ok(plan) => plan,
+        Err(ShellError::Blocked { verdict }) => {
+            config.audit.record(ShellAuditEvent {
+                kind: ShellAuditKind::Blocked,
+                level: verdict.level,
+                ruleset: verdict.ruleset.clone(),
+                rule_ids: verdict.rule_ids(),
+                fingerprint: fingerprint(&request, &config.cwd, RULESET_V2),
+            });
+            let denial = verdict.findings.first().map_or_else(
+                || "command blocked".to_owned(),
+                |finding| finding.reason.clone(),
+            );
+            return UserShellOutcome {
+                denial: Some(denial),
+                error: Some("command_blocked"),
+                ..UserShellOutcome::failed(mode, cwd, "command_blocked")
+            };
+        }
+        Err(_) => return UserShellOutcome::failed(mode, cwd, "internal_error"),
+    };
+
+    config.audit.record(ShellAuditEvent {
+        kind: ShellAuditKind::Executed,
+        level: plan.verdict.level,
+        ruleset: plan.verdict.ruleset.clone(),
+        rule_ids: plan.verdict.rule_ids(),
+        fingerprint: fingerprint(&request, &config.cwd, RULESET_V2),
+    });
+
+    let started = Instant::now();
+    let capture = match config
+        .executor
+        .execute(
+            ExecRequest {
+                plan,
+                capture_max_bytes: MAX_CAPTURE_BYTES_PER_STREAM,
+            },
+            cancel,
+        )
+        .await
+    {
+        Ok(capture) => capture,
+        Err(error) => {
+            let mut outcome = UserShellOutcome::failed(mode, cwd, map_exec_error(&error));
+            outcome.duration_ms = elapsed_ms(started);
+            if error == ShellError::Cancelled {
+                outcome.cancelled = true;
+                outcome.error = None;
+            }
+            return outcome;
+        }
+    };
+    let duration_ms = elapsed_ms(started);
+
+    let merged = merge_captures(capture.stdout, capture.stderr);
+    let mut outcome = UserShellOutcome {
+        exit_code: Some(capture.status),
+        duration_ms,
+        cwd,
+        sandbox: mode,
+        output_tail: String::new(),
+        truncated: merged.facts.capture_truncated,
+        cancelled: false,
+        denial: None,
+        error: None,
+    };
+
+    if merged.raw.contains(&0) {
+        outcome.output_tail = BINARY_OUTPUT_PLACEHOLDER.to_owned();
+    } else {
+        let limits = OutputLimits {
+            max_bytes: SHELL_MAX_OUTPUT_BYTES,
+            max_capture_bytes: MAX_MERGED_CAPTURE_BYTES,
+            max_lines: Some(DEFAULT_MAX_LINES),
+            retention: Retention::Tail,
+            lines: None,
+        };
+        match process(&merged.raw, &merged.facts, &limits, &config.redaction) {
+            Ok(processed) => {
+                outcome.output_tail = strip_merge_headers(&processed.text);
+                outcome.truncated = processed.meta.truncated;
+            }
+            Err(_) => {
+                outcome.error = Some("internal_error");
+            }
+        }
+    }
+
+    if capture.timed_out {
+        outcome.error = Some("timeout");
+    }
+    if capture.denied {
+        outcome.denial = Some(SANDBOX_DENIED_NOTICE.to_owned());
+    }
+    outcome
+}
+
+/// Maps an executor failure onto the frozen user-shell error spelling.
+fn map_exec_error(error: &ShellError) -> &'static str {
+    match error {
+        ShellError::ToolTimeout { .. } => "timeout",
+        ShellError::SandboxUnavailable
+        | ShellError::SandboxProxyUnavailable
+        | ShellError::SandboxProxyFailure => "sandbox_unavailable",
+        ShellError::Spawn { .. } => "spawn_failed",
+        ShellError::Io { .. } | ShellError::Internal { .. } => "internal_error",
+        ShellError::InvalidParams { .. }
+        | ShellError::Blocked { .. }
+        | ShellError::ApprovalDenied
+        | ShellError::Cancelled => "internal_error",
+    }
+}
+
+/// Removes the fixed stdout/stderr merge frames and the blank edges they leave.
+fn strip_merge_headers(text: &str) -> String {
+    text.replacen(STDOUT_HEADER, "", 1)
+        .replacen(STDERR_HEADER, "", 1)
+        .trim_matches('\n')
+        .to_owned()
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}

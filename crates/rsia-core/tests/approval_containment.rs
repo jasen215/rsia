@@ -1,0 +1,314 @@
+//! The bounded-containment matrix (spec 45.9 §3.5, AC-5, AC-6, AC-7).
+
+mod support;
+
+use rsia_core::permissions::RiskKind;
+use rsia_core::tools::shell::{
+    Plan, RiskLevel, RiskVerdict, SandboxCapabilities, ShellError, WriteApproval, containable,
+    evaluate,
+};
+use support::shell::request;
+
+fn verdict(kind: RiskKind, rule_id: &str, extra: &[(&str, RiskKind, RiskLevel)]) -> RiskVerdict {
+    let mut verdict = RiskVerdict::new(RiskLevel::Confirm);
+    verdict.add_kind(RiskLevel::Confirm, kind, rule_id, "test finding");
+    for (rule_id, kind, level) in extra {
+        verdict.add_kind(*level, *kind, *rule_id, "test finding");
+    }
+    verdict
+}
+
+#[test]
+fn network_package_operator_and_wrappers_are_containable() {
+    for (kind, rule_id) in [
+        (RiskKind::Interpreter, "shell.risk.interpreter"),
+        (RiskKind::ExecVehicle, "shell.risk.exec_vehicle"),
+        // The classifier represents an opaque command as `Other` plus the
+        // opaque rule id; there is no `RiskKind::Opaque` variant.
+        (RiskKind::Other, "shell.risk.opaque"),
+        (RiskKind::Unknown, "shell.risk.unknown"),
+        (RiskKind::Network, "shell.risk.read_only"),
+        (RiskKind::Package, "shell.risk.package"),
+        (RiskKind::Operator, "shell.risk.wrapper"),
+        (RiskKind::Operator, "shell.risk.wrapper_unresolved"),
+    ] {
+        assert!(
+            containable(
+                &verdict(kind, rule_id, &[]),
+                &SandboxCapabilities::enforced()
+            ),
+            "{kind:?} {rule_id}"
+        );
+    }
+    assert!(containable(
+        &verdict(
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+            &[("shell.risk.package", RiskKind::Package, RiskLevel::Confirm)]
+        ),
+        &SandboxCapabilities::enforced()
+    ));
+}
+
+#[test]
+fn an_unclassified_payload_is_containable_under_proxy() {
+    assert!(containable(
+        &verdict(RiskKind::Other, "shell.risk.payload_unparsed", &[]),
+        &SandboxCapabilities::files_only_proxy()
+    ));
+}
+
+#[test]
+fn network_open_and_files_off_are_not_containable() {
+    let verdict = verdict(RiskKind::Interpreter, "shell.risk.interpreter", &[]);
+    for caps in [
+        SandboxCapabilities::files_only_allow(),
+        SandboxCapabilities::unavailable(),
+        SandboxCapabilities::danger_full_access(),
+    ] {
+        assert!(!containable(&verdict, &caps), "{caps:?}");
+    }
+}
+
+#[test]
+fn destructive_hardline_path_and_wrapper_unverified_are_not_containable() {
+    let caps = SandboxCapabilities::enforced();
+    assert!(!containable(
+        &verdict(
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+            &[(
+                "shell.risk.destructive",
+                RiskKind::Destructive,
+                RiskLevel::Confirm
+            )]
+        ),
+        &caps
+    ));
+    assert!(!containable(
+        &verdict(
+            RiskKind::Interpreter,
+            "shell.risk.interpreter",
+            &[(
+                "shell.hardline.system_command",
+                RiskKind::Other,
+                RiskLevel::Deny
+            )]
+        ),
+        &caps
+    ));
+    assert!(!containable(
+        &verdict(RiskKind::Destructive, "shell.risk.destructive", &[]),
+        &caps
+    ));
+    assert!(!containable(
+        &verdict(
+            RiskKind::Interpreter,
+            "shell.risk.interpreter",
+            &[(
+                "shell.path.cwd_outside_roots",
+                RiskKind::Other,
+                RiskLevel::Deny
+            )]
+        ),
+        &caps
+    ));
+    assert!(!containable(
+        &verdict(
+            RiskKind::Unknown,
+            "shell.risk.unknown",
+            &[(
+                "shell.risk.wrapper_unverified",
+                RiskKind::Other,
+                RiskLevel::Confirm
+            )]
+        ),
+        &caps
+    ));
+}
+
+fn plan_for(
+    argv: &[&str],
+    capabilities: SandboxCapabilities,
+    write_approval: WriteApproval,
+) -> Plan {
+    let fixture = support::shell::fixture();
+    let mut policy = fixture.policy;
+    policy.capabilities = capabilities;
+    policy.write_approval = write_approval;
+    evaluate(&request(argv), &policy, &fixture.rw, None).unwrap()
+}
+
+#[test]
+fn an_enforced_interpreter_verdict_becomes_contained() {
+    let plan = plan_for(
+        &["python3", "-c", "print(1)"],
+        SandboxCapabilities::enforced(),
+        WriteApproval::Bounded,
+    );
+    assert_eq!(plan.verdict.level, RiskLevel::Contained);
+}
+
+#[test]
+fn a_destructive_verdict_stays_confirm_under_enforced() {
+    let plan = plan_for(
+        &["rm", "src/main.rs"],
+        SandboxCapabilities::enforced(),
+        WriteApproval::Bounded,
+    );
+    assert_eq!(plan.verdict.level, RiskLevel::Confirm);
+}
+
+#[test]
+fn write_approval_all_still_asks_after_containment() {
+    let plan = plan_for(
+        &["python3", "-c", "print(1)"],
+        SandboxCapabilities::enforced(),
+        WriteApproval::All,
+    );
+    assert_eq!(plan.verdict.level, RiskLevel::Confirm);
+}
+
+#[test]
+fn files_only_proxy_contains_style_findings() {
+    for argv in [
+        &["python3", "-c", "print(1)"][..],
+        &["some-unknown-binary"][..],
+        &["bash", "-c", "git ls-files | wc -l"][..],
+    ] {
+        let plan = plan_for(
+            argv,
+            SandboxCapabilities::files_only_proxy(),
+            WriteApproval::Bounded,
+        );
+        assert_eq!(plan.verdict.level, RiskLevel::Contained, "{argv:?}");
+    }
+}
+
+#[test]
+fn a_version_probe_never_prompts_under_proxy() {
+    let plan = plan_for(
+        &["rustc", "--version"],
+        SandboxCapabilities::files_only_proxy(),
+        WriteApproval::Bounded,
+    );
+    assert!(matches!(
+        plan.verdict.level,
+        RiskLevel::Safe | RiskLevel::Contained
+    ));
+}
+
+#[test]
+fn files_only_allow_keeps_style_findings_confirm() {
+    for argv in [
+        &["python3", "-c", "print(1)"][..],
+        &["bash", "-c", "git ls-files | wc -l"][..],
+        &["some-unknown-binary"][..],
+    ] {
+        let plan = plan_for(
+            argv,
+            SandboxCapabilities::files_only_allow(),
+            WriteApproval::Bounded,
+        );
+        assert_eq!(plan.verdict.level, RiskLevel::Confirm, "{argv:?}");
+    }
+}
+
+#[test]
+fn curl_makes_no_shell_prompt_under_proxy() {
+    let caps = SandboxCapabilities::files_only_proxy();
+    for host in ["https://allowed.example", "https://unknown.example"] {
+        let plan = plan_for(&["curl", host], caps, WriteApproval::Bounded);
+        // A remote fetch to stdout is already `Safe` in the classifier, which
+        // is stronger than `Contained`: no shell approval either way. The host
+        // decision belongs to the proxy (139.1), never to this verdict; host
+        // admission is proven only by 139.1's proxy tests.
+        assert!(
+            matches!(plan.verdict.level, RiskLevel::Safe | RiskLevel::Contained),
+            "{host}: {:?}",
+            plan.verdict.level
+        );
+    }
+}
+
+#[test]
+fn proxy_containment_keeps_hardline_and_destructive() {
+    let fixture = support::shell::fixture();
+    let mut policy = fixture.policy.clone();
+    policy.capabilities = SandboxCapabilities::files_only_proxy();
+    // `rm -rf /` is the hardline refusal (`shell.hardline.root_remove`); it
+    // never reaches the delete channel.
+    let error = evaluate(&request(&["rm", "-rf", "/"]), &policy, &fixture.rw, None)
+        .expect_err("a hardline delete is blocked, never prompted");
+    let verdict = match error {
+        ShellError::Blocked { verdict } => verdict,
+        other => panic!("a hardline delete is blocked, never prompted: {other:?}"),
+    };
+    assert_eq!(verdict.level, RiskLevel::Deny);
+    assert!(
+        verdict
+            .rule_ids()
+            .iter()
+            .any(|rule_id| rule_id == "shell.hardline.root_remove"),
+        "{:?}",
+        verdict.rule_ids()
+    );
+
+    let outside = plan_for(
+        &["rm", "src/main.rs"],
+        policy.capabilities,
+        WriteApproval::Bounded,
+    );
+    assert_eq!(outside.verdict.level, RiskLevel::Confirm);
+}
+
+#[test]
+fn permission_changes_keep_their_prompt_under_bounded_capabilities() {
+    let programs = [
+        &["chmod", "600", "src/main.rs"][..],
+        &["chown", "user", "src/main.rs"][..],
+        &["setfacl", "-m", "u:user:r", "src/main.rs"][..],
+        &["xattr", "-w", "key", "value", "src/main.rs"][..],
+    ];
+    for caps in [
+        SandboxCapabilities::enforced(),
+        SandboxCapabilities::files_only_proxy(),
+    ] {
+        for argv in programs {
+            let plan = plan_for(argv, caps, WriteApproval::Bounded);
+            assert_eq!(plan.verdict.level, RiskLevel::Confirm, "{argv:?} {caps:?}");
+        }
+    }
+}
+
+#[test]
+fn an_allowlist_miss_keeps_its_prompt_under_bounded_capabilities() {
+    let fixture = support::shell::fixture();
+    for caps in [
+        SandboxCapabilities::enforced(),
+        SandboxCapabilities::files_only_proxy(),
+    ] {
+        let mut policy = fixture.policy.clone();
+        policy.capabilities = caps;
+        policy.allowed_commands = vec!["git".to_owned()];
+        policy.require_approval_for_unknown = true;
+        let plan = evaluate(
+            &request(&["touch", "tmp-rsia-allowlist.txt"]),
+            &policy,
+            &fixture.rw,
+            None,
+        )
+        .expect("the write evaluates");
+        assert_eq!(plan.verdict.level, RiskLevel::Confirm, "{caps:?}");
+    }
+}
+
+#[test]
+fn write_approval_all_still_asks_under_proxy() {
+    let plan = plan_for(
+        &["python3", "-c", "print(1)"],
+        SandboxCapabilities::files_only_proxy(),
+        WriteApproval::All,
+    );
+    assert_eq!(plan.verdict.level, RiskLevel::Confirm);
+}

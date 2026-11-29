@@ -1,0 +1,570 @@
+//! The command execution port and the reference Tokio implementation
+//! (spec 52 §4.5-4.6).
+//!
+//! Spec 53 supplies the OS isolation boundary by implementing
+//! [`CommandExecutor`]. `TokioExecutor` starts real processes, enforces the
+//! deadline with a process group, and bounds both streams; it does not claim
+//! any filesystem or network isolation. The process mechanics themselves live
+//! in [`crate::process`] so the sandbox backend can reuse them.
+
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use rsia_extension::{
+    CallCtx, CancelToken, Limits, Sandbox, SandboxError, SandboxRequest, SeamFuture,
+};
+use rsia_protocol::{SandboxMode, SessionId, TurnId};
+use tokio::io::AsyncRead;
+use tokio::process::Command;
+
+use super::capture::CapturedStream;
+use super::error::ShellError;
+use super::types::{Launch, Plan};
+use crate::domain::WorkspaceRoot;
+use crate::permissions::ExternalRoot;
+use crate::process::exec::{self, ProcessError};
+use crate::sandbox::audit::{SandboxAuditEvent, SandboxAuditKind, SandboxAuditSink};
+use crate::sandbox::bridge::BRIDGE_SOCKET_ENV;
+use crate::sandbox::classify::{Classified, classify};
+use crate::sandbox::clock::{Clock, SystemClock};
+use crate::sandbox::config::{NetworkEgress, SandboxConfig};
+use crate::sandbox::env::validate_passthrough;
+use crate::sandbox::proxy::{ProxyDenial, SessionProxy};
+use crate::sandbox::types::{BackendPreference, ProbeReport, SandboxBackend};
+use crate::sandbox::{GateOutcome, gate};
+
+pub use crate::process::exec::SIGTERM_GRACE_MS;
+
+/// One execution request.
+#[derive(Debug, Clone)]
+pub struct ExecRequest {
+    /// The launcher, working directory, environment, and deadline.
+    pub plan: Plan,
+    /// Per-stream capture ceiling.
+    pub capture_max_bytes: usize,
+}
+
+/// The status and bounded streams of one finished command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandCapture {
+    /// The exit code, or `128 + signal` on Unix.
+    pub status: i32,
+    /// Whether the deadline or cancellation stopped it.
+    pub timed_out: bool,
+    /// Wall-clock duration.
+    pub duration_ms: u64,
+    /// Bounded stdout.
+    pub stdout: CapturedStream,
+    /// Bounded stderr.
+    pub stderr: CapturedStream,
+    /// Whether the sandbox refused an operation the command attempted.
+    pub denied: bool,
+    /// Why the command was denied, when it was.
+    pub denial_reason: Option<DenialReason>,
+    /// The deduplicated hosts the proxy refused, capped by the executor.
+    pub denied_hosts: Vec<String>,
+}
+
+/// The policy that denied a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenialReason {
+    /// The backend's own denial dialect matched.
+    Sandbox,
+    /// The session proxy refused the target.
+    ProxyDenied,
+}
+
+impl DenialReason {
+    /// The frozen wire spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sandbox => "sandbox",
+            Self::ProxyDenied => "proxy_denied",
+        }
+    }
+}
+
+/// Starts one command and returns its bounded capture.
+pub trait CommandExecutor: Send + Sync {
+    /// Runs `request`, honouring `cancel`.
+    fn execute(
+        &self,
+        request: ExecRequest,
+        cancel: CancelToken,
+    ) -> SeamFuture<'_, Result<CommandCapture, ShellError>>;
+}
+
+/// The seam that rebuilds the turn's sandbox when external roots are mounted.
+///
+/// A call that mounts an external root must run under a ruleset that grants
+/// that root. Returning `None` (or an error) fails the call closed: the shell
+/// never falls back to an executor that would not enforce the mount.
+pub trait SandboxRebinder: Send + Sync {
+    /// Builds an executor whose sandbox grants `external` beside
+    /// `workspace_roots`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShellError::SandboxUnavailable`] when no sandbox can be built.
+    fn rebind<'a>(
+        &'a self,
+        workspace_roots: &'a [WorkspaceRoot],
+        external: &'a [ExternalRoot],
+    ) -> SeamFuture<'a, Result<Option<Arc<dyn CommandExecutor>>, ShellError>>;
+}
+
+/// A rebinder that never yields an executor.
+///
+/// A turn that mounts no external root never consults its rebinder, so this is
+/// the inert default for callers that do not carry a sandbox service.
+pub struct UnavailableRebinder;
+
+impl SandboxRebinder for UnavailableRebinder {
+    fn rebind<'a>(
+        &'a self,
+        _workspace_roots: &'a [WorkspaceRoot],
+        _external: &'a [ExternalRoot],
+    ) -> SeamFuture<'a, Result<Option<Arc<dyn CommandExecutor>>, ShellError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// The reference executor. It performs no OS isolation.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TokioExecutor;
+
+impl TokioExecutor {
+    /// A new reference executor.
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl CommandExecutor for TokioExecutor {
+    fn execute(
+        &self,
+        request: ExecRequest,
+        cancel: CancelToken,
+    ) -> SeamFuture<'_, Result<CommandCapture, ShellError>> {
+        Box::pin(async move { run(request, cancel).await })
+    }
+}
+
+async fn run(request: ExecRequest, cancel: CancelToken) -> Result<CommandCapture, ShellError> {
+    let plan = &request.plan;
+    let mut command = match &plan.launch {
+        Launch::Argv(argv) => {
+            if argv.is_empty() {
+                return Err(ShellError::Spawn {
+                    detail: "argv is empty".to_owned(),
+                });
+            }
+            let mut command = Command::new(&argv[0]);
+            command.args(&argv[1..]);
+            command
+        }
+        Launch::Shell {
+            shell,
+            command: command_line,
+        } => {
+            let mut command = Command::new(shell);
+            command.arg("-c").arg(command_line);
+            command
+        }
+    };
+    command
+        .current_dir(&plan.cwd)
+        .env_clear()
+        .envs(plan.env.iter().map(|(key, value)| (key, value)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let capture = exec::run(
+        &mut command,
+        plan.timeout_ms,
+        cancel,
+        request.capture_max_bytes,
+        2_000,
+    )
+    .await
+    .map_err(map_process_error)?;
+    Ok(CommandCapture {
+        status: capture.status,
+        timed_out: capture.timed_out,
+        duration_ms: capture.duration_ms,
+        stdout: capture.stdout,
+        stderr: capture.stderr,
+        denied: false,
+        denial_reason: None,
+        denied_hosts: Vec::new(),
+    })
+}
+
+/// Runs shell commands through the OS sandbox, or refuses to run them.
+///
+/// Construction is the gate: a tool that requires full isolation either gets a
+/// sandbox or fails with [`ShellError::SandboxUnavailable`]. The only path that
+/// runs unsandboxed is an explicit `danger-full-access` turn with
+/// `allow_unavailable`, and that path is audited before any command runs.
+pub struct SandboxExecutor {
+    sandbox: Option<Arc<dyn Sandbox>>,
+    backend: SandboxBackend,
+    fallback: Option<TokioExecutor>,
+    network_egress: NetworkEgress,
+    proxy: Option<Arc<dyn SessionProxy>>,
+    audit: Arc<dyn SandboxAuditSink>,
+    context: ExecutorAudit,
+    requested: BackendPreference,
+}
+
+/// The turn identity and once-per-turn latch the sandbox audit needs.
+///
+/// The latch is shared by the turn's executor and every rebind of it, so the
+/// network egress record is emitted exactly once per turn even when external
+/// roots force a new executor.
+#[derive(Debug, Clone)]
+pub struct ExecutorAudit {
+    /// The turn this executor serves; `None` for a user shell run, which has no
+    /// turn to name.
+    pub turn_id: Option<TurnId>,
+    /// The session this turn belongs to.
+    pub session_id: SessionId,
+    /// Whether the turn has already recorded its network egress event.
+    pub network_egress_notified: Arc<AtomicBool>,
+    /// Whether the turn has already recorded its proxy denial event.
+    pub proxy_denied_notified: Arc<AtomicBool>,
+}
+
+impl SandboxExecutor {
+    /// Builds the restricted executor for one tool and turn mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShellError::SandboxUnavailable`] when the gate refuses the
+    /// call, or when it permits sandboxed execution but no sandbox is supplied.
+    pub fn new(
+        report: Arc<ProbeReport>,
+        config: &SandboxConfig,
+        mode: SandboxMode,
+        sandbox: Option<Arc<dyn Sandbox>>,
+        audit: Arc<dyn SandboxAuditSink>,
+        context: ExecutorAudit,
+    ) -> Result<Self, ShellError> {
+        let executor = match gate::check(
+            &report,
+            config,
+            crate::tools::shell::provider::SHELL_EXEC_ID,
+            mode,
+        ) {
+            GateOutcome::Refused { .. } => Err(ShellError::SandboxUnavailable),
+            GateOutcome::PermittedUnavailable => {
+                audit.record(SandboxAuditEvent {
+                    kind: SandboxAuditKind::AllowUnavailable,
+                    requested: report.requested,
+                    selected: report.selected,
+                    reasons: unavailable_reasons(&report),
+                    turn_id: None,
+                    session_id: None,
+                });
+                Ok(Self {
+                    sandbox: None,
+                    backend: report.selected,
+                    fallback: Some(TokioExecutor::new()),
+                    network_egress: config.network_egress,
+                    proxy: None,
+                    audit: Arc::clone(&audit),
+                    context: context.clone(),
+                    requested: report.requested,
+                })
+            }
+            GateOutcome::Permitted => match sandbox {
+                Some(sandbox) => Ok(Self {
+                    sandbox: Some(sandbox),
+                    backend: report.selected,
+                    fallback: None,
+                    network_egress: config.network_egress,
+                    proxy: None,
+                    audit: Arc::clone(&audit),
+                    context: context.clone(),
+                    requested: report.requested,
+                }),
+                None => Err(ShellError::SandboxUnavailable),
+            },
+        }?;
+        emit_network_egress_audit(&report, config, &context, audit.as_ref());
+        Ok(executor)
+    }
+
+    /// Attach the session proxy this executor must use for every call.
+    #[must_use]
+    pub fn with_proxy(mut self, proxy: Arc<dyn SessionProxy>) -> Self {
+        self.proxy = Some(proxy);
+        self
+    }
+
+    async fn run(
+        &self,
+        request: ExecRequest,
+        cancel: CancelToken,
+    ) -> Result<CommandCapture, ShellError> {
+        if let Some(fallback) = &self.fallback {
+            return fallback.execute(request, cancel).await;
+        }
+        let Some(sandbox) = &self.sandbox else {
+            return Err(ShellError::SandboxUnavailable);
+        };
+        if self.network_egress == NetworkEgress::Proxy && self.proxy.is_none() {
+            return Err(ShellError::SandboxProxyUnavailable);
+        }
+        let ExecRequest {
+            plan,
+            capture_max_bytes,
+        } = request;
+        validate_env(&plan.env)?;
+
+        let argv = match plan.launch {
+            Launch::Argv(argv) => argv,
+            Launch::Shell { shell, command } => vec![
+                shell.to_string_lossy().into_owned(),
+                "-c".to_owned(),
+                command,
+            ],
+        };
+        let window_start = SystemClock.now();
+        let mut sandbox_request = SandboxRequest::new(argv, plan.cwd.to_string_lossy());
+        sandbox_request.env = plan.env;
+        if self.network_egress == NetworkEgress::Proxy {
+            sandbox_request.proxy = self.proxy.as_ref().map(|proxy| proxy.endpoint());
+            if self.backend == SandboxBackend::Bubblewrap
+                && let Some(socket) = self.proxy.as_ref().and_then(|proxy| proxy.bridge_socket())
+            {
+                sandbox_request
+                    .env
+                    .push((BRIDGE_SOCKET_ENV.to_owned(), socket.display().to_string()));
+            }
+        }
+
+        let limits = Limits::new(plan.timeout_ms, capture_max_bytes);
+        let ctx = CallCtx::new(None, None, &limits, &cancel);
+        let started = Instant::now();
+        let output = sandbox
+            .execute(sandbox_request, &ctx)
+            .await
+            .map_err(|error| map_sandbox_error(error, plan.timeout_ms))?;
+        if self.network_egress == NetworkEgress::Proxy
+            && self
+                .proxy
+                .as_ref()
+                .is_some_and(|proxy| !proxy.is_listening())
+        {
+            return Err(ShellError::SandboxProxyFailure);
+        }
+        let denials = self
+            .proxy
+            .as_ref()
+            .map(|proxy| proxy.denials_since(window_start))
+            .unwrap_or_default();
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let classified = classify(self.backend, output.status, &output.stderr);
+        if matches!(classified, Classified::RunnerFault { .. }) {
+            return Err(ShellError::SandboxUnavailable);
+        }
+        if let Classified::Spawn { detail } = classified {
+            return Err(ShellError::Spawn { detail });
+        }
+        let (denied, denial_reason, denied_hosts) = if denials.is_empty() {
+            let denied = matches!(classified, Classified::Denied);
+            (denied, denied.then_some(DenialReason::Sandbox), Vec::new())
+        } else {
+            let hosts = unique_hosts(&denials, 8);
+            emit_proxy_denied_audit(
+                &denials,
+                self.audit.as_ref(),
+                &self.context,
+                self.requested,
+                self.backend,
+            );
+            (true, Some(DenialReason::ProxyDenied), hosts)
+        };
+        let (stdout, stderr) = match output.capture {
+            Some(totals) => (
+                exact_stream("stdout", output.stdout, totals.stdout_bytes)?,
+                exact_stream("stderr", output.stderr, totals.stderr_bytes)?,
+            ),
+            None => (
+                CapturedStream::from_bounded(output.stdout, capture_max_bytes),
+                CapturedStream::from_bounded(output.stderr, capture_max_bytes),
+            ),
+        };
+        Ok(CommandCapture {
+            status: output.status,
+            timed_out: false,
+            duration_ms,
+            stdout,
+            stderr,
+            denied,
+            denial_reason,
+            denied_hosts,
+        })
+    }
+}
+
+/// Records that the turn runs with network egress permitted, once per turn.
+///
+/// The gate already accepted this call, so the record describes a real policy
+/// outcome rather than an attempt. Both the configuration and the report must
+/// say `allow`: a report probed under `deny` can never be audited as an allowed
+/// turn even if `shell.exec` leaves `require_full_for`. A rebind shares the
+/// latch and stays silent.
+fn emit_network_egress_audit(
+    report: &ProbeReport,
+    config: &SandboxConfig,
+    context: &ExecutorAudit,
+    audit: &dyn SandboxAuditSink,
+) {
+    if config.network_egress != NetworkEgress::Allow
+        || !config.permits_report(report)
+        || report.network_egress != NetworkEgress::Allow
+    {
+        return;
+    }
+    if context.network_egress_notified.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    audit.record(SandboxAuditEvent {
+        kind: SandboxAuditKind::NetworkEgressAllowed,
+        requested: report.requested,
+        selected: report.selected,
+        reasons: vec![SandboxAuditKind::NetworkEgressAllowed.as_str().to_owned()],
+        turn_id: context.turn_id,
+        session_id: Some(context.session_id),
+    });
+}
+
+/// The first `limit` distinct hosts, in denial order.
+fn unique_hosts(denials: &[ProxyDenial], limit: usize) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    for denial in denials {
+        if !hosts.iter().any(|host| host == &denial.host) {
+            hosts.push(denial.host.clone());
+            if hosts.len() == limit {
+                break;
+            }
+        }
+    }
+    hosts
+}
+
+/// Record one `NetworkProxyDenied` per turn, with the count and first hosts.
+fn emit_proxy_denied_audit(
+    denials: &[ProxyDenial],
+    audit: &dyn SandboxAuditSink,
+    context: &ExecutorAudit,
+    requested: BackendPreference,
+    selected: SandboxBackend,
+) {
+    if context.proxy_denied_notified.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let mut reasons = vec![format!("count={}", denials.len())];
+    reasons.extend(unique_hosts(denials, 8));
+    audit.record(SandboxAuditEvent {
+        kind: SandboxAuditKind::NetworkProxyDenied,
+        requested,
+        selected,
+        reasons,
+        turn_id: context.turn_id,
+        session_id: Some(context.session_id),
+    });
+}
+
+impl CommandExecutor for SandboxExecutor {
+    fn execute(
+        &self,
+        request: ExecRequest,
+        cancel: CancelToken,
+    ) -> SeamFuture<'_, Result<CommandCapture, ShellError>> {
+        Box::pin(async move { self.run(request, cancel).await })
+    }
+}
+
+/// Reject a passthrough list that names a sanitized key.
+///
+/// The plan's environment was already filtered by p52, but the sandbox path
+/// must not rely on that: a key the sandbox strips would silently disagree
+/// with what the shell path promised, so construction fails instead.
+fn validate_env(env: &[(String, String)]) -> Result<(), ShellError> {
+    let keys: Vec<String> = env.iter().map(|(key, _)| key.clone()).collect();
+    validate_passthrough(&keys).map_err(|error| ShellError::InvalidParams {
+        field: "shell_env_passthrough".to_owned(),
+        message: error.to_string(),
+    })
+}
+
+/// The fixed reason identifiers that justify an audited bypass.
+fn unavailable_reasons(report: &ProbeReport) -> Vec<String> {
+    let mut reasons = crate::sandbox::status::attempt_reasons(report);
+    reasons.push(crate::sandbox::gate::SANDBOX_UNAVAILABLE.to_owned());
+    reasons
+}
+
+fn map_sandbox_error(error: SandboxError, timeout_ms: u64) -> ShellError {
+    match error {
+        SandboxError::SandboxTimeout => ShellError::ToolTimeout { timeout_ms },
+        SandboxError::Cancelled => ShellError::Cancelled,
+        SandboxError::SandboxUnavailable => ShellError::SandboxUnavailable,
+        SandboxError::ProxyUnavailable => ShellError::SandboxProxyUnavailable,
+        SandboxError::ProxyFailure => ShellError::SandboxProxyFailure,
+        SandboxError::InternalError => ShellError::Internal {
+            detail: error.to_string(),
+        },
+    }
+}
+
+fn map_process_error(error: ProcessError) -> ShellError {
+    match error {
+        ProcessError::Spawn { detail } => ShellError::Spawn { detail },
+        ProcessError::Io { detail } => ShellError::Io { detail },
+        ProcessError::Cancelled => ShellError::Cancelled,
+    }
+}
+
+/// Builds one stream from an exact count and its retained window.
+///
+/// # Errors
+///
+/// Returns [`ShellError::Internal`] when the count is smaller than the
+/// retained window, a combination an honest producer cannot report.
+fn exact_stream(
+    stream: &'static str,
+    bytes: Vec<u8>,
+    count: u64,
+) -> Result<CapturedStream, ShellError> {
+    let window = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    CapturedStream::from_total(bytes, count).ok_or_else(|| ShellError::Internal {
+        detail: format!(
+            "{stream} capture count {count} is smaller than its retained window of {window} bytes"
+        ),
+    })
+}
+
+/// Reads one stream to EOF, retaining only the bounded tail.
+///
+/// # Errors
+///
+/// Returns [`ShellError::Io`] when the stream cannot be read.
+pub async fn read_bounded<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+) -> Result<CapturedStream, ShellError> {
+    exec::read_bounded(reader, max)
+        .await
+        .map_err(|error| ShellError::Io {
+            detail: error.to_string(),
+        })
+}

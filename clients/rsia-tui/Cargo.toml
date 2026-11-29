@@ -1,0 +1,32 @@
+[package]
+name = "rsia-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rsia-client = { path = "../../crates/rsia-client" }
+rsia-command = { path = "../../crates/rsia-command" }
+rsia-keymap = { path = "../../crates/rsia-keymap" }
+rsia-protocol = { path = "../../crates/rsia-protocol" }
+rsia-ui-model = { path = "../../crates/rsia-ui-model" }
+ratatui.workspace = true
+terminal-colorsaurus.workspace = true
+arboard.workspace = true
+crossterm.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+unicode-width.workspace = true
+unicode-segmentation.workspace = true
+ulid.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+pulldown-cmark.workspace = true
+png.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

@@ -1,0 +1,19 @@
+: keep-alive
+event: delta
+id: 42
+retry: 250
+data: first line
+data: second line
+
+data: 你好
+
+: note
+
+data:data:
+data: tail
+
+event: ignored
+id: 9
+
+data
+

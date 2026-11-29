@@ -1,0 +1,68 @@
+[workspace]
+resolver = "3"
+
+members = ["crates/*", "services/*", "clients/rsia-*", "xtask"]
+default-members = ["crates/*", "services/*", "clients/rsia-*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+# Internal crates are not published yet; the three crates destined for
+# crates.io (protocol, client, testkit) flip this in their release feature.
+publish = false
+
+[workspace.dependencies]
+clap = { version = "=4.5.58", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "net", "io-util", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+toml = { version = "0.8", features = ["preserve_order"] }
+toml_edit = "0.22"
+unicode-normalization = "0.1"
+unicode-segmentation = "1"
+unicode-width = "0.2"
+sha2 = "0.10"
+regex = "1"
+thiserror = "2"
+tracing = "0.1"
+ulid = { version = "1", features = ["serde"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "socks"] }
+bytes = "1"
+futures-util = "0.3"
+ratatui = "0.30"
+terminal-colorsaurus = "1.0"
+arboard = "3.6"
+crossterm = { version = "0.29" }
+pulldown-cmark = { version = "0.13", default-features = false }
+base64 = "0.22"
+url = "2"
+zeroize = "1"
+png = "0.18"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = "warn"
+# Guardrails with no existing violations. They stay cheap because they only
+# fire on constructs nobody should add: debug leftovers, unfinished markers.
+# The panic family (`unwrap_used`, `expect_used`, `panic`) is intentionally not
+# here: clippy's `allow-*-in-tests` only covers `#[cfg(test)]` modules, not
+# `tests/` crates, so a workspace-level gate would flag every assertion in the
+# integration suite. That gate runs against production targets only in
+# `just lint`; see the "Rust conventions" section of `AGENTS.md`.
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+[profile.release]
+# `strip` alone measured: rsia-daemon 27.6 -> 21.3 MB, rsia-cli 12.8 -> 10.0 MB.
+strip = "symbols"
+lto = "fat"
+codegen-units = 1
+# `panic = "abort"` is intentionally absent: production paths in rsia-core
+# (context/build.rs) and rsia-extension (dispatch.rs) isolate panics with
+# `catch_unwind`, which abort would defeat.

@@ -1,0 +1,76 @@
+# Rust build output
+target/
+**/*.rs.bk
+*.pdb
+*.profraw
+*.profdata
+
+# Personal cargo config included by .cargo/config.toml
+.cargo/config.local.toml
+
+# Keep Cargo.lock for applications and workspaces.
+# Do not ignore Cargo.lock.
+
+# Local run data and databases
+/data/
+/logs/
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+
+# Build and coverage output
+/dist/
+/coverage/
+lcov.info
+tarpaulin-report.*
+*.log
+
+# Node and frontend tooling
+node_modules/
+.pnpm-store/
+.vite/
+.turbo/
+pnpm-debug.log*
+npm-debug.log*
+yarn-error.log*
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+*.p12
+
+# Editors and IDEs
+.idea/
+.vscode/
+.fleet/
+*.swp
+*.swo
+*.orig
+*.rej
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Local superpowers workspace
+docs/superpowers/
+
+# Local agent scratch (SDD ledger, briefs)
+.superpowers/
+
+# Isolated git worktrees (skill requirement: never commit worktree contents)
+/.worktrees/
+
+# Local knowledge system, keep local until the project stabilizes
+/AGENTS.md
+/AGENTS_zh.md
+/docs/README.md
+/docs/README_zh.md
+/docs/decisions/
+/docs/qualification/
+/docs/research/

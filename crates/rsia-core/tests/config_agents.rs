@@ -1,0 +1,282 @@
+//! The `[agents.<id>]` table: defaults, structural rejections, and
+//! publication-time validation (spec 28.2 §3.1-§3.7).
+
+use std::collections::BTreeMap;
+
+use rsia_core::config::{
+    AgentConfig, MAX_TOOL_ROUNDS_CEILING, ModelBinding, ModelCatalog, WorkspaceMode,
+    load_deployment, name_key, validate_agent_default, validate_agents,
+};
+use rsia_protocol::AgentId;
+
+struct Catalog;
+
+impl ModelCatalog for Catalog {
+    fn provider_exists(&self, provider: &str) -> bool {
+        provider == "moonshot"
+    }
+
+    fn has_model(&self, provider: &str, model: &str) -> bool {
+        provider == "moonshot" && model == "kimi-k2"
+    }
+}
+
+fn agent(name: &str) -> AgentConfig {
+    AgentConfig {
+        name: name.into(),
+        workspace_mode: WorkspaceMode::Follow,
+        default_workspace_id: None,
+        default_preset_id: None,
+        allowed_preset_ids: Vec::new(),
+        model: None,
+        route: None,
+        allowed_provider_ids: Vec::new(),
+        max_tool_rounds: None,
+        budget: None,
+        session_budget: None,
+    }
+}
+
+#[test]
+fn a_minimal_agent_table_uses_the_table_name_and_follow_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "[agents.scout]\n").unwrap();
+    let deployment = load_deployment(dir.path()).unwrap();
+    let id = AgentId::parse("scout").unwrap();
+    let agent = &deployment.agents[&id];
+    assert_eq!(agent.name, "scout");
+    assert_eq!(agent.workspace_mode, WorkspaceMode::Follow);
+    assert_eq!(agent.model, None);
+}
+
+#[test]
+fn a_legacy_agent_key_is_config_invalid_with_field_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[agents.scout]\nrole = \"x\"\n",
+    )
+    .unwrap();
+    let error = load_deployment(dir.path()).unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("agents"));
+    assert!(
+        error.message.starts_with("agents.scout:"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("role"), "{}", error.message);
+}
+
+#[test]
+fn an_unknown_workspace_mode_names_its_own_field() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[agents.scout]\nworkspace_mode = \"sometimes\"\n",
+    )
+    .unwrap();
+    let error = load_deployment(dir.path()).unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("agents.scout.workspace_mode"));
+}
+
+#[test]
+fn a_non_string_workspace_mode_reports_the_offending_value() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[agents.scout]\nworkspace_mode = 3\n",
+    )
+    .unwrap();
+    let error = load_deployment(dir.path()).unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("agents.scout.workspace_mode"));
+    assert!(
+        error.message.contains("expected a string"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains('3'), "{}", error.message);
+}
+
+#[test]
+fn an_invalid_id_is_rejected_with_a_suggestion() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "[agents.Scout]\n").unwrap();
+    let error = load_deployment(dir.path()).unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("agents"));
+    assert!(error.message.contains("Scout"), "{}", error.message);
+    assert!(error.message.contains("scout"), "{}", error.message);
+}
+
+#[test]
+fn a_half_written_model_is_a_structural_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[agents.scout.model]\nprovider_id = \"moonshot\"\n",
+    )
+    .unwrap();
+    let error = load_deployment(dir.path()).unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("agents"));
+    assert!(
+        error.message.starts_with("agents.scout:"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn fixed_without_a_workspace_names_the_workspace_field() {
+    let mut scout = agent("Scout");
+    scout.workspace_mode = WorkspaceMode::Fixed;
+    let agents = BTreeMap::from([(AgentId::parse("scout").unwrap(), scout)]);
+    let error = validate_agents(&agents, &Catalog).unwrap_err();
+    assert_eq!(
+        error.field.as_deref(),
+        Some("agents.scout.default_workspace_id")
+    );
+}
+
+#[test]
+fn an_effective_name_collision_names_both_agents() {
+    let agents = BTreeMap::from([
+        (AgentId::parse("scout").unwrap(), agent("Scout")),
+        (AgentId::parse("scout-2").unwrap(), agent("scout")),
+    ]);
+    let error = validate_agents(&agents, &Catalog).unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("agents.scout-2.name"));
+    assert!(error.message.contains("scout"), "{}", error.message);
+    assert!(error.message.contains("scout-2"), "{}", error.message);
+}
+
+#[test]
+fn a_binding_must_name_an_existing_provider_and_model() {
+    let mut scout = agent("Scout");
+    scout.model = Some(ModelBinding {
+        provider_id: "gone".into(),
+        model: "kimi-k2".into(),
+    });
+    let agents = BTreeMap::from([(AgentId::parse("scout").unwrap(), scout)]);
+    let error = validate_agents(&agents, &Catalog).unwrap_err();
+    assert_eq!(
+        error.field.as_deref(),
+        Some("agents.scout.model.provider_id")
+    );
+    assert!(error.message.contains("scout"), "{}", error.message);
+}
+
+#[test]
+fn a_binding_must_name_a_model_the_provider_lists() {
+    let mut scout = agent("Scout");
+    scout.model = Some(ModelBinding {
+        provider_id: "moonshot".into(),
+        model: "gpt-x".into(),
+    });
+    let agents = BTreeMap::from([(AgentId::parse("scout").unwrap(), scout)]);
+    let error = validate_agents(&agents, &Catalog).unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("agents.scout.model"));
+    assert!(error.message.contains("gpt-x"), "{}", error.message);
+    assert!(error.message.contains("scout"), "{}", error.message);
+}
+
+#[test]
+fn an_explicitly_empty_name_fills_from_the_table_name() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[agents.scout]\nname = \"\"\n",
+    )
+    .unwrap();
+    let deployment = load_deployment(dir.path()).unwrap();
+    let agent = &deployment.agents[&AgentId::parse("scout").unwrap()];
+    assert_eq!(agent.name, "scout");
+}
+
+#[test]
+fn an_empty_budget_table_folds_into_no_override() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[agents.scout]\n[agents.scout.budget]\n",
+    )
+    .unwrap();
+    let deployment = load_deployment(dir.path()).unwrap();
+    let agent = &deployment.agents[&AgentId::parse("scout").unwrap()];
+    assert_eq!(agent.budget, None);
+}
+
+#[test]
+fn name_key_folds_case_and_nfc() {
+    assert_eq!(name_key("Caf\u{e9}"), name_key("CAFE\u{301}"));
+    assert_eq!(name_key("Scout"), "scout");
+}
+
+#[test]
+fn a_tool_round_limit_above_the_ceiling_names_its_field() {
+    assert_eq!(MAX_TOOL_ROUNDS_CEILING, 10_000);
+    let mut scout = agent("Scout");
+    scout.max_tool_rounds = Some(MAX_TOOL_ROUNDS_CEILING + 1);
+    let agents = BTreeMap::from([(AgentId::parse("scout").unwrap(), scout)]);
+    let error = validate_agents(&agents, &Catalog).unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("agents.scout.max_tool_rounds"));
+}
+
+#[test]
+fn an_untrimmed_name_names_its_field() {
+    let agents = BTreeMap::from([(AgentId::parse("scout").unwrap(), agent(" Scout "))]);
+    let error = validate_agents(&agents, &Catalog).unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("agents.scout.name"));
+}
+
+#[test]
+fn the_agent_table_selects_a_default_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[agent]\ndefault_agent = \"scout\"\n\n[agents.scout]\n\n[agents.reviewer]\n",
+    )
+    .unwrap();
+    let deployment = load_deployment(dir.path()).unwrap();
+    let default = deployment
+        .agent
+        .and_then(|agent| agent.default_agent)
+        .expect("the default agent is parsed");
+    assert_eq!(default, AgentId::parse("scout").unwrap());
+}
+
+#[test]
+fn an_empty_agent_table_folds_into_absence() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[agent]\n\n[agents.scout]\n",
+    )
+    .unwrap();
+    let deployment = load_deployment(dir.path()).unwrap();
+    assert_eq!(deployment.agent, None);
+}
+
+#[test]
+fn a_default_agent_must_name_a_configured_agent() {
+    let agents = BTreeMap::from([(AgentId::parse("scout").unwrap(), agent("Scout"))]);
+    let missing = AgentId::parse("reviewer").unwrap();
+    let error = validate_agent_default(&agents, Some(&missing)).unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("agent.default_agent"));
+    assert!(error.message.contains("reviewer"), "{}", error.message);
+}
+
+#[test]
+fn an_unknown_agent_default_key_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[agent]\ndefault_agent = \"scout\"\ntypo = true\n\n[agents.scout]\n",
+    )
+    .unwrap();
+    let error = load_deployment(dir.path()).unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("agent.typo"));
+    assert!(
+        error.message.contains("unregistered key"),
+        "{}",
+        error.message
+    );
+}

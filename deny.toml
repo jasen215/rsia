@@ -1,0 +1,35 @@
+# Dependency policy enforced by `just audit` (spec 12 §3).
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    # The Rust standard library license; used by `winx`, the Windows-only
+    # backend crate behind `cap-std` (capability-rooted fs.read/fs.list).
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+    "Zlib",
+    "ISC",
+    "CDLA-Permissive-2.0",
+    # The Windows-only tail of `arboard` (the native clipboard backend):
+    # `arboard -> clipboard-win -> error-code`. The Boost license is
+    # OSI-approved and FSF-libre; rejecting it would drop Windows native
+    # clipboard support (spec 60.13 §3.6).
+    "BSL-1.0",
+]
+confidence-threshold = 0.8
+# Internal crates are `publish = false`; their license expressions are not
+# checked (cargo-deny's default is to check them).
+private = { ignore = true }
+
+[sources]
+# Unknown registries and unknown git sources are errors, not warnings.
+# Checked by `cargo deny check sources` (part of `just audit`).
+unknown-registry = "deny"
+unknown-git = "deny"
+
+[advisories]
+# Checked only when `cargo deny check advisories` runs (nightly, needs the
+# RustSec database); `just audit` stays offline.
+yanked = "deny"

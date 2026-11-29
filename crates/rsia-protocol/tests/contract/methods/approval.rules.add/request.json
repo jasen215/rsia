@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"req-1","method":"approval.rules.add","params":{"effect":"allow","matcher":{"access":"read","path":"/work/data","type":"path"},"note":"the data directory","protocol_version":"1.0","scope":"project"}}

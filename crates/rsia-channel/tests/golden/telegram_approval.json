@@ -1,0 +1,1 @@
+{"v":1,"html":"<b>Your approval is required (tool call)</b>\n\nrun_command ls -la\n\nValid until 12:30","kb":[[{"text":"Allow once","data":"/approve a1b2"},{"text":"Always allow","data":"/always a1b2"},{"text":"Deny","data":"/deny a1b2"}]]}

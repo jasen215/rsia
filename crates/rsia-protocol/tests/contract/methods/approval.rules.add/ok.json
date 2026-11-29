@@ -1,0 +1,1 @@
+{"active":true,"created_at":1793232000000,"effect":"allow","id":"prm_01JCE7Y8Z6QK4M2N8V3T5B9X1Z","matcher":{"access":"read","path":"/work/data","type":"path"},"scope":"project","summary":"always allow reading /work/data"}

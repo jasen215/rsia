@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"req-1","method":"turn.start","params":{"attachments":[],"idempotency_key":"idem-1","message":{"content":[{"text":"hello","type":"text"}],"created_at":1793232000000,"id":"01JCE7Y8Z6QK4M2N8V3T5B9X1M","is_error":false,"role":"user","source":{"producer":"client"}},"protocol_version":"1.0","request_id":"req-1"}}

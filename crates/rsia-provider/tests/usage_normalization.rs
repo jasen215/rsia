@@ -1,0 +1,87 @@
+use rsia_extension::ProviderError;
+use rsia_provider::usage::normalize_usage;
+
+#[test]
+fn openai_nested_cached_tokens_are_read() {
+    let usage = normalize_usage(&serde_json::json!({
+        "prompt_tokens": 100,
+        "completion_tokens": 10,
+        "prompt_tokens_details": {"cached_tokens": 40, "cache_write_tokens": 5}
+    }))
+    .unwrap();
+    assert_eq!(usage.input_tokens, 100);
+    assert_eq!(usage.output_tokens, 10);
+    assert_eq!(usage.cache_read_tokens, Some(40));
+    assert_eq!(usage.cache_write_tokens, Some(5));
+    assert_eq!(usage.prompt_tokens_total(), 100);
+}
+
+#[test]
+fn openai_top_level_cached_tokens_is_a_fallback() {
+    let usage = normalize_usage(&serde_json::json!({
+        "prompt_tokens": 100,
+        "cached_tokens": 30
+    }))
+    .unwrap();
+    assert_eq!(usage.cache_read_tokens, Some(30));
+    assert_eq!(usage.cache_write_tokens, None);
+}
+
+#[test]
+fn deepseek_hit_tokens_are_read_and_miss_tokens_are_not_writes() {
+    let usage = normalize_usage(&serde_json::json!({
+        "prompt_tokens": 90,
+        "prompt_cache_hit_tokens": 20,
+        "prompt_cache_miss_tokens": 70,
+        "completion_tokens": 3
+    }))
+    .unwrap();
+    assert_eq!(usage.cache_read_tokens, Some(20));
+    assert_eq!(usage.cache_write_tokens, None);
+}
+
+#[test]
+fn responses_input_details_are_read() {
+    let usage = normalize_usage(&serde_json::json!({
+        "input_tokens": 80,
+        "output_tokens": 4,
+        "input_tokens_details": {"cached_tokens": 10, "cache_write_tokens": 2}
+    }))
+    .unwrap();
+    assert_eq!(usage.input_tokens, 80);
+    assert_eq!(usage.cache_read_tokens, Some(10));
+    assert_eq!(usage.cache_write_tokens, Some(2));
+}
+
+#[test]
+fn anthropic_input_is_the_sum_of_uncached_and_cache() {
+    let usage = normalize_usage(&serde_json::json!({
+        "input_tokens": 10,
+        "output_tokens": 3,
+        "cache_read_input_tokens": 20,
+        "cache_creation_input_tokens": 5
+    }))
+    .unwrap();
+    assert_eq!(usage.input_tokens, 35);
+    assert_eq!(usage.prompt_tokens_total(), 35);
+    assert_eq!(usage.cache_read_tokens, Some(20));
+    assert_eq!(usage.cache_write_tokens, Some(5));
+}
+
+#[test]
+fn an_absent_cache_field_is_none_not_zero() {
+    let usage =
+        normalize_usage(&serde_json::json!({"prompt_tokens": 7, "completion_tokens": 1})).unwrap();
+    assert_eq!(usage.cache_read_tokens, None);
+    assert_eq!(usage.cache_write_tokens, None);
+}
+
+#[test]
+fn cache_tokens_above_the_prompt_total_are_a_decode_error() {
+    let error = normalize_usage(&serde_json::json!({
+        "prompt_tokens": 10,
+        "prompt_tokens_details": {"cached_tokens": 11}
+    }))
+    .unwrap_err();
+    assert!(matches!(error, ProviderError::DecodeError));
+}

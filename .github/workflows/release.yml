@@ -1,0 +1,107 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # rusqlite is bundled: the C sources need the target's compiler too.
+      - name: install cross toolchain (linux aarch64)
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: add rust target
+        run: rustup target add ${{ matrix.target }}
+      - name: build
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: cargo build --release --target ${{ matrix.target }} -p rsia-cli -p rsia-daemon
+      - name: assemble package
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          stage="dist/rsia-${version}-${{ matrix.target }}"
+          mkdir -p "$stage"
+          cp "target/${{ matrix.target }}/release/rsia" "$stage/rsia"
+          cp "target/${{ matrix.target }}/release/rsia-daemon" "$stage/rsia-daemon"
+          cp install.sh "$stage/install.sh"
+          tar czf "dist/rsia-${version}-${{ matrix.target }}.tar.gz" -C dist "rsia-${version}-${{ matrix.target }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  # Installs each package on a runner whose architecture matches the target
+  # (AC-5). A red verify job blocks the release job, so a broken or
+  # wrong-architecture package never publishes (spec 74 §5).
+  verify-install:
+    name: verify install (${{ matrix.target }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-13
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+      - name: install
+        run: |
+          tarball=$(ls rsia-*.tar.gz)
+          tar xzf "$tarball"
+          cd rsia-*/
+          PREFIX="$HOME/prefix" sh install.sh
+      - name: verify
+        run: |
+          "$HOME/prefix/bin/rsia" --version
+          "$HOME/prefix/bin/rsia-daemon" --version
+
+  release:
+    needs: verify-install
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*"
+          merge-multiple: true
+          path: dist
+      - name: release notes from the changelog
+        run: awk '/^## 0.1.0/{flag=1;next} /^## /{flag=0} flag' CHANGELOG.md > notes.md
+      - name: create the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "${GITHUB_REF_NAME}" --title "rsia ${GITHUB_REF_NAME}" --notes-file notes.md dist/*.tar.gz

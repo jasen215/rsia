@@ -1,0 +1,1 @@
+{"error":{"class":"conflict","code":"conflict","details":{"reason":"provider_exists"},"message":"provider `openai` already exists; rotate its credential with `rsia provider set-key openai`, or remove and re-add it to change the definition","retryable":false},"ok":false,"schema_version":1}

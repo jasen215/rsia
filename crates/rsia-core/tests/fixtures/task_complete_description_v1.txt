@@ -1,0 +1,14 @@
+Finish the delegated task and return the result to the parent. Call this exactly once, as your last
+action.
+
+- status: completed, failed, or blocked.
+- summary: what you did, led by outcomes.
+- artifacts: workspace-relative paths you created or changed.
+- evidence: commands, tests, file paths with line numbers, or output that supports the summary.
+- open_questions: anything the parent must decide.
+- budget_used: tokens and wall time you consumed.
+- reason: required when failed or blocked.
+
+Keep the whole envelope under 32 KiB. Large output belongs in a workspace file referenced from
+artifacts. A plain text answer without this call is not a result, and the parent cannot see your
+final message.

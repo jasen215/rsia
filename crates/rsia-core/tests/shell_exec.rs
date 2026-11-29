@@ -1,0 +1,185 @@
+//! Executor tests: capture, environment, timeout, and process groups (spec 52
+//! §4.5-4.6).
+
+mod support;
+
+use std::path::{Path, PathBuf};
+
+use rsia_core::tools::shell::{
+    CommandExecutor, ExecRequest, Launch, Plan, RiskLevel, RiskVerdict, ShellError, TokioExecutor,
+    read_bounded,
+};
+use rsia_extension::CancelToken;
+use tokio::io::AsyncReadExt;
+
+fn argv_plan(argv: &[&str], cwd: &Path, timeout_ms: u64) -> Plan {
+    Plan {
+        launch: Launch::Argv(argv.iter().map(|arg| (*arg).to_owned()).collect()),
+        cwd: cwd.to_path_buf(),
+        env: Vec::new(),
+        timeout_ms,
+        verdict: RiskVerdict::new(RiskLevel::Safe),
+        expanded_argv: None,
+        unwrapped: None,
+        paths: Vec::new(),
+        destructive_targets: Vec::new(),
+    }
+}
+
+fn request(plan: Plan, capture_max_bytes: usize) -> ExecRequest {
+    ExecRequest {
+        plan,
+        capture_max_bytes,
+    }
+}
+
+#[tokio::test]
+async fn captures_stdout_stderr_and_the_exit_code() {
+    let temp = tempfile::tempdir().unwrap();
+    let plan = argv_plan(
+        &["sh", "-c", "printf out; printf err >&2; exit 3"],
+        temp.path(),
+        30_000,
+    );
+    let capture = TokioExecutor::new()
+        .execute(request(plan, 256 * 1024), CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(capture.status, 3);
+    assert_eq!(capture.stdout.tail, b"out");
+    assert_eq!(capture.stderr.tail, b"err");
+    assert!(!capture.timed_out);
+    assert!(capture.duration_ms < 5_000);
+}
+
+#[tokio::test]
+async fn the_environment_contains_only_the_plan_environment() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut plan = argv_plan(&["sh", "-c", "printf %s \"$HOME\""], temp.path(), 30_000);
+    plan.env = vec![("PATH".into(), "/bin:/usr/bin".into())];
+    let capture = TokioExecutor::new()
+        .execute(request(plan, 1024), CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(capture.stdout.tail, b"");
+}
+
+#[tokio::test]
+async fn a_timeout_terminates_the_whole_process_group() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("child.pid");
+    let script = format!("sleep 30 & echo $! > {}; wait", marker.display());
+    let plan = argv_plan(&["sh", "-c", &script], temp.path(), 500);
+    let started = std::time::Instant::now();
+    let capture = TokioExecutor::new()
+        .execute(request(plan, 1024), CancelToken::new())
+        .await
+        .unwrap();
+    assert!(capture.timed_out);
+    assert_eq!(capture.status, 124);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let pid = std::fs::read_to_string(&marker).unwrap().trim().to_string();
+    let pid = pid.parse().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while process_exists(pid) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!process_exists(pid), "child survived the timeout");
+}
+
+#[tokio::test]
+async fn a_cancel_terminates_the_command() {
+    let temp = tempfile::tempdir().unwrap();
+    let cancel = CancelToken::new();
+    let plan = argv_plan(&["sleep", "30"], temp.path(), 30_000);
+    let executor = TokioExecutor::new();
+    let call = executor.execute(request(plan, 1024), cancel.clone());
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        cancel.cancel();
+    });
+    assert!(matches!(call.await, Err(ShellError::Cancelled)));
+}
+
+#[tokio::test]
+async fn read_bounded_materializes_at_most_the_cap() {
+    let mut source = tokio::io::repeat(b'x').take(1024 * 1024);
+    let capture = read_bounded(&mut source, 4096).await.unwrap();
+    assert_eq!(capture.tail.len(), 4096);
+    assert_eq!(capture.total, 1024 * 1024);
+    assert!(capture.truncated);
+}
+
+#[tokio::test]
+async fn a_missing_program_is_a_spawn_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let plan = argv_plan(&["definitely-not-a-real-program-xyz"], temp.path(), 30_000);
+    assert!(matches!(
+        TokioExecutor::new()
+            .execute(request(plan, 1024), CancelToken::new())
+            .await,
+        Err(ShellError::Spawn { .. })
+    ));
+}
+
+#[tokio::test]
+async fn large_parallel_streams_do_not_deadlock_and_are_capped() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = "dd if=/dev/zero bs=1024 count=512 2>/dev/null | tr '\\0' a; \
+                  dd if=/dev/zero bs=1024 count=512 2>/dev/null | tr '\\0' b >&2";
+    let plan = argv_plan(&["sh", "-c", script], temp.path(), 30_000);
+    let capture = TokioExecutor::new()
+        .execute(request(plan, 4096), CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(capture.stdout.tail.len(), 4096);
+    assert_eq!(capture.stderr.tail.len(), 4096);
+    assert!(capture.stdout.truncated);
+    assert!(capture.stderr.truncated);
+    assert_eq!(capture.stdout.tail, vec![b'a'; 4096]);
+    assert_eq!(capture.stderr.tail, vec![b'b'; 4096]);
+}
+
+#[tokio::test]
+async fn argv_metacharacters_are_literal_in_real_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let plan = argv_plan(&["printf", "%s", "a;b|&>"], temp.path(), 30_000);
+    let capture = TokioExecutor::new()
+        .execute(request(plan, 1024), CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(capture.stdout.tail, b"a;b|&>");
+    assert_eq!(capture.status, 0);
+}
+
+#[tokio::test]
+async fn a_timeout_preserves_the_partial_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let plan = argv_plan(&["sh", "-c", "printf partial; sleep 30"], temp.path(), 400);
+    let capture = TokioExecutor::new()
+        .execute(request(plan, 1024), CancelToken::new())
+        .await
+        .unwrap();
+    assert!(capture.timed_out);
+    assert_eq!(capture.stdout.tail, b"partial");
+}
+
+fn process_exists(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        rustix::process::test_kill_process(
+            rustix::process::Pid::from_raw(pid as i32).expect("nonzero pid"),
+        )
+        .is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+#[allow(dead_code)]
+fn _root_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}

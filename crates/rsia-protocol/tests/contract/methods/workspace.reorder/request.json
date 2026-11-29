@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"req-1","method":"workspace.reorder","params":{"expected_revision":0,"protocol_version":"1.0","workspace_ids":["workspace-a"]}}

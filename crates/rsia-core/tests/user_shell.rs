@@ -1,0 +1,301 @@
+//! Spec 147 execution kernel: a user shell command shares the `shell.exec`
+//! path but produces an outcome, not a tool result.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rsia_core::domain::WorkspaceRoot;
+use rsia_core::tools::shell::{
+    BINARY_OUTPUT_PLACEHOLDER, CommandCapture, CommandExecutor, CommandPolicy, ExecRequest,
+    MAX_CAPTURE_BYTES_PER_STREAM, NoopAudit, SHELL_MAX_OUTPUT_BYTES, SandboxCapabilities,
+    ShellError, ShellToolConfig, StreamCapture, TokioExecutor, UnavailableRebinder,
+    UserShellOutcome, default_env_passthrough, execute_user_shell,
+};
+
+use rsia_core::tools::output::default_policy;
+use rsia_extension::tool::output::{RedactionMode, RedactionPolicy, SourceKind};
+use rsia_extension::{CancelToken, SeamFuture};
+use rsia_protocol::{RootMode, SandboxMode};
+use tempfile::TempDir;
+
+fn redaction() -> RedactionPolicy {
+    default_policy(SourceKind::Terminal, RedactionMode::Sentinel)
+}
+
+fn config(root: &TempDir, executor: Arc<dyn CommandExecutor>) -> ShellToolConfig {
+    let path = root.path().to_path_buf();
+    let roots = vec![WorkspaceRoot {
+        path: path.clone(),
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let mut policy = CommandPolicy::new(vec![path.clone()], vec![path.clone()], Vec::new());
+    policy.capabilities = SandboxCapabilities::enforced();
+    ShellToolConfig {
+        policy,
+        cwd: path,
+        executor,
+        audit: Arc::new(NoopAudit),
+        redaction: redaction(),
+        roots,
+        rebind: Arc::new(UnavailableRebinder),
+    }
+}
+
+struct Fake {
+    status: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    timed_out: bool,
+    denied: bool,
+    error: Option<ShellError>,
+    calls: Arc<AtomicUsize>,
+    seen_env: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl Fake {
+    fn new(stdout: &str) -> Self {
+        Self {
+            status: 0,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+            timed_out: false,
+            denied: false,
+            error: None,
+            calls: Arc::new(AtomicUsize::new(0)),
+            seen_env: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl CommandExecutor for Fake {
+    fn execute(
+        &self,
+        request: ExecRequest,
+        _cancel: CancelToken,
+    ) -> SeamFuture<'_, Result<CommandCapture, ShellError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.seen_env.lock().expect("the env lock is not poisoned") = request.plan.env.clone();
+        let result = match &self.error {
+            Some(error) => Err(error.clone()),
+            None => Ok(CommandCapture {
+                status: self.status,
+                timed_out: self.timed_out,
+                duration_ms: 1,
+                stdout: StreamCapture::from_bytes(
+                    self.stdout.clone(),
+                    MAX_CAPTURE_BYTES_PER_STREAM,
+                ),
+                stderr: StreamCapture::from_bytes(
+                    self.stderr.clone(),
+                    MAX_CAPTURE_BYTES_PER_STREAM,
+                ),
+                denied: self.denied,
+                denial_reason: None,
+                denied_hosts: Vec::new(),
+            }),
+        };
+        Box::pin(async move { result })
+    }
+}
+
+#[tokio::test]
+async fn a_confirm_command_runs_without_an_approval_prompt() {
+    let root = TempDir::new().expect("a temp dir");
+    let fake = Arc::new(Fake::new("removed"));
+    let outcome = execute_user_shell(
+        &config(&root, Arc::clone(&fake) as Arc<dyn CommandExecutor>),
+        SandboxMode::WorkspaceWrite,
+        "rm -rf build",
+        CancelToken::new(),
+    )
+    .await;
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.exit_code, Some(0));
+    assert_eq!(outcome.output_tail, "removed");
+    assert_eq!(fake.calls(), 1);
+}
+
+#[tokio::test]
+async fn a_hardline_command_returns_command_blocked() {
+    let root = TempDir::new().expect("a temp dir");
+    let fake = Arc::new(Fake::new("should not run"));
+    let outcome = execute_user_shell(
+        &config(&root, Arc::clone(&fake) as Arc<dyn CommandExecutor>),
+        SandboxMode::WorkspaceWrite,
+        "sudo ls",
+        CancelToken::new(),
+    )
+    .await;
+    assert_eq!(outcome.error, Some("command_blocked"));
+    assert!(outcome.denial.is_some());
+    assert_eq!(outcome.exit_code, None);
+    assert_eq!(fake.calls(), 0);
+}
+
+#[tokio::test]
+async fn the_outcome_carries_exit_duration_cwd_and_output() {
+    let root = TempDir::new().expect("a temp dir");
+    let fake = Arc::new(Fake::new("a\nb\n"));
+    let outcome = execute_user_shell(
+        &config(&root, Arc::clone(&fake) as Arc<dyn CommandExecutor>),
+        SandboxMode::WorkspaceWrite,
+        "printf 'a\\nb\\n'",
+        CancelToken::new(),
+    )
+    .await;
+    assert_eq!(outcome.exit_code, Some(0));
+    assert_eq!(outcome.output_tail, "a\nb");
+    assert!(!outcome.output_tail.contains("=== stdout ==="));
+    assert!(!outcome.output_tail.contains("=== stderr ==="));
+    assert_eq!(outcome.cwd, root.path().display().to_string());
+    assert_eq!(outcome.sandbox, SandboxMode::WorkspaceWrite);
+}
+
+#[tokio::test]
+async fn a_nonzero_exit_keeps_the_output() {
+    let root = TempDir::new().expect("a temp dir");
+    let mut fake = Fake::new("partial");
+    fake.status = 7;
+    fake.stderr = b"boom".to_vec();
+    let fake = Arc::new(fake);
+    let outcome = execute_user_shell(
+        &config(&root, Arc::clone(&fake) as Arc<dyn CommandExecutor>),
+        SandboxMode::WorkspaceWrite,
+        "sh -c 'exit 7'",
+        CancelToken::new(),
+    )
+    .await;
+    assert_eq!(outcome.exit_code, Some(7));
+    assert_eq!(outcome.error, None);
+    assert!(outcome.output_tail.contains("partial"));
+    assert!(outcome.output_tail.contains("boom"));
+}
+
+#[tokio::test]
+async fn a_timeout_is_reported_as_timeout() {
+    let root = TempDir::new().expect("a temp dir");
+    let mut fake = Fake::new("");
+    fake.status = 124;
+    fake.timed_out = true;
+    let fake = Arc::new(fake);
+    let outcome = execute_user_shell(
+        &config(&root, Arc::clone(&fake) as Arc<dyn CommandExecutor>),
+        SandboxMode::WorkspaceWrite,
+        "sleep 999",
+        CancelToken::new(),
+    )
+    .await;
+    assert_eq!(outcome.error, Some("timeout"));
+    assert_eq!(outcome.exit_code, Some(124));
+}
+
+#[tokio::test]
+async fn a_cancel_is_reported_as_cancelled() {
+    let root = TempDir::new().expect("a temp dir");
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        trigger.cancel();
+    });
+    let outcome = execute_user_shell(
+        &config(&root, Arc::new(TokioExecutor::new())),
+        SandboxMode::WorkspaceWrite,
+        "sleep 30",
+        cancel,
+    )
+    .await;
+    assert!(outcome.cancelled);
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.exit_code, None);
+    assert!(outcome.duration_ms < 5_000);
+}
+
+#[tokio::test]
+async fn an_output_above_the_cap_is_truncated() {
+    let root = TempDir::new().expect("a temp dir");
+    let mut fake = Fake::new("");
+    fake.stdout = vec![b'a'; 300 * 1024];
+    let fake = Arc::new(fake);
+    let outcome = execute_user_shell(
+        &config(&root, Arc::clone(&fake) as Arc<dyn CommandExecutor>),
+        SandboxMode::WorkspaceWrite,
+        "cat huge.log",
+        CancelToken::new(),
+    )
+    .await;
+    assert!(outcome.truncated);
+    assert!(outcome.output_tail.len() <= SHELL_MAX_OUTPUT_BYTES + 256);
+}
+
+#[tokio::test]
+async fn a_nul_byte_becomes_the_binary_placeholder() {
+    let root = TempDir::new().expect("a temp dir");
+    let mut fake = Fake::new("");
+    fake.stdout = b"abc\0def".to_vec();
+    let fake = Arc::new(fake);
+    let outcome = execute_user_shell(
+        &config(&root, Arc::clone(&fake) as Arc<dyn CommandExecutor>),
+        SandboxMode::WorkspaceWrite,
+        "cat binary",
+        CancelToken::new(),
+    )
+    .await;
+    assert_eq!(outcome.output_tail, BINARY_OUTPUT_PLACEHOLDER);
+}
+
+#[tokio::test]
+async fn the_environment_is_whitelisted() {
+    let root = TempDir::new().expect("a temp dir");
+    let fake = Arc::new(Fake::new("ok"));
+    let outcome = execute_user_shell(
+        &config(&root, Arc::clone(&fake) as Arc<dyn CommandExecutor>),
+        SandboxMode::WorkspaceWrite,
+        "env",
+        CancelToken::new(),
+    )
+    .await;
+    assert_eq!(outcome.error, None);
+    let passthrough = default_env_passthrough();
+    let env = fake.seen_env.lock().expect("the env lock is not poisoned");
+    for (key, _) in env.iter() {
+        assert!(passthrough.contains(key), "{key} is not in the whitelist");
+        assert!(!key.starts_with("RSIA_"), "{key} is an internal variable");
+    }
+}
+
+#[tokio::test]
+async fn the_sandbox_field_is_the_mode() {
+    let root = TempDir::new().expect("a temp dir");
+    let fake = Arc::new(Fake::new("ok"));
+    let outcome = execute_user_shell(
+        &config(&root, Arc::clone(&fake) as Arc<dyn CommandExecutor>),
+        SandboxMode::DangerFullAccess,
+        "printf ok",
+        CancelToken::new(),
+    )
+    .await;
+    assert_eq!(outcome.sandbox, SandboxMode::DangerFullAccess);
+    assert_eq!(outcome.exit_code, Some(0));
+}
+
+#[test]
+fn failed_builds_a_minimal_outcome() {
+    let outcome =
+        UserShellOutcome::failed(SandboxMode::WorkspaceWrite, "/ws", "sandbox_unavailable");
+    assert_eq!(outcome.exit_code, None);
+    assert_eq!(outcome.duration_ms, 0);
+    assert!(outcome.output_tail.is_empty());
+    assert!(!outcome.truncated);
+    assert!(!outcome.cancelled);
+    assert_eq!(outcome.denial, None);
+    assert_eq!(outcome.error, Some("sandbox_unavailable"));
+    assert_eq!(outcome.sandbox, SandboxMode::WorkspaceWrite);
+    assert_eq!(outcome.cwd, "/ws");
+}

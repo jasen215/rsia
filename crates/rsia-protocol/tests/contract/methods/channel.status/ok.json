@@ -1,0 +1,1 @@
+{"bots":[{"active_runs":0,"agent_id":null,"app_identity":"feishu:cli_a1","bot_id":"pa","channel_id":"feishu","degraded_reason":null,"enabled":true,"health":"healthy","last_inbound_at":1793232000000,"last_outbound_at":null,"pending_outbox":0,"phase":"listening","reconnect_attempts":0,"workspace_id":null}]}

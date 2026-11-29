@@ -1,0 +1,510 @@
+#![cfg(target_os = "macos")]
+mod support;
+
+use rsia_core::sandbox::SandboxBackend;
+use rsia_core::sandbox::{NetworkEgress, Platform, SandboxConfig, ScratchTmp};
+use rsia_protocol::SandboxMode;
+use support::sandbox::{fixture, fixture_with_config, program, run, session};
+
+fn require_seatbelt() {
+    if std::process::Command::new("/usr/bin/sandbox-exec")
+        .arg("-p")
+        .arg("(version 1)(allow default)")
+        .arg("true")
+        .output()
+        .is_err()
+    {
+        panic!("sandbox-exec is required for macOS sandbox acceptance tests");
+    }
+}
+
+/// A fixture whose egress policy is `allow`.
+fn allow_fixture() -> support::sandbox::Fixture {
+    let config = SandboxConfig {
+        network_egress: NetworkEgress::Allow,
+        ..SandboxConfig::default()
+    };
+    fixture_with_config(Platform::MacOs, config)
+}
+
+/// A Perl one-liner that connects to the unix socket named by `$ARGV[0]`.
+const UNIX_CONNECT: &str = "use IO::Socket::UNIX; IO::Socket::UNIX->new(Peer=>$ARGV[0]) or die $!;";
+
+/// A Perl one-liner that binds and listens on `$TMPDIR/own.sock`.
+const UNIX_BIND_TMPDIR: &str = "use IO::Socket::UNIX; IO::Socket::UNIX->new(Type=>SOCK_STREAM,Local=>\"$ENV{TMPDIR}/own.sock\",Listen=>1) or die $!;";
+
+/// A Perl one-liner that exits 0 only when the TCP connect to
+/// `127.0.0.1:$ARGV[0]` fails.
+const TCP_CONNECT_UNREACHABLE: &str = "use IO::Socket::INET; IO::Socket::INET->new(PeerAddr=>\"127.0.0.1\",PeerPort=>$ARGV[0],Proto=>\"tcp\") ? exit 1 : exit 0;";
+
+/// Whether the host itself can reach `url`.
+///
+/// Runs the same `/usr/bin/curl` the sandboxed probe uses, outside any sandbox,
+/// with a 10-second ceiling. A sandboxed failure only says something about the
+/// profile when the host succeeds; otherwise the runner simply has no egress.
+fn host_reaches(url: &str) -> bool {
+    let mut child = std::process::Command::new("/usr/bin/curl")
+        .args([
+            "-sS",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "--max-time",
+            "10",
+            url,
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("curl is required for macOS sandbox acceptance tests");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(error) => panic!("host curl failed: {error}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn ac18_macos_selects_seatbelt() {
+    require_seatbelt();
+    let fixture = fixture(rsia_core::sandbox::Platform::MacOs);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    assert_eq!(session.report.selected, SandboxBackend::Seatbelt);
+    assert_eq!(
+        session.report.enforcement,
+        rsia_extension::SandboxEnforcement::Full
+    );
+}
+
+#[tokio::test]
+async fn ac19_macos_runtime_permissions() {
+    require_seatbelt();
+    let fixture = fixture(rsia_core::sandbox::Platform::MacOs);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let python = program("python3");
+    assert_eq!(
+        run(
+            &session,
+            &[
+                &python,
+                "-c",
+                "import multiprocessing, pwd; pwd.getpwuid(0)",
+            ],
+            &fixture.workspace
+        )
+        .await
+        .status,
+        0
+    );
+    assert_eq!(
+        run(
+            &session,
+            &["/bin/sh", "-c", ": < /dev/ptmx"],
+            &fixture.workspace
+        )
+        .await
+        .status,
+        0
+    );
+    assert_eq!(
+        run(&session, &[&python, "-c", "print(1)"], &fixture.workspace)
+            .await
+            .status,
+        0
+    );
+}
+
+#[tokio::test]
+async fn ac10_macos_read_only_root_write_fails() {
+    require_seatbelt();
+    let fixture = fixture(rsia_core::sandbox::Platform::MacOs);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let python = program("python3");
+    let ro = fixture.read_only.join("x").display().to_string();
+    let rw = fixture.workspace.join("x").display().to_string();
+    assert_ne!(
+        run(
+            &session,
+            &[&python, "-c", &format!("open({ro:?}, 'w')")],
+            &fixture.workspace
+        )
+        .await
+        .status,
+        0
+    );
+    assert_eq!(
+        run(
+            &session,
+            &[&python, "-c", &format!("open({rw:?}, 'w')")],
+            &fixture.workspace
+        )
+        .await
+        .status,
+        0
+    );
+}
+
+#[tokio::test]
+async fn ac15_macos_tmpdir_is_private_and_removed() {
+    require_seatbelt();
+    let fixture = fixture(rsia_core::sandbox::Platform::MacOs);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let marker = fixture.workspace.join("tmpdir").display().to_string();
+    let script = format!("printf '%s' \"$TMPDIR\" > {marker:?}; test -e \"$TMPDIR\"");
+    let output = run(&session, &["/bin/sh", "-c", &script], &fixture.workspace).await;
+    assert_eq!(output.status, 0);
+    let tmpdir = std::fs::read_to_string(fixture.workspace.join("tmpdir")).unwrap();
+    assert!(!std::path::Path::new(&tmpdir).exists());
+}
+
+#[tokio::test]
+async fn ac1_deny_blocks_outbound_and_unix_connect() {
+    require_seatbelt();
+    let fixture = fixture(Platform::MacOs);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    assert_eq!(session.report.network_egress, NetworkEgress::Deny);
+    // A listening host port makes the probe meaningful: an unreachable port
+    // would fail the same way with egress allowed, proving nothing. The client
+    // exits non-zero only if the connect succeeds, so `0` means it was denied.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let perl = program("perl");
+    let out = run(
+        &session,
+        &[&perl, "-e", TCP_CONNECT_UNREACHABLE, &port],
+        &fixture.workspace,
+    )
+    .await;
+    assert_eq!(
+        out.status,
+        0,
+        "the sandboxed connect to a listening host port must fail: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    drop(listener);
+    // The socket lives inside the writable workspace, so a failure to connect
+    // is a network denial and not a file denial.
+    let socket = fixture.workspace.join("probe.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let socket = socket.display().to_string();
+    assert_ne!(
+        run(
+            &session,
+            &[&perl, "-e", UNIX_CONNECT, &socket],
+            &fixture.workspace
+        )
+        .await
+        .status,
+        0
+    );
+}
+
+#[tokio::test]
+async fn ac2_allow_reaches_host_http_server() {
+    require_seatbelt();
+    let fixture = allow_fixture();
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    assert_eq!(session.report.network_egress, NetworkEgress::Allow);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                    return;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "no connection arrived"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}/");
+    let out = run(
+        &session,
+        &["/usr/bin/curl", "-sS", "--max-time", "5", &url],
+        &fixture.workspace,
+    )
+    .await;
+    assert_eq!(
+        out.status,
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn ac2_allow_reaches_external_https_or_is_skipped() {
+    require_seatbelt();
+    let fixture = allow_fixture();
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    if !host_reaches("https://example.com") {
+        eprintln!("skipped: runner has no egress");
+        return;
+    }
+    let out = run(
+        &session,
+        &[
+            "/usr/bin/curl",
+            "-sS",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "--max-time",
+            "10",
+            "https://example.com",
+        ],
+        &fixture.workspace,
+    )
+    .await;
+    assert_eq!(
+        out.status,
+        0,
+        "the host reached example.com but the sandboxed curl did not: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "200");
+}
+
+#[tokio::test]
+async fn ac3_allow_loopback_round_trip() {
+    require_seatbelt();
+    let fixture = allow_fixture();
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let perl = program("perl");
+    let script = rsia_core::sandbox::selftest::NETWORK_LOOPBACK_SCRIPT;
+    let out = run(&session, &[&perl, "-e", script], &fixture.workspace).await;
+    assert_eq!(
+        out.status,
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn ac4_unix_connect_denied_but_bind_allowed() {
+    require_seatbelt();
+    let fixture = allow_fixture();
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    // The foreign socket lives inside the writable workspace, so a refused
+    // connect is a network denial and not a file denial.
+    let foreign = fixture.workspace.join("foreign.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&foreign).unwrap();
+    let perl = program("perl");
+    let foreign = foreign.display().to_string();
+    assert_ne!(
+        run(
+            &session,
+            &[&perl, "-e", UNIX_CONNECT, &foreign],
+            &fixture.workspace
+        )
+        .await
+        .status,
+        0
+    );
+    assert_eq!(
+        run(
+            &session,
+            &[&perl, "-e", UNIX_BIND_TMPDIR],
+            &fixture.workspace
+        )
+        .await
+        .status,
+        0
+    );
+}
+
+#[tokio::test]
+async fn ac5_allow_still_denies_writes_outside_the_workspace() {
+    require_seatbelt();
+    let fixture = allow_fixture();
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let python = program("python3");
+    let outside = fixture
+        .root
+        .path()
+        .join("outside.txt")
+        .display()
+        .to_string();
+    assert_ne!(
+        run(
+            &session,
+            &[&python, "-c", &format!("open({outside:?}, 'w')")],
+            &fixture.workspace
+        )
+        .await
+        .status,
+        0
+    );
+}
+
+#[tokio::test]
+async fn ac14_allow_and_read_only_keeps_network_but_denies_writes() {
+    require_seatbelt();
+    let fixture = allow_fixture();
+    let session = session(&fixture, SandboxMode::ReadOnly).await;
+    let python = program("python3");
+    let code =
+        "import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(1); s.getsockname()";
+    assert_eq!(
+        run(&session, &[&python, "-c", code], &fixture.workspace)
+            .await
+            .status,
+        0
+    );
+    let target = fixture.workspace.join("nope.txt").display().to_string();
+    assert_ne!(
+        run(
+            &session,
+            &[&python, "-c", &format!("open({target:?}, 'w')")],
+            &fixture.workspace
+        )
+        .await
+        .status,
+        0
+    );
+}
+
+/// Creates and removes a directory under the host scratch root.
+const SCRATCH_MKDIR: &str = "d=/tmp/rsia-scratch-$$; mkdir \"$d\" && rmdir \"$d\"; d=/var/tmp/rsia-scratch-$$; mkdir \"$d\" && rmdir \"$d\"";
+
+#[tokio::test]
+async fn scratch_tmp_roots_runtime_macos() {
+    require_seatbelt();
+    let allow = fixture_with_config(
+        Platform::MacOs,
+        SandboxConfig {
+            scratch_tmp: ScratchTmp::Allow,
+            ..SandboxConfig::default()
+        },
+    );
+    let allow_session = session(&allow, SandboxMode::WorkspaceWrite).await;
+    let output = run(
+        &allow_session,
+        &["/bin/sh", "-c", SCRATCH_MKDIR],
+        &allow.workspace,
+    )
+    .await;
+    assert_eq!(output.status, 0, "scratch write must succeed");
+
+    let deny = fixture_with_config(Platform::MacOs, SandboxConfig::default());
+    let deny_session = session(&deny, SandboxMode::WorkspaceWrite).await;
+    let output = run(
+        &deny_session,
+        &["/bin/sh", "-c", SCRATCH_MKDIR],
+        &deny.workspace,
+    )
+    .await;
+    assert_ne!(output.status, 0, "the default must keep scratch denied");
+}
+
+/// Binds and connects to a socket inside the execution's private tmp.
+///
+/// The listener is bound to a lexical: an unassigned object is destroyed at the
+/// end of the statement, closing the socket and turning the connect into
+/// `ECONNREFUSED` before the scoped rule is ever exercised.
+const PRIVATE_TMP_ROUND_TRIP: &str = "use IO::Socket::UNIX; my $p=\"$ENV{TMPDIR}/s\"; my $l=IO::Socket::UNIX->new(Type=>SOCK_STREAM,Local=>$p,Listen=>1) or die \"bind:$!\"; IO::Socket::UNIX->new(Peer=>$p) or die \"connect:$!\";";
+
+#[tokio::test]
+async fn private_tmp_uds_round_trip_macos() {
+    require_seatbelt();
+    let fixture = fixture(Platform::MacOs);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let perl = program("perl");
+    let out = run(
+        &session,
+        &[&perl, "-e", PRIVATE_TMP_ROUND_TRIP],
+        &fixture.workspace,
+    )
+    .await;
+    assert_eq!(
+        out.status,
+        0,
+        "bind+connect inside the private tmp must succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A socket outside the private tmp stays unreachable even though the
+    // workspace is writable, so the denial is the scoped network rule.
+    let foreign = fixture.workspace.join("foreign.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&foreign).unwrap();
+    let foreign = foreign.display().to_string();
+    assert_ne!(
+        run(
+            &session,
+            &[&perl, "-e", UNIX_CONNECT, &foreign],
+            &fixture.workspace
+        )
+        .await
+        .status,
+        0
+    );
+}
+
+/// Creates and chmods a file inside the execution's private tmp.
+const PRIVATE_TMP_CHMOD: &str = "my $p=\"$ENV{TMPDIR}/p\"; open my $h, \">\", $p or die \"open:$!\"; close $h; chmod 0600, $p or die \"chmod:$!\";";
+
+#[tokio::test]
+async fn private_tmp_chmod_scoped_macos() {
+    require_seatbelt();
+    let fixture = fixture(Platform::MacOs);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let perl = program("perl");
+    let out = run(
+        &session,
+        &[&perl, "-e", PRIVATE_TMP_CHMOD],
+        &fixture.workspace,
+    )
+    .await;
+    assert_eq!(
+        out.status,
+        0,
+        "chmod inside the private tmp must succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The read-only root is readable but never granted writes, so the failure
+    // is the missing file-write-mode, not a path-resolution denial. The file
+    // and its mode are set by the host to isolate the chmod call.
+    use std::os::unix::fs::PermissionsExt as _;
+    let outside = fixture.read_only.join("outside-perm");
+    std::fs::write(&outside, b"x").unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let outside = outside.display().to_string();
+    assert_ne!(
+        run(
+            &session,
+            &[&perl, "-e", "chmod 0644, $ARGV[0] or die $!", &outside],
+            &fixture.workspace
+        )
+        .await
+        .status,
+        0
+    );
+}

@@ -1,0 +1,112 @@
+//! Approval display derivation (spec 45.4 §3).
+//!
+//! The display is derived once, at the gate, from facts already frozen before
+//! the prompt: the tool id, the hook's `command_display`, and the classified
+//! paths. It never reads tool arguments, so a missing source simply omits the
+//! display instead of expanding parameters speculatively.
+
+use rsia_extension::ToolSpec;
+use rsia_extension::tool::output::{RedactionMode, SourceKind};
+use rsia_protocol::{ApprovalAction, ApprovalDisplayView};
+
+use crate::permissions::ClassifiedPath;
+use crate::tools::fs::{FS_EDIT_ID, FS_LIST_ID, FS_READ_ID, FS_WRITE_ID};
+use crate::tools::output::{default_policy, redact};
+use crate::tools::shell::SHELL_EXEC_ID;
+
+use super::{Access, ApprovalContext, ApprovalNeed};
+
+/// The byte ceiling for a display target (spec 45.4 §3).
+pub const DISPLAY_MAX_BYTES: usize = 512;
+
+/// The single character appended when a target is truncated.
+const ELLIPSIS: char = '…';
+
+/// Builds the display view for an approval, or `None` when the frozen facts do
+/// not name a usable target (spec 45.4 §3).
+#[must_use]
+pub fn build_display(
+    spec: &ToolSpec,
+    verdict: &ApprovalContext,
+    paths: &[ClassifiedPath],
+) -> Option<ApprovalDisplayView> {
+    let (action, raw) = match spec.id.as_str() {
+        FS_READ_ID | FS_LIST_ID => (ApprovalAction::ReadFile, path_with(paths, Access::Read)?),
+        FS_WRITE_ID | FS_EDIT_ID => (ApprovalAction::WriteFile, path_with(paths, Access::Write)?),
+        SHELL_EXEC_ID => escalation_display(verdict, paths).unwrap_or((
+            ApprovalAction::RunCommand,
+            verdict.command_display.as_deref()?,
+        )),
+        _ => (ApprovalAction::CallTool, spec.id.as_str()),
+    };
+    let target = sanitize(raw)?;
+    Some(ApprovalDisplayView { action, target })
+}
+
+/// The card for a model-declared escalation root (spec 45.7 §3.1).
+///
+/// A declared root is shown as the file action it asks for only when the hook
+/// itself needs no approval: the root is then the whole reason for the prompt.
+/// A `Confirm` verdict keeps `run_command`, because the command, not the root,
+/// is what the approver is judging.
+fn escalation_display<'a>(
+    verdict: &ApprovalContext,
+    paths: &'a [ClassifiedPath],
+) -> Option<(ApprovalAction, &'a str)> {
+    if verdict.need != ApprovalNeed::NotRequired {
+        return None;
+    }
+    let path = paths.iter().find(|path| path.check.escalated)?;
+    Some((
+        match path.check.access {
+            Access::Read => ApprovalAction::ReadFile,
+            Access::Write => ApprovalAction::WriteFile,
+        },
+        path.canonical.to_str()?,
+    ))
+}
+
+/// The canonical text of the first path checked for `access`.
+fn path_with(paths: &[ClassifiedPath], access: Access) -> Option<&str> {
+    paths
+        .iter()
+        .find(|path| path.check.access == access)
+        .and_then(|path| path.canonical.to_str())
+}
+
+/// Redacts once, folds control characters, and caps the target.
+///
+/// Order matters: the single redaction pass sees the raw text, so a secret
+/// split by a newline or an escape is still replaced before the characters
+/// that split it are normalised away.
+fn sanitize(raw: &str) -> Option<String> {
+    let policy = default_policy(SourceKind::Terminal, RedactionMode::Sentinel);
+    let redacted = redact(raw, &policy).ok()?.text;
+    let folded: String = redacted
+        .chars()
+        .filter_map(|c| match c {
+            '\n' | '\r' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
+    let trimmed = folded.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(truncate(trimmed))
+}
+
+/// Caps `text` at [`DISPLAY_MAX_BYTES`] on a UTF-8 boundary with `…`.
+fn truncate(text: &str) -> String {
+    if text.len() <= DISPLAY_MAX_BYTES {
+        return text.to_owned();
+    }
+    let mut budget = DISPLAY_MAX_BYTES - ELLIPSIS.len_utf8();
+    while !text.is_char_boundary(budget) {
+        budget -= 1;
+    }
+    let mut capped = text[..budget].to_owned();
+    capped.push(ELLIPSIS);
+    capped
+}

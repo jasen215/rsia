@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"req-1","method":"stream.close","params":{"protocol_version":"1.0","stream_id":"stream-1"}}

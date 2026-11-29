@@ -1,0 +1,1 @@
+{"choices":[{"context_window":200000,"effort":"high","label":"Main","max_output_tokens":8192,"model":"kimi-k2.7-code-highspeed","provider_id":"moonshot"}],"current":{"context_window":200000,"effort":"high","label":"Main","max_output_tokens":8192,"model":"kimi-k2.7-code-highspeed","provider_id":"moonshot"},"source":"agent_pinned"}

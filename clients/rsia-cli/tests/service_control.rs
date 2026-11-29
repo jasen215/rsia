@@ -1,0 +1,441 @@
+//! Manager commands, status, stop, and uninstall under injected seams.
+
+#![cfg(unix)]
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use rsia_cli::commands::service::{
+    CommandRunner, ReachFuture, Reachable, RunOutput, Service, ServiceControl, ServiceError,
+    ServiceManager, ServicePaths, ServiceSpec, Signaller, UnitConflict,
+};
+
+#[derive(Clone, Default)]
+struct FakeRunner {
+    calls: Arc<Mutex<Vec<Vec<String>>>>,
+    active: Arc<Mutex<bool>>,
+    fail_on: Arc<Mutex<Option<(String, String)>>>,
+}
+
+impl CommandRunner for FakeRunner {
+    fn run(&self, program: &str, args: &[String]) -> Result<RunOutput, ServiceError> {
+        let mut call = vec![program.to_string()];
+        call.extend(args.iter().cloned());
+        self.calls.lock().unwrap().push(call);
+        if args.iter().any(|arg| arg == "is-active" || arg == "print") {
+            let active = *self.active.lock().unwrap();
+            return Ok(RunOutput {
+                success: active,
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        if let Some((needle, stderr)) = self.fail_on.lock().unwrap().as_ref()
+            && args.iter().any(|arg| arg == needle)
+        {
+            return Ok(RunOutput {
+                success: false,
+                stdout: String::new(),
+                stderr: stderr.clone(),
+            });
+        }
+        Ok(RunOutput {
+            success: true,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct FakeProbe(Arc<Mutex<VecDeque<bool>>>);
+
+impl Reachable for FakeProbe {
+    fn reachable(&self) -> ReachFuture<'_> {
+        Box::pin(async move {
+            let mut answers = self.0.lock().unwrap();
+            // Take the next answer; once exhausted, repeat the last one so
+            // "stopped" stays stopped and "started" stays started.
+            if answers.len() > 1 {
+                answers.pop_front().unwrap()
+            } else {
+                answers.front().copied().unwrap_or(false)
+            }
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+struct FakeSignaller(Arc<Mutex<Vec<u32>>>);
+
+impl Signaller for FakeSignaller {
+    fn terminate(&self, pid: u32) -> Result<(), ServiceError> {
+        self.0.lock().unwrap().push(pid);
+        Ok(())
+    }
+}
+
+fn spec(manager: ServiceManager) -> ServiceSpec {
+    ServiceSpec {
+        manager,
+        binary: "/opt/rsia/rsia".into(),
+        root: "/tmp/rsia-svc/root".into(),
+    }
+}
+
+fn paths(home: &Path) -> ServicePaths {
+    ServicePaths {
+        home: home.to_path_buf(),
+        xdg_config_home: None,
+        uid: 501,
+    }
+}
+
+fn service(
+    manager: ServiceManager,
+    home: &Path,
+    answers: &[bool],
+    runner: FakeRunner,
+    signaller: FakeSignaller,
+) -> Service {
+    Service::with_seams(
+        spec(manager),
+        paths(home),
+        Box::new(runner),
+        Box::new(FakeProbe(Arc::new(Mutex::new(
+            answers.iter().copied().collect(),
+        )))),
+        Box::new(signaller),
+    )
+}
+
+fn write_unit(service: &Service) {
+    let path = service.unit_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, service.render_unit()).unwrap();
+}
+
+#[tokio::test]
+async fn status_reports_installed_and_running() {
+    let home = tempfile::tempdir().unwrap();
+    let runner = FakeRunner::default();
+    *runner.active.lock().unwrap() = true;
+    let service = service(
+        ServiceManager::Systemd,
+        home.path(),
+        &[true],
+        runner,
+        FakeSignaller::default(),
+    );
+    write_unit(&service);
+    let status = ServiceControl::status(&service).unwrap();
+    assert!(status.installed && status.running);
+    assert!(status.unit_path.ends_with("rsia.service"));
+}
+
+#[tokio::test]
+async fn status_without_a_unit_does_not_call_the_manager() {
+    let home = tempfile::tempdir().unwrap();
+    let runner = FakeRunner::default();
+    let service = service(
+        ServiceManager::Launchd,
+        home.path(),
+        &[true],
+        runner.clone(),
+        FakeSignaller::default(),
+    );
+    let status = ServiceControl::status(&service).unwrap();
+    assert!(!status.installed && !status.running);
+    assert!(runner.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn start_without_a_unit_is_not_installed() {
+    let home = tempfile::tempdir().unwrap();
+    let service = service(
+        ServiceManager::Systemd,
+        home.path(),
+        &[false],
+        FakeRunner::default(),
+        FakeSignaller::default(),
+    );
+    let error = ServiceControl::start(&service).await.unwrap_err();
+    assert!(matches!(error, ServiceError::NotInstalled));
+    assert_eq!(error.exit_code(), 3);
+}
+
+#[tokio::test]
+async fn systemd_stop_calls_stop_and_waits_for_the_socket() {
+    let home = tempfile::tempdir().unwrap();
+    let runner = FakeRunner::default();
+    *runner.active.lock().unwrap() = true;
+    let service = service(
+        ServiceManager::Systemd,
+        home.path(),
+        &[false],
+        runner.clone(),
+        FakeSignaller::default(),
+    );
+    write_unit(&service);
+    ServiceControl::stop(&service, false).await.unwrap();
+    let calls = runner.calls.lock().unwrap().clone();
+    assert!(
+        calls.contains(&vec![
+            "systemctl".into(),
+            "--user".into(),
+            "stop".into(),
+            "rsia.service".into()
+        ]),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn stop_force_sends_sigkill_before_stop() {
+    let home = tempfile::tempdir().unwrap();
+    let runner = FakeRunner::default();
+    *runner.active.lock().unwrap() = true;
+    let service = service(
+        ServiceManager::Systemd,
+        home.path(),
+        &[false],
+        runner.clone(),
+        FakeSignaller::default(),
+    );
+    write_unit(&service);
+    ServiceControl::stop(&service, true).await.unwrap();
+    let calls = runner.calls.lock().unwrap().clone();
+    let kill = calls
+        .iter()
+        .position(|call| call.iter().any(|arg| arg == "SIGKILL"))
+        .expect("sigkill first");
+    let stop = calls
+        .iter()
+        .position(|call| call.iter().any(|arg| arg == "stop"))
+        .expect("stop after");
+    assert!(kill < stop, "{calls:?}");
+}
+
+#[tokio::test]
+async fn uninstall_is_idempotent_and_keeps_the_root() {
+    let home = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("root");
+    std::fs::create_dir_all(root.join("logs")).unwrap();
+    std::fs::write(root.join("config.toml"), "x").unwrap();
+    let runner = FakeRunner::default();
+    *runner.active.lock().unwrap() = true;
+    let service = Service::with_seams(
+        ServiceSpec {
+            manager: ServiceManager::Launchd,
+            binary: "/opt/rsia/rsia".into(),
+            root: root.clone(),
+        },
+        paths(home.path()),
+        Box::new(runner.clone()),
+        Box::new(FakeProbe(Arc::new(Mutex::new(VecDeque::from([false]))))),
+        Box::new(FakeSignaller::default()),
+    );
+    write_unit(&service);
+    ServiceControl::uninstall(&service).await.unwrap();
+    assert!(!service.unit_path().exists());
+    assert!(root.join("config.toml").exists());
+    let calls_after_first = runner.calls.lock().unwrap().len();
+    ServiceControl::uninstall(&service).await.unwrap();
+    assert_eq!(
+        runner.calls.lock().unwrap().len(),
+        calls_after_first,
+        "second uninstall is a no-op"
+    );
+}
+
+#[tokio::test]
+async fn a_manager_failure_reports_raw_stderr() {
+    let home = tempfile::tempdir().unwrap();
+    let runner = FakeRunner::default();
+    *runner.fail_on.lock().unwrap() = Some(("stop".into(), "systemctl: failed to stop".into()));
+    let service = service(
+        ServiceManager::Systemd,
+        home.path(),
+        &[true],
+        runner,
+        FakeSignaller::default(),
+    );
+    write_unit(&service);
+    let error = ServiceControl::stop(&service, false).await.unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("systemctl: failed to stop"), "{text}");
+    assert_eq!(error.exit_code(), 1);
+}
+
+#[tokio::test]
+async fn install_writes_the_unit_and_the_logs_dir() {
+    let home = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("root");
+    let runner = FakeRunner::default();
+    let service = Service::with_seams(
+        ServiceSpec {
+            manager: ServiceManager::Systemd,
+            binary: "/opt/rsia/rsia".into(),
+            root: root.clone(),
+        },
+        paths(home.path()),
+        Box::new(runner.clone()),
+        Box::new(FakeProbe(Arc::new(Mutex::new(VecDeque::from([
+            false, true,
+        ]))))),
+        Box::new(FakeSignaller::default()),
+    );
+    let report = ServiceControl::install(&service).await.unwrap();
+    assert_eq!(report.unit_path, service.unit_path());
+    assert_eq!(
+        std::fs::read_to_string(report.unit_path).unwrap(),
+        service.render_unit()
+    );
+    assert!(root.join("logs").is_dir());
+    use std::os::unix::fs::PermissionsExt;
+    let unit_mode = std::fs::metadata(service.unit_path())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    let logs_mode = std::fs::metadata(root.join("logs"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(unit_mode, 0o600);
+    assert_eq!(logs_mode, 0o700);
+}
+
+#[tokio::test]
+async fn install_stops_a_running_service_first() {
+    let home = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("root");
+    let runner = FakeRunner::default();
+    *runner.active.lock().unwrap() = true;
+    let service = Service::with_seams(
+        ServiceSpec {
+            manager: ServiceManager::Systemd,
+            binary: "/opt/rsia/rsia".into(),
+            root: root.clone(),
+        },
+        paths(home.path()),
+        Box::new(runner.clone()),
+        Box::new(FakeProbe(Arc::new(Mutex::new(VecDeque::from([
+            true, false, true,
+        ]))))),
+        Box::new(FakeSignaller::default()),
+    );
+    write_unit(&service);
+    ServiceControl::install(&service).await.unwrap();
+    let calls = runner.calls.lock().unwrap().clone();
+    let stop = calls
+        .iter()
+        .position(|call| call.iter().any(|arg| arg == "stop"))
+        .expect("stop");
+    let enable = calls
+        .iter()
+        .position(|call| call.iter().any(|arg| arg == "enable"))
+        .expect("enable");
+    assert!(stop < enable, "{calls:?}");
+}
+
+#[tokio::test]
+async fn install_terminates_an_unmanaged_daemon_by_lock_pid() {
+    let home = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(data.path().join("daemon.lock"), r#"{"pid": 4242}"#).unwrap();
+    let signaller = FakeSignaller::default();
+    let service = Service::with_seams(
+        ServiceSpec {
+            manager: ServiceManager::Launchd,
+            binary: "/opt/rsia/rsia".into(),
+            root: data.path().to_path_buf(),
+        },
+        paths(home.path()),
+        Box::new(FakeRunner::default()),
+        Box::new(FakeProbe(Arc::new(Mutex::new(VecDeque::from([
+            true, false, true,
+        ]))))),
+        Box::new(signaller.clone()),
+    );
+    ServiceControl::install(&service).await.unwrap();
+    assert_eq!(*signaller.0.lock().unwrap(), vec![4242]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn install_reports_a_daemon_it_cannot_stop() {
+    let home = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let service = Service::with_seams(
+        ServiceSpec {
+            manager: ServiceManager::Launchd,
+            binary: "/opt/rsia/rsia".into(),
+            root: data.path().to_path_buf(),
+        },
+        paths(home.path()),
+        Box::new(FakeRunner::default()),
+        Box::new(FakeProbe(Arc::new(Mutex::new(VecDeque::from([true]))))),
+        Box::new(FakeSignaller::default()),
+    );
+    let error = ServiceControl::install(&service).await.unwrap_err();
+    assert!(
+        matches!(error, ServiceError::AlreadyRunning { .. }),
+        "{error}"
+    );
+    assert!(!service.unit_path().exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn install_keeps_the_unit_when_the_daemon_never_answers() {
+    let home = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let service = Service::with_seams(
+        ServiceSpec {
+            manager: ServiceManager::Systemd,
+            binary: "/opt/rsia/rsia".into(),
+            root: data.path().join("root"),
+        },
+        paths(home.path()),
+        Box::new(FakeRunner::default()),
+        Box::new(FakeProbe(Arc::new(Mutex::new(VecDeque::from([false]))))),
+        Box::new(FakeSignaller::default()),
+    );
+    let error = ServiceControl::install(&service).await.unwrap_err();
+    assert!(matches!(error, ServiceError::StartFailed { .. }), "{error}");
+    assert!(
+        service.unit_path().exists(),
+        "the unit is kept for diagnosis"
+    );
+}
+
+#[tokio::test]
+async fn a_different_unit_is_a_conflict_and_an_identical_one_is_not() {
+    let home = tempfile::tempdir().unwrap();
+    let runner = FakeRunner::default();
+    let service = service(
+        ServiceManager::Launchd,
+        home.path(),
+        &[false],
+        runner,
+        FakeSignaller::default(),
+    );
+    assert!(matches!(
+        service.unit_conflict().unwrap(),
+        UnitConflict::Absent
+    ));
+    write_unit(&service);
+    assert!(matches!(
+        service.unit_conflict().unwrap(),
+        UnitConflict::Identical
+    ));
+    std::fs::write(service.unit_path(), "other").unwrap();
+    assert!(matches!(
+        service.unit_conflict().unwrap(),
+        UnitConflict::Differs
+    ));
+}

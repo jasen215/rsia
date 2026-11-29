@@ -1,0 +1,17 @@
+commands
+  /help [command]  show help for keys and commands  (aliases: /?)
+  /new  start a new session  (aliases: /clear)
+  /resume  choose a session to resume  (aliases: /sessions)
+  /todos  open the todo panel
+  /status  show session status
+  /model [alias]  switch model by alias, or open the picker
+  /config  show configuration status
+  /permissions list|add|revoke ...  list, add, or revoke permission rules
+  /quit  exit the client  (aliases: /exit)
+  /copy [message|code]  copy a message or its last code block
+  /attach <path>  attach a local file to the next message
+  /effort [off|low|medium|high]  choose the reasoning effort
+  /theme [auto|dark|light]  show or set the color theme
+
+skill
+  /skill <name> [instruction...]  use a skill with an instruction

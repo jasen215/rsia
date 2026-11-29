@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"req-1","method":"blob.put","params":{"chunk_b64":"AA==","hash":"0000000000000000000000000000000000000000000000000000000000000000","mime":"image/png","offset":0,"protocol_version":"1.0","total":1048576}}

@@ -1,0 +1,382 @@
+//! The panel primitives shared by the session picker and every info panel
+//! (spec 60.18).
+//!
+//! A panel has one title rule, one height cap, one scroll window, one `n/m`
+//! position indicator, and one hint line. The session picker and the info
+//! panels draw from these helpers instead of growing their own geometry. The
+//! approval modal and the completion overlay share only the focus-row
+//! vocabulary and the `n/m` indicator; their shape and lifecycle are separate
+//! contracts.
+
+use ratatui::style::Style;
+use ratatui::text::Line;
+use rsia_keymap::{ActionId, Binding, DEFAULT_BINDINGS, primary_chord};
+use unicode_width::UnicodeWidthStr;
+
+use crate::theme::theme;
+use crate::view::{todo, truncate_display};
+
+/// The opaque background shared by every overlay: the unified panels, the
+/// session picker, the model picker, and the completion overlay (spec 60.18
+/// §3.1). It paints the overlay token pair so the panel reads independently of
+/// the terminal background; the approval modal keeps its frozen 60.16 visuals.
+#[must_use]
+pub fn overlay_bg() -> Style {
+    let palette = theme();
+    Style::default()
+        .bg(palette.overlay_bg)
+        .fg(palette.overlay_fg)
+}
+
+/// What the panel's keys do, and therefore which hints it shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PanelMode {
+    /// A read-only panel: up/down scroll, Esc closes.
+    #[default]
+    Info,
+    /// A selectable panel: up/down move, Enter accepts, Esc closes.
+    Picker,
+}
+
+/// The title rule: `--- <title> ` padded with `-` to exactly `width` columns.
+///
+/// The title is truncated, never wrapped, and a wide character is never split.
+/// Below four columns there is no room for a title, so the rule degrades to
+/// the prefix alone.
+#[must_use]
+pub fn title_rule(title: &str, width: u16) -> Line<'static> {
+    if width == 0 {
+        return Line::from("");
+    }
+    if width < 4 {
+        return Line::from(truncate_display("---", width));
+    }
+    if width == 4 {
+        return Line::from("--- ");
+    }
+    let budget = width.saturating_sub(5);
+    let title = truncate_display(title, budget);
+    let mut rule = format!("--- {title} ");
+    let used = rule.width();
+    if used < usize::from(width) {
+        rule.push_str(&"-".repeat(usize::from(width) - used));
+    }
+    Line::from(rule)
+}
+
+/// The tallest a panel may be: 60% of the terminal height, rounded down.
+#[must_use]
+pub fn max_panel_height(terminal_height: u16) -> u16 {
+    u16::try_from((u32::from(terminal_height) * 3) / 5).unwrap_or(u16::MAX)
+}
+
+/// The window start that keeps `anchor` visible inside `visible` rows.
+///
+/// The window only moves when the anchor leaves it, so scrolling stays stable.
+/// `visible == 0` or an empty list has no window.
+#[must_use]
+pub fn ensure_visible(window_start: usize, anchor: usize, total: usize, visible: usize) -> usize {
+    if visible == 0 || total == 0 {
+        return 0;
+    }
+    let anchor = anchor.min(total - 1);
+    let mut start = window_start;
+    if anchor >= start.saturating_add(visible) {
+        start = anchor + 1 - visible;
+    } else if anchor < start {
+        start = anchor;
+    }
+    start.min(total.saturating_sub(visible))
+}
+
+/// The one-based `n/m` position indicator.
+#[must_use]
+pub fn position_indicator(index: usize, total: usize) -> String {
+    format!("{}/{total}", index.saturating_add(1))
+}
+
+/// The hint line for `mode`, naming the chords dispatch will resolve.
+///
+/// Each chord comes from `bindings`, falling back to [`DEFAULT_BINDINGS`] so a
+/// partial table never prints an empty key.
+#[must_use]
+pub fn hint(bindings: &[Binding], mode: PanelMode) -> String {
+    let chord = |action| {
+        primary_chord(bindings, action)
+            .or_else(|| primary_chord(DEFAULT_BINDINGS, action))
+            .map_or_else(String::new, |chord| chord.canonical())
+    };
+    let prev = chord(ActionId::PickerPrev);
+    let next = chord(ActionId::PickerNext);
+    let cancel = chord(ActionId::PickerCancel);
+    match mode {
+        PanelMode::Info => format!("{prev}/{next} scroll · {cancel} close"),
+        PanelMode::Picker => {
+            let accept = chord(ActionId::PickerAccept);
+            format!("{prev}/{next} move · {accept} select · {cancel} close")
+        }
+    }
+}
+
+/// The content kinds a unified panel can show (spec 60.18).
+///
+/// The kind decides the body: every kind but [`PanelKind::Todos`] renders its
+/// stored lines truncated to the panel width without wrapping, while the todo
+/// panel derives its title and rows from `UiFacts.todo` on every frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PanelKind {
+    #[default]
+    Help,
+    HelpCommand,
+    Status,
+    Config,
+    Todos,
+}
+
+/// One panel's content, handed to [`PanelState::open`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelContent {
+    pub kind: PanelKind,
+    pub title: String,
+    pub lines: Vec<String>,
+}
+
+impl PanelContent {
+    /// A read-only panel body with `title` and `lines`.
+    #[must_use]
+    pub fn info(kind: PanelKind, title: impl Into<String>, lines: Vec<String>) -> Self {
+        Self {
+            kind,
+            title: title.into(),
+            lines,
+        }
+    }
+}
+
+/// The open info panel and its scroll window.
+///
+/// `scroll` is the first visible content row. Reopening the same kind with the
+/// same title keeps it; any other open resets it. The picker keeps its own
+/// window on [`SessionPickerState`](crate::view::SessionPickerState), so this
+/// type only ever describes info mode.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PanelState {
+    pub open: bool,
+    pub kind: PanelKind,
+    pub title: String,
+    pub scroll: usize,
+    pub lines: Vec<String>,
+}
+
+impl PanelState {
+    /// Opens `content`, resetting the scroll window when the panel was closed
+    /// or the kind or title changed.
+    pub fn open(&mut self, content: PanelContent) {
+        if !self.open || self.kind != content.kind || self.title != content.title {
+            self.scroll = 0;
+        }
+        self.open = true;
+        self.kind = content.kind;
+        self.title = content.title;
+        self.lines = content.lines;
+    }
+
+    /// Closes the panel. The scroll window is kept until the next open resets
+    /// it; a closed panel renders nothing.
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    /// Moves the scroll position by `delta`, clamped to the visible window.
+    ///
+    /// The last window starts at `total - visible`, so the end stop never
+    /// scrolls past the final row. A `visible` of zero or a list shorter than
+    /// the window keeps `scroll` at zero.
+    pub fn scroll_by(&mut self, delta: isize, total: usize, visible: usize) {
+        if visible == 0 {
+            return;
+        }
+        let max = total.saturating_sub(visible);
+        let next = if delta.is_negative() {
+            self.scroll.saturating_sub(delta.unsigned_abs())
+        } else {
+            self.scroll.saturating_add(delta.unsigned_abs())
+        };
+        self.scroll = next.min(max);
+    }
+}
+
+/// The content height a panel needs, in rows.
+const MIN_CONTENT_ROWS: u16 = 3;
+
+thread_local! {
+    /// The content area height recorded by the last `render_buffer` frame.
+    static CONTENT_HEIGHT: std::cell::Cell<u16> = const { std::cell::Cell::new(u16::MAX) };
+    /// The content rows the panel actually showed in the last frame.
+    static VISIBLE_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Records the content area height of the frame being drawn.
+pub fn record_content_height(height: u16) {
+    CONTENT_HEIGHT.with(|cell| cell.set(height));
+}
+
+/// Whether the content area can hold a panel at all.
+#[must_use]
+pub fn can_open() -> bool {
+    CONTENT_HEIGHT.with(std::cell::Cell::get) >= MIN_CONTENT_ROWS
+}
+
+/// Records how many content rows the panel showed, or `None` when it was not
+/// drawn.
+pub(crate) fn record_viewport(rows: Option<usize>) {
+    VISIBLE_ROWS.with(|cell| cell.set(rows));
+}
+
+/// The last recorded panel content height, for key scrolling.
+#[must_use]
+pub(crate) fn last_visible_rows() -> Option<usize> {
+    VISIBLE_ROWS.with(std::cell::Cell::get)
+}
+
+/// Everything [`render`] needs for one frame.
+pub struct PanelSpec<'a> {
+    pub title: &'a str,
+    pub rows: &'a [Line<'static>],
+    pub mode: PanelMode,
+    /// Info mode: the first visible row. Picker mode: the selected row.
+    pub anchor: usize,
+    pub window_start: usize,
+    /// The `m` in `n/m`; it may exceed `rows.len()` when a trailing row is
+    /// pinned below the window.
+    pub counter_total: usize,
+    pub width: u16,
+    pub terminal_height: u16,
+    pub available_height: u16,
+    pub hint: &'a str,
+    /// A row pinned below the content window, such as the picker's
+    /// load-more marker. It always stays visible and costs one content row.
+    pub trailing: Option<Line<'static>>,
+}
+
+/// The lines one frame draws, plus the content rows they exposed.
+pub struct PanelRender {
+    pub lines: Vec<Line<'static>>,
+    pub visible_rows: usize,
+}
+
+/// Lays out one panel frame: title rule, content window, hint row.
+///
+/// Returns `None` when the width is zero or the content area is too short for
+/// the title and hint rows. A panel never exceeds 60% of the terminal height or
+/// the content area, whichever is smaller.
+#[must_use]
+pub fn render(spec: PanelSpec<'_>) -> Option<PanelRender> {
+    if spec.width == 0 || spec.available_height < MIN_CONTENT_ROWS {
+        return None;
+    }
+    let max_height = max_panel_height(spec.terminal_height).min(spec.available_height);
+    if max_height < MIN_CONTENT_ROWS {
+        return None;
+    }
+    let capacity = usize::from(max_height - 2);
+    let content_capacity = capacity.saturating_sub(usize::from(spec.trailing.is_some()));
+    let visible = spec.rows.len().min(content_capacity);
+    let start = match spec.mode {
+        PanelMode::Picker => {
+            ensure_visible(spec.window_start, spec.anchor, spec.rows.len(), visible)
+        }
+        PanelMode::Info => spec.anchor.min(spec.rows.len().saturating_sub(visible)),
+    };
+    let position = (spec.counter_total > visible && spec.counter_total > 0).then(|| {
+        position_indicator(
+            if spec.mode == PanelMode::Picker {
+                spec.anchor
+            } else {
+                start
+            },
+            spec.counter_total,
+        )
+    });
+    let mut lines = Vec::with_capacity(visible + 3);
+    lines.push(title_rule(spec.title, spec.width));
+    lines.extend(spec.rows[start..start + visible].iter().cloned());
+    if let Some(trailing) = spec.trailing {
+        lines.push(trailing);
+    }
+    lines.push(hint_with_position(
+        spec.hint,
+        position.as_deref(),
+        spec.width,
+    ));
+    Some(PanelRender {
+        lines,
+        visible_rows: visible,
+    })
+}
+
+/// The hint row, with the `n/m` position right-aligned and one space before it.
+fn hint_with_position(hint: &str, position: Option<&str>, width: u16) -> Line<'static> {
+    if width == 0 {
+        return Line::from("");
+    }
+    let Some(position) = position else {
+        return Line::from(truncate_display(hint, width));
+    };
+    let position_width = position.width();
+    if usize::from(width) <= position_width {
+        return Line::from(truncate_display(position, width));
+    }
+    let budget = usize::from(width) - position_width - 1;
+    let budget = u16::try_from(budget).unwrap_or(u16::MAX);
+    let hint = truncate_display(hint, budget);
+    let padding = usize::from(width).saturating_sub(hint.width() + position_width);
+    Line::from(format!("{hint}{}{position}", " ".repeat(padding)))
+}
+
+/// One panel body resolved for the current view.
+pub struct PanelBody {
+    pub title: String,
+    pub rows: Vec<Line<'static>>,
+    pub counter_total: usize,
+}
+
+/// Builds the panel body for `view` at `width`.
+///
+/// The todo panel always derives its rows from `UiFacts.todo`; every other kind
+/// truncates its stored lines to the width without wrapping.
+#[must_use]
+pub fn body(view: &crate::TuiState, width: u16) -> PanelBody {
+    if view.panel.kind == PanelKind::Todos {
+        let todo = view.page.facts.todo.as_ref();
+        let rows = todo::panel_rows(todo, width);
+        let counter_total = rows.len();
+        PanelBody {
+            title: todo::panel_title(todo),
+            rows,
+            counter_total,
+        }
+    } else {
+        let rows = view
+            .panel
+            .lines
+            .iter()
+            .map(|line| Line::from(truncate_display(line, width)))
+            .collect::<Vec<_>>();
+        let counter_total = rows.len();
+        PanelBody {
+            title: view.panel.title.clone(),
+            rows,
+            counter_total,
+        }
+    }
+}
+
+/// The number of scrollable content rows the open panel has.
+#[must_use]
+pub fn row_count(view: &crate::TuiState) -> usize {
+    match view.panel.kind {
+        PanelKind::Todos => todo::panel_row_count(view.page.facts.todo.as_ref()),
+        _ => view.panel.lines.len(),
+    }
+}

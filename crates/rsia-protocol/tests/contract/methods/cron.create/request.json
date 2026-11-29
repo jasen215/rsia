@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"req-1","method":"cron.create","params":{"payload":{"kind":"agent","prompt":"ping me"},"protocol_version":"1.0","rule":{"at":"2026-10-29T00:01:00Z","kind":"at"},"title":"Morning ping"}}

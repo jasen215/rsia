@@ -1,0 +1,70 @@
+//! The `shell.exec` tool (spec 52): argv-first execution, deterministic risk
+//! classification, path and environment policy, bounded capture, and p45
+//! approval seams.
+
+pub mod audit;
+pub mod capture;
+pub mod containment;
+pub mod env;
+pub mod error;
+pub mod exec;
+pub mod gitignore;
+pub mod hook;
+pub mod parse;
+pub mod paths;
+pub mod policy;
+pub mod precondition;
+pub mod provider;
+pub mod rules;
+pub mod safe_set;
+pub mod tool;
+pub mod types;
+pub mod unwrap;
+pub mod user;
+
+pub use audit::{NoopAudit, ShellAuditEvent, ShellAuditKind, ShellAuditSink, fingerprint};
+pub use capture::{
+    CapturedStream, MergedCapture, STDERR_HEADER, STDOUT_HEADER, StreamCapture, merge_captures,
+    sha256_hex,
+};
+pub use containment::{bounded, containable, leading_kind};
+pub use env::build_env;
+pub use error::ShellError;
+pub use exec::{
+    CommandCapture, CommandExecutor, DenialReason, ExecRequest, ExecutorAudit, SIGTERM_GRACE_MS,
+    SandboxExecutor, SandboxRebinder, TokioExecutor, UnavailableRebinder, read_bounded,
+};
+pub use gitignore::gitignored;
+pub use hook::{ShellPolicyHook, approval_meta, approval_summary};
+pub use parse::{
+    Operator, ParseError, ParsedScript, Redirect, RedirectKind, Segment, literal_argv,
+    parse_command, split_pipeline, split_pipeline_ranges,
+};
+pub use paths::{PathChecker, normalize_lexical, resolve_candidate};
+pub use policy::{ClassifyContext, classify_request, classify_unwrapped, evaluate};
+pub use precondition::ShellPreExecution;
+pub use provider::{
+    SHELL_EXEC_ID, SHELL_EXEC_NAME, SHELL_MAX_OUTPUT_BYTES, ShellToolProvider, shell_exec_spec,
+};
+pub use rules::{
+    CommandClass, PathArg, class_of, classify_program, classify_program_at, classify_redirect,
+    hardline_script, path_args, pipeline_findings,
+};
+pub use safe_set::{SafeScope, exempts};
+pub use tool::{
+    ESCALATE_GUIDANCE, RiskSummary, SANDBOX_DENIAL_NOTICE, ShellOutcome, ShellToolConfig,
+    execute_shell,
+};
+pub use types::{
+    Access, CommandPolicy, DEFAULT_MAX_COMMAND_BYTES, DEFAULT_TIMEOUT_MS, Launch,
+    MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES, MAX_PARSE_SEGMENTS, MAX_PAYLOAD_DEPTH,
+    MAX_WRAPPER_DEPTH, NetworkBoundary, Plan, RULESET_V1, RULESET_V2, RiskFinding, RiskLevel,
+    RiskVerdict, SAFE_SINKS, SandboxCapabilities, SandboxPromise, ShellEscalation, ShellRequest,
+    WriteApproval, default_env_passthrough,
+};
+pub use unwrap::{
+    ProcessUnwrapEnv, UnwrapEnv, Unwrapped, UnwrappedKind, unwrap_segment, unwrap_segment_in,
+};
+pub use user::{
+    BINARY_OUTPUT_PLACEHOLDER, SANDBOX_DENIED_NOTICE, UserShellOutcome, execute_user_shell,
+};

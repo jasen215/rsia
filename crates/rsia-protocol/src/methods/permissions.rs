@@ -1,0 +1,265 @@
+//! The persistent permission rule wire surface (spec 45.2 §3-4).
+//!
+//! These views spell the core rule model for the `approval.rules.*` methods and
+//! for the approval notifications. The core types deliberately do not
+//! implement serde, so the daemon converts into these views explicitly.
+
+use serde::{Deserialize, Serialize};
+
+use crate::methods::common::Field;
+use crate::methods::params::Params;
+use crate::{DomainError, ErrorCode, PermissionRuleId, SessionId, Timestamp};
+
+/// Where a persistent rule lives (spec 45.2 §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionScope {
+    Project,
+    User,
+}
+
+/// What a matching rule decides (spec 45.2 §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionEffect {
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// The access a path rule or an invocation target asks for (spec 45.2 §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathAccess {
+    Read,
+    Write,
+}
+
+/// The literal matchers a rule may use, tagged by `type` on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PermissionMatcherView {
+    /// Exact tool id, for example `mcp__github__create_issue`.
+    Tool { tool_id: String },
+    /// The argv prefix after wrapper expansion.
+    CommandPrefix { argv: Vec<String> },
+    /// A canonical absolute path prefix. `write` implies `read`.
+    Path { path: String, access: PathAccess },
+}
+
+/// One persistent rule as the wire reports it (spec 45.2 §3.8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionRuleView {
+    pub id: PermissionRuleId,
+    pub effect: PermissionEffect,
+    pub scope: PermissionScope,
+    pub matcher: PermissionMatcherView,
+    pub created_at: Timestamp,
+    /// `a` never sets an expiry; the CLI may.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+    /// False when the rule can no longer authorize anything, for example a
+    /// path rule whose directory was deleted.
+    pub active: bool,
+    /// A secret-free one-line rendering of the matcher, filled by the daemon.
+    pub summary: String,
+}
+
+/// A rule file that could not be loaded. The file contributes no rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleFileErrorView {
+    pub path: String,
+    /// `parse` | `schema` | `io` | `validation`.
+    pub code: String,
+    pub message: String,
+}
+
+/// `approval.rules.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<PermissionScope>,
+    /// Restrict the listing to one approval root's session grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+}
+
+impl Params for RulesListParams {
+    const FIELDS: &'static [Field] = &[
+        Field {
+            name: "scope",
+            required: false,
+        },
+        Field {
+            name: "session",
+            required: false,
+        },
+    ];
+}
+
+/// The result of `approval.rules.list` and `approval.rules.add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesListResult {
+    pub generation: u64,
+    pub rules: Vec<PermissionRuleView>,
+    pub errors: Vec<RuleFileErrorView>,
+    /// Live session grants for the requested root or attached workspace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_grants: Vec<SessionGrantView>,
+}
+
+/// One live session grant as the wire reports it (spec 142 §3.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGrantView {
+    /// The synthesized id an audit line names.
+    pub rule_id: PermissionRuleId,
+    /// The approval root the grant is bucketed under.
+    pub session_id: SessionId,
+    pub matcher: PermissionMatcherView,
+    /// A secret-free one-line rendering of the matcher, filled by the daemon.
+    pub summary: String,
+    pub created_at: Timestamp,
+}
+
+/// `approval.rules.add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesAddParams {
+    pub scope: PermissionScope,
+    pub effect: PermissionEffect,
+    pub matcher: PermissionMatcherView,
+    /// A human note. Accepted for forward compatibility and dropped: no rule
+    /// file field stores it, so it never reaches the audit trail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+}
+
+impl Params for RulesAddParams {
+    const FIELDS: &'static [Field] = &[
+        Field {
+            name: "scope",
+            required: true,
+        },
+        Field {
+            name: "effect",
+            required: true,
+        },
+        Field {
+            name: "matcher",
+            required: true,
+        },
+        Field {
+            name: "note",
+            required: false,
+        },
+        Field {
+            name: "expires_at",
+            required: false,
+        },
+    ];
+}
+
+/// `approval.rules.revoke`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesRevokeParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<PermissionRuleId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<PermissionScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all: Option<bool>,
+    /// Revoke every session grant of this approval root instead of a rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+}
+
+impl Params for RulesRevokeParams {
+    const FIELDS: &'static [Field] = &[
+        Field {
+            name: "rule_id",
+            required: false,
+        },
+        Field {
+            name: "scope",
+            required: false,
+        },
+        Field {
+            name: "all",
+            required: false,
+        },
+        Field {
+            name: "session",
+            required: false,
+        },
+    ];
+
+    fn validate(&self) -> Result<(), DomainError> {
+        // A session revoke clears the whole root, so it names no rule and must
+        // say `all: true` explicitly rather than relying on an implicit default.
+        if self.session.is_some() {
+            if self.rule_id.is_some() || self.all != Some(true) {
+                return Err(DomainError::new(
+                    ErrorCode::Validation_,
+                    "a session revoke requires all=true and no rule id",
+                ));
+            }
+            return Ok(());
+        }
+        // `{ scope }` (with or without `all: false`) means "the newest rule in
+        // this scope", which is what `rsia permissions revoke last` sends. A bare
+        // `{}` names neither an id nor a scope and stays ambiguous.
+        if self.rule_id.is_none() && self.scope.is_none() {
+            return Err(DomainError::new(
+                ErrorCode::Validation_,
+                "a revoke requires a rule id, or a scope with all or last",
+            ));
+        }
+        if self.all == Some(true) && self.scope.is_none() {
+            return Err(DomainError::new(
+                ErrorCode::Validation_,
+                "a revoke of all rules requires a scope",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The result of `approval.rules.revoke`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesRevokeResult {
+    pub revoked: u32,
+}
+
+/// One rule the approval UI can offer to persist (spec 45.2 §3.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalSuggestionView {
+    /// The layer the approval would write.
+    pub scope: PermissionScope,
+    /// The exact matcher the rule will carry.
+    pub matcher: PermissionMatcherView,
+    /// A secret-free one-line summary for the approver.
+    pub summary: String,
+}
+
+/// The rule counts `security.status` reports (spec 45.2 §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionsStatusView {
+    pub user_rules: u32,
+    pub project_rules: u32,
+    pub active_rules: u32,
+    pub errors: u32,
+    pub generation: u64,
+    /// Prompts the gate asked for since startup (spec 142 §3.8).
+    #[serde(default)]
+    pub approval_requests: u64,
+    /// Prompts containment suppressed since startup.
+    #[serde(default)]
+    pub approval_suppressed_contained: u64,
+    /// Live session grants across every approval root (spec 142 §3.5).
+    #[serde(default)]
+    pub session_grants: u32,
+    /// Decisions whose verdict carried `shell.risk.wrapper_unverified`.
+    #[serde(default)]
+    pub wrapper_unverified: u64,
+}

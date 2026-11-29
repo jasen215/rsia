@@ -1,0 +1,3 @@
+{"id":"01JCE7Y8Z6QK4M2N8V3T5B9X1C","session_id":"01JCE7Y8Z6QK4M2N8V3T5B9X1B","seq":1,"event":{"message":{"id":"01JCE7Y8Z6QK4M2N8V3T5B9X1D","role":"user","content":[{"type":"text","text":"hi"}],"source":{"producer":"agent"},"is_error":false,"created_at":1793232000000}},"created_at":1793232000000}
+{"id":"01JCE7Y8Z6QK4M2N8V3T5B9X1S","session_id":"01JCE7Y8Z6QK4M2N8V3T5B9X1B","seq":2,"event":{"turn.start":{"turn_id":"01JCE7Y8Z6QK4M2N8V3T5B9X1E","input_message_id":"01JCE7Y8Z6QK4M2N8V3T5B9X1D"}},"created_at":1793232000000}
+{"id":"01JCE7Y8Z6QK4M2N8V3T5B9X1T","session_id":"01JCE7Y8Z6QK4M2N8V3T5B9X1B","seq":3,"event":{"turn.end":{"turn_id":"01JCE7Y8Z6QK4M2N8V3T5B9X1E","reason":"failed","error_code":"internal_error"}},"created_at":1793232000001}

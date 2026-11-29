@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"req-credential-put","method":"credential.put","params":{"secret_ref":"keychain:main","value":"sk-test-value"}}

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"req-1","method":"config.apply","params":{"dry_run":true,"generation":"3","idempotency_key":"idem-1","protocol_version":"1.0"}}

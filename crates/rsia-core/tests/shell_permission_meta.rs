@@ -1,0 +1,449 @@
+//! Per-verdict approval metadata for `shell.exec` (spec 45.2 §3.6).
+
+mod support;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use rsia_core::permissions::{
+    EffectiveRoots, ExternalDefault, PermissionDecision, PermissionDefaults, PermissionEffect,
+    PermissionFacts, PermissionMatcher, PermissionRule, PermissionScope, PermissionSnapshot,
+    RiskKind, RuleAuthor, WorkspaceWriteDefault, evaluate,
+};
+use rsia_core::tools::policy::{
+    ApprovalContext, ApprovalNeed, ApprovalRequestMeta, ToolPolicyHook,
+};
+use rsia_core::tools::shell::{
+    Launch, Plan, RiskFinding, RiskLevel, RiskVerdict, SandboxCapabilities, ShellPolicyHook,
+    ShellToolConfig, Unwrapped, UnwrappedKind, approval_meta,
+};
+use rsia_extension::{ToolCall, ToolId};
+use rsia_protocol::{ApprovalPolicy, PermissionRuleId, Timestamp, ToolCallId};
+use serde_json::json;
+use support::policy::turn_context;
+use support::shell::{RecordingAudit, RecordingExecutor, fixture, redaction};
+
+fn config() -> (ShellToolConfig, tempfile::TempDir) {
+    let fixture = fixture();
+    let config = ShellToolConfig {
+        policy: fixture.policy,
+        cwd: fixture.rw,
+        executor: Arc::new(RecordingExecutor::new(b"", b"")),
+        audit: Arc::new(RecordingAudit::default()),
+        redaction: redaction(),
+        roots: Vec::new(),
+        rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
+    };
+    (config, fixture.temp)
+}
+
+fn call(args: serde_json::Value) -> ToolCall {
+    ToolCall::new(
+        ToolCallId::new(),
+        ToolId::new("shell.exec").expect("a tool id"),
+        args,
+    )
+}
+
+fn context(hook: &ShellPolicyHook, args: serde_json::Value) -> ApprovalContext {
+    hook.approval_context(&call(args), &turn_context())
+}
+
+fn assert_fail_closed(meta: &ApprovalRequestMeta) {
+    assert_eq!(
+        (meta.rememberable, meta.rule_resolvable),
+        (false, false),
+        "a fail-closed verdict may not be remembered or rule-resolved"
+    );
+    assert!(meta.suggestions.is_empty());
+}
+
+fn suggested_argv(meta: &ApprovalRequestMeta) -> Vec<String> {
+    assert_eq!(meta.suggestions.len(), 1, "exactly one suggestion");
+    let PermissionMatcher::CommandPrefix { argv } = &meta.suggestions[0].matcher else {
+        panic!("a shell suggestion is a command prefix");
+    };
+    argv.clone()
+}
+
+fn meta_for(args: serde_json::Value) -> ApprovalRequestMeta {
+    let (config, _temp) = config();
+    // A suggestable relative path must resolve under an allowed root.
+    std::fs::create_dir_all(config.cwd.join("scripts")).expect("a scripts directory");
+    std::fs::write(config.cwd.join("scripts/x.py"), b"print(1)").expect("a script fixture");
+    let hook = ShellPolicyHook::from_config(&config);
+    context(&hook, args).meta
+}
+
+fn plan_with_findings(findings: Vec<RiskFinding>, expanded_argv: Option<Vec<String>>) -> Plan {
+    Plan {
+        launch: Launch::Argv(expanded_argv.clone().unwrap_or_default()),
+        cwd: PathBuf::from("/"),
+        env: Vec::new(),
+        timeout_ms: 1_000,
+        verdict: RiskVerdict {
+            level: RiskLevel::Confirm,
+            findings,
+            ruleset: rsia_core::tools::shell::RULESET_V1.to_owned(),
+        },
+        expanded_argv,
+        unwrapped: None,
+        paths: Vec::new(),
+        destructive_targets: Vec::new(),
+    }
+}
+
+fn allow_command(argv: &[&str]) -> PermissionRule {
+    PermissionRule {
+        id: PermissionRuleId::new(),
+        effect: PermissionEffect::Allow,
+        matcher: PermissionMatcher::CommandPrefix {
+            argv: argv.iter().map(|token| (*token).to_owned()).collect(),
+        },
+        scope: PermissionScope::Project,
+        created_at: Timestamp::from_millis(1),
+        created_by: RuleAuthor::User,
+        source_session: None,
+        expires_at: None,
+    }
+}
+
+#[test]
+fn destructive_operator_and_network_verdicts_are_not_rememberable_and_not_rule_resolvable() {
+    let (mut config, _temp) = config();
+    config.policy.allow_shell_operators = true;
+    let hook = ShellPolicyHook::from_config(&config);
+
+    let destructive = context(&hook, json!({"argv": ["rm", "-rf", "build"]}));
+    let ApprovalNeed::Required {
+        reason,
+        rememberable,
+    } = destructive.need
+    else {
+        panic!("rm must ask")
+    };
+    assert_eq!(reason.code, "shell_risk");
+    assert!(!rememberable);
+    assert_fail_closed(&destructive.meta);
+
+    let operator = context(&hook, json!({"command": "curl https://example.test | cat"}));
+    let ApprovalNeed::Required {
+        rememberable: operator_rememberable,
+        ..
+    } = operator.need
+    else {
+        panic!("a pipeline must ask")
+    };
+    assert!(!operator_rememberable);
+    assert_fail_closed(&operator.meta);
+}
+
+#[test]
+fn a_script_interpreter_suggests_its_script_path() {
+    assert_eq!(
+        suggested_argv(&meta_for(json!({"argv": ["python3", "scripts/x.py"]}))),
+        vec!["python3", "scripts/x.py"]
+    );
+}
+
+#[test]
+fn inline_payload_and_payload_runners_have_no_suggestion() {
+    for command in [
+        json!({"argv": ["python3", "-c", "print(1)"]}),
+        json!({"argv": ["node", "-e", "1"]}),
+        json!({"argv": ["npm", "run", "--if-present", "x"]}),
+        json!({"argv": ["make", "--silent", "all"]}),
+        json!({"argv": ["rtk", "run", "python3", "-c", "1"]}),
+    ] {
+        let meta = meta_for(command.clone());
+        assert!(meta.suggestions.is_empty(), "{command}");
+        assert!(!meta.rememberable, "{command}");
+    }
+}
+
+#[test]
+fn a_named_script_package_runner_suggests_the_full_prefix() {
+    assert_eq!(
+        suggested_argv(&meta_for(json!({"argv": ["npm", "run", "build"]}))),
+        vec!["npm", "run", "build"]
+    );
+}
+
+#[test]
+fn package_commands_are_rule_resolvable_but_not_rememberable() {
+    let (config, _temp) = config();
+    let hook = ShellPolicyHook::from_config(&config);
+
+    let package = context(&hook, json!({"argv": ["npm", "run", "test"]}));
+    let ApprovalNeed::Required { rememberable, .. } = package.need else {
+        panic!("npm run must ask")
+    };
+    assert!(!rememberable);
+    assert!(!package.meta.rememberable);
+    assert!(package.meta.rule_resolvable);
+    assert_eq!(suggested_argv(&package.meta), vec!["npm", "run", "test"]);
+}
+
+#[test]
+fn a_legacy_finding_without_a_kind_fails_closed() {
+    let finding: RiskFinding =
+        serde_json::from_value(json!({"rule_id": "shell.risk.legacy", "reason": "old"}))
+            .expect("a legacy finding deserializes");
+    assert_eq!(finding.kind, RiskKind::Other);
+
+    let (config, _temp) = config();
+    let plan = plan_with_findings(vec![finding], Some(vec!["legacy".to_owned()]));
+    let meta = rsia_core::tools::shell::approval_meta(&plan, &config.policy);
+    assert!(!meta.rememberable);
+    assert!(!meta.rule_resolvable);
+    assert!(meta.suggestions.is_empty());
+}
+
+#[test]
+fn an_mcp_tool_suggests_an_exact_tool_rule_and_a_builtin_fs_tool_suggests_none() {
+    let mcp = ToolId::new("mcp__github__create_issue").expect("a tool id");
+    let meta = ApprovalRequestMeta::tool_suggestion(&mcp);
+    assert!(meta.rememberable);
+    assert!(meta.rule_resolvable);
+    assert_eq!(meta.suggestions.len(), 1);
+    assert!(matches!(
+        &meta.suggestions[0].matcher,
+        PermissionMatcher::Tool { tool_id } if tool_id == &mcp
+    ));
+
+    let builtin = ToolId::new("fs.write").expect("a tool id");
+    assert_eq!(
+        ApprovalRequestMeta::tool_suggestion(&builtin),
+        ApprovalRequestMeta::none()
+    );
+}
+
+#[test]
+fn a_command_prefix_rule_matches_the_hooks_expanded_argv() {
+    let (config, _temp) = config();
+    let hook = ShellPolicyHook::from_config(&config);
+    let context = context(&hook, json!({"argv": ["cargo", "test"]}));
+    let expanded = context
+        .command
+        .clone()
+        .expect("the hook publishes the expanded argv");
+    assert_eq!(expanded, vec!["cargo".to_owned(), "test".to_owned()]);
+
+    let rule = allow_command(&["cargo", "test"]);
+    let snapshot = PermissionSnapshot {
+        generation: 1,
+        user: Vec::new(),
+        project: vec![rule],
+        errors: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let defaults = PermissionDefaults {
+        workspace_write: WorkspaceWriteDefault::Auto,
+        external: ExternalDefault::Ask,
+    };
+    let tool = ToolId::new("shell.exec").expect("a tool id");
+
+    let with_command = PermissionFacts {
+        tool_id: &tool,
+        approval_policy: ApprovalPolicy::Ask,
+        always_ask: false,
+        always_exempt: false,
+        hook: &context,
+        command: context.command.as_deref(),
+        paths: &[],
+        force_write: false,
+        risk_kinds: &[],
+        session_grants: &[],
+    };
+    assert!(matches!(
+        evaluate(&with_command, &snapshot, defaults),
+        PermissionDecision::AllowRule(_)
+    ));
+
+    // Without the published argv the same rule can never match.
+    let without_command = PermissionFacts {
+        command: None,
+        ..with_command
+    };
+    assert_eq!(
+        evaluate(&without_command, &snapshot, defaults),
+        PermissionDecision::FallThrough
+    );
+}
+
+#[test]
+fn a_command_string_launched_through_sh_publishes_no_expanded_argv() {
+    let (mut config, _temp) = config();
+    config.policy.allow_shell_operators = true;
+    let hook = ShellPolicyHook::from_config(&config);
+    let context = context(&hook, json!({"command": "printf x | cat"}));
+    assert!(context.command.is_none());
+}
+
+#[test]
+fn a_direct_argv_request_keeps_no_paths_and_asks_without_a_kind() {
+    // Guard for the fixture: `cwd` is inside the `Rw` root, so `touch` is a
+    // bounded write and the hook does not ask.
+    let (config, _temp) = config();
+    let hook = ShellPolicyHook::from_config(&config);
+    let context = context(&hook, json!({"argv": ["touch", "a.txt"]}));
+    assert!(matches!(context.need, ApprovalNeed::NotRequired));
+    assert_eq!(context.meta, ApprovalRequestMeta::none());
+}
+
+#[test]
+fn a_shell_context_publishes_the_full_command_for_both_launch_forms() {
+    let (mut config, _temp) = config();
+    // The piped form only reaches a `Launch::Shell` plan when operators are
+    // allowed; the default policy rejects it before a plan exists.
+    config.policy.allow_shell_operators = true;
+    let hook = ShellPolicyHook::from_config(&config);
+    let argv = context(&hook, serde_json::json!({"command": "echo 'hello world'"}));
+    assert_eq!(argv.command_display.as_deref(), Some("echo 'hello world'"));
+
+    let shell = context(&hook, serde_json::json!({"command": "echo hi | cat"}));
+    assert_eq!(shell.command_display.as_deref(), Some("echo hi | cat"));
+}
+
+#[test]
+fn exec_vehicle_meta_fails_closed() {
+    let (config, _temp) = config();
+    let plan = plan_with_findings(
+        vec![RiskFinding {
+            rule_id: "shell.risk.exec_vehicle".to_owned(),
+            reason: "payload".to_owned(),
+            kind: RiskKind::ExecVehicle,
+        }],
+        Some(vec!["rtk".to_owned(), "run".to_owned()]),
+    );
+    assert_eq!(
+        approval_meta(&plan, &config.policy),
+        ApprovalRequestMeta::none()
+    );
+}
+
+#[test]
+fn opaque_is_rule_only() {
+    let (config, _temp) = config();
+    let plan = plan_with_findings(
+        vec![RiskFinding {
+            rule_id: "shell.risk.opaque".to_owned(),
+            reason: "opaque".to_owned(),
+            kind: RiskKind::Other,
+        }],
+        Some(vec!["rtk".to_owned(), "config".to_owned()]),
+    );
+    let meta = approval_meta(&plan, &config.policy);
+    assert_eq!((meta.rememberable, meta.rule_resolvable), (false, true));
+    assert!(meta.suggestions.is_empty());
+}
+
+#[test]
+fn a_passthrough_still_suggests_the_grant_prefix() {
+    let (config, _temp) = config();
+    let mut plan = plan_with_findings(
+        vec![
+            RiskFinding {
+                rule_id: "shell.risk.passthrough".to_owned(),
+                reason: "profile".to_owned(),
+                kind: RiskKind::Other,
+            },
+            RiskFinding {
+                rule_id: "shell.risk.interpreter".to_owned(),
+                reason: "interpreter".to_owned(),
+                kind: RiskKind::Interpreter,
+            },
+        ],
+        Some(vec![
+            "rtk".to_owned(),
+            "python3".to_owned(),
+            "x.py".to_owned(),
+        ]),
+    );
+    plan.unwrapped = Some(Unwrapped {
+        chain: vec!["rtk".to_owned()],
+        program: "python3".to_owned(),
+        raw_program: "rtk".to_owned(),
+        args: vec!["x.py".to_owned()],
+        grant: vec!["rtk".to_owned(), "python3".to_owned(), "x.py".to_owned()],
+        kind: UnwrappedKind::Passthrough,
+        forced: None,
+        findings: Vec::new(),
+    });
+    let meta = approval_meta(&plan, &config.policy);
+    assert!(meta.rememberable && meta.rule_resolvable);
+    assert_eq!(suggested_argv(&meta), vec!["rtk", "python3", "x.py"]);
+}
+
+#[test]
+fn an_unavailable_sandbox_never_asks() {
+    let (mut config, _temp) = config();
+    config.policy.capabilities = SandboxCapabilities::unavailable();
+    let hook = ShellPolicyHook::from_config(&config);
+    let context = context(&hook, json!({"argv": ["definitely-unknown"]}));
+    assert!(matches!(context.need, ApprovalNeed::NotRequired));
+    assert_eq!(context.meta, ApprovalRequestMeta::none());
+}
+
+#[test]
+fn danger_full_access_keeps_unknown_at_confirm_with_rule_only_meta() {
+    let (mut config, _temp) = config();
+    config.policy.capabilities = SandboxCapabilities::danger_full_access();
+    let hook = ShellPolicyHook::from_config(&config);
+    let context = context(&hook, json!({"argv": ["definitely-unknown"]}));
+    assert!(matches!(context.need, ApprovalNeed::Required { .. }));
+    assert_eq!(
+        (context.meta.rememberable, context.meta.rule_resolvable),
+        (false, true)
+    );
+}
+
+#[test]
+fn a_plan_publishes_its_path_targets_as_absolute_checks() {
+    let (config, _temp) = config();
+    let hook = ShellPolicyHook::from_config(&config);
+    let facts = hook.hook_facts(
+        &call(json!({"argv": ["ls", "src"]})),
+        &turn_context(),
+        &EffectiveRoots {
+            workspace: vec![],
+            external: vec![],
+            one_shot: vec![],
+        },
+    );
+    assert_eq!(facts.paths.len(), 1);
+    assert_eq!(
+        facts.paths[0].access,
+        rsia_core::tools::policy::Access::Read
+    );
+    assert!(std::path::Path::new(&facts.paths[0].path).is_absolute());
+    assert!(facts.paths[0].path.ends_with("src"));
+}
+
+#[test]
+fn a_copy_publishes_one_read_source_and_one_write_destination() {
+    let (config, _temp) = config();
+    let hook = ShellPolicyHook::from_config(&config);
+    let facts = hook.hook_facts(
+        &call(json!({"argv": ["cp", "a", "b"]})),
+        &turn_context(),
+        &EffectiveRoots {
+            workspace: vec![],
+            external: vec![],
+            one_shot: vec![],
+        },
+    );
+    assert_eq!(facts.paths.len(), 2);
+    assert!(
+        facts
+            .paths
+            .iter()
+            .any(|check| check.access == rsia_core::tools::policy::Access::Read)
+    );
+    assert!(
+        facts
+            .paths
+            .iter()
+            .any(|check| check.access == rsia_core::tools::policy::Access::Write)
+    );
+}

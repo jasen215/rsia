@@ -1,0 +1,58 @@
+{"code":-32700,"message":"parse error","data":{"class":"protocol","code":"parse_error","message":"parse error","retryable":false}}
+{"code":-32600,"message":"invalid request","data":{"class":"protocol","code":"invalid_request","message":"invalid request","retryable":false}}
+{"code":-32001,"message":"protocol version mismatch","data":{"class":"protocol","code":"version_mismatch","message":"protocol version mismatch","retryable":false}}
+{"code":-32002,"message":"protocol_version is required","data":{"class":"protocol","code":"protocol_version_missing","message":"protocol_version is required","retryable":false}}
+{"code":1001,"message":"unauthorized","data":{"class":"auth","code":"unauthorized","message":"unauthorized","retryable":false}}
+{"code":1002,"message":"forbidden","data":{"class":"auth","code":"forbidden","message":"forbidden","retryable":false}}
+{"code":1003,"message":"not found","data":{"class":"not_found","code":"not_found","message":"not found","retryable":false}}
+{"code":1004,"message":"conflict","data":{"class":"conflict","code":"conflict","message":"conflict","retryable":true}}
+{"code":1005,"message":"validation failed","data":{"class":"validation","code":"validation","message":"validation failed","retryable":false}}
+{"code":1006,"message":"budget exceeded","data":{"class":"budget_exceeded","code":"budget_exceeded","message":"budget exceeded","retryable":false}}
+{"code":1007,"message":"emergency stop is active","data":{"class":"security","code":"estop_active","message":"emergency stop is active","retryable":false}}
+{"code":1008,"message":"approval required","data":{"class":"security","code":"approval_required","message":"approval required","retryable":false}}
+{"code":1009,"message":"approval denied","data":{"class":"security","code":"approval_denied","message":"approval denied","retryable":false}}
+{"code":1010,"message":"sandbox unavailable","data":{"class":"sandbox","code":"sandbox_unavailable","message":"sandbox unavailable","retryable":false}}
+{"code":1011,"message":"sandbox violation","data":{"class":"sandbox","code":"sandbox_violation","message":"sandbox violation","retryable":false}}
+{"code":1012,"message":"command blocked by policy","data":{"class":"security","code":"command_blocked","message":"command blocked by policy","retryable":false}}
+{"code":1013,"message":"file must be read before it is written","data":{"class":"validation","code":"file_not_read","message":"file must be read before it is written","retryable":false}}
+{"code":1014,"message":"stale read","data":{"class":"conflict","code":"stale_read","message":"stale read","retryable":true}}
+{"code":1015,"message":"workspace is busy","data":{"class":"conflict","code":"workspace_busy","message":"workspace is busy","retryable":true}}
+{"code":1016,"message":"path escapes the workspace","data":{"class":"security","code":"path_escaped","message":"path escapes the workspace","retryable":false}}
+{"code":1017,"message":"tool timed out","data":{"class":"timeout","code":"tool_timeout","message":"tool timed out","retryable":true}}
+{"code":1018,"message":"tool failed","data":{"class":"internal","code":"tool_failed","message":"tool failed","retryable":false}}
+{"code":1019,"message":"receipt invalid","data":{"class":"security","code":"receipt_invalid","message":"receipt invalid","retryable":false}}
+{"code":1020,"message":"provider timed out","data":{"class":"timeout","code":"provider_timeout","message":"provider timed out","retryable":true}}
+{"code":1021,"message":"provider rate limited","data":{"class":"provider","code":"provider_rate_limited","message":"provider rate limited","retryable":true}}
+{"code":1022,"message":"provider error","data":{"class":"provider","code":"provider_error","message":"provider error","retryable":true}}
+{"code":1023,"message":"storage full","data":{"class":"storage","code":"storage_full","message":"storage full","retryable":true}}
+{"code":1024,"message":"blob is corrupt","data":{"class":"storage","code":"blob_corrupt","message":"blob is corrupt","retryable":true}}
+{"code":1025,"message":"event log gap","data":{"class":"storage","code":"event_log_gap","message":"event log gap","retryable":true}}
+{"code":1026,"message":"torn tail","data":{"class":"storage","code":"torn_tail","message":"torn tail","retryable":true}}
+{"code":1027,"message":"invalid configuration","data":{"class":"config","code":"config_invalid","message":"invalid configuration","retryable":false}}
+{"code":1028,"message":"config apply failed","data":{"class":"config","code":"config_apply_failed","message":"config apply failed","retryable":false}}
+{"code":1029,"message":"restart required","data":{"class":"config","code":"restart_required","message":"restart required","retryable":false}}
+{"code":1030,"message":"binding is immutable","data":{"class":"config","code":"binding_immutable","message":"binding is immutable","retryable":false}}
+{"code":1031,"message":"version conflict","data":{"class":"conflict","code":"version_conflict","message":"version conflict","retryable":true}}
+{"code":1032,"message":"todo rejected","data":{"class":"validation","code":"todo_rejected","message":"todo rejected","retryable":false}}
+{"code":1033,"message":"internal error","data":{"class":"internal","code":"internal_error","message":"internal error","retryable":false}}
+{"code":1034,"message":"resync required","data":{"class":"protocol","code":"resync_required","message":"resync required","retryable":false}}
+{"code":-32601,"message":"method not found","data":{"class":"protocol","code":"method_not_found","message":"method not found","retryable":false}}
+{"code":-32602,"message":"invalid params","data":{"class":"protocol","code":"invalid_params","message":"invalid params","retryable":false}}
+{"code":1035,"message":"method not implemented","data":{"class":"protocol","code":"not_implemented","message":"method not implemented","retryable":false}}
+{"code":1036,"message":"cursor invalid","data":{"class":"protocol","code":"cursor_invalid","message":"cursor invalid","retryable":false}}
+{"code":1037,"message":"index rebuilding","data":{"class":"conflict","code":"index_rebuilding","message":"index rebuilding","retryable":true}}
+{"code":1038,"message":"context budget too small","data":{"class":"config","code":"context_budget_too_small","message":"context budget too small","retryable":false}}
+{"code":1039,"message":"provider authentication failed","data":{"class":"auth","code":"provider_auth","message":"provider authentication failed","retryable":false}}
+{"code":1040,"message":"provider unavailable","data":{"class":"provider","code":"provider_unavailable","message":"provider unavailable","retryable":true}}
+{"code":1041,"message":"provider capability unsupported","data":{"class":"config","code":"provider_capability","message":"provider capability unsupported","retryable":false}}
+{"code":1042,"message":"too many requests","data":{"class":"conflict","code":"too_many_requests","message":"too many requests","retryable":true}}
+{"code":1043,"message":"cron rule is invalid","data":{"class":"validation","code":"cron_invalid_rule","message":"cron rule is invalid","retryable":false}}
+{"code":1044,"message":"cron run timed out","data":{"class":"timeout","code":"cron_timeout","message":"cron run timed out","retryable":true}}
+{"code":1045,"message":"provider output hit the limit and automatic continuation did not complete the answer","data":{"class":"provider","code":"provider_output_incomplete","message":"provider output hit the limit and automatic continuation did not complete the answer","retryable":true}}
+{"code":1046,"message":"provider returned no visible answer after automatic continuation","data":{"class":"provider","code":"provider_empty_completion","message":"provider returned no visible answer after automatic continuation","retryable":true}}
+{"code":1047,"message":"provider stream ended without a terminal frame","data":{"class":"provider","code":"provider_stream_interrupted","message":"provider stream ended without a terminal frame","retryable":true}}
+{"code":1048,"message":"provider reported an error mid-stream","data":{"class":"provider","code":"provider_stream_error","message":"provider reported an error mid-stream","retryable":true}}
+{"code":1049,"message":"provider stream could not be decoded","data":{"class":"provider","code":"provider_decode_error","message":"provider stream could not be decoded","retryable":true}}
+{"code":1050,"message":"provider output exceeded the stream ceiling","data":{"class":"provider","code":"provider_output_cap","message":"provider output exceeded the stream ceiling","retryable":true}}
+{"code":1051,"message":"provider context overflow","data":{"class":"provider","code":"provider_context_overflow","message":"provider context overflow","retryable":true}}
+{"code":1052,"message":"provider quota exceeded","data":{"class":"provider","code":"provider_quota_exceeded","message":"provider quota exceeded","retryable":true}}
