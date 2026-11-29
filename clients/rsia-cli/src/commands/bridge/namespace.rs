@@ -70,7 +70,7 @@ pub(super) fn loopback_up() -> io::Result<()> {
         let mut address: libc::sockaddr_in = zeroed();
         address.sin_family = libc::AF_INET as libc::sa_family_t;
         address.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
-        request.ifr_ifru.ifru_addr = std::mem::transmute(address);
+        request.ifr_ifru.ifru_addr = std::mem::transmute::<libc::sockaddr_in, libc::sockaddr>(address);
         let mut configure = || -> io::Result<()> {
             if libc::ioctl(fd, libc::SIOCSIFADDR, &mut request) < 0 {
                 return Err(io::Error::last_os_error());
@@ -78,7 +78,7 @@ pub(super) fn loopback_up() -> io::Result<()> {
             let mut mask: libc::sockaddr_in = zeroed();
             mask.sin_family = libc::AF_INET as libc::sa_family_t;
             mask.sin_addr.s_addr = u32::from_ne_bytes([255, 0, 0, 0]);
-            request.ifr_ifru.ifru_netmask = std::mem::transmute(mask);
+            request.ifr_ifru.ifru_netmask = std::mem::transmute::<libc::sockaddr_in, libc::sockaddr>(mask);
             if libc::ioctl(fd, libc::SIOCSIFNETMASK, &mut request) < 0 {
                 return Err(io::Error::last_os_error());
             }
