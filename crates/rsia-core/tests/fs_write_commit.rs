@@ -407,10 +407,25 @@ fn a_parent_swapped_after_resolution_is_path_escaped_and_removes_the_temp() {
     assert_eq!(fs::read(aside.join("a.txt")).unwrap(), b"old");
 }
 
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|stdout| stdout.trim().parse::<u32>().ok())
+        == Some(0)
+}
+
 #[test]
 #[cfg(unix)]
 fn a_rename_failure_removes_the_temp_and_keeps_the_old_file() {
     use std::os::unix::fs::PermissionsExt;
+    // A privileged process ignores the directory mode; nothing to observe.
+    if running_as_root() {
+        return;
+    }
     let (tmp, roots) = setup();
     let ws = tmp.path().join("ws");
     fs::write(ws.join("a.txt"), b"old").unwrap();

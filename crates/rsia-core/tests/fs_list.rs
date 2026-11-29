@@ -129,10 +129,25 @@ fn byte_ceiling_never_emits_a_partial_line() {
     assert!(out.capture.capture_truncated);
 }
 
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|stdout| stdout.trim().parse::<u32>().ok())
+        == Some(0)
+}
+
 #[test]
 #[cfg(unix)]
 fn unreadable_subdir_is_listed_but_not_descended() {
     use std::os::unix::fs::PermissionsExt;
+    // A privileged process ignores the directory mode; nothing to observe.
+    if running_as_root() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let locked = tmp.path().join("locked");
     fs::create_dir(&locked).unwrap();
@@ -152,6 +167,10 @@ fn unreadable_subdir_is_listed_but_not_descended() {
 #[cfg(unix)]
 fn an_unreadable_root_is_forbidden() {
     use std::os::unix::fs::PermissionsExt;
+    // A privileged process ignores the directory mode; nothing to observe.
+    if running_as_root() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
     fs::create_dir(&root).unwrap();
