@@ -34,9 +34,11 @@ jobs:
             echo "::error::this workflow must call just, never an inline tool command"
             exit 1
           fi
-      - name: install sandbox backend (linux)
+      # libdbus-sys (via keyring -> dbus-secret-service) needs the dbus dev
+      # headers and pkg-config to compile on linux.
+      - name: install linux system dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap pkg-config libdbus-1-dev
       - run: just ci
       # Proves the sandbox in `just test` really blocks egress. Runs outside
       # the sandbox by design, so it is a separate step rather than part of ci.
@@ -58,4 +60,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: just
+      # Same dbus toolchain requirement as the ci job: `just msrv` checks the
+      # whole workspace, and libdbus-sys builds its C sources on linux too.
+      - name: install linux system dependencies
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libdbus-1-dev
       - run: just msrv
