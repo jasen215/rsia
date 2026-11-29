@@ -11,6 +11,7 @@ use rsia_core::sandbox::{
 use rsia_daemon::sandbox_proxy::{ProxyEnv, ProxyServer, ProxyStartError};
 use rsia_extension::{CallCtx, CancelToken, Limits, SandboxOutput, SandboxRequest};
 use rsia_protocol::{RootMode, SandboxMode};
+#[cfg(target_os = "macos")]
 use tokio::io::AsyncWriteExt;
 
 fn proxy_policy(allow: &[&str], allow_local_bind: bool) -> NetworkPolicy {
@@ -96,6 +97,7 @@ impl Fixture {
         }]
     }
 
+    #[cfg(target_os = "macos")]
     async fn run(
         &self,
         session: &rsia_core::sandbox::SandboxSession,
