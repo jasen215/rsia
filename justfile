@@ -20,6 +20,16 @@ lint:
 
 test:
     @echo "==> test"
+    # TEMPORARY DIAGNOSTIC (p186): the acceptance tests' `cargo metadata
+    # --offline` fails on the runner claiming aes 0.8.4 needs a download
+    # although the fetch step downloaded the full closure. Probe the cache
+    # state here, unwrapped, before the network-denied phase.
+    echo "--- cargo metadata offline check ---"
+    if cargo metadata --manifest-path clients/rsia-tui/Cargo.toml --offline --format-version 1 >/dev/null 2>/tmp/meta.err; then echo "metadata offline: OK"; else echo "metadata offline: FAILED"; head -5 /tmp/meta.err; fi
+    echo "--- registry cache: aes 0.8.4 ---"
+    ls "$HOME/.cargo/registry/cache/"*/aes-0.8.4.crate 2>/dev/null || echo "aes 0.8.4 crate: NOT in cache"
+    ls -d "$HOME/.cargo/registry/src/"*/aes-0.8.4/ 2>/dev/null || echo "aes 0.8.4 src: NOT unpacked"
+    echo "--- end diagnostic ---"
     # Some suites cannot run inside `scripts/with-net-denied`:
     # - macOS cannot nest Seatbelt (`sandbox_apply: Operation not permitted`),
     #   so the runtime backend suites (`sandbox_root_read`, `sandbox_rebind`,
