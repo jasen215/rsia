@@ -12,6 +12,12 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Incremental caches would double the target-dir size for nothing: every CI
+# build compiles from scratch anyway. (Same setting codex / jcode /
+# prime-agent use.)
+env:
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   ci:
     name: ci (${{ matrix.os }})
@@ -45,10 +51,14 @@ jobs:
           sudo apt-get update && sudo apt-get install -y bubblewrap pkg-config libdbus-1-dev
       # ~700 test binaries with full debuginfo overflow the runner's root
       # volume (the job dies at ~11 minutes with "out of disk space", the
-      # runner killing bash/just/cargo-nextest); /mnt has ~75 GB free.
+      # runner killing bash/just/cargo-nextest); /mnt has ~75 GB free. The
+      # mount point is root-owned, so hand it to the runner user first.
       - name: build test artifacts on the large volume (linux)
         if: runner.os == 'Linux'
-        run: echo "CARGO_TARGET_DIR=/mnt/target" >> "$GITHUB_ENV"
+        run: |
+          sudo mkdir -p /mnt/target
+          sudo chown "$USER:$USER" /mnt/target
+          echo "CARGO_TARGET_DIR=/mnt/target" >> "$GITHUB_ENV"
       - run: just ci
       # Proves the sandbox in `just test` really blocks egress. Runs outside
       # the sandbox by design, so it is a separate step rather than part of ci.
