@@ -193,7 +193,12 @@ async fn a_prepared_report_replaces_the_cheap_one_in_the_status_view() {
         .await
         .unwrap();
     let view = service.status_view().expect("a full report exists");
-    assert_eq!(view.selected, SandboxBackendView::Bubblewrap);
+    assert_eq!(
+        view.selected,
+        SandboxBackendView::Bubblewrap,
+        "probe reasons: {:?}",
+        view.reasons
+    );
     assert_eq!(service.selected_str(), "bubblewrap");
     assert_eq!(service.enforcement_str(), "full");
     assert_eq!(view.reasons.last().unwrap(), "covers_shell_only");
