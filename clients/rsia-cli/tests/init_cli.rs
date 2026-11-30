@@ -823,6 +823,7 @@ async fn interactive_init_writes_the_keychain_reference_through_the_daemon() {
     assert!(fx.config().contains("secret_ref = \"keychain:moonshot\""));
     assert!(!fx.config().contains(TYPED_VALUE));
     assert_eq!(report.secret, SecretLine::Present);
+    eprintln!("DEBUG REPORT: {report:#?}");
     assert_eq!(report.result, Outcome::Ready);
 }
 
