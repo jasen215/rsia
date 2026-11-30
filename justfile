@@ -79,7 +79,22 @@ fetch:
     @echo "==> fetch"
     cargo fetch
 
-ci: fmt lint fetch test bound audit
+# TEMPORARY DIAGNOSTIC (remove once the sandbox_cache probe rejection is
+# root-caused): exercises the exact Bubblewrap canary the selftest's process
+# leg runs, directly on the runner, and prints whether the daemon's process
+# table is reachable from inside the sandbox.
+probe-diag:
+    @echo "==> probe-diag"
+    bwrap --version
+    test_pid=$$; \
+    echo "canary target pid: $$test_pid"; \
+    if bwrap --new-session --die-with-parent --unshare-pid --cap-drop ALL \
+        --unshare-net --clearenv --ro-bind / / --proc /proc --dev /dev \
+        --tmpfs /tmp /bin/cat "/proc/$$test_pid/cmdline" >/tmp/canary.out 2>/tmp/canary.err; \
+    then echo "CANARY: VISIBLE (read succeeded)"; cat /tmp/canary.out; \
+    else echo "CANARY: isolated"; cat /tmp/canary.err; fi
+
+ci: fmt lint fetch probe-diag test bound audit
 
 provider-smoke:
     @echo "==> provider-smoke"
