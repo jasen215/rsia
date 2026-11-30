@@ -282,6 +282,9 @@ fn suggestions_stop_at_flags_numbers_uuids_long_tokens_and_out_of_root_paths() {
 
 #[test]
 fn a_write_suggestion_is_the_parent_directory_and_a_read_suggestion_the_target() {
+    // The canonical calls below need the fixture to exist; nothing guarantees
+    // a parallel test created it first, so prepare it here.
+    prepare("/tmp/data/a.txt");
     let target = canonical("/tmp/data/a.txt");
     let read = suggest_path(&read_check("/tmp/data/a.txt"), &target).unwrap();
     assert_eq!(matcher_path_of(&read), target);
