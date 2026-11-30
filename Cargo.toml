@@ -58,6 +58,12 @@ dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
 
+[profile.dev]
+# Full debuginfo across ~700 test binaries overflows any reasonable target
+# dir; line tables keep panic backtraces (file:line) intact and cut object
+# sizes several-fold. Debugger variable inspection is the only casualty.
+debug = "line-tables-only"
+
 [profile.release]
 # `strip` alone measured: rsia-daemon 27.6 -> 21.3 MB, rsia-cli 12.8 -> 10.0 MB.
 strip = "symbols"
