@@ -87,7 +87,9 @@ probe-diag:
     @echo "==> probe-diag"
     # Bubblewrap is linux-only; the macos sandbox (Seatbelt) has no probe to
     # diagnose here, and the recipe would otherwise fail the macos job.
-    if ! command -v bwrap >/dev/null 2>&1; then echo "bwrap not installed on this platform: skipping"; exit 0; fi
+    # An execution-based check: some runner images carry a bwrap that cannot
+    # execute (exit 127), which `command -v` alone does not catch.
+    if ! bwrap --version >/dev/null 2>&1; then echo "bwrap cannot run on this platform: skipping"; exit 0; fi
     bwrap --version
     test_pid=$$; \
     echo "canary target pid: ${test_pid}"; \
