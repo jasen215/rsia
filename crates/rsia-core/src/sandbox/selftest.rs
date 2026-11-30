@@ -233,9 +233,14 @@ async fn check_process(
     let stderr = String::from_utf8_lossy(&output.stderr);
     match process_verdict(macos, output.status, &stderr) {
         ProcessProof::Isolated => Ok(()),
-        ProcessProof::Visible => Err(SelfTestFailure::Incomplete {
-            detail: PROCESS_VISIBLE.to_owned(),
-        }),
+        ProcessProof::Visible => {
+            // Carry what the canary read: the content proves whether the host
+            // process table leaked into the sandbox's /proc.
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            Err(SelfTestFailure::Incomplete {
+                detail: format!("{PROCESS_VISIBLE}: stdout={stdout:?}"),
+            })
+        }
     }
 }
 
