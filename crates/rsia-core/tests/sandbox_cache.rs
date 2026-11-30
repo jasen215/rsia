@@ -18,8 +18,27 @@ use rsia_protocol::methods::views::{
 };
 use rsia_protocol::{RootMode, SandboxMode};
 
+/// A fake Bubblewrap launcher that emulates the observable semantics the
+/// selftest checks for: the denied canary is refused in the bwrap denial
+/// dialect, the process canary finds no `/proc` entry, and everything else
+/// executes. The real probe on CI runners fails the process leg (the host
+/// `/proc` is reachable through the root bind under bwrap 0.11's userns
+/// path), so the cache tests pin the backend with this launcher instead of
+/// depending on the host's sandbox.
+fn fake_bwrap_launcher(root: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = root.join("fake-bwrap");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\n# Emulated bwrap semantics for the selftest's canaries: --version answers\n# with a parseable version, the process canary is isolated, the denied\n# canary is refused in the denial dialect, and the allow canary reads. The\n# payload program (/bin/cat or /bin/kill) is located in the argument list;\n# everything before it is the emulated bwrap flag set.\ncase \"$1\" in\n  --version)\n    echo \"bubblewrap 0.9.0\"\n    exit 0\n    ;;\nesac\ni=0\nprog=\"\"\nprog_idx=0\nfor arg in \"$@\"; do\n  i=$((i + 1))\n  case \"$arg\" in /bin/cat|/bin/kill) prog=\"$arg\"; prog_idx=$i; break;; esac\ndone\n[ -n \"$prog\" ] || exit 1\nshift \"$prog_idx\"\ncase \"$prog\" in\n  /bin/kill)\n    echo \"kill: no such process\" >&2\n    exit 1\n    ;;\n  /bin/cat)\n    target=\"$1\"\n    case \"$target\" in\n      *denied.txt*)\n        echo \"cat: $target: Permission denied\" >&2\n        exit 1\n        ;;\n      *)\n        exec /bin/cat \"$target\"\n        ;;\n    esac\n    ;;\nesac\n",
+    )
+    .expect("write the fake launcher");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    path
+}
+
 fn service(root: &std::path::Path) -> SandboxService {
-    SandboxService::for_test(
+    SandboxService::for_test_with_launcher(
         SandboxConfig::default(),
         SandboxPaths {
             data_root: root.join("data"),
@@ -31,6 +50,7 @@ fn service(root: &std::path::Path) -> SandboxService {
             os: "linux".into(),
             container: None,
         },
+        fake_bwrap_launcher(root),
     )
 }
 
