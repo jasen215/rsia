@@ -107,12 +107,7 @@ probe-diag:
     # --offline` fails on the runner claiming aes 0.8.4 needs a download
     # although the fetch step downloaded it. Probe the cache state here.
     echo "--- cargo metadata offline check ---"
-    if cargo metadata --manifest-path clients/rsia-tui/Cargo.toml --offline --format-version 1 >/dev/null 2>/tmp/meta.err; then
-        echo "metadata offline: OK"
-    else
-        echo "metadata offline: FAILED"
-        head -5 /tmp/meta.err
-    fi
+    if cargo metadata --manifest-path clients/rsia-tui/Cargo.toml --offline --format-version 1 >/dev/null 2>/tmp/meta.err; then echo "metadata offline: OK"; else echo "metadata offline: FAILED"; head -5 /tmp/meta.err; fi
     echo "--- registry cache: aes 0.8.4 ---"
     ls "$HOME/.cargo/registry/cache/"*/aes-0.8.4.crate 2>/dev/null || echo "aes 0.8.4 crate: NOT in cache"
     ls -d "$HOME/.cargo/registry/src/"*/aes-0.8.4/ 2>/dev/null || echo "aes 0.8.4 src: NOT unpacked"
