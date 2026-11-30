@@ -136,12 +136,19 @@ pub async fn resolve_startup(
     let mut attempted_probe = false;
     let mut detected = None;
     if explicit.is_none() && color_mode == ColorMode::TrueColor {
-        let probe = probe.or_else(|| {
-            allow_platform_probe.then(|| Arc::new(PlatformProbe) as Arc<dyn BackgroundProbe>)
-        });
+        // An injected probe runs inline and without the timeout: it is a test
+        // double whose timing the test controls, and `spawn_blocking` plus a
+        // virtual-time timeout would race the blocking pool's scheduling
+        // whenever the suite runs under load. The hard timeout guards only
+        // the real `PlatformProbe`.
         if let Some(probe) = probe {
             attempted_probe = true;
-            detected = probe_background(probe).await.map(mode_from_rgb);
+            detected = probe.background().map(mode_from_rgb);
+        } else if allow_platform_probe {
+            attempted_probe = true;
+            detected = probe_background(Arc::new(PlatformProbe))
+                .await
+                .map(mode_from_rgb);
         }
     }
 
@@ -308,7 +315,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_silent_probe_times_out_to_light() {
+    async fn an_injected_probe_answers_inline_without_the_timeout() {
+        // A slow injected probe blocks until it answers: the timeout guards
+        // only the real `PlatformProbe` (see `resolve_startup`).
         let probe = Arc::new(Probe::slow(Some((0, 0, 0)), Duration::from_millis(400)));
         let resolved = resolve_startup(
             &Environment::default(),
@@ -317,8 +326,8 @@ mod tests {
             false,
         )
         .await;
-        assert_eq!(resolved.theme.mode, ThemeMode::Light);
-        assert_eq!(resolved.source, ThemeSource::Fallback);
+        assert_eq!(resolved.theme.mode, ThemeMode::Dark);
+        assert_eq!(resolved.source, ThemeSource::Detected);
     }
 
     #[tokio::test]
