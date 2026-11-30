@@ -354,6 +354,9 @@ fn ac5_boundaries() {
             "1",
             "--manifest-path",
             manifest_path,
+            // Tests run network-denied (`scripts/with-net-denied`); the graph
+            // must resolve from the local cache alone.
+            "--offline",
         ])
         .output()
         .expect("run cargo metadata");
