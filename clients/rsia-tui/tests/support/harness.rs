@@ -697,6 +697,11 @@ impl Harness {
             for _ in 0..8 {
                 tokio::task::yield_now().await;
             }
+            // Staging attachments runs real file I/O on the blocking pool;
+            // under a loaded runner that I/O needs real time, which the
+            // virtual clock races ahead of. A short real pause per step lets
+            // the blocking work land before the deadline expires.
+            std::thread::sleep(Duration::from_millis(5));
             let frames = self.frames.snapshot();
             if predicate(&frames, &self.daemon) {
                 return;
