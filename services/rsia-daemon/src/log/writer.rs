@@ -450,7 +450,9 @@ fn open_append(path: &Path) -> io::Result<File> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use super::{FilesSink, Sink, Targets, Writer};
@@ -462,12 +464,16 @@ mod tests {
         open: Gate,
         lines: Lines,
         summary: Summary,
+        /// Set once the writer thread has entered `append`, so the test can
+        /// sequence the flood after the consumer is parked at the gate.
+        parked: Arc<AtomicBool>,
     }
 
     impl Sink for GateSink {
         fn append(&mut self, _: Targets, line: &str) -> std::io::Result<()> {
             let (lock, cv) = &*self.open;
             let mut open = lock.lock().unwrap();
+            self.parked.store(true, Ordering::SeqCst);
             while !*open {
                 open = cv.wait(open).unwrap();
             }
@@ -485,11 +491,12 @@ mod tests {
         }
     }
 
-    fn gated() -> (Gate, Lines, Summary) {
+    fn gated() -> (Gate, Lines, Summary, Arc<AtomicBool>) {
         (
             Arc::new((Mutex::new(false), Condvar::new())),
             Arc::new(Mutex::new(Vec::new())),
             Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
         )
     }
 
@@ -506,16 +513,37 @@ mod tests {
 
     #[test]
     fn a_full_queue_drops_and_never_blocks() {
-        let (open, lines, summary) = gated();
+        let (open, lines, summary, parked) = gated();
         let writer = Writer::with_sink(
             8,
             Box::new(GateSink {
                 open: Arc::clone(&open),
                 lines: Arc::clone(&lines),
                 summary: Arc::clone(&summary),
+                parked: Arc::clone(&parked),
             }),
         );
         let _release = Release(Arc::clone(&open));
+        // Send one line and wait for the writer thread to park at the gate
+        // with it consumed; the flood then fills the queue deterministically.
+        // Without this handshake a late worker start leaves a queue slot free
+        // and the warn send succeeds in a few milliseconds, breaking the
+        // lower bound below.
+        writer.enqueue(
+            "first\n".into(),
+            Targets {
+                daemon: true,
+                errors: false,
+            },
+        );
+        let parked_start = Instant::now();
+        while !parked.load(Ordering::SeqCst) {
+            assert!(
+                parked_start.elapsed() < Duration::from_secs(5),
+                "the writer thread never reached the gate"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
         let targets = Targets {
             daemon: true,
             errors: false,
