@@ -67,7 +67,16 @@ msrv:
     @echo "==> msrv"
     RUSTUP_TOOLCHAIN=1.93.0 cargo check --workspace --all-targets --locked
 
-ci: fmt lint test bound audit
+# Download the lock's full closure for every target (windows-only crates
+# included) before the network-denied test phase: the boundary acceptance
+# tests run `cargo metadata --offline`, whose resolution spans all
+# platforms and must not download inside the netns.
+# Fetch everything for all platforms up front.
+fetch:
+    @echo "==> fetch"
+    cargo fetch
+
+ci: fmt lint fetch test bound audit
 
 provider-smoke:
     @echo "==> provider-smoke"
