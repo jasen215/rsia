@@ -13,8 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 # Incremental caches would double the target-dir size for nothing: every CI
-# build compiles from scratch anyway. (Same setting codex / jcode /
-# prime-agent use.)
+# build compiles from scratch anyway.
 env:
   CARGO_INCREMENTAL: "0"
 
