@@ -23,8 +23,8 @@ lint:
 # A. 真实沙箱后端：嵌套 bwrap/Seatbelt 在 runner 上会挂起。
 naked_backend := 'binary(sandbox_execution) or binary(sandbox_probe) or binary(sandbox_selftest) or binary(sandbox_shell) or binary(sandbox_root_read) or binary(sandbox_rebind) or binary(sandbox_runtime_linux) or binary(sandbox_runtime_macos)'
 # B. loopback 与会话进程：包装器拒绝全部 IP，MCP/OAuth/daemon 验收套件要本机回环。
-# `test(/^mcp::/)` 是当前唯一承认的粗粒度例外，收窄任务见 p189 §3.1。
-naked_loopback := 'binary(permission_acceptance) or binary(permission_rules) or binary(shell_user) or (package(rsia-daemon) & binary(turn_context_acceptance)) or binary(turn_tooling) or binary(sandbox_proxy) or binary(sandbox_proxy_upstream) or binary(sandbox_session_policies) or binary(sandbox_proxy_acceptance) or binary(mcp_http) or binary(mcp_http_process) or binary(mcp_oauth) or binary(oauth_login) or binary(oauth_tokens) or binary(provider_oauth_cli) or test(delete_stops_the_sessions_proxy) or test(a_stalled_upstream_fails_the_handshake_bound) or test(security_status_uses_the_attached_sessions_snapshot) or test(a_second_ensure_returns_the_running_proxy) or test(/^mcp::/)'
+# `mcp::{host,http,oauth}` 是需要回环的三组；其余 `mcp::*` 是纯单测，留在包装器内（p189 §3.1）。
+naked_loopback := 'binary(permission_acceptance) or binary(permission_rules) or binary(shell_user) or (package(rsia-daemon) & binary(turn_context_acceptance)) or binary(turn_tooling) or binary(sandbox_proxy) or binary(sandbox_proxy_upstream) or binary(sandbox_session_policies) or binary(sandbox_proxy_acceptance) or binary(mcp_http) or binary(mcp_http_process) or binary(mcp_oauth) or binary(oauth_login) or binary(oauth_tokens) or binary(provider_oauth_cli) or test(delete_stops_the_sessions_proxy) or test(a_stalled_upstream_fails_the_handshake_bound) or test(security_status_uses_the_attached_sessions_snapshot) or test(a_second_ensure_returns_the_running_proxy) or test(/^mcp::(host|http|oauth)::/)'
 naked := naked_backend + ' or ' + naked_loopback
 
 # 静态覆盖闸门（p189 §3.1）：`--no-tests=fail` 只能发现整阶段为空，
