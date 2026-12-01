@@ -163,6 +163,16 @@ impl Sandbox for SelfTestPassSandbox {
         let target = req.argv.get(1).cloned().unwrap_or_default();
         let output = if target.contains("allowed") || launcher == "/usr/bin/perl" {
             SandboxOutput::new(0, b"canary\n".to_vec(), Vec::new())
+        } else if target.starts_with("/proc/") {
+            // The Linux process canary reads the host daemon's
+            // `/proc/<pid>/cmdline`. An isolated pid namespace answers ENOENT,
+            // and that is the only answer `selftest::process_verdict` accepts:
+            // EACCES still proves the host `/proc` is mounted.
+            SandboxOutput::new(
+                1,
+                Vec::new(),
+                format!("cat: {target}: No such file or directory").into_bytes(),
+            )
         } else {
             SandboxOutput::new(1, Vec::new(), b"Permission denied".to_vec())
         };

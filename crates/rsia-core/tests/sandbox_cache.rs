@@ -431,6 +431,11 @@ impl CandidateBuilder for GatedBuilder {
 }
 
 /// A sandbox that answers the three canaries correctly.
+///
+/// The process canary is platform-specific: on Linux it reads the daemon's
+/// `/proc/<pid>/cmdline`, and only ENOENT proves an isolated pid namespace
+/// (`selftest::process_verdict`). macOS signals the pid instead, where any
+/// failure is proof.
 struct TestSandbox;
 
 impl Sandbox for TestSandbox {
@@ -442,6 +447,12 @@ impl Sandbox for TestSandbox {
         let target = req.argv.get(1).cloned().unwrap_or_default();
         let output = if target.contains("allowed") {
             SandboxOutput::new(0, b"canary\n".to_vec(), Vec::new())
+        } else if target.starts_with("/proc/") {
+            SandboxOutput::new(
+                1,
+                Vec::new(),
+                format!("cat: {target}: No such file or directory").into_bytes(),
+            )
         } else {
             SandboxOutput::new(1, Vec::new(), b"Permission denied".to_vec())
         };
