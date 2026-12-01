@@ -95,39 +95,6 @@ fetch:
     @echo "==> fetch"
     cargo fetch
 
-# MANUAL DIAGNOSTIC (not in the ci chain): exercises the exact Bubblewrap
-# canary the selftest's process leg runs and prints whether the daemon's
-# process table is reachable from inside the sandbox. Run by hand on a host
-# where the sandbox_cache probe reasons need ground truth (p186).
-probe-diag:
-    @echo "==> probe-diag"
-    # Bubblewrap is linux-only; the macos sandbox (Seatbelt) has no probe to
-    # diagnose here, and the recipe would otherwise fail the macos job.
-    # An execution-based check: some runner images carry a bwrap that cannot
-    # execute (exit 127), which `command -v` alone does not catch.
-    if ! bwrap --version >/dev/null 2>&1; then echo "bwrap cannot run on this platform: skipping"; exit 0; fi
-    bwrap --version
-    # TEMPORARY DIAGNOSTIC (p186): the acceptance tests' `cargo metadata
-    # --offline` fails on the runner claiming aes 0.8.4 needs a download
-    # although the fetch step downloaded it. Probe the cache state here.
-    echo "--- cargo metadata offline check ---"
-    if cargo metadata --manifest-path clients/rsia-tui/Cargo.toml --offline --format-version 1 >/dev/null 2>/tmp/meta.err; then echo "metadata offline: OK"; else echo "metadata offline: FAILED"; head -5 /tmp/meta.err; fi
-    echo "--- registry cache: aes 0.8.4 ---"
-    ls "$HOME/.cargo/registry/cache/"*/aes-0.8.4.crate 2>/dev/null || echo "aes 0.8.4 crate: NOT in cache"
-    ls -d "$HOME/.cargo/registry/src/"*/aes-0.8.4/ 2>/dev/null || echo "aes 0.8.4 src: NOT unpacked"
-    echo "--- end diagnostic ---"
-    test_pid=$$; \
-    echo "canary target pid: ${test_pid}"; \
-    if bwrap --new-session --die-with-parent --unshare-pid --cap-drop ALL \
-        --unshare-net --clearenv --ro-bind / / --proc /proc --dev /dev \
-        --tmpfs /tmp /bin/cat "/proc/${test_pid}/cmdline" >/tmp/canary.out 2>/tmp/canary.err; \
-    then echo "CANARY: VISIBLE (read succeeded)"; cat /tmp/canary.out; \
-    else echo "CANARY: isolated"; cat /tmp/canary.err; fi; \
-    echo "processes visible inside the sandbox:"; \
-    bwrap --new-session --die-with-parent --unshare-pid --cap-drop ALL \
-        --unshare-net --clearenv --ro-bind / / --proc /proc --dev /dev \
-        --tmpfs /tmp /bin/sh -c "ls /proc | grep -cE '^[0-9]' ; cat /proc/1/cmdline | tr '\\0' ' '; echo"
-
 ci: fmt lint fetch test-selection test bound audit
 
 provider-smoke:
