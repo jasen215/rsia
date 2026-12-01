@@ -1,0 +1,8 @@
+# Test timeout and retry policy (p186 section 2.1; mirrors codex's nextest.toml).
+# slow-timeout: tests running longer than 30s are marked slow and terminated
+# after 2x the period, so hung tests fail fast instead of blocking the job.
+# retries: one automatic retry for flaky tests; the retry is reported
+# separately so the flake is visible rather than silently passed.
+[profile.default]
+slow-timeout = { period = "30s", terminate-after = 2 }
+retries = 1
