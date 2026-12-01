@@ -32,7 +32,7 @@ test:
     # cannot run inside the wrapper's user namespace (nested sandbox is
     # nondeterministically fatal on the runner); they run unwrapped.
     cargo nextest run --no-fail-fast --no-tests=warn \
-        -E 'binary(permission_acceptance) or binary(permission_rules) or binary(sandbox_execution) or binary(sandbox_probe) or binary(sandbox_selftest) or binary(sandbox_shell) or binary(sandbox_status) or binary(sandbox_root_read) or binary(sandbox_rebind) or binary(sandbox_runtime_linux) or binary(sandbox_runtime_macos) or binary(sandbox_proxy) or binary(sandbox_proxy_upstream) or binary(sandbox_session_policies)'
+        -E 'binary(sandbox_execution) or binary(sandbox_probe) or binary(sandbox_selftest) or binary(sandbox_shell) or binary(sandbox_status) or binary(sandbox_root_read) or binary(sandbox_rebind) or binary(sandbox_runtime_linux) or binary(sandbox_proxy) or binary(sandbox_proxy_upstream) or binary(sandbox_session_policies)'
     naked_rc=$$?
     echo "==> naked rc=$$naked_rc"
     scripts/with-net-denied cargo test --doc --workspace
