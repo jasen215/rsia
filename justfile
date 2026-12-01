@@ -18,42 +18,47 @@ lint:
     # every assertion in the integration suite. See AGENTS.md "Rust conventions".
     cargo clippy --lib --bins -- -D warnings -D clippy::panic
 
-# 必须在网络拒绝包装器之外运行的测试。新增项只能加到下面两组之一并写原因；
-# 不要再用按名排除掩盖环境依赖（p189 §3.1）。
-# A. 真实沙箱后端：嵌套 bwrap/Seatbelt 在 runner 上会挂起。
+# Tests that must run outside the network-denial wrapper. Add a new entry to
+# exactly one of the two groups below and write the reason; never mask an
+# environment dependency with a by-name exclusion again (p189 §3.1).
+# A. Real sandbox backends: nested bwrap/Seatbelt hangs on the runners.
 naked_backend := 'binary(sandbox_execution) or binary(sandbox_probe) or binary(sandbox_selftest) or binary(sandbox_shell) or binary(sandbox_root_read) or binary(sandbox_rebind) or binary(sandbox_runtime_linux) or binary(sandbox_runtime_macos)'
-# B. loopback 与会话进程：包装器拒绝全部 IP，MCP/OAuth/daemon 验收套件要本机回环。
-# `mcp::{host,http,oauth}` 是需要回环的三组；其余 `mcp::*` 是纯单测，留在包装器内（p189 §3.1）。
+# B. Loopback and session processes: the wrapper denies every IP, while the
+# MCP/OAuth/daemon acceptance suites need host loopback.
+# `mcp::{host,http,oauth}` is the loopback set; the other `mcp::*` tests are
+# pure unit tests and stay inside the wrapper (p189 §3.1).
 naked_loopback := 'binary(permission_acceptance) or binary(permission_rules) or binary(shell_user) or (package(rsia-daemon) & binary(turn_context_acceptance)) or binary(turn_tooling) or binary(sandbox_proxy) or binary(sandbox_proxy_upstream) or binary(sandbox_session_policies) or binary(sandbox_proxy_acceptance) or binary(mcp_http) or binary(mcp_http_process) or binary(mcp_oauth) or binary(oauth_login) or binary(oauth_tokens) or binary(provider_oauth_cli) or test(delete_stops_the_sessions_proxy) or test(a_stalled_upstream_fails_the_handshake_bound) or test(security_status_uses_the_attached_sessions_snapshot) or test(a_second_ensure_returns_the_running_proxy) or test(/^mcp::(host|http|oauth)::/)'
 naked := naked_backend + ' or ' + naked_loopback
 
-# 静态覆盖闸门（p189 §3.1）：`--no-tests=fail` 只能发现整阶段为空，
-# 发现不了名字漂移、重名歧义与“某个 binary 两阶段都没覆盖”。
+# Static selection gate (p189 §3.1): `--no-tests=fail` only notices a whole
+# phase that selects nothing, not a renamed binary, an ambiguous duplicate,
+# or a binary that neither phase covers.
 test-selection:
     @echo "==> test-selection"
     cargo xtask check-test-selection --naked '{{naked}}'
 
 test:
     #!/usr/bin/env bash
-    # 三阶段测试（p186 §2.1，集合闭合见 p189 §3.1）：每阶段独立捕获退出码，
-    # 任一阶段失败则配方失败；两个 nextest 阶段由同一个 `naked` 派生、互为补集，
-    # `--no-tests=fail` 让任一阶段为空立刻失败。
+    # Three test phases (p186 §2.1; the closed selection is p189 §3.1): each
+    # phase captures its own exit code, so a failure in one never hides the
+    # other; both nextest phases derive from one `naked` set and are its
+    # complements, and `--no-tests=fail` fails an empty phase immediately.
     set -u
     echo "==> test"
 
-    # 阶段一：网络拒绝包装器内：`naked` 之外的全部测试。
+    # Phase one: everything outside `naked`, inside the network-denial wrapper.
     scripts/with-net-denied cargo nextest run --no-fail-fast --no-tests=fail \
         -E 'not ({{naked}})'
     wrapped_rc=$?
     echo "==> wrapped rc=$wrapped_rc"
 
-    # 阶段二：`naked` 内的测试，不加包装器（嵌套沙箱在 runner 上不确定致命）。
+    # Phase two: `naked`, unwrapped (nested sandboxes are not reliably fatal on runners).
     cargo nextest run --no-fail-fast --no-tests=fail \
         -E '{{naked}}'
     naked_rc=$?
     echo "==> naked rc=$naked_rc"
 
-    # 阶段三：文档测试。
+    # Phase three: documentation tests.
     scripts/with-net-denied cargo test --doc --workspace
     doc_rc=$?
     echo "==> doc rc=$doc_rc"
