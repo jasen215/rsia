@@ -19,30 +19,34 @@ lint:
     cargo clippy --lib --bins -- -D warnings -D clippy::panic
 
 test:
-    @echo "==> test"
-    # Three phases, each capturing its own exit code; the recipe fails if any
-    # phase fails (p186 §2.1: decouple so one phase's failure doesn't mask
-    # another's, and the backend suites always run even when the wrapped
-    # phase has failures).
+    #!/usr/bin/env bash
+    # 三阶段测试（p186 §2.1）：每阶段独立捕获退出码，任一阶段失败则配方失败；
+    # 前一阶段失败不会掩盖后一阶段，后端套件也始终执行。
+    set -u
+    echo "==> test"
+
+    # 阶段一：网络拒绝包装器内的全量测试（排除需要真实沙箱/网络的套件）。
     scripts/with-net-denied cargo nextest run --no-fail-fast --no-tests=warn \
         -E 'not binary(permission_acceptance) and not binary(permission_rules) and not binary(sandbox_execution) and not binary(sandbox_probe) and not binary(sandbox_root_read) and not binary(sandbox_selftest) and not binary(sandbox_shell) and not binary(sandbox_status) and not binary(shell_user) and not binary(turn_context_acceptance) and not binary(turn_tooling) and not binary(sandbox_cache) and not binary(sandbox_rebind) and not binary(sandbox_runtime_linux) and not binary(sandbox_runtime_macos) and not binary(sandbox_proxy) and not binary(sandbox_proxy_acceptance) and not binary(sandbox_proxy_upstream) and not binary(sandbox_session_policies) and not binary(mcp_http) and not binary(mcp_oauth) and not binary(mcp_http_process) and not binary(oauth_tokens) and not binary(oauth_login) and not binary(provider_oauth_cli) and not test(delete_stops_the_sessions_proxy) and not test(an_ask_proxy_turn_installs_and_clears_its_network_approver) and not test(a_stalled_upstream_fails_the_handshake_bound) and not test(security_status_uses_the_attached_sessions_snapshot) and not test(each_build_uses_the_sandbox_snapshot_it_is_given) and not test(ac2_a_proxy_bounded_pipeline_is_contained_and_logged) and not test(ac7_a_proxy_bounded_escalate_asks_once_and_runs_once) and not test(a_second_ensure_returns_the_running_proxy) and not test(a_rejected_file_reports_itself_and_the_rest_stage) and not test(ac5_boundaries) and not test(an_artifact_named_ancestor_does_not_exempt_the_workspace_contents) and not test(/^mcp::/)'
-    wrapped_rc=$$?
-    echo "==> wrapped rc=$$wrapped_rc"
-    # The backend suites launch real Bubblewrap (or Seatbelt on macOS) and
-    # cannot run inside the wrapper's user namespace (nested sandbox is
-    # nondeterministically fatal on the runner); they run unwrapped.
+    wrapped_rc=$?
+    echo "==> wrapped rc=$wrapped_rc"
+
+    # 阶段二：真实沙箱后端套件，不加包装器（嵌套沙箱在 runner 上不确定致命）。
     cargo nextest run --no-fail-fast --no-tests=warn \
         -E 'binary(sandbox_execution) or binary(sandbox_probe) or binary(sandbox_selftest) or binary(sandbox_shell) or binary(sandbox_status) or binary(sandbox_root_read) or binary(sandbox_rebind) or binary(sandbox_runtime_linux) or binary(sandbox_proxy) or binary(sandbox_proxy_upstream) or binary(sandbox_session_policies)'
-    naked_rc=$$?
-    echo "==> naked rc=$$naked_rc"
-    scripts/with-net-denied cargo test --doc --workspace
-    doc_rc=$$?
-    echo "==> doc rc=$$doc_rc"
-    test $$wrapped_rc -eq 0 -a $$naked_rc -eq 0 -a $$doc_rc -eq 0
+    naked_rc=$?
+    echo "==> naked rc=$naked_rc"
 
-net-negative:
-    @echo "==> net-negative"
-    scripts/net-negative
+    # 阶段三：文档测试。
+    scripts/with-net-denied cargo test --doc --workspace
+    doc_rc=$?
+    echo "==> doc rc=$doc_rc"
+
+    if [ "$wrapped_rc" -ne 0 ] || [ "$naked_rc" -ne 0 ] || [ "$doc_rc" -ne 0 ]; then
+        echo "==> test failed: wrapped=$wrapped_rc naked=$naked_rc doc=$doc_rc" >&2
+        exit 1
+    fi
+    echo "==> all test phases passed"
 
 bound:
     @echo "==> bound"
