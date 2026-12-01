@@ -86,10 +86,11 @@ msrv:
     RUSTUP_TOOLCHAIN=1.93.0 cargo check --workspace --all-targets --locked
 
 # Download the lock's full closure for every target (windows-only crates
-# included) before the network-denied test phase: the boundary acceptance
-# tests run `cargo metadata --offline`, whose resolution spans all
-# platforms and must not download inside the netns.
-# Fetch everything for all platforms up front.
+# included). `cargo clippy --all-targets` already pulls most dev-deps, so this
+# is not what makes the network-denied phase stop downloading: it closes the
+# cross-platform lock closure that `cargo metadata --offline` (the boundary
+# acceptance tests) resolves for the host graph. Never called by `just test`,
+# so offline development keeps working.
 fetch:
     @echo "==> fetch"
     cargo fetch
@@ -127,7 +128,7 @@ probe-diag:
         --unshare-net --clearenv --ro-bind / / --proc /proc --dev /dev \
         --tmpfs /tmp /bin/sh -c "ls /proc | grep -cE '^[0-9]' ; cat /proc/1/cmdline | tr '\\0' ' '; echo"
 
-ci: fmt lint test-selection test bound audit
+ci: fmt lint fetch test-selection test bound audit
 
 provider-smoke:
     @echo "==> provider-smoke"
