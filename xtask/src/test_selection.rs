@@ -277,6 +277,25 @@ fn ignore_key(package: &str, binary: &str, test: &str) -> String {
     format!("{package}/{binary}::{test}")
 }
 
+/// The ambiguity error for a bare `binary(...)` name shared by two packages.
+fn ambiguity_error(
+    package: Option<&String>,
+    binary: &str,
+    names: &BTreeMap<&str, BTreeSet<&str>>,
+) -> Option<String> {
+    if package.is_some() {
+        return None;
+    }
+    let packages = names.get(binary)?;
+    if packages.len() < 2 {
+        return None;
+    }
+    Some(format!(
+        "ambiguous test binary {binary}: {}; use package(<name>) & binary({binary})",
+        packages.iter().copied().collect::<Vec<_>>().join(", ")
+    ))
+}
+
 /// The pure checks: names exist, duplicates are qualified, both phases cover
 /// every test binary, the phases partition the selected tests, and every
 /// ignored test is allowlisted.
@@ -318,7 +337,7 @@ pub fn check(
                     suite.binary == *binary
                         && package
                             .as_ref()
-                            .map_or(true, |package| suite.package == *package)
+                            .is_none_or(|package| suite.package == *package)
                 });
                 if !exists {
                     match package {
@@ -327,19 +346,8 @@ pub fn check(
                         }
                         None => errors.push(format!("no such test binary: {binary}")),
                     }
-                } else if package.is_none() {
-                    if let Some(packages) = names.get(binary.as_str()) {
-                        if packages.len() > 1 {
-                            errors.push(format!(
-                                "ambiguous test binary {binary}: {}; use package(<name>) & binary({binary})",
-                                packages
-                                    .iter()
-                                    .copied()
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            ));
-                        }
-                    }
+                } else if let Some(error) = ambiguity_error(package.as_ref(), binary, &names) {
+                    errors.push(error);
                 }
             }
             Term::Test { name, regex } => {
