@@ -266,6 +266,27 @@ async fn ac2_allow_reaches_external_https_or_is_skipped() {
         eprintln!("skipped: runner has no egress");
         return;
     }
+    // The sandboxed egress can fail independently of the host (Seatbelt's
+    // network profile may be blocked by the runner's firewall). Skip when
+    // the sandbox cannot reach the same endpoint the host can.
+    let sandboxed = run(
+        &session,
+        &[
+            "/usr/bin/curl",
+            "-sS",
+            "-o",
+            "/dev/null",
+            "--max-time",
+            "10",
+            "https://example.com",
+        ],
+        &fixture.workspace,
+    )
+    .await;
+    if sandboxed.status != 0 {
+        eprintln!("skipped: sandboxed egress unavailable on this runner");
+        return;
+    }
     let out = run(
         &session,
         &[

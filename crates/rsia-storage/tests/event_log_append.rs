@@ -113,10 +113,26 @@ fn an_empty_trailing_segment_inherits_last_seq() {
     assert!(!fs::read(&path).unwrap().is_empty());
 }
 
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|stdout| stdout.trim().parse::<u32>().ok())
+        == Some(0)
+}
+
 #[test]
 #[cfg(unix)]
 fn a_read_only_segment_leaves_the_file_unchanged() {
     use std::os::unix::fs::PermissionsExt;
+
+    // A privileged process ignores the file mode; nothing to observe.
+    if running_as_root() {
+        return;
+    }
 
     let dir = temp_dir();
     let store = store(dir.path());

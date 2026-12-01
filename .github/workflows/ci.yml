@@ -12,6 +12,11 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Incremental caches would double the target-dir size for nothing: every CI
+# build compiles from scratch anyway.
+env:
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   ci:
     name: ci (${{ matrix.os }})
@@ -19,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-15]
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
@@ -34,9 +39,25 @@ jobs:
             echo "::error::this workflow must call just, never an inline tool command"
             exit 1
           fi
-      - name: install sandbox backend (linux)
+      # libdbus-sys (via keyring -> dbus-secret-service) needs the dbus dev
+      # headers and pkg-config to compile on linux. Ubuntu 24.04 runners
+      # restrict unprivileged user namespaces via AppArmor, which breaks
+      # `unshare -rn` in scripts/with-net-denied, so lift the restriction.
+      - name: install linux system dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update && sudo apt-get install -y bubblewrap pkg-config libdbus-1-dev
+      # ~700 test binaries with full debuginfo overflow the runner's root
+      # volume (the job dies at ~11 minutes with "out of disk space", the
+      # runner killing bash/just/cargo-nextest); /mnt has ~75 GB free. The
+      # mount point is root-owned, so hand it to the runner user first.
+      - name: build test artifacts on the large volume (linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo mkdir -p /mnt/target
+          sudo chown "$USER:$USER" /mnt/target
+          echo "CARGO_TARGET_DIR=/mnt/target" >> "$GITHUB_ENV"
       - run: just ci
       # Proves the sandbox in `just test` really blocks egress. Runs outside
       # the sandbox by design, so it is a separate step rather than part of ci.
@@ -58,4 +79,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: just
+      # Same dbus toolchain requirement as the ci job: `just msrv` checks the
+      # whole workspace, and libdbus-sys builds its C sources on linux too.
+      - name: install linux system dependencies
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libdbus-1-dev
       - run: just msrv

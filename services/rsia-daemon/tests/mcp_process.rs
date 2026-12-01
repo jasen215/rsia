@@ -219,11 +219,15 @@ fn parse_spawn_pid(log: &str, server: &str) -> i32 {
 }
 
 /// Wait until no process remains in the process group `pid` leads.
+///
+/// `kill(-pgid, 0)` also succeeds while the group's members are zombies, and
+/// reparented zombies outlive this assertion in environments whose pid 1 (or
+/// nearest subreaper) does not reap them. Scan `/proc` instead: a member
+/// counts only while it has not terminated.
 fn assert_process_group_gone(pid: i32) {
     let deadline = Instant::now() + Duration::from_secs(5);
-    let group = rustix::process::Pid::from_raw(pid).expect("a live pid");
     loop {
-        if rustix::process::test_kill_process_group(group).is_err() {
+        if !process_group_has_live_members(pid) {
             return;
         }
         assert!(
@@ -232,6 +236,49 @@ fn assert_process_group_gone(pid: i32) {
         );
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Whether any live (not yet terminated) process is in the group `pid`.
+///
+/// On linux this scans `/proc` instead of `kill(-pgid, 0)`, which also
+/// succeeds while the group's members are zombies; reparented zombies
+/// outlive the assertion in environments whose pid 1 (or nearest
+/// subreaper) does not reap them. macOS reaps through launchd, so the
+/// signal probe stays.
+#[cfg(target_os = "linux")]
+fn process_group_has_live_members(pid: i32) -> bool {
+    for entry in std::fs::read_dir("/proc").expect("read /proc").flatten() {
+        let Some(member) = entry
+            .file_name()
+            .into_string()
+            .ok()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{member}/stat")) else {
+            continue;
+        };
+        // `stat` is `pid (comm) state ppid pgrp ...`; the comm field may hold
+        // spaces, so cut after its closing parenthesis.
+        let Some(end) = stat.rfind(')') else { continue };
+        let mut fields = stat[end + 1..].split_whitespace();
+        if fields.next() == Some("Z") {
+            continue;
+        }
+        let _ppid = fields.next();
+        if fields.next().and_then(|pgrp| pgrp.parse::<i32>().ok()) == Some(pid) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether any live (not yet terminated) process is in the group `pid`.
+#[cfg(not(target_os = "linux"))]
+fn process_group_has_live_members(pid: i32) -> bool {
+    let group = rustix::process::Pid::from_raw(pid).expect("a live pid");
+    rustix::process::test_kill_process_group(group).is_ok()
 }
 
 /// A missing executable fails only its own server and never readiness.

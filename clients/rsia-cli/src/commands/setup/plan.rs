@@ -804,16 +804,23 @@ fn workspace_step(input: &PlanInputs<'_>) -> SetupStep {
         Some(path) => {
             if path.to_str().is_none() {
                 StepStatus::Invalid(format!("workspace {} is not valid UTF-8", path.display()))
-            } else if input
-                .local
-                .catalog
-                .by_root(path)
-                .iter()
-                .any(|entry| entry.primary_root == *path)
-            {
-                StepStatus::Satisfied
-            } else {
-                StepStatus::Missing
+            }
+            // The daemon registers canonicalized roots (`/var` is a symlink to
+            // `/private/var` on macOS), so compare canonical forms on both
+            // sides; a raw flag path would never match its own registration.
+            else {
+                let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                if input
+                    .local
+                    .catalog
+                    .by_root(&canonical)
+                    .iter()
+                    .any(|entry| entry.primary_root == canonical)
+                {
+                    StepStatus::Satisfied
+                } else {
+                    StepStatus::Missing
+                }
             }
         }
     };

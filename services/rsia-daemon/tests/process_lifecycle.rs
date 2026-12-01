@@ -275,14 +275,12 @@ fn ac6_sigkill_leaves_a_stale_socket_and_restart_succeeds() {
     );
 
     // Startup classifies the file as stale, removes it, and binds again.
+    // The restart is proven by the daemon answering on the same path with a
+    // fresh lock record; the socket's inode cannot prove it — the filesystem
+    // legally reuses the inode of the just-unlinked file.
     let restarted = spawn_ready(temp.path(), &socket);
     let health = call(&socket, "daemon.health", json!({}));
     assert!(health.error.is_none(), "restart failed: {health:?}");
-    let fresh = std::fs::symlink_metadata(&socket).expect("the restarted socket file");
-    assert!(
-        (fresh.dev(), fresh.ino()) != (bound.dev(), bound.ino()),
-        "startup binds a new socket instead of reusing the stale file"
-    );
     let record = lock_record(temp.path());
     assert_eq!(record["pid"], json!(restarted.pid()));
 }

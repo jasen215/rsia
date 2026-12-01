@@ -222,9 +222,10 @@ async fn check_process(
     bridge_socket: Option<&Path>,
 ) -> Result<(), SelfTestFailure> {
     let macos = cfg!(target_os = "macos");
+    let daemon_pid = std::process::id();
     let output = execute(
         sandbox,
-        process_canary_argv(std::process::id(), macos),
+        process_canary_argv(daemon_pid, macos),
         timeout_ms,
         proxy,
         bridge_socket,
@@ -233,9 +234,17 @@ async fn check_process(
     let stderr = String::from_utf8_lossy(&output.stderr);
     match process_verdict(macos, output.status, &stderr) {
         ProcessProof::Isolated => Ok(()),
-        ProcessProof::Visible => Err(SelfTestFailure::Incomplete {
-            detail: PROCESS_VISIBLE.to_owned(),
-        }),
+        ProcessProof::Visible => {
+            // Carry what the canary read plus the target pid: an empty cmdline
+            // means the pid resolved to a kernel thread or zombie in whatever
+            // process table the sandbox's /proc exposes.
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            Err(SelfTestFailure::Incomplete {
+                detail: format!(
+                    "{PROCESS_VISIBLE}: pid={daemon_pid} stdout={stdout:?} stderr={stderr:?}"
+                ),
+            })
+        }
     }
 }
 

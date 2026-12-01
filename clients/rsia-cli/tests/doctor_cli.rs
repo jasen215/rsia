@@ -406,8 +406,23 @@ async fn a_failed_keychain_entry_names_the_login_command() {
     assert!(line.contains("rsia provider login"), "{line}");
 }
 
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|stdout| stdout.trim().parse::<u32>().ok())
+        == Some(0)
+}
+
 #[tokio::test]
 async fn an_unwritable_data_dir_names_the_chmod_repair() {
+    // A privileged process ignores the directory mode; nothing to observe.
+    if running_as_root() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let locked = dir.path().join("locked");
     std::fs::create_dir(&locked).unwrap();

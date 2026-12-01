@@ -175,7 +175,8 @@ async fn a_permission_denied_process_canary_is_not_isolation_proof() {
             loopback_ok: true,
         })
         .await,
-        Err(SelfTestFailure::Incomplete { detail }) if detail == "selftest_process_visible"
+        Err(SelfTestFailure::Incomplete { detail })
+            if detail.starts_with("selftest_process_visible")
     ));
 }
 

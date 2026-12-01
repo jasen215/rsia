@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"req-1","method":"provider.test","params":{"idempotency_key":"idem-1","protocol_version":"1.0","provider":"p"}}

@@ -93,15 +93,15 @@ jobs:
     needs: verify-install
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
         with:
           pattern: "*"
           merge-multiple: true
           path: dist
-      - name: release notes from the changelog
-        run: awk '/^## 0.1.0/{flag=1;next} /^## /{flag=0} flag' CHANGELOG.md > notes.md
-      - name: create the release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "${GITHUB_REF_NAME}" --title "rsia ${GITHUB_REF_NAME}" --notes-file notes.md dist/*.tar.gz
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: rsia ${{ github.ref_name }}
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: dist/*

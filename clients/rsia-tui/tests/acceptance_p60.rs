@@ -347,6 +347,19 @@ fn ac5_boundaries() {
     // same graph the boundary gate inspects; a reachability walk proves no
     // rsia-core/storage path exists from rsia-tui.
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    // Resolve for the host target only: metadata without --filter-platform
+    // spans all targets (windows-only crates), whose .crate files the
+    // linux/macos runners never download, and `--offline` would fail on them.
+    let host = Command::new("rustc")
+        .args(["-vV"])
+        .output()
+        .ok()
+        .and_then(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .find_map(|line| line.strip_prefix("host: ").map(str::to_owned))
+        })
+        .expect("rustc -vV reports the host tuple");
     let output = Command::new(cargo)
         .args([
             "metadata",
@@ -354,6 +367,11 @@ fn ac5_boundaries() {
             "1",
             "--manifest-path",
             manifest_path,
+            "--filter-platform",
+            &host,
+            // Tests run network-denied (`scripts/with-net-denied`); the graph
+            // must resolve from the local cache alone.
+            "--offline",
         ])
         .output()
         .expect("run cargo metadata");

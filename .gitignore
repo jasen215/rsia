@@ -74,3 +74,9 @@ docs/superpowers/
 /docs/decisions/
 /docs/qualification/
 /docs/research/
+
+# The contract fixture directory below must stay versioned: it is a test
+# input (method_catalog ac1/ac5 compare it against the method catalog), but
+# a developer-side global gitignore's `*.test` rule silently excludes any
+# path named `*.test`, so re-include it here.
+!crates/rsia-protocol/tests/contract/methods/provider.test/
