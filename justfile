@@ -18,22 +18,32 @@ lint:
     # every assertion in the integration suite. See AGENTS.md "Rust conventions".
     cargo clippy --lib --bins -- -D warnings -D clippy::panic
 
+# 必须在网络拒绝包装器之外运行的测试。新增项只能加到下面两组之一并写原因；
+# 不要再用按名排除掩盖环境依赖（p189 §3.1）。
+# A. 真实沙箱后端：嵌套 bwrap/Seatbelt 在 runner 上会挂起。
+naked_backend := 'binary(sandbox_execution) or binary(sandbox_probe) or binary(sandbox_selftest) or binary(sandbox_shell) or binary(sandbox_root_read) or binary(sandbox_rebind) or binary(sandbox_runtime_linux) or binary(sandbox_runtime_macos)'
+# B. loopback 与会话进程：包装器拒绝全部 IP，MCP/OAuth/daemon 验收套件要本机回环。
+# `test(/^mcp::/)` 是当前唯一承认的粗粒度例外，收窄任务见 p189 §3.1。
+naked_loopback := 'binary(permission_acceptance) or binary(permission_rules) or binary(shell_user) or (package(rsia-daemon) & binary(turn_context_acceptance)) or binary(turn_tooling) or binary(sandbox_proxy) or binary(sandbox_proxy_upstream) or binary(sandbox_session_policies) or binary(sandbox_proxy_acceptance) or binary(mcp_http) or binary(mcp_http_process) or binary(mcp_oauth) or binary(oauth_login) or binary(oauth_tokens) or binary(provider_oauth_cli) or test(delete_stops_the_sessions_proxy) or test(a_stalled_upstream_fails_the_handshake_bound) or test(security_status_uses_the_attached_sessions_snapshot) or test(a_second_ensure_returns_the_running_proxy) or test(/^mcp::/)'
+naked := naked_backend + ' or ' + naked_loopback
+
 test:
     #!/usr/bin/env bash
-    # 三阶段测试（p186 §2.1）：每阶段独立捕获退出码，任一阶段失败则配方失败；
-    # 前一阶段失败不会掩盖后一阶段，后端套件也始终执行。
+    # 三阶段测试（p186 §2.1，集合闭合见 p189 §3.1）：每阶段独立捕获退出码，
+    # 任一阶段失败则配方失败；两个 nextest 阶段由同一个 `naked` 派生、互为补集，
+    # `--no-tests=fail` 让任一阶段为空立刻失败。
     set -u
     echo "==> test"
 
-    # 阶段一：网络拒绝包装器内的全量测试（排除需要真实沙箱/网络的套件）。
-    scripts/with-net-denied cargo nextest run --no-fail-fast --no-tests=warn \
-        -E 'not binary(permission_acceptance) and not binary(permission_rules) and not binary(sandbox_execution) and not binary(sandbox_probe) and not binary(sandbox_root_read) and not binary(sandbox_selftest) and not binary(sandbox_shell) and not binary(sandbox_status) and not binary(shell_user) and not binary(turn_context_acceptance) and not binary(turn_tooling) and not binary(sandbox_cache) and not binary(sandbox_rebind) and not binary(sandbox_runtime_linux) and not binary(sandbox_runtime_macos) and not binary(sandbox_proxy) and not binary(sandbox_proxy_acceptance) and not binary(sandbox_proxy_upstream) and not binary(sandbox_session_policies) and not binary(mcp_http) and not binary(mcp_oauth) and not binary(mcp_http_process) and not binary(oauth_tokens) and not binary(oauth_login) and not binary(provider_oauth_cli) and not test(delete_stops_the_sessions_proxy) and not test(an_ask_proxy_turn_installs_and_clears_its_network_approver) and not test(a_stalled_upstream_fails_the_handshake_bound) and not test(security_status_uses_the_attached_sessions_snapshot) and not test(each_build_uses_the_sandbox_snapshot_it_is_given) and not test(ac2_a_proxy_bounded_pipeline_is_contained_and_logged) and not test(ac7_a_proxy_bounded_escalate_asks_once_and_runs_once) and not test(a_second_ensure_returns_the_running_proxy) and not test(a_rejected_file_reports_itself_and_the_rest_stage) and not test(ac5_boundaries) and not test(an_artifact_named_ancestor_does_not_exempt_the_workspace_contents) and not test(/^mcp::/)'
+    # 阶段一：网络拒绝包装器内：`naked` 之外的全部测试。
+    scripts/with-net-denied cargo nextest run --no-fail-fast --no-tests=fail \
+        -E 'not ({{naked}})'
     wrapped_rc=$?
     echo "==> wrapped rc=$wrapped_rc"
 
-    # 阶段二：真实沙箱后端套件，不加包装器（嵌套沙箱在 runner 上不确定致命）。
-    cargo nextest run --no-fail-fast --no-tests=warn \
-        -E 'binary(sandbox_execution) or binary(sandbox_probe) or binary(sandbox_selftest) or binary(sandbox_shell) or binary(sandbox_status) or binary(sandbox_root_read) or binary(sandbox_rebind) or binary(sandbox_runtime_linux) or binary(sandbox_proxy) or binary(sandbox_proxy_upstream) or binary(sandbox_session_policies)'
+    # 阶段二：`naked` 内的测试，不加包装器（嵌套沙箱在 runner 上不确定致命）。
+    cargo nextest run --no-fail-fast --no-tests=fail \
+        -E '{{naked}}'
     naked_rc=$?
     echo "==> naked rc=$naked_rc"
 
