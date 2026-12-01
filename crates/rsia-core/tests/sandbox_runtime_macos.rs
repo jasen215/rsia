@@ -280,6 +280,7 @@ async fn ac2_allow_reaches_external_https_or_is_skipped() {
             "10",
             "https://example.com",
         ],
+        &fixture.workspace,
     )
     .await;
     if sandboxed.status != 0 {
