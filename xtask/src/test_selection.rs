@@ -18,7 +18,6 @@ use std::process::ExitCode;
 const ALLOWED_IGNORED: &[&str] = &[
     "rsia-core/append_only_replay::the_real_87_2_session_keeps_the_original_goal_when_requested",
     "rsia-core/turn_context_golden::print_golden",
-    "rsia-daemon/power_assertion_macos::the_caffeinate_assertion_follows_the_work_signal",
     "rsia-daemon/shell_user::the_deadline_ends_a_long_command",
     "rsia-protocol/rsia_protocol::manual::tests::write_manual",
     "rsia-provider/real_endpoint::a_real_endpoint_answers_a_short_request",
@@ -26,6 +25,24 @@ const ALLOWED_IGNORED: &[&str] = &[
     "rsia-tui/paste_clipboard::a_rejected_file_reports_itself_and_the_rest_stage",
     "rsia-tui/rsia_tui::view::markdown::tests::perf_20kb_node_parses_within_frame_gate",
 ];
+
+/// Ignored tests whose whole suite only compiles on macOS.
+///
+/// `tests/power_assertion_macos.rs` starts with `#![cfg(target_os = "macos")]`,
+/// so on Linux `cargo nextest list` reports the suite with zero tests. Listing
+/// the entry unconditionally would make the Linux gate report it as stale;
+/// scoping it here keeps the macOS gate enforcing it.
+const ALLOWED_IGNORED_MACOS: &[&str] =
+    &["rsia-daemon/power_assertion_macos::the_caffeinate_assertion_follows_the_work_signal"];
+
+/// The allowlist for the platform this gate runs on.
+fn allowed_ignored() -> Vec<&'static str> {
+    let mut entries = ALLOWED_IGNORED.to_vec();
+    if cfg!(target_os = "macos") {
+        entries.extend_from_slice(ALLOWED_IGNORED_MACOS);
+    }
+    entries
+}
 
 /// One nextest test binary (a suite) and the tests it would run.
 #[derive(Debug)]
@@ -107,7 +124,8 @@ pub fn run(args: &[String]) -> ExitCode {
     };
 
     let terms = parse_terms(naked);
-    match check(&terms, &full, &stage1, &stage2, ALLOWED_IGNORED) {
+    let allowlist = allowed_ignored();
+    match check(&terms, &full, &stage1, &stage2, &allowlist) {
         Ok(summary) => {
             for duplicate in &summary.duplicates {
                 println!("test-selection: note: duplicate binary {duplicate}");
@@ -711,6 +729,16 @@ mod tests {
                 .iter()
                 .any(|error| error.contains("removed_test") && error.contains("allowlist")),
             "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn the_macos_only_ignored_test_is_scoped_to_the_macos_gate() {
+        const MACOS_ONLY: &str =
+            "rsia-daemon/power_assertion_macos::the_caffeinate_assertion_follows_the_work_signal";
+        assert_eq!(
+            allowed_ignored().contains(&MACOS_ONLY),
+            cfg!(target_os = "macos")
         );
     }
 
