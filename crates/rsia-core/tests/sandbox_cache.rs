@@ -30,11 +30,38 @@ fn fake_bwrap_launcher(root: &std::path::Path) -> std::path::PathBuf {
     let path = root.join("fake-bwrap");
     std::fs::write(
         &path,
-        "#!/bin/sh\n# Emulated bwrap semantics for the selftest's canaries: --version answers\n# with a parseable version, the process canary is isolated, the denied\n# canary is refused in the denial dialect, and the allow canary reads. The\n# payload program (/bin/cat or /bin/kill) is located in the argument list;\n# everything before it is the emulated bwrap flag set.\ncase \"$1\" in\n  --version)\n    echo \"bubblewrap 0.9.0\"\n    exit 0\n    ;;\nesac\ni=0\nprog=\"\"\nprog_idx=0\nfor arg in \"$@\"; do\n  i=$((i + 1))\n  case \"$arg\" in /bin/cat|/bin/kill) prog=\"$arg\"; prog_idx=$i; break;; esac\ndone\n[ -n \"$prog\" ] || exit 1\nshift \"$prog_idx\"\ncase \"$prog\" in\n  /bin/kill)\n    echo \"kill: no such process\" >&2\n    exit 1\n    ;;\n  /bin/cat)\n    target=\"$1\"\n    case \"$target\" in\n      *denied.txt*)\n        echo \"cat: $target: Permission denied\" >&2\n        exit 1\n        ;;\n      *)\n        exec /bin/cat \"$target\"\n        ;;\n    esac\n    ;;\nesac\n",
+        "#!/bin/sh\n# Emulated bwrap semantics for the selftest's canaries: --version answers\n# with a parseable version, the process canary is isolated, the denied\n# canary is refused in the denial dialect, and the allow canary reads. The\n# payload program (/bin/cat or /bin/kill) is located in the argument list;\n# everything before it is the emulated bwrap flag set.\ncase \"$1\" in\n  --version)\n    echo \"bubblewrap 0.9.0\"\n    exit 0\n    ;;\nesac\ni=0\nprog=\"\"\nprog_idx=0\nfor arg in \"$@\"; do\n  i=$((i + 1))\n  case \"$arg\" in /bin/cat|/bin/kill) prog=\"$arg\"; prog_idx=$i; break;; esac\ndone\n[ -n \"$prog\" ] || exit 1\nshift \"$prog_idx\"\ncase \"$prog\" in\n  /bin/kill)\n    echo \"kill: no such process\" >&2\n    exit 1\n    ;;\n  /bin/cat)\n    target=\"$1\"\n    case \"$target\" in\n      *denied.txt*)\n        echo \"cat: $target: Permission denied\" >&2\n        exit 1\n        ;;\n      /proc/*)\n        echo \"cat: $target: No such file or directory\" >&2\n        exit 1\n        ;;\n      *)\n        exec /bin/cat \"$target\"\n        ;;\n    esac\n    ;;\nesac\n",
     )
     .expect("write the fake launcher");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     path
+}
+
+#[test]
+fn the_fake_launcher_reports_proc_as_absent() {
+    let root = tempfile::tempdir().unwrap();
+    let launcher = fake_bwrap_launcher(root.path());
+    let pid = std::process::id();
+    for target in [format!("/proc/{pid}/cmdline"), "/proc/1/cmdline".to_owned()] {
+        let output = std::process::Command::new(&launcher)
+            .args(["--unshare-pid", "/bin/cat", &target])
+            .output()
+            .expect("run the fake launcher");
+        assert!(!output.status.success(), "{target} must not be readable");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("No such file or directory"),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let visible = root.path().join("visible.txt");
+    std::fs::write(&visible, "seen").unwrap();
+    let output = std::process::Command::new(&launcher)
+        .args(["--unshare-pid", "/bin/cat", visible.to_str().unwrap()])
+        .output()
+        .expect("run the fake launcher");
+    assert!(output.status.success(), "ordinary files must stay readable");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "seen");
 }
 
 fn service(root: &std::path::Path) -> SandboxService {
