@@ -772,10 +772,17 @@ mod linux {
             .await
             .expect("cancellation must stop the execution within two seconds")
             .expect("the execution task joins");
-        assert!(
-            finished.is_ok_and(|output| output.status != 0),
-            "a cancelled execution must not report success"
-        );
+        // The normal path is `SandboxError::Cancelled`. A payload that sees the
+        // forwarded SIGTERM first can exit with a signal status before the
+        // token is observed, and a cancelled execution must never report 0.
+        match finished {
+            Ok(output) => assert!(
+                output.status != 0,
+                "a cancelled execution must not report success"
+            ),
+            Err(SandboxError::Cancelled) => {}
+            Err(error) => panic!("unexpected cancellation failure: {error:?}"),
+        }
         // The supervisor exits with its payload, so neither is left behind.
         let mut left = supervisors();
         for _ in 0..20 {
