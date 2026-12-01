@@ -201,7 +201,7 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
     result
 }
 
-fn canonical_path(path: &Path) -> PathBuf {
+pub(super) fn canonical_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical(path))
 }
 

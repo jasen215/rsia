@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::paths::{canonical_roots, resolve_candidate, under_any_root};
+use super::paths::{canonical_path, canonical_roots, resolve_candidate, under_any_root};
 
 /// Path components that are reproducible build output (spec 45.7 §3.5).
 const ARTIFACT_COMPONENTS: &[&str] = &[
@@ -42,8 +42,11 @@ pub struct SafeScope<'a> {
 /// The scoped roots once, resolved: the per-target decision reads them for
 /// every target, so canonicalizing them per target would repeat the same
 /// syscalls.
-struct ResolvedScope<'a> {
-    cwd: &'a Path,
+struct ResolvedScope {
+    /// Canonical, so `in_temp` and `in_artifact` compare like with like when
+    /// the caller's cwd runs through a symlink (`$TMPDIR` is `/var/folders/…`
+    /// on macOS, which canonicalizes to `/private/var/folders/…`).
+    cwd: PathBuf,
     write_roots: Vec<PathBuf>,
     temp_roots: Vec<PathBuf>,
 }
@@ -58,7 +61,7 @@ pub fn exempts(targets: &[String], scope: &SafeScope<'_>) -> bool {
         return false;
     }
     let resolved = ResolvedScope {
-        cwd: scope.cwd,
+        cwd: canonical_path(scope.cwd),
         write_roots: canonical_roots(scope.write_roots),
         temp_roots: canonical_roots(scope.temp_roots),
     };
@@ -68,17 +71,17 @@ pub fn exempts(targets: &[String], scope: &SafeScope<'_>) -> bool {
 }
 
 /// Whether one raw target is exempt.
-fn exempt_target(raw: &str, scope: &ResolvedScope<'_>) -> bool {
+fn exempt_target(raw: &str, scope: &ResolvedScope) -> bool {
     if has_glob(raw) {
         return false;
     }
-    let Some(resolved) = resolve_candidate(scope.cwd, raw) else {
+    let Some(resolved) = resolve_candidate(&scope.cwd, raw) else {
         return false;
     };
     if !under_any_root(&resolved, &scope.write_roots) {
         return false;
     }
-    in_temp(&resolved, scope) || has_scratch_name(&resolved) || in_artifact(&resolved, scope.cwd)
+    in_temp(&resolved, scope) || has_scratch_name(&resolved) || in_artifact(&resolved, &scope.cwd)
 }
 
 /// A target whose text contains a glob metacharacter.
@@ -90,8 +93,8 @@ pub(super) fn has_glob(raw: &str) -> bool {
 /// workspace that itself lives under `$TMPDIR` (every `tempfile` fixture does)
 /// makes "inside a temp root" carry no information about the target, so the
 /// arm must not fire for a path under `cwd` (spec 45.7 §3.5).
-fn in_temp(resolved: &Path, scope: &ResolvedScope<'_>) -> bool {
-    !resolved.starts_with(scope.cwd) && under_any_root(resolved, &scope.temp_roots)
+fn in_temp(resolved: &Path, scope: &ResolvedScope) -> bool {
+    !resolved.starts_with(&scope.cwd) && under_any_root(resolved, &scope.temp_roots)
 }
 
 /// Whether the basename follows a scratch or backup convention.
