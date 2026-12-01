@@ -67,12 +67,23 @@ pub struct Summary {
     pub duplicates: Vec<String>,
 }
 
-/// `cargo xtask check-test-selection --naked <expr>`.
+/// `cargo xtask check-test-selection --naked <expr> --stage1 <expr> --stage2 <expr>`.
+///
+/// The stage expressions are passed in rather than re-derived here, so the
+/// gate validates exactly the filters `just test` runs.
 pub fn run(args: &[String]) -> ExitCode {
-    let naked = match args {
-        [flag, expression] if flag == "--naked" => expression.as_str(),
+    let (naked, stage1_expression, stage2_expression) = match args {
+        [naked_flag, naked, stage1_flag, stage1, stage2_flag, stage2]
+            if naked_flag == "--naked"
+                && stage1_flag == "--stage1"
+                && stage2_flag == "--stage2" =>
+        {
+            (naked.as_str(), stage1.as_str(), stage2.as_str())
+        }
         _ => {
-            eprintln!("usage: cargo xtask check-test-selection --naked <expr>");
+            eprintln!(
+                "usage: cargo xtask check-test-selection --naked <expr> --stage1 <expr> --stage2 <expr>"
+            );
             return ExitCode::from(2);
         }
     };
@@ -83,8 +94,8 @@ pub fn run(args: &[String]) -> ExitCode {
 
     let lists = (|| {
         let full = nextest_list(root, None)?;
-        let stage1 = nextest_list(root, Some(&format!("not ({naked})")))?;
-        let stage2 = nextest_list(root, Some(&format!("({naked})")))?;
+        let stage1 = nextest_list(root, Some(stage1_expression))?;
+        let stage2 = nextest_list(root, Some(stage2_expression))?;
         Ok::<_, String>((full, stage1, stage2))
     })();
     let (full, stage1, stage2) = match lists {
@@ -99,7 +110,7 @@ pub fn run(args: &[String]) -> ExitCode {
     match check(&terms, &full, &stage1, &stage2, ALLOWED_IGNORED) {
         Ok(summary) => {
             for duplicate in &summary.duplicates {
-                println!("test-selection: duplicate binary {duplicate}");
+                println!("test-selection: note: duplicate binary {duplicate}");
             }
             println!(
                 "test-selection: full={} stage1={} stage2={} ignored={} exempt-binaries={}",
@@ -151,16 +162,16 @@ pub fn parse_list(json: &str) -> Result<Vec<Suite>, String> {
         return Err("nextest list json has no rust-suites object".to_owned());
     };
     let mut parsed = Vec::with_capacity(suites.len());
-    for suite in suites.values() {
+    for (suite_id, suite) in suites {
         let package = suite
             .get("package-name")
             .and_then(|value| value.as_str())
-            .unwrap_or_default()
+            .ok_or_else(|| format!("nextest suite {suite_id} has no package-name"))?
             .to_owned();
         let binary = suite
             .get("binary-name")
             .and_then(|value| value.as_str())
-            .unwrap_or_default()
+            .ok_or_else(|| format!("nextest suite {suite_id} has no binary-name"))?
             .to_owned();
         let mut tests = Vec::new();
         if let Some(testcases) = suite.get("testcases").and_then(|value| value.as_object()) {
@@ -172,11 +183,22 @@ pub fn parse_list(json: &str) -> Result<Vec<Suite>, String> {
                     .get("ignored")
                     .and_then(|value| value.as_bool())
                     .unwrap_or(false);
-                let selected = test
+                let status = test
                     .get("filter-match")
                     .and_then(|value| value.get("status"))
                     .and_then(|value| value.as_str())
-                    != Some("mismatch");
+                    .ok_or_else(|| {
+                        format!("nextest test {suite_id}::{name} has no filter-match status")
+                    })?;
+                let selected = match status {
+                    "matches" => true,
+                    "mismatch" => false,
+                    other => {
+                        return Err(format!(
+                            "nextest test {suite_id}::{name} has unknown filter-match status {other:?}"
+                        ));
+                    }
+                };
                 tests.push(Test {
                     name: name.clone(),
                     ignored,
@@ -341,10 +363,12 @@ pub fn check(
                 });
                 if !exists {
                     match package {
-                        Some(package) => {
-                            errors.push(format!("no such test binary {package}::{binary}"))
-                        }
-                        None => errors.push(format!("no such test binary: {binary}")),
+                        Some(package) => errors.push(format!(
+                            "no such test binary {package}::{binary}; check the spelling in the naked_* groups"
+                        )),
+                        None => errors.push(format!(
+                            "no such test binary {binary}; check the spelling in the naked_* groups"
+                        )),
                     }
                 } else if let Some(error) = ambiguity_error(package.as_ref(), binary, &names) {
                     errors.push(error);
@@ -359,7 +383,9 @@ pub fn check(
                             .any(|test| test.name.contains(name.as_str()))
                     })
                 {
-                    errors.push(format!("no test name contains: {name}"));
+                    errors.push(format!(
+                        "no test name contains {name}; the filter went stale after a rename"
+                    ));
                 }
             }
         }
@@ -386,7 +412,7 @@ pub fn check(
             exempt_binaries += 1;
         } else {
             errors.push(format!(
-                "{}::{} is not covered by either stage",
+                "{}::{} is not covered by either stage; add it to a naked_* group or #[ignore] it and allowlist the test",
                 suite.package, suite.binary
             ));
         }
@@ -421,7 +447,20 @@ pub fn check(
     for (suite, test) in &ignored {
         let key = ignore_key(&suite.package, &suite.binary, &test.name);
         if !allowlist.contains(&key.as_str()) {
-            errors.push(format!("ignored test {key} is not in the allowlist"));
+            errors.push(format!(
+                "ignored test {key} is not in the allowlist; add it to ALLOWED_IGNORED in xtask/src/test_selection.rs"
+            ));
+        }
+    }
+    let ignored_keys: BTreeSet<String> = ignored
+        .iter()
+        .map(|(suite, test)| ignore_key(&suite.package, &suite.binary, &test.name))
+        .collect();
+    for key in allowlist {
+        if !ignored_keys.contains(*key) {
+            errors.push(format!(
+                "allowlist entry {key} matches no ignored test; remove it from ALLOWED_IGNORED"
+            ));
         }
     }
 
@@ -653,5 +692,60 @@ mod tests {
         )];
         let allowlist = ["rsia-core/append_only_replay::the_real"];
         assert!(check(&[], &full, &[], &[], &allowlist).is_ok());
+    }
+
+    #[test]
+    fn a_stale_allowlist_entry_is_an_error() {
+        let full = vec![suite(
+            "rsia-core",
+            "append_only_replay",
+            &[("the_real", true, false)],
+        )];
+        let allowlist = [
+            "rsia-core/append_only_replay::the_real",
+            "rsia-core/append_only_replay::removed_test",
+        ];
+        let errors = check(&[], &full, &[], &[], &allowlist).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("removed_test") && error.contains("allowlist")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn parse_list_reads_selected_ignored_and_empty_suites() {
+        let json = r#"{"rust-suites":{
+            "p::b":{"package-name":"p","binary-name":"b","testcases":{
+                "a":{"kind":"test","ignored":false,"filter-match":{"status":"matches"}},
+                "b":{"kind":"test","ignored":true,"filter-match":{"status":"mismatch"}}}},
+            "p::empty":{"package-name":"p","binary-name":"empty","testcases":{}}
+        }}"#;
+        let suites = parse_list(json).expect("valid nextest json");
+        assert_eq!(suites.len(), 2);
+        let tests = &suites
+            .iter()
+            .find(|suite| suite.binary == "b")
+            .expect("the b suite")
+            .tests;
+        assert_eq!(tests.len(), 2);
+        assert!(tests.iter().any(|test| test.name == "a" && test.selected));
+        assert!(tests.iter().any(|test| test.name == "b" && test.ignored));
+    }
+
+    #[test]
+    fn parse_list_rejects_a_suite_without_a_package_name() {
+        let json = r#"{"rust-suites":{"p::b":{"binary-name":"b","testcases":{}}}}"#;
+        let error = parse_list(json).unwrap_err();
+        assert!(error.contains("package-name"), "{error}");
+    }
+
+    #[test]
+    fn parse_list_rejects_an_unknown_filter_status() {
+        let json = r#"{"rust-suites":{"p::b":{"package-name":"p","binary-name":"b",
+            "testcases":{"t":{"kind":"test","filter-match":{"status":"maybe"}}}}}}"#;
+        let error = parse_list(json).unwrap_err();
+        assert!(error.contains("unknown filter-match status"), "{error}");
     }
 }

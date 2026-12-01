@@ -29,13 +29,17 @@ naked_backend := 'binary(sandbox_execution) or binary(sandbox_probe) or binary(s
 # pure unit tests and stay inside the wrapper (p189 §3.1).
 naked_loopback := 'binary(permission_acceptance) or binary(permission_rules) or binary(shell_user) or (package(rsia-daemon) & binary(turn_context_acceptance)) or binary(turn_tooling) or binary(sandbox_proxy) or binary(sandbox_proxy_upstream) or binary(sandbox_session_policies) or binary(sandbox_proxy_acceptance) or binary(mcp_http) or binary(mcp_http_process) or binary(mcp_oauth) or binary(oauth_login) or binary(oauth_tokens) or binary(provider_oauth_cli) or test(delete_stops_the_sessions_proxy) or test(a_stalled_upstream_fails_the_handshake_bound) or test(security_status_uses_the_attached_sessions_snapshot) or test(a_second_ensure_returns_the_running_proxy) or test(/^mcp::(host|http|oauth)::/)'
 naked := naked_backend + ' or ' + naked_loopback
+# The two phases are complements by construction. The test recipe and the gate
+# both consume these variables, so the gate validates the filters that run.
+phase_wrapped := 'not (' + naked + ')'
+phase_naked := naked
 
 # Static selection gate (p189 §3.1): `--no-tests=fail` only notices a whole
 # phase that selects nothing, not a renamed binary, an ambiguous duplicate,
 # or a binary that neither phase covers.
 test-selection:
     @echo "==> test-selection"
-    cargo xtask check-test-selection --naked '{{naked}}'
+    cargo xtask check-test-selection --naked '{{naked}}' --stage1 '{{phase_wrapped}}' --stage2 '{{phase_naked}}'
 
 test:
     #!/usr/bin/env bash
@@ -48,13 +52,13 @@ test:
 
     # Phase one: everything outside `naked`, inside the network-denial wrapper.
     scripts/with-net-denied cargo nextest run --no-fail-fast --no-tests=fail \
-        -E 'not ({{naked}})'
+        -E '{{phase_wrapped}}'
     wrapped_rc=$?
     echo "==> wrapped rc=$wrapped_rc"
 
     # Phase two: `naked`, unwrapped (nested sandboxes are not reliably fatal on runners).
     cargo nextest run --no-fail-fast --no-tests=fail \
-        -E '{{naked}}'
+        -E '{{phase_naked}}'
     naked_rc=$?
     echo "==> naked rc=$naked_rc"
 

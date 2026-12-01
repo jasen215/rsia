@@ -11,7 +11,8 @@ usage: cargo xtask <command>
 
 commands:
   check-boundaries [--metadata-file <path>]   verify the crate dependency matrix (feature 11)
-  check-test-selection --naked <expr>         verify both test phases cover the workspace (feature 189)
+  check-test-selection --naked <e> --stage1 <e> --stage2 <e>
+                                              verify both test phases cover the workspace (feature 189)
   clean-gc [--dry-run] [--target-dir <path>]  collect orphaned build artifacts
 
 options:
