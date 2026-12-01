@@ -1,6 +1,7 @@
 mod boundary;
 mod gc;
 mod metadata;
+mod test_selection;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -10,6 +11,7 @@ usage: cargo xtask <command>
 
 commands:
   check-boundaries [--metadata-file <path>]   verify the crate dependency matrix (feature 11)
+  check-test-selection --naked <expr>         verify both test phases cover the workspace (feature 189)
   clean-gc [--dry-run] [--target-dir <path>]  collect orphaned build artifacts
 
 options:
@@ -36,6 +38,7 @@ fn run(args: Vec<String>) -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        [command, rest @ ..] if command == "check-test-selection" => test_selection::run(rest),
         [command, rest @ ..] if command == "clean-gc" => gc::run(rest),
         [other, ..] => {
             eprintln!("xtask: unknown command `{other}`");

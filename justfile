@@ -27,6 +27,12 @@ naked_backend := 'binary(sandbox_execution) or binary(sandbox_probe) or binary(s
 naked_loopback := 'binary(permission_acceptance) or binary(permission_rules) or binary(shell_user) or (package(rsia-daemon) & binary(turn_context_acceptance)) or binary(turn_tooling) or binary(sandbox_proxy) or binary(sandbox_proxy_upstream) or binary(sandbox_session_policies) or binary(sandbox_proxy_acceptance) or binary(mcp_http) or binary(mcp_http_process) or binary(mcp_oauth) or binary(oauth_login) or binary(oauth_tokens) or binary(provider_oauth_cli) or test(delete_stops_the_sessions_proxy) or test(a_stalled_upstream_fails_the_handshake_bound) or test(security_status_uses_the_attached_sessions_snapshot) or test(a_second_ensure_returns_the_running_proxy) or test(/^mcp::/)'
 naked := naked_backend + ' or ' + naked_loopback
 
+# 静态覆盖闸门（p189 §3.1）：`--no-tests=fail` 只能发现整阶段为空，
+# 发现不了名字漂移、重名歧义与“某个 binary 两阶段都没覆盖”。
+test-selection:
+    @echo "==> test-selection"
+    cargo xtask check-test-selection --naked '{{naked}}'
+
 test:
     #!/usr/bin/env bash
     # 三阶段测试（p186 §2.1，集合闭合见 p189 §3.1）：每阶段独立捕获退出码，
@@ -121,7 +127,7 @@ probe-diag:
         --unshare-net --clearenv --ro-bind / / --proc /proc --dev /dev \
         --tmpfs /tmp /bin/sh -c "ls /proc | grep -cE '^[0-9]' ; cat /proc/1/cmdline | tr '\\0' ' '; echo"
 
-ci: fmt lint test bound audit
+ci: fmt lint test-selection test bound audit
 
 provider-smoke:
     @echo "==> provider-smoke"
