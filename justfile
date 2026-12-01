@@ -48,6 +48,10 @@ test:
     fi
     echo "==> all test phases passed"
 
+net-negative:
+    @echo "==> net-negative"
+    scripts/net-negative
+
 bound:
     @echo "==> bound"
     cargo xtask check-boundaries
