@@ -59,10 +59,18 @@ todo = "warn"
 unimplemented = "warn"
 
 [profile.dev]
-# Full debuginfo across ~700 test binaries overflows any reasonable target
-# dir; line tables keep panic backtraces (file:line) intact and cut object
-# sizes several-fold. Debugger variable inspection is the only casualty.
+# Dev builds keep line tables: `cargo run` and `cargo check` keep panic
+# backtraces with file:line, and debugger variable inspection still works.
 debug = "line-tables-only"
+
+[profile.test]
+# Test binaries dominate target/debug/deps, and no test reads a backtrace.
+# A panic still reports file:line from Location. Override a single run with
+# CARGO_PROFILE_TEST_DEBUG=line-tables-only.
+debug = false
+# The edit loop that needs incremental is `cargo check` (dev profile), not a
+# full test build; test-profile incremental state adds many GB for no loop.
+incremental = false
 
 [profile.release]
 # `strip` alone measured: rsia-daemon 27.6 -> 21.3 MB, rsia-cli 12.8 -> 10.0 MB.
