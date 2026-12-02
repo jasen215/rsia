@@ -1,6 +1,7 @@
 # Single entry point for local runs and CI. CI calls `just ci` and nothing else
 # (spec 12 §4.2), so a green laptop and a green PR mean the same thing.
 set shell := ["bash", "-euo", "pipefail", "-c"]
+set windows-shell := ["cmd.exe", "/c"]
 
 default:
     @just --list
@@ -93,6 +94,19 @@ audit:
 msrv:
     @echo "==> msrv"
     RUSTUP_TOOLCHAIN=1.93.0 cargo check --workspace --all-targets --locked
+
+# Windows product build: the required gate. This is a host build, so it only
+# proves Windows when it runs on windows-latest; on unix it builds the host.
+windows-build:
+    @echo "==> windows-build"
+    cargo build --workspace --locked
+
+# Windows test-surface compile report: advisory only, never required. It checks
+# every target without linking, so a failing test can be reported without
+# aborting the whole run.
+windows-test-compile:
+    @echo "==> windows-test-compile"
+    cargo check --workspace --all-targets --keep-going
 
 # Download the lock's full closure for every target (windows-only crates
 # included). `cargo clippy --all-targets` already pulls most dev-deps, so this
