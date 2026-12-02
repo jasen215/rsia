@@ -5,8 +5,8 @@
 //! directories, lock, index, recovery, socket path, socket preparation, bind,
 //! permissions, identity. A stage that fails stops the run, and the error
 //! names the stage; nothing after a failure is attempted. The returned
-//! [`Prepared`] owns the lock and the listener, so a caller that drops it
-//! releases both.
+//! [`Prepared`] owns the lock and, on unix, the listener, so a caller that
+//! drops it releases both.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -81,9 +81,9 @@ pub const RECOVERY_DELEGATED: [&str; 4] = [
 
 /// Everything a started daemon owns, after preparation succeeds.
 ///
-/// The lock stays held and the listener stays bound for as long as this value
-/// lives: dropping it releases the lock and closes the socket before the
-/// caller can remove the path.
+/// The lock stays held and, on unix, the listener stays bound for as long as
+/// this value lives: dropping it releases the lock and closes the socket before
+/// the caller can remove the path.
 pub struct Prepared {
     /// Every path under the data root.
     pub paths: DataPaths,

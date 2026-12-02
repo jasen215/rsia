@@ -90,7 +90,8 @@ pub trait Signaller: Send + Sync {
     fn terminate(&self, pid: u32) -> Result<(), ServiceError>;
 }
 
-/// The production signaller: `rustix` SIGTERM.
+/// On unix, the production signaller uses `rustix` SIGTERM; other platforms
+/// return [`ServiceError::Unsupported`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemSignaller;
 

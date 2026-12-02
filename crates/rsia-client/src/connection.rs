@@ -274,25 +274,16 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Open the transport half of `connect`.
 pub(crate) async fn open_transport(transport: Transport) -> Result<BoxedIo, ClientError> {
     match transport {
-        Transport::Unix(path) => {
-            #[cfg(unix)]
-            {
-                match tokio::net::UnixStream::connect(&path).await {
-                    Ok(stream) => Ok(Box::new(stream)),
-                    Err(error) => Err(classify_connect_error(path, error)),
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                Err(ClientError::DaemonUnavailable {
-                    path,
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        "unix sockets are not available on this platform",
-                    ),
-                })
-            }
-        }
+        #[cfg(unix)]
+        Transport::Unix(path) => match tokio::net::UnixStream::connect(&path).await {
+            Ok(stream) => Ok(Box::new(stream)),
+            Err(error) => Err(classify_connect_error(path, error)),
+        },
+        #[cfg(not(unix))]
+        Transport::Unix(path) => Err(classify_connect_error(
+            path,
+            std::io::Error::from(std::io::ErrorKind::Unsupported),
+        )),
         Transport::Memory(stream) => Ok(Box::new(stream)),
     }
 }
@@ -307,6 +298,11 @@ pub(crate) fn classify_connect_error(path: PathBuf, error: std::io::Error) -> Cl
                 source: error,
             }
         }
+        #[cfg(not(unix))]
+        std::io::ErrorKind::Unsupported => ClientError::DaemonUnavailable {
+            path,
+            source: error,
+        },
         _ if error.raw_os_error() == Some(ENOTSOCK) => ClientError::DaemonUnavailable {
             path,
             source: error,

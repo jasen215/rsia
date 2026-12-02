@@ -1,3 +1,5 @@
+# Advisory only, never required: see spec 188 §2.3. The weekly schedule
+# surfaces Windows test-surface compile drift without blocking any PR.
 name: windows-advisory
 
 on:
@@ -7,6 +9,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: windows-advisory
+  cancel-in-progress: true
 
 env:
   CARGO_INCREMENTAL: "0"

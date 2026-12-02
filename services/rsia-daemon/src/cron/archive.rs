@@ -2,9 +2,9 @@
 //!
 //! One file per run, below `<root>/cron/output/{job_id}/{run_id}.log`. The
 //! archive holds the exact bytes the process wrote, truncated only by
-//! [`SHELL_ARCHIVE_MAX_BYTES`] per stream, never by the delivery cap. The
-//! directory is `0700` and every file is `0600`: a command may print a secret,
-//! and an archive is not a public surface.
+//! [`SHELL_ARCHIVE_MAX_BYTES`] per stream, never by the delivery cap. On unix
+//! the directory is `0700` and every file is `0600`: a command may print a
+//! secret, and an archive is not a public surface.
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};

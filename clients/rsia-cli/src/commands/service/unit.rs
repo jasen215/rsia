@@ -109,7 +109,7 @@ impl ServiceSpec {
     }
 }
 
-/// Where the user service directory lives and which uid owns it.
+/// Where the user service directory lives and, on unix, which uid owns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServicePaths {
     pub home: PathBuf,
@@ -134,21 +134,21 @@ impl ServicePaths {
         Ok(Self {
             home,
             xdg_config_home,
-            uid: current_uid(),
+            uid: current_uid()?,
         })
     }
 }
 
 /// The current user id where the platform has one.
 #[cfg(unix)]
-fn current_uid() -> u32 {
-    rustix::process::getuid().as_raw()
+fn current_uid() -> Result<u32, ServiceError> {
+    Ok(rustix::process::getuid().as_raw())
 }
 
 /// A platform with no user service manager has no uid to record.
 #[cfg(not(unix))]
-fn current_uid() -> u32 {
-    0
+fn current_uid() -> Result<u32, ServiceError> {
+    Err(ServiceError::Unsupported)
 }
 
 /// Whether a unit is the user or the system one.
