@@ -37,6 +37,7 @@ use rsia_storage::{
     DataPaths, JsonlEventStore, LayoutError, LevelFilter, LogRecord, SqliteIdempotencyStore,
     SqliteIndex, SqliteTurnContextStore,
 };
+#[cfg(unix)]
 use tokio::net::UnixListener;
 use tokio::sync::watch;
 
@@ -98,7 +99,10 @@ pub struct Prepared {
     max_connections: usize,
     connection_idle_timeout: Duration,
     shutdown_grace: Duration,
+    #[cfg(unix)]
     listener: UnixListener,
+    #[cfg(not(unix))]
+    listener: (),
     identity: SocketIdentity,
     _lock: LockGuard,
 }
@@ -109,7 +113,10 @@ pub struct Prepared {
 /// the whole value apart instead of borrowing one field at a time. The lock
 /// stays with the caller so it lives exactly as long as the daemon.
 pub(crate) struct PreparedParts {
+    #[cfg(unix)]
     pub listener: UnixListener,
+    #[cfg(not(unix))]
+    pub listener: (),
     pub identity: SocketIdentity,
     pub socket: PathBuf,
     pub shared: Arc<DaemonShared>,
@@ -430,11 +437,7 @@ pub async fn prepare_with_secrets(
         }
         SocketState::Absent | SocketState::Stale => {}
     }
-    let listener =
-        UnixListener::bind(&config.paths.socket).map_err(|error| StartupError::Bind {
-            path: config.paths.socket.clone(),
-            detail: error.to_string(),
-        })?;
+    let listener = bind_listener(&config.paths.socket)?;
     set_socket_permissions(&config.paths.socket).map_err(|error| StartupError::Permission {
         path: config.paths.socket.clone(),
         detail: error.to_string(),
@@ -991,6 +994,24 @@ fn socket_path_error(error: LayoutError) -> StartupError {
         LayoutError::SocketPathTooLong { len, max } => StartupError::SocketTooLong { len, max },
         other => StartupError::Layout(other),
     }
+}
+
+/// Bind the daemon's Unix socket.
+#[cfg(unix)]
+fn bind_listener(path: &Path) -> Result<UnixListener, StartupError> {
+    UnixListener::bind(path).map_err(|error| StartupError::Bind {
+        path: path.to_path_buf(),
+        detail: error.to_string(),
+    })
+}
+
+/// A platform without Unix sockets cannot serve the daemon.
+#[cfg(not(unix))]
+fn bind_listener(path: &Path) -> Result<(), StartupError> {
+    Err(StartupError::Bind {
+        path: path.to_path_buf(),
+        detail: "unix sockets are not available on this platform".to_owned(),
+    })
 }
 
 /// Map a socket preparation failure to its startup error.

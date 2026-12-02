@@ -527,8 +527,15 @@ fn ensure_dir(path: &Path, mode: u32) -> Result<(), ServiceError> {
     }
 }
 
+#[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) -> Result<(), ServiceError> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
         .map_err(|error| io_error(path, error))
+}
+
+/// A platform without Unix modes has nothing to narrow.
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) -> Result<(), ServiceError> {
+    Ok(())
 }
