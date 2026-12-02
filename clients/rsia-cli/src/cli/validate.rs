@@ -45,6 +45,9 @@ pub(crate) fn validate(command: &Command) -> Result<(), UsageError> {
                     let _ = flag_once(*force, "--force")?;
                     no_socket(connection)?;
                 }
+                DaemonCommand::Gc { dry_run } => {
+                    let _ = flag_once(*dry_run, "--dry-run")?;
+                }
             }
             reject_ndjson(connection)
         }

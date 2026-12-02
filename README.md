@@ -11,7 +11,7 @@ One path: install → init → ask → replay.
 ```bash
 tar xzf rsia-0.1.0-<target>.tar.gz
 cd rsia-0.1.0-<target>
-./install.sh        # installs rsia and rsia-daemon into ${PREFIX:-$HOME/.local}/bin
+./install.sh        # installs rsia into ${PREFIX:-$HOME/.local}/bin
 ```
 
 `~/.local/bin` must be on your `PATH`; `install.sh` prints the line to add if it is not.
@@ -38,7 +38,7 @@ Diagnose with `rsia doctor`; every failure names a copyable command. Error codes
 | `crates/rsia-storage` | event log, SQLite index, blobs, snapshots |
 | `crates/rsia-extension` | tools, MCP, WASM, skills |
 | `crates/rsia-testkit` | in-memory transport, scripted provider, temp dirs (dev-dependency only) |
-| `services/rsia-daemon` | daemon binary |
+| `services/rsia-daemon` | daemon library; dev debug bin (not in releases) |
 | `clients/rsia-cli` | CLI source; builds the `rsia` binary |
 | `xtask/` | repository task runner, not in `default-members` |
 

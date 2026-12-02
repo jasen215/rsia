@@ -126,6 +126,9 @@ pub enum TuiError {
     /// Headless callers must supply their own driver through [`run_with`].
     #[error("headless mode needs a driver: call run_with with a Frontend")]
     HeadlessNeedsDriver,
+    /// The startup connection failed before a session opened.
+    #[error("{0}")]
+    StartupFailed(String),
 }
 
 /// Everything the loop needs before it can open a session.
@@ -413,14 +416,12 @@ async fn run_loop<F: Frontend>(
                         break running;
                     }
                     Some(StartupEvent::Failed(reason)) => {
-                        let state = error_state(reason);
-                        frontend.draw(&state, DrawMode::Full)?;
-                        return Ok(1);
+                        return Err(TuiError::StartupFailed(reason));
                     }
                     None => {
-                        let state = error_state("startup task ended".to_string());
-                        frontend.draw(&state, DrawMode::Full)?;
-                        return Ok(1);
+                        return Err(TuiError::StartupFailed(
+                            "startup task ended".to_string(),
+                        ));
                     }
                 }
             }
@@ -4812,10 +4813,11 @@ fn install_reloaded_page(state: &mut TuiState, page: UiPage) {
     rsia_ui_model::sort_nodes(&mut state.page.nodes);
 }
 
-/// The synthetic state drawn once when startup fails.
+/// A synthetic state used by the startup-error and page-reload tests.
 ///
 /// The failure reason always wins over a lingering `Loading` note: the frame
 /// must say what actually went wrong.
+#[cfg(test)]
 fn error_state(reason: String) -> TuiState {
     let page = UiPage {
         session_id: rsia_protocol::SessionId::new(),

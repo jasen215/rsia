@@ -1,8 +1,9 @@
 //! Offline blob garbage collection.
 //!
-//! The sweep runs in the daemon binary, not the client, because only the daemon
-//! knows the data root layout and the lock that keeps another process from
-//! writing while blobs are removed.
+//! The sweep lives in the library because it needs the data root layout and the
+//! lock that keeps another process from writing while blobs are removed. It
+//! runs in whichever `rsia` process invokes it (`rsia daemon gc`, or the dev
+//! `rsia-daemon gc` binary).
 
 use rsia_core::StorageError;
 use rsia_storage::DataPaths;
@@ -26,12 +27,18 @@ pub enum GcError {
 impl GcError {
     /// The process exit code for this failure.
     #[must_use]
-    pub fn exit_code(&self) -> i32 {
+    pub fn exit_code(&self) -> u8 {
         match self {
             Self::DaemonRunning | Self::Lock(_) => 6,
             Self::Storage(_) => 1,
         }
     }
+}
+
+/// Render the sweep result as the single JSON line both binaries print.
+#[must_use]
+pub fn render(report: &GcReport) -> String {
+    serde_json::to_string(report).expect("the report serializes")
 }
 
 /// Collect the reference set and delete every unreferenced blob.

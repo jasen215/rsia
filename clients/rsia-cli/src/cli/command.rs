@@ -491,7 +491,7 @@ impl std::fmt::Debug for McpCommand {
     }
 }
 
-/// The `daemon` verbs (spec 42 §3 rule 4).
+/// The `daemon` verbs (spec 42 §3 rule 4, spec 185).
 #[derive(Debug, Clone, PartialEq, Eq, clap::Subcommand)]
 pub enum DaemonCommand {
     /// run the daemon in this process (the service unit entry point)
@@ -507,6 +507,12 @@ pub enum DaemonCommand {
         /// send SIGKILL before stopping
         #[arg(long, action = ArgAction::Count)]
         force: u8,
+    },
+    /// collect unreferenced blobs while the daemon is stopped
+    Gc {
+        /// report what would be removed without deleting
+        #[arg(long, action = ArgAction::Count)]
+        dry_run: u8,
     },
 }
 

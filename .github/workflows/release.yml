@@ -40,14 +40,13 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
-        run: cargo build --release --target ${{ matrix.target }} -p rsia-cli -p rsia-daemon
+        run: cargo build --release --target ${{ matrix.target }} -p rsia-cli
       - name: assemble package
         run: |
           version="${GITHUB_REF_NAME#v}"
           stage="dist/rsia-${version}-${{ matrix.target }}"
           mkdir -p "$stage"
           cp "target/${{ matrix.target }}/release/rsia" "$stage/rsia"
-          cp "target/${{ matrix.target }}/release/rsia-daemon" "$stage/rsia-daemon"
           cp install.sh "$stage/install.sh"
           tar czf "dist/rsia-${version}-${{ matrix.target }}.tar.gz" -C dist "rsia-${version}-${{ matrix.target }}"
       - uses: actions/upload-artifact@v4
@@ -87,7 +86,6 @@ jobs:
       - name: verify
         run: |
           "$HOME/prefix/bin/rsia" --version
-          "$HOME/prefix/bin/rsia-daemon" --version
 
   release:
     needs: verify-install

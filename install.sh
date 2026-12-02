@@ -1,29 +1,35 @@
 #!/bin/sh
-# Install the two prebuilt binaries shipped in this package. Prebuilt only:
-# no source build, no network download, no feature selection, no data
-# directory, no service registration (spec 74 §3 rules 6-7). The only daemon
-# path after install is `rsia service install`.
+# Install the single prebuilt `rsia` executable shipped in this package.
+# Prebuilt only: no source build, no network download, no feature selection,
+# no data directory, no service registration (spec 74 §3 rules 6-7). The only
+# daemon path after install is `rsia service install`.
 set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PREFIX=${PREFIX:-$HOME/.local}
 DEST="$PREFIX/bin"
 
-for name in rsia rsia-daemon; do
-    if [ ! -f "$script_dir/$name" ]; then
-        printf 'missing %s in the package\n' "$name" >&2
-        exit 1
-    fi
-done
+if [ ! -f "$script_dir/rsia" ]; then
+    printf 'missing rsia in the package\n' >&2
+    exit 1
+fi
 
 mkdir -p "$DEST"
-for name in rsia rsia-daemon; do
-    cp "$script_dir/$name" "$DEST/$name"
-    chmod +x "$DEST/$name"
-done
+cp "$script_dir/rsia" "$DEST/rsia"
+chmod +x "$DEST/rsia"
 
-"$DEST/rsia" --version
-"$DEST/rsia-daemon" --version
+version=$("$DEST/rsia" --version) || {
+    printf 'rsia --version failed after install\n' >&2
+    exit 1
+}
+printf '%s\n' "$version"
+case "$version" in
+    rsia\ *) ;;
+    *)
+        printf 'unexpected version output: %s\n' "$version" >&2
+        exit 1
+        ;;
+esac
 
 case ":$PATH:" in
     *":$DEST:"*) ;;

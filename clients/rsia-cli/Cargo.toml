@@ -13,6 +13,7 @@ path = "src/main.rs"
 clap = { workspace = true }
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 rsia-client = { path = "../../crates/rsia-client" }
+rsia-daemon = { path = "../../services/rsia-daemon" }
 rsia-provider = { path = "../../crates/rsia-provider" }
 rsia-protocol = { path = "../../crates/rsia-protocol" }
 rsia-tui = { path = "../rsia-tui" }

@@ -36,15 +36,12 @@ async fn main() {
             };
             std::process::exit(match rsia_daemon::gc::run(&config.paths, args.dry_run) {
                 Ok(report) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&report).expect("the report serializes")
-                    );
+                    println!("{}", rsia_daemon::gc::render(&report));
                     0
                 }
                 Err(error) => {
                     eprintln!("error: {error}");
-                    error.exit_code()
+                    i32::from(error.exit_code())
                 }
             });
         }

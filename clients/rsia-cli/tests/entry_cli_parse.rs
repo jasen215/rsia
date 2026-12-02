@@ -59,6 +59,13 @@ fn parses_daemon_and_service_commands() {
         })
     ));
     assert!(matches!(
+        parse("daemon gc --dry-run"),
+        Ok(Command::Daemon {
+            command: DaemonCommand::Gc { dry_run: 1 },
+            ..
+        })
+    ));
+    assert!(matches!(
         parse("service install --force"),
         Ok(Command::Service {
             command: ServiceCommand::Install { force: 1, .. },

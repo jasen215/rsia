@@ -15,7 +15,7 @@
 | `crates/rsia-storage` | 事件日志、SQLite 索引、Blob、快照 |
 | `crates/rsia-extension` | 工具、MCP、WASM、Skill |
 | `crates/rsia-testkit` | 内存传输、脚本化 Provider、临时目录（只可作为 dev-dependency） |
-| `services/rsia-daemon` | daemon 可执行文件 |
+| `services/rsia-daemon` | daemon 库；dev 调试 bin（不进发布物） |
 | `clients/rsia-cli` | CLI 可执行文件 |
 | `xtask/` | 仓库任务器，不在 `default-members` 中 |
 
