@@ -70,6 +70,27 @@ pub struct CliArgs {
     pub foreground: bool,
 }
 
+impl CliArgs {
+    /// Build daemon arguments from CLI-resolved root and socket overrides.
+    ///
+    /// `foreground` makes the ready line go to stdout. The CLI's
+    /// `daemon run` passes `true`; `gc` passes `false` because it never prints
+    /// a ready line. `log_level` stays `None`: release users set
+    /// `RSIA_LOG_LEVEL`.
+    #[must_use]
+    pub fn with_overrides(
+        root: Option<PathBuf>,
+        socket: Option<PathBuf>,
+        foreground: bool,
+    ) -> Self {
+        Self {
+            overrides: Overrides { root, socket },
+            log_level: None,
+            foreground,
+        }
+    }
+}
+
 /// What the daemon's command line asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Invocation {
@@ -409,5 +430,18 @@ mod tests {
             format!("rsia-daemon {}\n", env!("CARGO_PKG_VERSION"))
         );
         assert_eq!(VERSION_LINE.matches('\n').count(), 1, "{VERSION_LINE:?}");
+    }
+
+    #[test]
+    fn with_overrides_maps_root_socket_and_foreground() {
+        let cli = CliArgs::with_overrides(
+            Some(PathBuf::from("/tmp/r")),
+            Some(PathBuf::from("/tmp/s")),
+            true,
+        );
+        assert_eq!(cli.overrides.root, Some(PathBuf::from("/tmp/r")));
+        assert_eq!(cli.overrides.socket, Some(PathBuf::from("/tmp/s")));
+        assert!(cli.foreground);
+        assert_eq!(cli.log_level, None);
     }
 }

@@ -73,7 +73,8 @@ debug = false
 incremental = false
 
 [profile.release]
-# `strip` alone measured: rsia-daemon 27.6 -> 21.3 MB, rsia-cli 12.8 -> 10.0 MB.
+# `strip` alone measured before the single-file release: rsia-daemon 27.6 ->
+# 21.3 MB, rsia-cli 12.8 -> 10.0 MB. The shipped `rsia` is ~22.7 MB (185 AC-10).
 strip = "symbols"
 lto = "fat"
 codegen-units = 1

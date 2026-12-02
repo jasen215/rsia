@@ -2932,6 +2932,7 @@ dependencies = [
  "jiff",
  "libc",
  "rsia-client",
+ "rsia-daemon",
  "rsia-extension",
  "rsia-protocol",
  "rsia-provider",

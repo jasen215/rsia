@@ -143,7 +143,16 @@ pub fn matrix() -> &'static [CrateRule] {
         },
         CrateRule {
             name: "rsia-cli",
-            allowed: &["rsia-client", "rsia-protocol", "rsia-provider", "rsia-tui"],
+            allowed: &[
+                "rsia-client",
+                // The daemon library is allowed only for the in-process
+                // `daemon run`/`gc` commands; process isolation comes from the
+                // unit-supervised daemon process (spec 185).
+                "rsia-daemon",
+                "rsia-protocol",
+                "rsia-provider",
+                "rsia-tui",
+            ],
             dev_only: false,
         },
         CrateRule {
@@ -281,6 +290,12 @@ mod tests {
         );
         let testkit = matrix().iter().find(|r| r.name == "rsia-testkit").unwrap();
         assert!(testkit.dev_only);
+    }
+
+    #[test]
+    fn cli_may_depend_on_the_daemon_library() {
+        let g = graph_with(&[("rsia-cli", "rsia-daemon", DepKind::Normal)]);
+        assert!(check(&g).is_empty());
     }
 
     #[test]
