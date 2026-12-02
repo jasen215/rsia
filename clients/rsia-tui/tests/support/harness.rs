@@ -99,6 +99,16 @@ impl Frames {
             .unwrap_or_else(|poison| poison.into_inner())
             .clone()
     }
+
+    /// Whether any recorded frame's text contains `needle`, without cloning
+    /// the history.
+    pub fn contains(&self, needle: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .any(|frame| frame.text.contains(needle))
+    }
 }
 
 pub struct RecordingFrontend {
@@ -591,6 +601,11 @@ impl Harness {
             .last()
             .map(|frame| frame.text.clone())
             .unwrap_or_default()
+    }
+
+    /// Whether any recorded frame contains `needle` (no full snapshot).
+    pub fn frames_contain(&self, needle: &str) -> bool {
+        self.frames.contains(needle)
     }
 
     pub fn page(&self, index: usize) -> UiPage {

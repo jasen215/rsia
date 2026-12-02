@@ -104,11 +104,11 @@ fn busy_event(seq: u64) -> NotificationEnvelope {
 #[tokio::test(start_paused = true)]
 async fn a_notice_reaches_a_frame_while_the_queue_never_drains() {
     // p186 §1.2: the notices arm is last in the biased select and the catch-up
-    // inner loop used to poll input only. A producer that never pauses keeps
-    // the queue arm ready forever, so without the catch-up poll the upload
-    // notice below can never be applied. The producer refills during every
-    // `yield_now` the catch-up loop performs, so the receiver never stays
-    // empty long enough for the select to reach the notices arm.
+    // inner loop used to poll input only. The producer keeps the queue
+    // continuously ready, so the select almost never reaches the notices arm;
+    // before the fix this test failed with "the upload notice never reached a
+    // frame". The assertion is the observable guarantee; the scheduling note
+    // only motivates the fixture.
     let (events, rx) = mpsc::channel(1024);
     let producer = tokio::spawn(async move {
         let mut seq = 1u64;
@@ -137,11 +137,7 @@ async fn a_notice_reaches_a_frame_while_the_queue_never_drains() {
     let mut attached = false;
     for _ in 0..200 {
         tokio::task::yield_now().await;
-        if harness
-            .snapshot()
-            .iter()
-            .any(|frame| frame.text.contains("Attached notes.txt"))
-        {
+        if harness.frames_contain("Attached notes.txt") {
             attached = true;
             break;
         }
