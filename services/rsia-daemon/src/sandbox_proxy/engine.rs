@@ -48,6 +48,7 @@ const READ_CHUNK: usize = 8 * 1024;
 pub const MAX_PENDING_NETWORK_APPROVALS: usize = 8;
 /// The longest socket path this proxy binds. `sockaddr_un` allows 104 bytes on
 /// macOS and 108 on Linux; the smaller bound keeps one value honest on both.
+#[cfg(unix)]
 const MAX_SOCKET_PATH: usize = 100;
 /// The socket file name inside the session's own directory.
 const SOCKET_FILE: &str = "proxy.sock";
@@ -580,8 +581,9 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
 
 /// The socket path a session's proxy binds under `root`.
 ///
-/// The session's own directory is created first with owner-only permissions,
-/// so two sessions never share a socket and no other host user can reach one.
+/// On unix the session's own directory is created first with owner-only
+/// permissions, so two sessions never share a socket and no other host user can
+/// reach one.
 ///
 /// # Errors
 ///

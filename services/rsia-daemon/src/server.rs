@@ -107,9 +107,9 @@ impl Drop for Running {
 
 /// Serve a prepared daemon until it shuts down.
 ///
-/// The supervisor task is spawned immediately, so the returned [`Running`]
-/// may announce the ready line as soon as it exists. The lock travels into the
-/// returned value, not into the task.
+/// On unix the supervisor task is spawned immediately, so the returned
+/// [`Running`] may announce the ready line as soon as it exists. The lock
+/// travels into the returned value, not into the task.
 pub fn serve(prepared: Prepared, router: Router) -> Running {
     let ready_line = prepared.ready_line();
     let parts = prepared.into_parts();

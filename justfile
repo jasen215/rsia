@@ -1,6 +1,8 @@
 # Single entry point for local runs and CI. CI calls `just ci` and nothing else
 # (spec 12 §4.2), so a green laptop and a green PR mean the same thing.
 set shell := ["bash", "-euo", "pipefail", "-c"]
+# Windows recipes run in the native shell: a `just` child process cannot assume
+# Git Bash is on PATH on a Windows runner.
 set windows-shell := ["cmd.exe", "/c"]
 
 default:
@@ -106,7 +108,7 @@ windows-build:
 # aborting the whole run.
 windows-test-compile:
     @echo "==> windows-test-compile"
-    cargo check --workspace --all-targets --keep-going
+    cargo check --workspace --all-targets --keep-going --locked
 
 # Download the lock's full closure for every target (windows-only crates
 # included). `cargo clippy --all-targets` already pulls most dev-deps, so this
