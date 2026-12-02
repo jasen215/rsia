@@ -134,9 +134,21 @@ impl ServicePaths {
         Ok(Self {
             home,
             xdg_config_home,
-            uid: rustix::process::getuid().as_raw(),
+            uid: current_uid(),
         })
     }
+}
+
+/// The current user id where the platform has one.
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+/// A platform with no user service manager has no uid to record.
+#[cfg(not(unix))]
+fn current_uid() -> u32 {
+    0
 }
 
 /// Whether a unit is the user or the system one.

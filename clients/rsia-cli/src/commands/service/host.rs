@@ -94,6 +94,7 @@ pub trait Signaller: Send + Sync {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemSignaller;
 
+#[cfg(unix)]
 impl Signaller for SystemSignaller {
     fn terminate(&self, pid: u32) -> Result<(), ServiceError> {
         let Some(pid) = rustix::process::Pid::from_raw(pid.cast_signed()) else {
@@ -106,5 +107,12 @@ impl Signaller for SystemSignaller {
                 message: error.to_string(),
             }),
         }
+    }
+}
+
+#[cfg(not(unix))]
+impl Signaller for SystemSignaller {
+    fn terminate(&self, _pid: u32) -> Result<(), ServiceError> {
+        Err(ServiceError::Unsupported)
     }
 }
