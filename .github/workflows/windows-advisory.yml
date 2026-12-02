@@ -1,0 +1,35 @@
+name: windows-advisory
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "41 3 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  test-compile:
+    name: windows test-surface compile (advisory)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - uses: Swatinem/rust-cache@v2
+      - name: compile the test surface
+        shell: bash
+        run: just windows-test-compile 2>&1 | tee windows-test-compile.log
+      - name: upload cargo log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-test-compile-log
+          path: windows-test-compile.log
+          if-no-files-found: warn
