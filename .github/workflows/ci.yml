@@ -163,11 +163,27 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y pkg-config libdbus-1-dev
       - run: just msrv
 
+  # Windows is a product-build gate, not a test leg: `just lint` compiles the
+  # test surface and `just test` needs the unix-only network wrapper, so this
+  # job runs the one recipe that builds the product only.
+  windows-build:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - uses: Swatinem/rust-cache@v2
+      - run: just windows-build
+
   # Single required check for branch protection. A failed or cancelled check
   # turns it red; skipped checks (docs-only PRs) are allowed, but a failed
   # changes job is red even though every downstream job is skipped.
   gate:
-    needs: [changes, static, lint, test, msrv]
+    needs: [changes, static, lint, test, msrv, windows-build]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -179,13 +195,14 @@ jobs:
           LINT: ${{ needs.lint.result }}
           TEST: ${{ needs.test.result }}
           MSRV: ${{ needs.msrv.result }}
+          WINDOWS: ${{ needs['windows-build'].result }}
         run: |
           failed=0
           if [ "${CHANGES}" != "success" ]; then
             echo "::error::changes job did not succeed: ${CHANGES}"
             failed=1
           fi
-          for entry in "static:${STATIC}" "lint:${LINT}" "test:${TEST}" "msrv:${MSRV}"; do
+          for entry in "static:${STATIC}" "lint:${LINT}" "test:${TEST}" "msrv:${MSRV}" "windows-build:${WINDOWS}"; do
             name=${entry%%:*}
             result=${entry#*:}
             case "$result" in
