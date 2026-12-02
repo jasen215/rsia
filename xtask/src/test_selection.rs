@@ -22,7 +22,6 @@ const ALLOWED_IGNORED: &[&str] = &[
     "rsia-protocol/rsia_protocol::manual::tests::write_manual",
     "rsia-provider/real_endpoint::a_real_endpoint_answers_a_short_request",
     "rsia-provider/secret_keychain::secret_keychain_real",
-    "rsia-tui/paste_clipboard::a_rejected_file_reports_itself_and_the_rest_stage",
     "rsia-tui/rsia_tui::view::markdown::tests::perf_20kb_node_parses_within_frame_gate",
 ];
 

@@ -9,13 +9,17 @@ mod support;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use rsia_client::attachment::{prepare_bytes, prepare_path};
+use rsia_protocol::{EventId, NotificationEnvelope, SessionId, Timestamp};
 use rsia_tui::input::InputEvent;
+use rsia_tui::stream::EventQueue;
 use rsia_tui::{ClipboardReader, PasteResult};
 use support::fake_daemon::{self};
 use support::harness::Harness;
+use tokio::sync::mpsc;
 
 /// What the fake pasteboard holds.
 #[derive(Debug, Clone)]
@@ -84,6 +88,76 @@ fn png_bytes() -> Vec<u8> {
     vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]
 }
 
+/// One node-free live event for a queue that must stay continuously ready.
+fn busy_event(seq: u64) -> NotificationEnvelope {
+    NotificationEnvelope::session(
+        "turn.finished",
+        "1.0",
+        EventId::new(),
+        SessionId::new(),
+        seq,
+        Timestamp::from_millis(0),
+        serde_json::json!({ "reason": "completed" }),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_notice_reaches_a_frame_while_the_queue_never_drains() {
+    // p186 §1.2: the notices arm is last in the biased select and the catch-up
+    // inner loop used to poll input only. The producer keeps the queue
+    // continuously ready, so the select almost never reaches the notices arm;
+    // before the fix this test failed with "the upload notice never reached a
+    // frame". The assertion is the observable guarantee; the scheduling note
+    // only motivates the fixture.
+    let (events, rx) = mpsc::channel(1024);
+    let producer = tokio::spawn(async move {
+        let mut seq = 1u64;
+        loop {
+            if events.send(busy_event(seq)).await.is_err() {
+                return;
+            }
+            seq += 1;
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let good = temp_file("busy", "notes.txt", "attachment body");
+    let reader = FakeReader::holding(FakeClip::Files(vec![good]));
+    let (factory, daemon) = fake_daemon::fake_with_blob_put(false);
+    let mut harness = Harness::with_queue_and_paste_reader(
+        factory,
+        daemon,
+        80,
+        24,
+        EventQueue::from_receiver(rx),
+        reader,
+    );
+
+    harness.push_key(KeyCode::Char('v'), KeyModifiers::CONTROL);
+    let mut attached = false;
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+        if harness.frames_contain("Attached notes.txt") {
+            attached = true;
+            break;
+        }
+        tokio::time::advance(Duration::from_millis(10)).await;
+    }
+    producer.abort();
+    assert!(attached, "the upload notice never reached a frame");
+
+    let frame = harness
+        .snapshot()
+        .into_iter()
+        .find(|frame| frame.text.contains("Attached notes.txt"))
+        .expect("the frame that carried the notice");
+    assert!(
+        frame.draft.contains("[file:1]"),
+        "the marker must be drawn with the note"
+    );
+    harness.close_input();
+}
+
 #[tokio::test(start_paused = true)]
 async fn ctrl_v_stages_clipboard_files_and_the_next_turn_carries_them() {
     let first = temp_file("staged", "notes.txt", "attachment body");
@@ -115,7 +189,6 @@ async fn ctrl_v_stages_clipboard_files_and_the_next_turn_carries_them() {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "p186: load-sensitive hang"]
 async fn a_rejected_file_reports_itself_and_the_rest_stage() {
     // p70.1 AC-2: one rejected file reports itself and the rest stage.
     let good = temp_file("mixed", "notes.txt", "attachment body");

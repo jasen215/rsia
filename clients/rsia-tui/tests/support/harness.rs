@@ -99,6 +99,16 @@ impl Frames {
             .unwrap_or_else(|poison| poison.into_inner())
             .clone()
     }
+
+    /// Whether any recorded frame's text contains `needle`, without cloning
+    /// the history.
+    pub fn contains(&self, needle: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .any(|frame| frame.text.contains(needle))
+    }
 }
 
 pub struct RecordingFrontend {
@@ -311,6 +321,31 @@ impl Harness {
                 releases_reported: false,
                 default_model_writer: None,
                 paste_reader: None,
+                ..HarnessOptions::default()
+            },
+        )
+    }
+
+    /// A caller-owned queue plus an injected clipboard reader.
+    ///
+    /// The queue lets a test keep the loop permanently busy; the reader lets
+    /// the same test drive an upload notice without touching the pasteboard.
+    pub fn with_queue_and_paste_reader(
+        factory: rsia_tui::SessionFactory,
+        daemon: FakeDaemon,
+        width: u16,
+        height: u16,
+        queue: EventQueue,
+        reader: Arc<dyn rsia_tui::ClipboardReader>,
+    ) -> Self {
+        Self::from_startup(
+            Self::startup(factory),
+            daemon,
+            width,
+            height,
+            HarnessOptions {
+                queue: Some(queue),
+                paste_reader: Some(reader),
                 ..HarnessOptions::default()
             },
         )
@@ -566,6 +601,11 @@ impl Harness {
             .last()
             .map(|frame| frame.text.clone())
             .unwrap_or_default()
+    }
+
+    /// Whether any recorded frame contains `needle` (no full snapshot).
+    pub fn frames_contain(&self, needle: &str) -> bool {
+        self.frames.contains(needle)
     }
 
     pub fn page(&self, index: usize) -> UiPage {

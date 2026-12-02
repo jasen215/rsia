@@ -12,8 +12,11 @@
 //!
 //! Input always wins: it draws a full frame immediately, ignoring the 16ms
 //! gate. Queue batches only set the dirty flag, so a burst coalesces into one
-//! frame. The frame deadline comes from [`RedrawState::deadline`], and the whole
-//! scheduling path uses `tokio::time::Instant`. A dirty frame keeps its gate in
+//! frame; a paste outcome is drawn as soon as it is applied, and a catch-up
+//! pass draws any visible notice it drains, so a busy queue cannot hide either
+//! (p186 §1.2). The frame deadline comes from [`RedrawState::deadline`], and
+//! the whole scheduling path uses `tokio::time::Instant`. A dirty frame keeps
+//! its gate in
 //! every connection state; once a [`ReconnectEpisode`] passes
 //! [`SLOW_RECONNECT_AFTER`], the reconnect draws one `StatusOnly` heartbeat
 //! every [`redraw::SLOW_RECONNECT_FRAME`] and nothing else.
@@ -561,7 +564,21 @@ async fn run_loop<F: Frontend>(
                 // other input (spec 70.1 §4). `None` means the loop is
                 // shutting down and the sender went away with it.
                 if let Some(outcome) = outcome {
-                    dirty |= apply_paste_result(&mut running, outcome.explicit, outcome.result);
+                    let changed =
+                        apply_paste_result(&mut running, outcome.explicit, outcome.result);
+                    if changed {
+                        // Show the paste outcome now: a mixed paste writes the
+                        // rejection note synchronously while the upload notice
+                        // arrives asynchronously. Without this frame the single
+                        // note slot can lose the rejection unread (p186 §1.2).
+                        draw_now(
+                            &mut frontend,
+                            &mut running,
+                            DrawMode::Full,
+                            TokioInstant::now(),
+                        )?;
+                        dirty = false;
+                    }
                 }
             }
             batch = running.queue.next_batch(), if queue_open => {
@@ -583,6 +600,7 @@ async fn run_loop<F: Frontend>(
                         let started = std::time::Instant::now();
                         let mut idle_turns = 0;
                         let mut stop_catch_up = false;
+                        let mut drew_in_pass = false;
                         while started.elapsed() < BATCH_BUDGET && idle_turns < 4 {
                             // Poll every pending input event before another
                             // batch: a key must draw even when the queue never
@@ -646,6 +664,28 @@ async fn run_loop<F: Frontend>(
                             if stop_catch_up {
                                 break;
                             }
+                            // A continuously ready queue must not starve the
+                            // notices arm: poll it here and show anything
+                            // visible before the next batch overwrites the
+                            // single note slot (p186 §1.2).
+                            let drained =
+                                try_drain_notices(&mut running.notices, &mut notices_open);
+                            let mut notices_redraw =
+                                apply_notices(&mut running, drained.notices);
+                            if drained.closed {
+                                // Apply buffered notices first: the close note
+                                // must be the last write so it stays visible.
+                                notices_redraw |= report_notices_closed(&mut running);
+                            }
+                            if notices_redraw {
+                                draw_now(
+                                    &mut frontend,
+                                    &mut running,
+                                    DrawMode::Full,
+                                    TokioInstant::now(),
+                                )?;
+                                drew_in_pass = true;
+                            }
                             if running.queue.depth() == 0 {
                                 // The forwarder may still be moving the tail of
                                 // a burst into the local queue. Give it a few
@@ -662,6 +702,7 @@ async fn run_loop<F: Frontend>(
                                         apply_batch(&mut running, &more);
                                     finished |= more_finished;
                                     catching_up |= more_catching_up;
+                                    drew_in_pass = false;
                                 }
                                 None => {
                                     queue_open = false;
@@ -680,7 +721,7 @@ async fn run_loop<F: Frontend>(
                         // loop otherwise keeps draining batches until the queue
                         // empties, and the gate would only draw after the note
                         // was already cleared.
-                        if catching_up {
+                        if catching_up && !drew_in_pass {
                             draw_now(
                                 &mut frontend,
                                 &mut running,
@@ -724,21 +765,10 @@ async fn run_loop<F: Frontend>(
                 match notice {
                     None => {
                         notices_open = false;
-                        running
-                            .state
-                            .show_note(NoteKind::Info, "session actor closed");
-                        dirty = true;
+                        dirty |= report_notices_closed(&mut running);
                     }
                     Some(notice) => {
-                        // The cached skill list only feeds completion, and the
-                        // model catalogue only feeds the paste gate; neither
-                        // notice may force a frame (an idle screen stays idle).
-                        let redraw = !matches!(
-                            notice,
-                            SessionNotice::SkillsListed(_) | SessionNotice::ModelsListed(_)
-                        );
-                        apply_notice(&mut running, notice);
-                        dirty |= redraw;
+                        dirty |= apply_notices(&mut running, std::iter::once(notice));
                     }
                 }
             }
@@ -834,6 +864,15 @@ struct PendingSubmit {
 
 /// The note shown while an unconfirmed submit waits for the replay.
 const UNCONFIRMED_NOTE: &str = "submit unconfirmed; waiting for replay";
+
+/// The note shown when the session actor's notice channel closes.
+const SESSION_CLOSED: &str = "session actor closed";
+
+/// The most notices one catch-up pass applies before yielding to the loop.
+///
+/// Matches the actor's notice channel capacity, so one pass can never outlast
+/// the producer's bound or delay the input poll behind it.
+const NOTICE_BATCH_MAX: usize = 64;
 
 /// One staged attachment and the editor marker that references it.
 ///
@@ -4106,6 +4145,69 @@ fn next_marker(
     format!("[{kind}:{}]", running.marker_seq)
 }
 
+/// Applies every notice in `notices`; returns whether any changed the screen.
+fn apply_notices(running: &mut Running, notices: impl IntoIterator<Item = SessionNotice>) -> bool {
+    let mut redraw = false;
+    for notice in notices {
+        redraw |= notice_needs_redraw(&notice);
+        apply_notice(running, notice);
+    }
+    redraw
+}
+
+/// Shows the note for a closed notice channel; returns whether it changed the
+/// screen.
+fn report_notices_closed(running: &mut Running) -> bool {
+    running.state.show_note(NoteKind::Info, SESSION_CLOSED)
+}
+
+/// Whether one notice changes what the user sees.
+///
+/// The cached skill list feeds completion and the model catalogue feeds the
+/// paste gate; neither may force a frame (an idle screen stays idle).
+fn notice_needs_redraw(notice: &SessionNotice) -> bool {
+    !matches!(
+        notice,
+        SessionNotice::SkillsListed(_) | SessionNotice::ModelsListed(_)
+    )
+}
+
+/// Everything the catch-up notice poll found.
+#[derive(Debug, Default)]
+struct NoticesDrained {
+    /// Notices received, in arrival order.
+    notices: Vec<SessionNotice>,
+    /// The channel closed during this poll.
+    closed: bool,
+}
+
+/// Drains every notice already queued without awaiting.
+///
+/// The catch-up inner loop calls this so a continuously ready event queue
+/// cannot starve the notices arm (p186 §1.2). A closed channel is reported
+/// once: later calls return an empty batch while `open` is false.
+fn try_drain_notices(
+    notices: &mut mpsc::Receiver<SessionNotice>,
+    open: &mut bool,
+) -> NoticesDrained {
+    if !*open {
+        return NoticesDrained::default();
+    }
+    let mut drained = NoticesDrained::default();
+    while drained.notices.len() < NOTICE_BATCH_MAX {
+        match notices.try_recv() {
+            Ok(notice) => drained.notices.push(notice),
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                *open = false;
+                drained.closed = true;
+                break;
+            }
+        }
+    }
+    drained
+}
+
 /// Applies one notice from the session actor.
 fn apply_notice(running: &mut Running, notice: SessionNotice) {
     match notice {
@@ -4930,9 +5032,65 @@ fn human_delay(delay: Duration) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{clipboard_text, next_episode, scroll_offset};
+    use super::{
+        NOTICE_BATCH_MAX, clipboard_text, next_episode, notice_needs_redraw, scroll_offset,
+        try_drain_notices,
+    };
     use crate::copy::{CopyOutcome, note_for};
+    use crate::session_command::SessionNotice;
     use rsia_client::ResumeStatus;
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn queued_notices_drain_and_a_closed_channel_is_reported_once() {
+        let (tx, mut rx) = mpsc::channel(4);
+        tx.try_send(SessionNotice::Cancelled)
+            .expect("queue capacity");
+        tx.try_send(SessionNotice::ApprovalSent)
+            .expect("queue capacity");
+        let mut open = true;
+
+        let drained = try_drain_notices(&mut rx, &mut open);
+        assert_eq!(drained.notices.len(), 2);
+        assert!(matches!(&drained.notices[0], SessionNotice::Cancelled));
+        assert!(matches!(&drained.notices[1], SessionNotice::ApprovalSent));
+        assert!(!drained.closed);
+        assert!(open);
+
+        drop(tx);
+        let drained = try_drain_notices(&mut rx, &mut open);
+        assert!(drained.notices.is_empty());
+        assert!(drained.closed);
+        assert!(!open);
+
+        let drained = try_drain_notices(&mut rx, &mut open);
+        assert!(!drained.closed, "the closure is reported once");
+        assert!(drained.notices.is_empty());
+    }
+
+    #[test]
+    fn a_notice_drain_stops_at_the_per_pass_cap() {
+        let (tx, mut rx) = mpsc::channel(NOTICE_BATCH_MAX + 1);
+        for _ in 0..=NOTICE_BATCH_MAX {
+            tx.try_send(SessionNotice::Cancelled)
+                .expect("queue capacity");
+        }
+        let mut open = true;
+
+        let first = try_drain_notices(&mut rx, &mut open);
+        assert_eq!(first.notices.len(), NOTICE_BATCH_MAX);
+        assert!(!first.closed);
+
+        let second = try_drain_notices(&mut rx, &mut open);
+        assert_eq!(second.notices.len(), 1);
+    }
+
+    #[test]
+    fn only_visible_notices_request_a_frame() {
+        assert!(!notice_needs_redraw(&SessionNotice::SkillsListed(None)));
+        assert!(!notice_needs_redraw(&SessionNotice::ModelsListed(None)));
+        assert!(notice_needs_redraw(&SessionNotice::Cancelled));
+    }
 
     #[test]
     fn scroll_offset_clamps_at_both_edges_and_after_content_shrinks() {
