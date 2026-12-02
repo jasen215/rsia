@@ -178,7 +178,7 @@ fn supervisor_step() -> BridgeProbeFailure {
 
 /// Map one non-zero supervisor exit onto a fixed step.
 ///
-/// spec 139.2 §3.2 与 §4.4 fixes the prefix and the exit code, not the line the prefix
+/// spec 139.2 §3.2 and §4.4 fix the prefix and the exit code, not the line the prefix
 /// sits on: a process-level wrapper can write ahead of the supervisor's own
 /// output, so every line is scanned and the first prefixed one names the step.
 fn failed_step(status: i32, stderr: &[u8]) -> String {
@@ -260,7 +260,7 @@ mod tests {
     /// The prefix is found anywhere in the captured stderr, not just the first
     /// line.
     ///
-    /// spec 139.2 §3.2 与 §4.4 fixes the prefix and the exit code, not the line. A
+    /// spec 139.2 §3.2 and §4.4 fix the prefix and the exit code, not the line. A
     /// process-level wrapper — a sandbox notice, a dynamic loader or locale
     /// warning — writes ahead of the supervisor's own output, and reading only
     /// the first line silently downgrades the real step to `supervisor`. That

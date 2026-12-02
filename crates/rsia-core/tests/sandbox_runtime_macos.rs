@@ -37,40 +37,50 @@ const UNIX_BIND_TMPDIR: &str = "use IO::Socket::UNIX; IO::Socket::UNIX->new(Type
 /// `127.0.0.1:$ARGV[0]` fails.
 const TCP_CONNECT_UNREACHABLE: &str = "use IO::Socket::INET; IO::Socket::INET->new(PeerAddr=>\"127.0.0.1\",PeerPort=>$ARGV[0],Proto=>\"tcp\") ? exit 1 : exit 0;";
 
-/// Whether the host itself can reach `url`.
+/// Curl exit codes that mean the runner's network is unusable, not that the
+/// sandbox admitted the connection: 6 DNS, 7 connect, 28 timeout, 35 TLS
+/// connect, 56 receive, 60 certificate.
+const CURL_NETWORK_FAILURES: [i32; 6] = [6, 7, 28, 35, 56, 60];
+
+/// The endpoint both the host and the sandboxed probe request.
+const EXTERNAL_URL: &str = "https://example.com";
+
+/// The `/usr/bin/curl` arguments that print a status code for `url`.
+fn status_probe_args(url: &str) -> [&str; 8] {
+    [
+        "-sS",
+        "-o",
+        "/dev/null",
+        "-w",
+        "%{http_code}",
+        "--max-time",
+        "10",
+        url,
+    ]
+}
+
+/// The host's HTTP status for `url`.
 ///
 /// Runs the same `/usr/bin/curl` the sandboxed probe uses, outside any sandbox,
 /// with a 10-second ceiling. A sandboxed failure only says something about the
-/// profile when the host succeeds; otherwise the runner simply has no egress.
-fn host_reaches(url: &str) -> bool {
-    let mut child = std::process::Command::new("/usr/bin/curl")
-        .args([
-            "-sS",
-            "-o",
-            "/dev/null",
-            "-w",
-            "%{http_code}",
-            "--max-time",
-            "10",
-            url,
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+/// profile when the host succeeds; otherwise the runner simply has no egress,
+/// and the error carries the curl exit code and stderr so the skip is explainable.
+fn host_http_code(url: &str) -> Result<u16, String> {
+    let output = std::process::Command::new("/usr/bin/curl")
+        .args(status_probe_args(url))
+        .output()
         .expect("curl is required for macOS sandbox acceptance tests");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-            Err(error) => panic!("host curl failed: {error}"),
-        }
+    if !output.status.success() {
+        return Err(format!(
+            "host curl exit {}: {}",
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .map_err(|_| "host curl printed no HTTP status".to_owned())
 }
 
 #[tokio::test]
@@ -262,54 +272,44 @@ async fn ac2_allow_reaches_external_https_or_is_skipped() {
     require_seatbelt();
     let fixture = allow_fixture();
     let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
-    if !host_reaches("https://example.com") {
-        eprintln!("skipped: runner has no egress");
-        return;
+    let host_code = match host_http_code(EXTERNAL_URL) {
+        Ok(code) => code,
+        Err(detail) => {
+            eprintln!("skipped: host egress unavailable on this runner ({detail})");
+            return;
+        }
+    };
+    // One sandboxed request carries both the exit code and the status code, so
+    // a real regression cannot hide behind a discarded first attempt.
+    let args = status_probe_args(EXTERNAL_URL);
+    let mut argv = vec!["/usr/bin/curl"];
+    argv.extend(args);
+    let out = run(&session, &argv, &fixture.workspace).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status != 0 {
+        if CURL_NETWORK_FAILURES.contains(&out.status) {
+            eprintln!(
+                "skipped: sandboxed egress unavailable on this runner (curl exit {}): {stderr}",
+                out.status
+            );
+            return;
+        }
+        panic!(
+            "the host reached {EXTERNAL_URL} (HTTP {host_code}) but the sandboxed curl \
+             failed with exit {}: {stderr}",
+            out.status
+        );
     }
-    // The sandboxed egress can fail independently of the host (Seatbelt's
-    // network profile may be blocked by the runner's firewall). Skip when
-    // the sandbox cannot reach the same endpoint the host can.
-    let sandboxed = run(
-        &session,
-        &[
-            "/usr/bin/curl",
-            "-sS",
-            "-o",
-            "/dev/null",
-            "--max-time",
-            "10",
-            "https://example.com",
-        ],
-        &fixture.workspace,
-    )
-    .await;
-    if sandboxed.status != 0 {
-        eprintln!("skipped: sandboxed egress unavailable on this runner");
-        return;
+    let sandboxed = String::from_utf8_lossy(&out.stdout);
+    let sandboxed = sandboxed.trim();
+    if host_code == 200 {
+        assert_eq!(sandboxed, "200");
+    } else {
+        assert!(
+            sandboxed.starts_with('2') || sandboxed.starts_with('3'),
+            "the host answered {host_code} but the sandboxed request got {sandboxed}: {stderr}"
+        );
     }
-    let out = run(
-        &session,
-        &[
-            "/usr/bin/curl",
-            "-sS",
-            "-o",
-            "/dev/null",
-            "-w",
-            "%{http_code}",
-            "--max-time",
-            "10",
-            "https://example.com",
-        ],
-        &fixture.workspace,
-    )
-    .await;
-    assert_eq!(
-        out.status,
-        0,
-        "the host reached example.com but the sandboxed curl did not: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "200");
 }
 
 #[tokio::test]

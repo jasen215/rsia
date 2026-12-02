@@ -421,7 +421,7 @@ mod linux {
     use rsia_core::sandbox::bridge::BRIDGE_SUBCOMMAND;
     use rsia_core::sandbox::{SandboxBackend, SandboxSession};
     use rsia_extension::{Sandbox, SandboxError};
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
@@ -510,6 +510,18 @@ mod linux {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
+                // Consume the request head before answering. A server that
+                // shuts down without reading resets the peer's write side, and
+                // the bridge proxy's `write_all` then fails with EPIPE instead
+                // of relaying a response.
+                let mut head = Vec::new();
+                let mut chunk = [0_u8; 512];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => head.extend_from_slice(&chunk[..read]),
+                    }
+                }
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -760,10 +772,17 @@ mod linux {
             .await
             .expect("cancellation must stop the execution within two seconds")
             .expect("the execution task joins");
-        assert!(
-            finished.is_ok_and(|output| output.status != 0),
-            "a cancelled execution must not report success"
-        );
+        // The normal path is `SandboxError::Cancelled`. A payload that sees the
+        // forwarded SIGTERM first can exit with a signal status before the
+        // token is observed, and a cancelled execution must never report 0.
+        match finished {
+            Ok(output) => assert!(
+                output.status != 0,
+                "a cancelled execution must not report success"
+            ),
+            Err(SandboxError::Cancelled) => {}
+            Err(error) => panic!("unexpected cancellation failure: {error:?}"),
+        }
         // The supervisor exits with its payload, so neither is left behind.
         let mut left = supervisors();
         for _ in 0..20 {

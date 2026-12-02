@@ -173,6 +173,10 @@ pub async fn resolve_startup(
 }
 
 /// Runs one probe with a hard timeout. Any failure counts as "no answer".
+///
+/// The 120ms bound guards only [`PlatformProbe`]. An injected probe runs
+/// inline in [`resolve_startup`] because it is a test fixture whose timing
+/// the caller controls.
 async fn probe_background(probe: Arc<dyn BackgroundProbe>) -> Option<(u8, u8, u8)> {
     let handle = tokio::task::spawn_blocking(move || probe.background());
     match tokio::time::timeout(PROBE_TIMEOUT, handle).await {
@@ -232,6 +236,54 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(self.delay);
             self.result
+        }
+    }
+
+    struct GatedProbe {
+        open: std::sync::Mutex<bool>,
+        changed: std::sync::Condvar,
+        entered: AtomicUsize,
+        exited: AtomicUsize,
+    }
+
+    impl GatedProbe {
+        fn new() -> Self {
+            Self {
+                open: std::sync::Mutex::new(false),
+                changed: std::sync::Condvar::new(),
+                entered: AtomicUsize::new(0),
+                exited: AtomicUsize::new(0),
+            }
+        }
+
+        fn entered(&self) -> usize {
+            self.entered.load(Ordering::SeqCst)
+        }
+
+        fn exited(&self) -> usize {
+            self.exited.load(Ordering::SeqCst)
+        }
+
+        fn release(&self) {
+            *self.open.lock().unwrap() = true;
+            self.changed.notify_all();
+        }
+    }
+
+    impl BackgroundProbe for GatedProbe {
+        fn background(&self) -> Option<(u8, u8, u8)> {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                let (guard, _) = self
+                    .changed
+                    .wait_timeout(open, Duration::from_secs(10))
+                    .unwrap();
+                open = guard;
+            }
+            drop(open);
+            self.exited.fetch_add(1, Ordering::SeqCst);
+            Some((0, 0, 0))
         }
     }
 
@@ -312,6 +364,29 @@ mod tests {
         .await;
         assert_eq!(resolved.theme.mode, ThemeMode::Light);
         assert_eq!(resolved.source, ThemeSource::Fallback);
+    }
+
+    #[tokio::test]
+    async fn probe_background_gives_up_after_the_native_timeout() {
+        // Real clock on purpose: `start_paused` auto-advances the timeout and
+        // would never exercise the 120ms bound.
+        let probe = Arc::new(GatedProbe::new());
+        let started = std::time::Instant::now();
+        let handle = tokio::spawn(probe_background(probe.clone()));
+        while probe.entered() == 0 {
+            tokio::task::yield_now().await;
+        }
+        let result = handle.await.expect("the probe task");
+        let elapsed = started.elapsed();
+        assert!(result.is_none(), "a probe that never answers must time out");
+        assert!(
+            elapsed >= PROBE_TIMEOUT,
+            "returned before the {PROBE_TIMEOUT:?} bound: {elapsed:?}"
+        );
+        probe.release();
+        while probe.exited() == 0 {
+            tokio::task::yield_now().await;
+        }
     }
 
     #[tokio::test]

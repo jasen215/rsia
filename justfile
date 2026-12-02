@@ -18,26 +18,51 @@ lint:
     # every assertion in the integration suite. See AGENTS.md "Rust conventions".
     cargo clippy --lib --bins -- -D warnings -D clippy::panic
 
+# Tests that must run outside the network-denial wrapper. Add a new entry to
+# exactly one of the two groups below and write the reason; never mask an
+# environment dependency with a by-name exclusion again (p189 §3.1).
+# A. Real sandbox backends: nested bwrap/Seatbelt hangs on the runners.
+naked_backend := 'binary(sandbox_execution) or binary(sandbox_probe) or binary(sandbox_selftest) or binary(sandbox_shell) or binary(sandbox_root_read) or binary(sandbox_rebind) or binary(sandbox_runtime_linux) or binary(sandbox_runtime_macos)'
+# B. Loopback and session processes: the wrapper denies every IP, while the
+# MCP/OAuth/daemon acceptance suites need host loopback.
+# `mcp::{host,http,oauth}` is the loopback set; the other `mcp::*` tests are
+# pure unit tests and stay inside the wrapper (p189 §3.1).
+naked_loopback := 'binary(permission_acceptance) or binary(permission_rules) or binary(shell_user) or (package(rsia-daemon) & binary(turn_context_acceptance)) or binary(turn_tooling) or binary(sandbox_proxy) or binary(sandbox_proxy_upstream) or binary(sandbox_session_policies) or binary(sandbox_proxy_acceptance) or binary(mcp_http) or binary(mcp_http_process) or binary(mcp_oauth) or binary(oauth_login) or binary(oauth_tokens) or binary(provider_oauth_cli) or test(delete_stops_the_sessions_proxy) or test(a_stalled_upstream_fails_the_handshake_bound) or test(security_status_uses_the_attached_sessions_snapshot) or test(a_second_ensure_returns_the_running_proxy) or test(/^mcp::(host|http|oauth)::/)'
+naked := naked_backend + ' or ' + naked_loopback
+# The two phases are complements by construction. The test recipe and the gate
+# both consume these variables, so the gate validates the filters that run.
+phase_wrapped := 'not (' + naked + ')'
+phase_naked := naked
+
+# Static selection gate (p189 §3.1): `--no-tests=fail` only notices a whole
+# phase that selects nothing, not a renamed binary, an ambiguous duplicate,
+# or a binary that neither phase covers.
+test-selection:
+    @echo "==> test-selection"
+    cargo xtask check-test-selection --naked '{{naked}}' --stage1 '{{phase_wrapped}}' --stage2 '{{phase_naked}}'
+
 test:
     #!/usr/bin/env bash
-    # 三阶段测试（p186 §2.1）：每阶段独立捕获退出码，任一阶段失败则配方失败；
-    # 前一阶段失败不会掩盖后一阶段，后端套件也始终执行。
+    # Three test phases (p186 §2.1; the closed selection is p189 §3.1): each
+    # phase captures its own exit code, so a failure in one never hides the
+    # other; both nextest phases derive from one `naked` set and are its
+    # complements, and `--no-tests=fail` fails an empty phase immediately.
     set -u
     echo "==> test"
 
-    # 阶段一：网络拒绝包装器内的全量测试（排除需要真实沙箱/网络的套件）。
-    scripts/with-net-denied cargo nextest run --no-fail-fast --no-tests=warn \
-        -E 'not binary(permission_acceptance) and not binary(permission_rules) and not binary(sandbox_execution) and not binary(sandbox_probe) and not binary(sandbox_root_read) and not binary(sandbox_selftest) and not binary(sandbox_shell) and not binary(sandbox_status) and not binary(shell_user) and not binary(turn_context_acceptance) and not binary(turn_tooling) and not binary(sandbox_cache) and not binary(sandbox_rebind) and not binary(sandbox_runtime_linux) and not binary(sandbox_runtime_macos) and not binary(sandbox_proxy) and not binary(sandbox_proxy_acceptance) and not binary(sandbox_proxy_upstream) and not binary(sandbox_session_policies) and not binary(mcp_http) and not binary(mcp_oauth) and not binary(mcp_http_process) and not binary(oauth_tokens) and not binary(oauth_login) and not binary(provider_oauth_cli) and not test(delete_stops_the_sessions_proxy) and not test(an_ask_proxy_turn_installs_and_clears_its_network_approver) and not test(a_stalled_upstream_fails_the_handshake_bound) and not test(security_status_uses_the_attached_sessions_snapshot) and not test(each_build_uses_the_sandbox_snapshot_it_is_given) and not test(ac2_a_proxy_bounded_pipeline_is_contained_and_logged) and not test(ac7_a_proxy_bounded_escalate_asks_once_and_runs_once) and not test(a_second_ensure_returns_the_running_proxy) and not test(a_rejected_file_reports_itself_and_the_rest_stage) and not test(ac5_boundaries) and not test(an_artifact_named_ancestor_does_not_exempt_the_workspace_contents) and not test(/^mcp::/)'
+    # Phase one: everything outside `naked`, inside the network-denial wrapper.
+    scripts/with-net-denied cargo nextest run --no-fail-fast --no-tests=fail \
+        -E '{{phase_wrapped}}'
     wrapped_rc=$?
     echo "==> wrapped rc=$wrapped_rc"
 
-    # 阶段二：真实沙箱后端套件，不加包装器（嵌套沙箱在 runner 上不确定致命）。
-    cargo nextest run --no-fail-fast --no-tests=warn \
-        -E 'binary(sandbox_execution) or binary(sandbox_probe) or binary(sandbox_selftest) or binary(sandbox_shell) or binary(sandbox_status) or binary(sandbox_root_read) or binary(sandbox_rebind) or binary(sandbox_runtime_linux) or binary(sandbox_proxy) or binary(sandbox_proxy_upstream) or binary(sandbox_session_policies)'
+    # Phase two: `naked`, unwrapped (nested sandboxes are not reliably fatal on runners).
+    cargo nextest run --no-fail-fast --no-tests=fail \
+        -E '{{phase_naked}}'
     naked_rc=$?
     echo "==> naked rc=$naked_rc"
 
-    # 阶段三：文档测试。
+    # Phase three: documentation tests.
     scripts/with-net-denied cargo test --doc --workspace
     doc_rc=$?
     echo "==> doc rc=$doc_rc"
@@ -70,48 +95,16 @@ msrv:
     RUSTUP_TOOLCHAIN=1.93.0 cargo check --workspace --all-targets --locked
 
 # Download the lock's full closure for every target (windows-only crates
-# included) before the network-denied test phase: the boundary acceptance
-# tests run `cargo metadata --offline`, whose resolution spans all
-# platforms and must not download inside the netns.
-# Fetch everything for all platforms up front.
+# included). `cargo clippy --all-targets` already pulls most dev-deps, so this
+# is not what makes the network-denied phase stop downloading: it closes the
+# cross-platform lock closure that `cargo metadata --offline` (the boundary
+# acceptance tests) resolves for the host graph. Never called by `just test`,
+# so offline development keeps working.
 fetch:
     @echo "==> fetch"
     cargo fetch
 
-# MANUAL DIAGNOSTIC (not in the ci chain): exercises the exact Bubblewrap
-# canary the selftest's process leg runs and prints whether the daemon's
-# process table is reachable from inside the sandbox. Run by hand on a host
-# where the sandbox_cache probe reasons need ground truth (p186).
-probe-diag:
-    @echo "==> probe-diag"
-    # Bubblewrap is linux-only; the macos sandbox (Seatbelt) has no probe to
-    # diagnose here, and the recipe would otherwise fail the macos job.
-    # An execution-based check: some runner images carry a bwrap that cannot
-    # execute (exit 127), which `command -v` alone does not catch.
-    if ! bwrap --version >/dev/null 2>&1; then echo "bwrap cannot run on this platform: skipping"; exit 0; fi
-    bwrap --version
-    # TEMPORARY DIAGNOSTIC (p186): the acceptance tests' `cargo metadata
-    # --offline` fails on the runner claiming aes 0.8.4 needs a download
-    # although the fetch step downloaded it. Probe the cache state here.
-    echo "--- cargo metadata offline check ---"
-    if cargo metadata --manifest-path clients/rsia-tui/Cargo.toml --offline --format-version 1 >/dev/null 2>/tmp/meta.err; then echo "metadata offline: OK"; else echo "metadata offline: FAILED"; head -5 /tmp/meta.err; fi
-    echo "--- registry cache: aes 0.8.4 ---"
-    ls "$HOME/.cargo/registry/cache/"*/aes-0.8.4.crate 2>/dev/null || echo "aes 0.8.4 crate: NOT in cache"
-    ls -d "$HOME/.cargo/registry/src/"*/aes-0.8.4/ 2>/dev/null || echo "aes 0.8.4 src: NOT unpacked"
-    echo "--- end diagnostic ---"
-    test_pid=$$; \
-    echo "canary target pid: ${test_pid}"; \
-    if bwrap --new-session --die-with-parent --unshare-pid --cap-drop ALL \
-        --unshare-net --clearenv --ro-bind / / --proc /proc --dev /dev \
-        --tmpfs /tmp /bin/cat "/proc/${test_pid}/cmdline" >/tmp/canary.out 2>/tmp/canary.err; \
-    then echo "CANARY: VISIBLE (read succeeded)"; cat /tmp/canary.out; \
-    else echo "CANARY: isolated"; cat /tmp/canary.err; fi; \
-    echo "processes visible inside the sandbox:"; \
-    bwrap --new-session --die-with-parent --unshare-pid --cap-drop ALL \
-        --unshare-net --clearenv --ro-bind / / --proc /proc --dev /dev \
-        --tmpfs /tmp /bin/sh -c "ls /proc | grep -cE '^[0-9]' ; cat /proc/1/cmdline | tr '\\0' ' '; echo"
-
-ci: fmt lint test bound audit
+ci: fmt lint fetch test-selection test bound audit
 
 provider-smoke:
     @echo "==> provider-smoke"

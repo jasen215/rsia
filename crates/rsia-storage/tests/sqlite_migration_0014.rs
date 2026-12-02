@@ -37,7 +37,7 @@ fn migration_0014_adds_the_scope_key() {
     .unwrap();
     Migrator::new(&conn).run().unwrap();
 
-    // 旧行补 ''
+    // Old rows get '' backfilled.
     let checkout: String = conn
         .query_row(
             "SELECT checkout_root FROM workspace_leases WHERE id = 'old'",
@@ -47,7 +47,7 @@ fn migration_0014_adds_the_scope_key() {
         .unwrap();
     assert_eq!(checkout, "");
 
-    // 不同 checkout_root 可共存
+    // Distinct checkout_root values coexist.
     for (id, root) in [("main", "/repos/x"), ("wt", "/repos/x/.worktrees/y")] {
         conn.execute(
             "INSERT INTO workspace_leases (id, workspace_id, checkout_root, session_id, mode, expires_at) \
@@ -58,7 +58,7 @@ fn migration_0014_adds_the_scope_key() {
     }
     assert_eq!(count(&conn), 3);
 
-    // 重复 (workspace_id, checkout_root) 被拒
+    // A duplicate (workspace_id, checkout_root) is rejected.
     assert!(
         conn.execute(
             "INSERT INTO workspace_leases (id, workspace_id, checkout_root, session_id, mode, expires_at) \
@@ -68,7 +68,7 @@ fn migration_0014_adds_the_scope_key() {
         .is_err()
     );
 
-    // 索引：新的在，旧的没了
+    // Indexes: the new one is present, the old one is gone.
     assert!(index_exists(&conn, "idx_workspace_leases_scope"));
     assert!(!index_exists(&conn, "idx_workspace_leases_workspace"));
 }

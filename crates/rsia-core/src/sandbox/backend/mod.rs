@@ -329,7 +329,7 @@ impl SandboxHandle {
         }
         // `125` is the supervisor's reserved failure code. A payload can exit
         // `125` too, so only the fixed stderr prefix makes it a bridge fault.
-        // spec 139.2 §3.2 与 §4.4 fixes the prefix and the exit code, not the line, and
+        // spec 139.2 §3.2 and §4.4 fix the prefix and the exit code, not the line, and
         // a process-level wrapper can write ahead of the supervisor's output.
         if parts.bridge_socket.is_some()
             && capture.status == BRIDGE_FAILURE_EXIT
