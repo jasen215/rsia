@@ -23,9 +23,9 @@ use rsia_core::sandbox::{Clock, NetworkOnDenied, NetworkPolicy, SystemClock};
 use rsia_extension::ProxyEndpoint;
 use rsia_protocol::{CronJobId, SessionId, Timestamp};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, lookup_host};
 #[cfg(unix)]
 use tokio::net::UnixListener;
+use tokio::net::{TcpListener, TcpStream, lookup_host};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
