@@ -193,7 +193,6 @@ async fn ctrl_v_stages_clipboard_files_and_the_next_turn_carries_them() {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "p186: load-sensitive hang"]
 async fn a_rejected_file_reports_itself_and_the_rest_stage() {
     // p70.1 AC-2: one rejected file reports itself and the rest stage.
     let good = temp_file("mixed", "notes.txt", "attachment body");
