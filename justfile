@@ -7,6 +7,7 @@ default:
 
 fmt:
     @echo "==> fmt"
+    exit 1
     cargo fmt --all -- --check
 
 lint:
