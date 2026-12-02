@@ -316,6 +316,31 @@ impl Harness {
         )
     }
 
+    /// A caller-owned queue plus an injected clipboard reader.
+    ///
+    /// The queue lets a test keep the loop permanently busy; the reader lets
+    /// the same test drive an upload notice without touching the pasteboard.
+    pub fn with_queue_and_paste_reader(
+        factory: rsia_tui::SessionFactory,
+        daemon: FakeDaemon,
+        width: u16,
+        height: u16,
+        queue: EventQueue,
+        reader: Arc<dyn rsia_tui::ClipboardReader>,
+    ) -> Self {
+        Self::from_startup(
+            Self::startup(factory),
+            daemon,
+            width,
+            height,
+            HarnessOptions {
+                queue: Some(queue),
+                paste_reader: Some(reader),
+                ..HarnessOptions::default()
+            },
+        )
+    }
+
     /// A caller-owned queue on a terminal that reports `Repeat`/`Release`.
     pub fn with_queue_release_events(
         factory: rsia_tui::SessionFactory,
