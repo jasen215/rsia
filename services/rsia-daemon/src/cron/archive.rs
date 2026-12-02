@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
@@ -51,14 +52,14 @@ impl CronShellArchive {
     pub fn write(&self, job_id: CronJobId, run_id: i64, bytes: &[u8]) -> std::io::Result<PathBuf> {
         let directory = self.output_root.join(job_id.to_string());
         fs::create_dir_all(&directory)?;
+        #[cfg(unix)]
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
         let path = self.path_for(job_id, run_id);
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&path)?;
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(path)

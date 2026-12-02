@@ -274,10 +274,25 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Open the transport half of `connect`.
 pub(crate) async fn open_transport(transport: Transport) -> Result<BoxedIo, ClientError> {
     match transport {
-        Transport::Unix(path) => match tokio::net::UnixStream::connect(&path).await {
-            Ok(stream) => Ok(Box::new(stream)),
-            Err(error) => Err(classify_connect_error(path, error)),
-        },
+        Transport::Unix(path) => {
+            #[cfg(unix)]
+            {
+                match tokio::net::UnixStream::connect(&path).await {
+                    Ok(stream) => Ok(Box::new(stream)),
+                    Err(error) => Err(classify_connect_error(path, error)),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                Err(ClientError::DaemonUnavailable {
+                    path,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "unix sockets are not available on this platform",
+                    ),
+                })
+            }
+        }
         Transport::Memory(stream) => Ok(Box::new(stream)),
     }
 }

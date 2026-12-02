@@ -21,6 +21,7 @@ use std::time::Duration;
 use rsia_protocol::{ErrorCode, ErrorObject, Outgoing, Response, encode_frame};
 use rsia_storage::paths::LockGuard;
 use tokio::io::AsyncWriteExt;
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
@@ -131,22 +132,35 @@ pub fn serve(prepared: Prepared, router: Router) -> Running {
         Arc::clone(&parts.log),
         parts.shared.shutdown.subscribe(),
     ));
-    let supervisor = Supervisor {
-        listener: parts.listener,
-        router: Arc::new(router),
-        sandbox_proxy,
-        log: parts.log,
-        cleanup: cleanup.clone(),
-        max_connections: parts.max_connections,
-        idle: parts.connection_idle_timeout,
-        grace: parts.shutdown_grace,
-        shutdown: parts.shared.shutdown.subscribe(),
+    let server = {
+        #[cfg(unix)]
+        {
+            let supervisor = Supervisor {
+                listener: parts.listener,
+                router: Arc::new(router),
+                sandbox_proxy,
+                log: parts.log,
+                cleanup: cleanup.clone(),
+                max_connections: parts.max_connections,
+                idle: parts.connection_idle_timeout,
+                grace: parts.shutdown_grace,
+                shutdown: parts.shared.shutdown.subscribe(),
+            };
+            Some(tokio::spawn(supervise(supervisor)))
+        }
+        #[cfg(not(unix))]
+        {
+            // `prepare` refuses before a platform without Unix sockets reaches
+            // this point; the unused parts keep the signature intact.
+            let _ = (parts.listener, router, sandbox_proxy, parts.log);
+            None
+        }
     };
     Running {
         socket: parts.socket,
         ready_line,
         shutdown,
-        server: Some(tokio::spawn(supervise(supervisor))),
+        server,
         reclaim: Some(reclaim),
         cleanup,
         _lock: parts.lock,
@@ -222,6 +236,7 @@ pub async fn start(config: &DaemonRunConfig) -> Result<Running, StartupError> {
 }
 
 /// Everything the supervisor task owns.
+#[cfg(unix)]
 struct Supervisor {
     listener: UnixListener,
     router: Arc<Router>,
@@ -235,6 +250,7 @@ struct Supervisor {
 }
 
 /// Accept connections until shutdown, then drain, abort, and clean up.
+#[cfg(unix)]
 async fn supervise(supervisor: Supervisor) {
     let Supervisor {
         listener,
@@ -330,6 +346,7 @@ impl Drop for ConnectionSlot {
 ///
 /// The refusal is a single [`Response::error`] with a null id; the client sees
 /// the error and then end of stream.
+#[cfg(unix)]
 async fn refuse(mut stream: UnixStream, log: Arc<DaemonLog>) {
     let response = Response::error(
         None,

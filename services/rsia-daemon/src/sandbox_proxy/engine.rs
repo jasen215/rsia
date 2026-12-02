@@ -23,7 +23,9 @@ use rsia_core::sandbox::{Clock, NetworkOnDenied, NetworkPolicy, SystemClock};
 use rsia_extension::ProxyEndpoint;
 use rsia_protocol::{CronJobId, SessionId, Timestamp};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UnixListener, lookup_host};
+use tokio::net::{TcpListener, TcpStream, lookup_host};
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
@@ -488,6 +490,7 @@ async fn accept_loop(
 ///
 /// A failure here is not fatal: Seatbelt reaches the proxy over TCP, so a host
 /// that cannot bind a unix socket simply has no bridged bubblewrap execution.
+#[cfg(unix)]
 fn bind_unix(
     path: &Path,
     gate: Arc<EgressGate>,
@@ -545,16 +548,34 @@ fn bind_unix(
     Some((path.to_path_buf(), task))
 }
 
+/// A platform without Unix sockets has no bridged execution to offer.
+#[cfg(not(unix))]
+fn bind_unix(
+    _path: &Path,
+    _gate: Arc<EgressGate>,
+    _shutdown: Arc<Notify>,
+    _denials: Arc<Mutex<VecDeque<ProxyDenial>>>,
+) -> Option<(PathBuf, JoinHandle<()>)> {
+    None
+}
+
 /// Create `dir` with owner-only permissions.
 ///
 /// The socket is the sandbox's egress path, so another host user must not be
 /// able to reach or replace it.
+#[cfg(unix)]
 fn create_private_dir(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true).mode(0o700);
     builder.create(dir)
+}
+
+/// A platform without Unix permissions still creates the directory.
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)
 }
 
 /// The socket path a session's proxy binds under `root`.
@@ -582,6 +603,7 @@ pub(crate) fn cron_socket_path(root: &Path, job: CronJobId) -> io::Result<PathBu
     Ok(dir.join(SOCKET_FILE))
 }
 
+#[cfg(unix)]
 async fn unix_accept_loop(
     listener: UnixListener,
     gate: Arc<EgressGate>,
