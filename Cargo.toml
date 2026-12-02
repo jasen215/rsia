@@ -64,6 +64,16 @@ unimplemented = "warn"
 # sizes several-fold. Debugger variable inspection is the only casualty.
 debug = "line-tables-only"
 
+[profile.test]
+# 612 test binaries dominate target/debug/deps (16.36 GB; largest 94 MB).
+# No test reads a backtrace; a panic still reports file:line from Location.
+# Override a single run with CARGO_PROFILE_TEST_DEBUG=line-tables-only.
+debug = false
+# Test-profile incremental state reached 36.6 GB in 2,231 session dirs.
+# The edit loop that needs incremental is `cargo check` (dev profile), not a
+# full test build.
+incremental = false
+
 [profile.release]
 # `strip` alone measured: rsia-daemon 27.6 -> 21.3 MB, rsia-cli 12.8 -> 10.0 MB.
 strip = "symbols"
