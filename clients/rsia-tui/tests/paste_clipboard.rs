@@ -110,17 +110,6 @@ async fn a_notice_reaches_a_frame_while_the_queue_never_drains() {
     // frame". The assertion is the observable guarantee; the scheduling note
     // only motivates the fixture.
     let (events, rx) = mpsc::channel(1024);
-    let producer = tokio::spawn(async move {
-        let mut seq = 1u64;
-        loop {
-            if events.send(busy_event(seq)).await.is_err() {
-                return;
-            }
-            seq += 1;
-            tokio::task::yield_now().await;
-        }
-    });
-
     let good = temp_file("busy", "notes.txt", "attachment body");
     let reader = FakeReader::holding(FakeClip::Files(vec![good]));
     let (factory, daemon) = fake_daemon::fake_with_blob_put(false);
@@ -133,10 +122,29 @@ async fn a_notice_reaches_a_frame_while_the_queue_never_drains() {
         reader,
     );
 
+    // Let startup finish before the queue is kept busy. The paste read and the
+    // upload both run on the blocking pool, so the loop below also needs a
+    // real-time budget: under a loaded runner a fixed number of yields plus
+    // paused time can finish before that pool schedules the work.
+    harness.run_until_quiet().await;
+    let producer = tokio::spawn(async move {
+        let mut seq = 1u64;
+        loop {
+            if events.send(busy_event(seq)).await.is_err() {
+                return;
+            }
+            seq += 1;
+            tokio::task::yield_now().await;
+        }
+    });
+
     harness.push_key(KeyCode::Char('v'), KeyModifiers::CONTROL);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut attached = false;
-    for _ in 0..200 {
-        tokio::task::yield_now().await;
+    while std::time::Instant::now() < deadline {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
         if harness.frames_contain("Attached notes.txt") {
             attached = true;
             break;
