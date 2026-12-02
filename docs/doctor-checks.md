@@ -33,3 +33,5 @@ Order on macOS: `data_dir`, `config`, `keychain`, `secrets`, `disk`, `socket`,
 Linux inserts `userns` after `disk`. A daemon that never ran leaves `version`
 `unavailable` (`no readable daemon.lock version`) — start the daemon, then run
 `rsia doctor` again.
+
+<!-- p191 docs-only probe -->
