@@ -327,7 +327,10 @@ async fn a_version_mismatch_fails_with_both_versions() {
         text.lines().any(|line| line.starts_with("fail version ")),
         "{text}"
     );
-    assert!(text.contains("client 0.1.0"), "{text}");
+    assert!(
+        text.contains(&format!("client {}", env!("CARGO_PKG_VERSION"))),
+        "{text}"
+    );
     assert!(text.contains("daemon 9.9.9"), "{text}");
 }
 
