@@ -1,6 +1,7 @@
 #!/bin/sh
 # One-line installer: detect the platform, resolve a release tag, download the
-# matching package and its .sha256, verify it, then run the packaged install.sh.
+# matching package and the release's SHA256SUMS, verify it, then run the
+# packaged install.sh.
 # POSIX sh only; no bash, no jq, no Rust toolchain. All output goes to stderr.
 set -eu
 
@@ -51,7 +52,7 @@ have() {
 
 need_commands() {
     missing=
-    for c in uname tar mktemp grep sed cut dirname; do
+    for c in uname tar mktemp grep sed cut awk dirname; do
         have "$c" || missing="$missing $c"
     done
     if ! have curl && ! have wget; then
@@ -207,13 +208,18 @@ main() {
         exit 3
     fi
 
-    if ! download "$url.sha256" "$tmp/$archive.sha256" "$err"; then
-        die 4 "missing or invalid checksum file: $url.sha256"
+    manifest=$BASE/$tag/SHA256SUMS
+    if ! download "$manifest" "$tmp/SHA256SUMS" "$err"; then
+        die 4 "missing checksum manifest: $manifest"
     fi
 
-    expected=$(cut -d' ' -f1 <"$tmp/$archive.sha256" | sed -n '1p')
+    # sha256sum writes "<hash>  <name>" (or "<hash> *<name>" in binary
+    # mode); the first exact name match wins.
+    expected=$(awk -v a="$archive" \
+        '{name = $2; sub(/^\*/, "", name); if (name == a) {print $1; exit}}' \
+        "$tmp/SHA256SUMS")
     printf '%s\n' "$expected" | grep -Eq '^[0-9a-f]{64}$' \
-        || die 4 "invalid checksum file: $url.sha256"
+        || die 4 "no valid checksum for $archive in $manifest"
     actual=$(sha256_of "$tmp/$archive")
     [ "$actual" = "$expected" ] || die 4 "checksum mismatch: $archive"
 
