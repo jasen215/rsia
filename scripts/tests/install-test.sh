@@ -25,6 +25,11 @@ TESTS=(
     test_asset_404
     test_checksum_mismatch
     test_checksum_missing
+    test_checksum_entry_missing
+    test_checksum_binary_marker
+    test_checksum_similar_name
+    test_checksum_invalid_hash
+    test_checksum_first_match_wins
     test_package_failure
     test_reinstalling
     test_upgrade
@@ -126,7 +131,8 @@ make_package() {  # make_package <assets-dir> <version> <asset> <fixture-bin-ver
     cp "$ROOT/install.sh" "$stage/install.sh"
     mkdir -p "$1"
     tar czf "$1/rsia-$v-$a.tar.gz" -C "$WORK/pkg" "rsia-$v-$a"
-    hash_file "$1/rsia-$v-$a.tar.gz" >"$1/rsia-$v-$a.tar.gz.sha256"
+    printf '%s  %s\n' "$(hash_file "$1/rsia-$v-$a.tar.gz")" \
+        "rsia-$v-$a.tar.gz" >>"$1/SHA256SUMS"
 }
 
 new_case() {
@@ -251,7 +257,7 @@ test_macos_arm64_success() {
     assert_installed 0.1.0
     assert_stderr_has "installed rsia 0.1.0"
     assert_log_has "/v0.1.0/rsia-0.1.0-macos-arm64.tar.gz"
-    assert_log_has ".tar.gz.sha256"
+    assert_log_has "/v0.1.0/SHA256SUMS"
     assert_no_esc
 }
 
@@ -336,6 +342,7 @@ test_missing_dependency() {
     assert_empty_stdout
     assert_stderr_has "missing required command(s)"
     assert_stderr_has "tar"
+    assert_stderr_has "awk"
 }
 
 test_version_from_env() {
@@ -426,7 +433,7 @@ test_asset_404() {
 test_checksum_mismatch() {
     case_begin test_checksum_mismatch
     make_package "$CASE/assets" 0.1.0 linux-amd64 0.1.0
-    printf '%064d\n' 0 >"$CASE/assets/rsia-0.1.0-linux-amd64.tar.gz.sha256"
+    printf '%064d  rsia-0.1.0-linux-amd64.tar.gz\n' 0 >"$CASE/assets/SHA256SUMS"
     write_fakes
     mkdir -p "$CASE/home/.local/bin"
     printf '#!/bin/sh\nprintf "rsia 0.0.9\\n"\n' >"$CASE/home/.local/bin/rsia"
@@ -447,18 +454,104 @@ test_checksum_mismatch() {
 test_checksum_missing() {
     case_begin test_checksum_missing
     make_package "$CASE/assets" 0.1.0 linux-amd64 0.1.0
-    rm -f "$CASE/assets/rsia-0.1.0-linux-amd64.tar.gz.sha256"
+    rm -f "$CASE/assets/SHA256SUMS"
     write_fakes
     export FAKE_OS=Linux FAKE_ARCH=x86_64 FAKE_LATEST=v0.1.0
     export FAKE_ASSETS="$CASE/assets" FAKE_LOG="$CASE/urls"
-    export FAKE_404=rsia-0.1.0-linux-amd64.tar.gz.sha256
+    export FAKE_404=SHA256SUMS
     export RSIA_INSTALL_DIR="$CASE/home/.local/bin"
     run_case
     assert_rc 4
     assert_empty_stdout
-    assert_stderr_has "checksum"
+    assert_stderr_has "missing checksum manifest"
     if [ -e "$RSIA_INSTALL_DIR/rsia" ]; then
         t_fail "unexpected binary installed despite missing checksum"
+    fi
+}
+
+test_checksum_entry_missing() {
+    case_begin test_checksum_entry_missing
+    make_package "$CASE/assets" 0.1.0 linux-amd64 0.1.0
+    printf '%064d  rsia-0.1.0-macos-arm64.tar.gz\n' 0 >"$CASE/assets/SHA256SUMS"
+    write_fakes
+    export FAKE_OS=Linux FAKE_ARCH=x86_64 FAKE_LATEST=v0.1.0
+    export FAKE_ASSETS="$CASE/assets" FAKE_LOG="$CASE/urls"
+    export RSIA_INSTALL_DIR="$CASE/home/.local/bin"
+    run_case
+    assert_rc 4
+    assert_empty_stdout
+    assert_stderr_has "no valid checksum"
+    if [ -e "$RSIA_INSTALL_DIR/rsia" ]; then
+        t_fail "unexpected binary installed without a matching checksum"
+    fi
+}
+
+test_checksum_binary_marker() {
+    case_begin test_checksum_binary_marker
+    make_package "$CASE/assets" 0.1.0 linux-amd64 0.1.0
+    printf '%s *%s\n' "$(hash_file "$CASE/assets/rsia-0.1.0-linux-amd64.tar.gz")" \
+        "rsia-0.1.0-linux-amd64.tar.gz" >"$CASE/assets/SHA256SUMS"
+    write_fakes
+    export FAKE_OS=Linux FAKE_ARCH=x86_64 FAKE_LATEST=v0.1.0
+    export FAKE_ASSETS="$CASE/assets" FAKE_LOG="$CASE/urls"
+    export RSIA_INSTALL_DIR="$CASE/home/.local/bin"
+    run_case
+    assert_rc 0
+    assert_empty_stdout
+    assert_installed 0.1.0
+}
+
+test_checksum_similar_name() {
+    case_begin test_checksum_similar_name
+    make_package "$CASE/assets" 0.1.0 linux-amd64 0.1.0
+    printf '%s  %s\n' "$(hash_file "$CASE/assets/rsia-0.1.0-linux-amd64.tar.gz")" \
+        "rsia-0.1.0-linux-amd64.tar.gz.bak" >"$CASE/assets/SHA256SUMS"
+    write_fakes
+    export FAKE_OS=Linux FAKE_ARCH=x86_64 FAKE_LATEST=v0.1.0
+    export FAKE_ASSETS="$CASE/assets" FAKE_LOG="$CASE/urls"
+    export RSIA_INSTALL_DIR="$CASE/home/.local/bin"
+    run_case
+    assert_rc 4
+    assert_empty_stdout
+    assert_stderr_has "no valid checksum"
+    if [ -e "$RSIA_INSTALL_DIR/rsia" ]; then
+        t_fail "unexpected binary installed from a similar file name"
+    fi
+}
+
+test_checksum_invalid_hash() {
+    case_begin test_checksum_invalid_hash
+    make_package "$CASE/assets" 0.1.0 linux-amd64 0.1.0
+    printf '%063d  %s\n' 0 "rsia-0.1.0-linux-amd64.tar.gz" >"$CASE/assets/SHA256SUMS"
+    write_fakes
+    export FAKE_OS=Linux FAKE_ARCH=x86_64 FAKE_LATEST=v0.1.0
+    export FAKE_ASSETS="$CASE/assets" FAKE_LOG="$CASE/urls"
+    export RSIA_INSTALL_DIR="$CASE/home/.local/bin"
+    run_case
+    assert_rc 4
+    assert_empty_stdout
+    assert_stderr_has "no valid checksum"
+    if [ -e "$RSIA_INSTALL_DIR/rsia" ]; then
+        t_fail "unexpected binary installed with a malformed checksum"
+    fi
+}
+
+test_checksum_first_match_wins() {
+    case_begin test_checksum_first_match_wins
+    make_package "$CASE/assets" 0.1.0 linux-amd64 0.1.0
+    printf '%064d  %s\n' 0 "rsia-0.1.0-linux-amd64.tar.gz" >"$CASE/assets/SHA256SUMS"
+    printf '%s  %s\n' "$(hash_file "$CASE/assets/rsia-0.1.0-linux-amd64.tar.gz")" \
+        "rsia-0.1.0-linux-amd64.tar.gz" >>"$CASE/assets/SHA256SUMS"
+    write_fakes
+    export FAKE_OS=Linux FAKE_ARCH=x86_64 FAKE_LATEST=v0.1.0
+    export FAKE_ASSETS="$CASE/assets" FAKE_LOG="$CASE/urls"
+    export RSIA_INSTALL_DIR="$CASE/home/.local/bin"
+    run_case
+    assert_rc 4
+    assert_empty_stdout
+    assert_stderr_has "checksum mismatch"
+    if [ -e "$RSIA_INSTALL_DIR/rsia" ]; then
+        t_fail "unexpected binary installed from a later matching line"
     fi
 }
 
@@ -471,8 +564,8 @@ test_package_failure() {
     cp "$ROOT/install.sh" "$stage/install.sh"
     tar czf "$CASE/assets/rsia-0.1.0-linux-amd64.tar.gz" \
         -C "$WORK/pkgfail" rsia-0.1.0-linux-amd64
-    hash_file "$CASE/assets/rsia-0.1.0-linux-amd64.tar.gz" \
-        >"$CASE/assets/rsia-0.1.0-linux-amd64.tar.gz.sha256"
+    printf '%s  %s\n' "$(hash_file "$CASE/assets/rsia-0.1.0-linux-amd64.tar.gz")" \
+        "rsia-0.1.0-linux-amd64.tar.gz" >"$CASE/assets/SHA256SUMS"
     write_fakes
     export FAKE_OS=Linux FAKE_ARCH=x86_64 FAKE_LATEST=v0.1.0
     export FAKE_ASSETS="$CASE/assets" FAKE_LOG="$CASE/urls"

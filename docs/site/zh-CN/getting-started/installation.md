@@ -21,7 +21,7 @@ curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.
 curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.sh | RSIA_VERSION=v0.1.0 sh
 ```
 
-脚本会探测平台，下载对应安装包与 `.sha256`，校验后运行包内安装器。它把 `rsia` 写进 `${RSIA_INSTALL_DIR:-${PREFIX:-$HOME/.local}/bin}`。下面的手动步骤是备选路径。
+脚本会探测平台，下载对应安装包与发布清单 `SHA256SUMS`，校验后运行包内安装器。它把 `rsia` 写进 `${RSIA_INSTALL_DIR:-${PREFIX:-$HOME/.local}/bin}`。下面的手动步骤是备选路径。
 
 ## 选择安装包
 
@@ -41,6 +41,17 @@ curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.
 文件名里带有发布版本号。在下面的命令中，把 `<version>` 换成你下载的文件里的版本号。
 
 如果这个页面是空的，说明仓库还没有稳定版发布。latest 页面从不列出预发布版本，请打开 <https://github.com/jasen215/rsia/releases> 手动选择一个 tag。
+
+每次发布还会提供一个 `SHA256SUMS` 清单。把清单和安装包下载到同一目录，安装前用清单里对应的一行核对安装包：
+
+```bash
+# Linux
+grep -E '^[0-9a-f]{64} [ *]rsia-<version>-<platform>-<arch>.tar.gz$' SHA256SUMS | sha256sum -c -
+# macOS
+grep -E '^[0-9a-f]{64} [ *]rsia-<version>-<platform>-<arch>.tar.gz$' SHA256SUMS | shasum -a 256 -c -
+```
+
+如果同一目录里有该版本的全部安装包，也可以一次校验：Linux 用 `sha256sum -c SHA256SUMS`，macOS 用 `shasum -a 256 -c SHA256SUMS`。
 
 ## 安装
 

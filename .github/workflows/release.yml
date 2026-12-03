@@ -78,13 +78,6 @@ jobs:
           cp "target/${{ matrix.target }}/release/rsia" "$stage/rsia"
           cp install.sh "$stage/install.sh"
           tar czf "dist/rsia-${version}-${{ matrix.asset }}.tar.gz" -C dist "rsia-${version}-${{ matrix.asset }}"
-          if command -v sha256sum >/dev/null 2>&1; then
-            ( cd dist && sha256sum "rsia-${version}-${{ matrix.asset }}.tar.gz" \
-              > "rsia-${version}-${{ matrix.asset }}.tar.gz.sha256" )
-          else
-            ( cd dist && shasum -a 256 "rsia-${version}-${{ matrix.asset }}.tar.gz" \
-              > "rsia-${version}-${{ matrix.asset }}.tar.gz.sha256" )
-          fi
           rm -rf "$stage"
       - uses: actions/upload-artifact@v4
         with:
@@ -123,13 +116,6 @@ jobs:
         run: |
           set -- rsia-*.tar.gz
           tarball=$1
-          expected=$(cut -d' ' -f1 < "$tarball.sha256")
-          if command -v sha256sum >/dev/null 2>&1; then
-            actual=$(sha256sum "$tarball" | cut -d' ' -f1)
-          else
-            actual=$(shasum -a 256 "$tarball" | cut -d' ' -f1)
-          fi
-          test "$actual" = "$expected"
           tar xzf "$tarball"
           cd rsia-*/
           PREFIX="$HOME/prefix" sh install.sh
@@ -154,6 +140,14 @@ jobs:
           pattern: "*"
           merge-multiple: true
           path: dist
+      # One manifest for the whole release, computed from the exact tarballs
+      # that get uploaded. The publish job is the first place every target is
+      # present, so no separate aggregation job is needed.
+      - name: write SHA256SUMS
+        run: |
+          cd dist
+          LC_ALL=C sha256sum rsia-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
       # Query the tag ref and its peeled commit: an annotated tag returns both
       # lines, while a lightweight tag returns only the first.
       - name: create or confirm the tag

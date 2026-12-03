@@ -21,7 +21,7 @@ Pin a version, or install a prerelease, with `RSIA_VERSION`:
 curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.sh | RSIA_VERSION=v0.1.0 sh
 ```
 
-The script detects your platform, downloads the matching package and its `.sha256`, verifies the checksum, and runs the packaged installer. It writes `rsia` to `${RSIA_INSTALL_DIR:-${PREFIX:-$HOME/.local}/bin}`. The manual steps below are the alternative path.
+The script detects your platform, downloads the matching package and the release's `SHA256SUMS` manifest, verifies the package against it, and runs the packaged installer. It writes `rsia` to `${RSIA_INSTALL_DIR:-${PREFIX:-$HOME/.local}/bin}`. The manual steps below are the alternative path.
 
 ## Choose your package
 
@@ -41,6 +41,17 @@ Open the releases page and download the asset that matches your platform and tar
 The file name contains the release version. In the commands below, replace `<version>` with the version of the file you downloaded.
 
 If that page is empty, the repository has no stable release yet. The latest page never lists prereleases, so open <https://github.com/jasen215/rsia/releases> and pick a tag explicitly.
+
+Every release also publishes a `SHA256SUMS` file. Download it and the package into the same directory, then verify your package against its line before installing:
+
+```bash
+# Linux
+grep -E '^[0-9a-f]{64} [ *]rsia-<version>-<platform>-<arch>.tar.gz$' SHA256SUMS | sha256sum -c -
+# macOS
+grep -E '^[0-9a-f]{64} [ *]rsia-<version>-<platform>-<arch>.tar.gz$' SHA256SUMS | shasum -a 256 -c -
+```
+
+With every package from the release in one directory, `sha256sum -c SHA256SUMS` (Linux) or `shasum -a 256 -c SHA256SUMS` (macOS) checks all of them at once.
 
 ## Install
 
