@@ -4,13 +4,15 @@ A local-first, protocol-first agent runtime. The kernel stays small and immutabl
 agents may change only configuration, memory, and artifacts, always through
 snapshot, evaluation, and rollback.
 
+Website and documentation: <https://jasen215.github.io/rsia/>
+
 ## Quick start
 
 One path: install → init → ask → replay.
 
 ```bash
-tar xzf rsia-0.1.0-<target>.tar.gz
-cd rsia-0.1.0-<target>
+tar xzf rsia-0.1.0-<platform>-<arch>.tar.gz
+cd rsia-0.1.0-<platform>-<arch>
 ./install.sh        # installs rsia into ${PREFIX:-$HOME/.local}/bin
 ```
 

@@ -12,8 +12,29 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  validate:
+    name: validate tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: tag matches workspace version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          base="${tag%%-*}"
+          declared=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ -z "$declared" ]; then
+            echo "::error::cannot read [workspace.package] version from Cargo.toml"
+            exit 1
+          fi
+          if [ "$base" != "$declared" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${declared}"
+            exit 1
+          fi
+
   build:
     name: build (${{ matrix.target }})
+    needs: validate
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -21,12 +42,16 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             os: macos-latest
+            asset: macos-arm64
           - target: x86_64-apple-darwin
             os: macos-latest
+            asset: macos-amd64
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
+            asset: linux-amd64
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
+            asset: linux-arm64
     steps:
       - uses: actions/checkout@v7
       # rusqlite is bundled: the C sources need the target's compiler too.
@@ -44,11 +69,11 @@ jobs:
       - name: assemble package
         run: |
           version="${GITHUB_REF_NAME#v}"
-          stage="dist/rsia-${version}-${{ matrix.target }}"
+          stage="dist/rsia-${version}-${{ matrix.asset }}"
           mkdir -p "$stage"
           cp "target/${{ matrix.target }}/release/rsia" "$stage/rsia"
           cp install.sh "$stage/install.sh"
-          tar czf "dist/rsia-${version}-${{ matrix.target }}.tar.gz" -C dist "rsia-${version}-${{ matrix.target }}"
+          tar czf "dist/rsia-${version}-${{ matrix.asset }}.tar.gz" -C dist "rsia-${version}-${{ matrix.asset }}"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}

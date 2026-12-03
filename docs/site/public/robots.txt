@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://jasen215.github.io/rsia/sitemap.xml

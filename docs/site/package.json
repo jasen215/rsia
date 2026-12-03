@@ -1,0 +1,19 @@
+{
+  "name": "rsia-docs",
+  "version": "0.0.0",
+  "private": true,
+  "scripts": {
+    "docs:dev": "node scripts/sync-reference.mjs && vitepress dev",
+    "docs:build": "node scripts/sync-reference.mjs && vitepress build",
+    "docs:preview": "vitepress preview",
+    "docs:check": "node scripts/check-dist.mjs"
+  },
+  "engines": {
+    "node": ">=20.10.0",
+    "pnpm": ">=10.14.0"
+  },
+  "packageManager": "pnpm@10.14.0",
+  "devDependencies": {
+    "vitepress": "^1.6.4"
+  }
+}
