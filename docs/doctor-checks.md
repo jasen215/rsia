@@ -10,7 +10,7 @@
   reachable, or a Linux-only check on macOS); never fails the command.
 
 Exit codes: any `fail` → 1; otherwise `socket` reporting `unavailable` → 3;
-otherwise 0. Every failure names a copyable command (spec 74 §4).
+otherwise 0. Every failure names a copyable command.
 
 | Check | What it reads | Statuses | Failure hint |
 |---|---|---|---|
