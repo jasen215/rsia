@@ -284,7 +284,13 @@ pub(crate) fn is_global_flag(flag: &str) -> bool {
     global_takes_value(flag)
         || matches!(
             flag,
-            "--json" | "--ndjson" | "--plain" | "--quiet" | "--verbose" | "--no-color"
+            "--json"
+                | "--ndjson"
+                | "--plain"
+                | "--quiet"
+                | "--verbose"
+                | "--no-color"
+                | "--no-start"
         )
 }
 

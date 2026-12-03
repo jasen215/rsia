@@ -9,6 +9,7 @@
 
 pub mod fake_daemon;
 pub mod http_server;
+pub mod service;
 
 use std::path::Path;
 

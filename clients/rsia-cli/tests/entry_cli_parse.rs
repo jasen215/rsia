@@ -43,6 +43,26 @@ fn parses_the_entry_commands() {
 }
 
 #[test]
+fn no_start_is_carried_on_every_entry_command() {
+    assert!(matches!(
+        parse("tui --no-start"),
+        Ok(Command::Tui { connection }) if connection.no_start
+    ));
+    assert!(matches!(
+        parse("chat --no-start"),
+        Ok(Command::Chat { connection }) if connection.no_start
+    ));
+    assert!(matches!(
+        parse("--no-start"),
+        Ok(Command::Tui { connection }) if connection.no_start
+    ));
+    assert!(matches!(
+        parse("--no-start permissions list"),
+        Ok(Command::Permissions { .. })
+    ));
+}
+
+#[test]
 fn parses_daemon_and_service_commands() {
     assert!(matches!(
         parse("daemon run --foreground"),
@@ -58,6 +78,19 @@ fn parses_daemon_and_service_commands() {
             ..
         })
     ));
+    assert!(matches!(
+        parse("daemon restart"),
+        Ok(Command::Daemon {
+            command: DaemonCommand::Restart,
+            ..
+        })
+    ));
+    assert_eq!(
+        parse("daemon restart --socket /tmp/x")
+            .unwrap_err()
+            .exit_code(),
+        2
+    );
     assert!(matches!(
         parse("daemon gc --dry-run"),
         Ok(Command::Daemon {

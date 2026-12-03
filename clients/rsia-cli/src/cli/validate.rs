@@ -38,7 +38,7 @@ pub(crate) fn validate(command: &Command) -> Result<(), UsageError> {
                         return Err(UsageError::new("usage: rsia daemon run --foreground"));
                     }
                 }
-                DaemonCommand::Start => {
+                DaemonCommand::Start | DaemonCommand::Restart => {
                     no_socket(connection)?;
                 }
                 DaemonCommand::Stop { force } => {
@@ -283,7 +283,7 @@ pub(crate) fn validate(command: &Command) -> Result<(), UsageError> {
 fn no_socket(connection: &super::GlobalArgs) -> Result<(), UsageError> {
     if connection.socket.is_some() {
         return Err(UsageError::new(
-            "daemon start/stop and service commands work on a data root, not --socket",
+            "daemon start/stop/restart and service commands work on a data root, not --socket",
         ));
     }
     Ok(())

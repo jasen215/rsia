@@ -101,6 +101,24 @@ impl ServiceSpec {
         }
     }
 
+    /// The exact root declaration this build writes into the unit.
+    #[must_use]
+    pub fn root_declaration(&self) -> String {
+        match self.manager {
+            ServiceManager::Launchd => launchd_root_declaration(self),
+            ServiceManager::Systemd => systemd_root_declaration(self),
+        }
+    }
+
+    /// Whether `text` declares this spec's data root.
+    ///
+    /// Deployment-side additions such as `EnvironmentFile`, `LimitNOFILE`, or
+    /// a comment do not affect the match.
+    #[must_use]
+    pub fn declares_root(&self, text: &str) -> bool {
+        text.contains(&self.root_declaration())
+    }
+
     fn systemd_config_dir(&self, paths: &ServicePaths) -> PathBuf {
         paths
             .xdg_config_home
@@ -162,7 +180,7 @@ pub enum UnitScope {
 #[must_use]
 pub fn launchd_plist(spec: &ServiceSpec) -> String {
     let binary = xml_escape(&spec.binary.to_string_lossy());
-    let root = xml_escape(&spec.root.to_string_lossy());
+    let root = launchd_root_declaration(spec);
     let stderr = xml_escape(&spec.stderr_path().to_string_lossy());
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -179,7 +197,7 @@ pub fn launchd_plist(spec: &ServiceSpec) -> String {
 \t</array>\n\
 \t<key>EnvironmentVariables</key>\n\
 \t<dict>\n\
-\t\t<key>RSIA_HOME</key><string>{root}</string>\n\
+\t\t{root}\n\
 \t</dict>\n\
 \t<key>RunAtLoad</key><true/>\n\
 \t<key>KeepAlive</key>\n\
@@ -194,7 +212,7 @@ pub fn launchd_plist(spec: &ServiceSpec) -> String {
 #[must_use]
 pub fn systemd_unit(spec: &ServiceSpec, scope: UnitScope) -> String {
     let binary = systemd_quote(&spec.binary.to_string_lossy());
-    let root = systemd_quote(&format!("RSIA_HOME={}", spec.root.display()));
+    let root = systemd_root_declaration(spec);
     let wanted_by = match scope {
         UnitScope::User => "default.target",
         UnitScope::System => "multi-user.target",
@@ -206,7 +224,7 @@ Description=rsia agent daemon\n\
 [Service]\n\
 Type=simple\n\
 ExecStart={binary} daemon run --foreground\n\
-Environment={root}\n\
+{root}\n\
 Restart=on-failure\n\
 RestartSec=5\n\
 StandardOutput=journal\n\
@@ -214,6 +232,22 @@ StandardError=journal\n\
 \n\
 [Install]\n\
 WantedBy={wanted_by}\n"
+    )
+}
+
+/// The launchd `RSIA_HOME` key/value pair.
+fn launchd_root_declaration(spec: &ServiceSpec) -> String {
+    format!(
+        "<key>RSIA_HOME</key><string>{}</string>",
+        xml_escape(&spec.root.to_string_lossy())
+    )
+}
+
+/// The systemd `Environment=` assignment for `RSIA_HOME`.
+fn systemd_root_declaration(spec: &ServiceSpec) -> String {
+    format!(
+        "Environment={}",
+        systemd_quote(&format!("RSIA_HOME={}", spec.root.display()))
     )
 }
 

@@ -27,7 +27,7 @@ pub(crate) struct Args {
     pub(crate) command: Option<super::Command>,
 }
 
-/// The eleven shared flags, accepted before or after a subcommand.
+/// The twelve shared flags, accepted before or after a subcommand.
 // Value flags repeat (`ArgAction::Append`) and keep a leading hyphen in their
 // value; boolean flags count occurrences so the converter can reject a repeat
 // with the project's own "given more than once" wording.
@@ -72,6 +72,9 @@ pub(crate) struct GlobalFlags {
     /// disable colour
     #[arg(long, global = true, action = ArgAction::Count)]
     pub(crate) no_color: u8,
+    /// do not start an installed daemon service from this command
+    #[arg(long, global = true, action = ArgAction::Count)]
+    pub(crate) no_start: u8,
 }
 
 /// `goal <show|clear> --session <id>`.

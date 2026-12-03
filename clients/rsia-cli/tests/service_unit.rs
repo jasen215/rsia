@@ -60,6 +60,35 @@ fn the_plist_escapes_xml_metacharacters() {
 }
 
 #[test]
+fn the_root_declaration_matches_the_rendered_unit() {
+    let spec = spec(ServiceManager::Launchd, "/tmp/a&b");
+    let text = launchd_plist(&spec);
+    assert!(text.contains(&spec.root_declaration()), "{text}");
+    assert!(spec.declares_root(&text));
+}
+
+#[test]
+fn extra_deployment_text_still_matches() {
+    let spec = spec(ServiceManager::Launchd, "/tmp/rsia");
+    let text = format!("{}\n<!-- deployment note -->\n", launchd_plist(&spec));
+    assert!(spec.declares_root(&text));
+}
+
+#[test]
+fn another_root_does_not_match() {
+    let current = spec(ServiceManager::Launchd, "/tmp/rsia");
+    assert!(!current.declares_root(&launchd_plist(&spec(ServiceManager::Launchd, "/tmp/other"))));
+}
+
+#[test]
+fn a_systemd_root_with_spaces_and_quotes_matches() {
+    let spec = spec(ServiceManager::Systemd, "/tmp/rsia \"home\" 100%");
+    let text = systemd_unit(&spec, UnitScope::User);
+    assert!(text.contains(&spec.root_declaration()), "{text}");
+    assert!(spec.declares_root(&text));
+}
+
+#[test]
 fn the_systemd_unit_runs_the_cli_in_the_foreground() {
     let text = systemd_unit(
         &spec(ServiceManager::Systemd, "/home/u/.rsia"),

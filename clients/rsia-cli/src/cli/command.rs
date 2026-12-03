@@ -46,6 +46,9 @@ pub enum Command {
         connection: GlobalArgs,
     },
     /// interactive line-mode chat
+    ///
+    /// A TTY starts an installed daemon service before connecting; pass
+    /// --no-start to opt out.
     #[command(display_order = 3)]
     Chat {
         #[arg(skip)]
@@ -54,7 +57,8 @@ pub enum Command {
     /// full-screen terminal UI
     ///
     /// Requires an interactive terminal on stdin. --json, --ndjson, and --plain
-    /// are rejected.
+    /// are rejected. A TTY starts an installed daemon service before connecting;
+    /// pass --no-start to opt out.
     #[command(display_order = 4)]
     Tui {
         #[arg(skip)]
@@ -502,6 +506,8 @@ pub enum DaemonCommand {
     },
     /// start the installed service unit
     Start,
+    /// stop then start the installed service unit
+    Restart,
     /// stop the installed service unit
     Stop {
         /// send SIGKILL before stopping

@@ -2,21 +2,28 @@
 //!
 //! [`error`] owns the failure vocabulary, [`unit`] renders the two units and
 //! resolves their paths, [`host`] holds the external-effect seams, and
-//! [`control`] orchestrates status, start, stop, and uninstall.
+//! [`control`] orchestrates status, start, stop, and uninstall. [`activate`]
+//! starts an installed service from an interactive client (spec 194).
 
+mod activate;
 mod control;
 mod error;
 mod host;
 mod unit;
 
+#[cfg(test)]
+pub(crate) mod test_seams;
+
+pub use activate::ensure_started;
+
 pub use control::{
-    ControlFuture, InstallReport, POLL_INTERVAL, START_TIMEOUT, Service, ServiceControl,
-    ServiceStatus, StderrSink, UnitConflict, stderr_sink_for,
+    ControlFuture, InstallReport, POLL_INTERVAL, START_TIMEOUT, STOP_TIMEOUT, Service,
+    ServiceControl, ServiceStatus, StderrSink, UnitConflict, stderr_sink_for,
 };
 pub use error::ServiceError;
 pub use host::{
-    CommandRunner, ReachFuture, Reachable, RunOutput, Signaller, SocketProbe, SystemRunner,
-    SystemSignaller,
+    CommandRunner, RunOutput, Signaller, SocketProbe, SocketState, SocketStateProbe, StateFuture,
+    SystemRunner, SystemSignaller,
 };
 pub use unit::{
     LAUNCHD_LABEL, SYSTEMD_UNIT, ServiceManager, ServicePaths, ServiceSpec, UnitScope,
@@ -53,12 +60,42 @@ pub fn cli_error(error: &ServiceError) -> CliError {
     match error {
         ServiceError::NotInstalled
         | ServiceError::ManagerUnavailable { .. }
-        | ServiceError::StartFailed { .. } => CliError::Unavailable(error.to_string()),
+        | ServiceError::StartFailed { .. }
+        | ServiceError::UnitUnreadable { .. }
+        | ServiceError::UnitTargetsOtherRoot { .. }
+        | ServiceError::SystemUnitPresent { .. } => CliError::Unavailable(error.to_string()),
         ServiceError::UnitConflict { .. } => CliError::conflict("unit_exists", error.to_string()),
         ServiceError::PermissionDenied { .. } => CliError::Server {
             data: ErrorData::for_code(ErrorCode::Forbidden, error.to_string()),
         },
         _ => CliError::Io(error.to_string()),
+    }
+}
+
+/// Project a service failure from an interactive activation (spec 194 §3.5).
+///
+/// Activation reports every start-side failure as unavailable (exit 3) so the
+/// caller can install the service or run a foreground daemon. This differs
+/// from [`cli_error`], which keeps the service commands' own exit classes.
+#[must_use]
+pub fn activation_error(error: ServiceError) -> CliError {
+    match error {
+        ServiceError::NotInstalled => CliError::Unavailable(
+            "rsia: daemon is not running; run rsia init to install the service, or rsia service install"
+                .to_string(),
+        ),
+        ServiceError::Unsupported => CliError::Unavailable(
+            "no user service manager is available; start the daemon with `rsia daemon run --foreground`"
+                .to_string(),
+        ),
+        failure @ ServiceError::ManagerFailed { .. } => CliError::Unavailable(format!(
+            "{}; start the daemon with `rsia daemon run --foreground`",
+            failure
+        )),
+        failure @ ServiceError::StartFailed { .. } => {
+            CliError::Unavailable(format!("{}; run `rsia daemon start` to retry", failure))
+        }
+        other => CliError::Unavailable(other.to_string()),
     }
 }
 

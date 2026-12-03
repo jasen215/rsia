@@ -19,6 +19,12 @@ pub enum ServiceError {
     NotInstalled,
     /// A different unit file already exists.
     UnitConflict { path: PathBuf },
+    /// The installed unit could not be read.
+    UnitUnreadable { path: PathBuf, message: String },
+    /// The installed unit declares a different data root.
+    UnitTargetsOtherRoot { path: PathBuf, root: PathBuf },
+    /// A same-label system unit exists, so the user service must not start.
+    SystemUnitPresent { path: PathBuf },
     /// The unit directory or file could not be written.
     PermissionDenied { path: PathBuf, message: String },
     /// The unit was written and loaded, but the daemon never answered.
@@ -38,7 +44,12 @@ impl ServiceError {
     #[must_use]
     pub const fn exit_code(&self) -> u8 {
         match self {
-            Self::ManagerUnavailable { .. } | Self::NotInstalled | Self::StartFailed { .. } => 3,
+            Self::ManagerUnavailable { .. }
+            | Self::NotInstalled
+            | Self::StartFailed { .. }
+            | Self::UnitUnreadable { .. }
+            | Self::UnitTargetsOtherRoot { .. }
+            | Self::SystemUnitPresent { .. } => 3,
             Self::UnitConflict { .. } => 6,
             Self::PermissionDenied { .. } => 4,
             Self::ManagerFailed { .. }
@@ -76,15 +87,29 @@ impl fmt::Display for ServiceError {
                 "unit file {} already exists with different contents; pass --force to overwrite",
                 path.display()
             ),
+            Self::UnitUnreadable { path, message } => write!(
+                formatter,
+                "cannot read the service unit at {}: {message}; run `rsia service install --force` to rewrite it",
+                path.display()
+            ),
+            Self::UnitTargetsOtherRoot { path, root } => write!(
+                formatter,
+                "the service unit at {} declares a different RSIA_HOME than {}; run `rsia service install --force` to rewrite it",
+                path.display(),
+                root.display()
+            ),
+            Self::SystemUnitPresent { path } => write!(
+                formatter,
+                "a system service unit exists at {}; manage that service directly instead of the user service",
+                path.display()
+            ),
             Self::PermissionDenied { path, message } => write!(
                 formatter,
                 "do not install user services with sudo: {}: {message}",
                 path.display()
             ),
             Self::StartFailed { stderr, logs } => {
-                formatter.write_str(
-                    "the service was installed but the daemon did not answer within 10s",
-                )?;
+                formatter.write_str("the service was installed but the daemon did not answer")?;
                 if !stderr.trim().is_empty() {
                     write!(formatter, ": {stderr}")?;
                 }

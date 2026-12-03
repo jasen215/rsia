@@ -5,10 +5,12 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rsia_cli::commands::service::{
-    CommandRunner, ReachFuture, Reachable, RunOutput, Service, ServiceControl, ServiceError,
-    ServiceManager, ServicePaths, ServiceSpec, Signaller, UnitConflict,
+    CommandRunner, RunOutput, START_TIMEOUT, STOP_TIMEOUT, Service, ServiceControl, ServiceError,
+    ServiceManager, ServicePaths, ServiceSpec, Signaller, SocketState, SocketStateProbe,
+    StateFuture, UnitConflict,
 };
 
 #[derive(Clone, Default)]
@@ -48,11 +50,52 @@ impl CommandRunner for FakeRunner {
     }
 }
 
-#[derive(Clone)]
-struct FakeProbe(Arc<Mutex<VecDeque<bool>>>);
+/// A runner that returns queued replies matched by an argument needle.
+#[derive(Clone, Default)]
+struct ScriptedRunner {
+    calls: Arc<Mutex<Vec<Vec<String>>>>,
+    responses: Arc<Mutex<VecDeque<(String, bool, String)>>>,
+}
 
-impl Reachable for FakeProbe {
-    fn reachable(&self) -> ReachFuture<'_> {
+impl ScriptedRunner {
+    fn queue(&self, needle: &str, success: bool, stderr: &str) {
+        self.responses
+            .lock()
+            .unwrap()
+            .push_back((needle.to_string(), success, stderr.to_string()));
+    }
+}
+
+impl CommandRunner for ScriptedRunner {
+    fn run(&self, program: &str, args: &[String]) -> Result<RunOutput, ServiceError> {
+        let mut call = vec![program.to_string()];
+        call.extend(args.iter().cloned());
+        self.calls.lock().unwrap().push(call);
+        let mut responses = self.responses.lock().unwrap();
+        let index = responses
+            .iter()
+            .position(|(needle, _, _)| args.iter().any(|arg| arg == needle));
+        if let Some(index) = index {
+            let (_, success, stderr) = responses.remove(index).unwrap();
+            return Ok(RunOutput {
+                success,
+                stdout: String::new(),
+                stderr,
+            });
+        }
+        Ok(RunOutput {
+            success: true,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct FakeProbe(Arc<Mutex<VecDeque<SocketState>>>);
+
+impl SocketStateProbe for FakeProbe {
+    fn state(&self) -> StateFuture<'_> {
         Box::pin(async move {
             let mut answers = self.0.lock().unwrap();
             // Take the next answer; once exhausted, repeat the last one so
@@ -60,10 +103,26 @@ impl Reachable for FakeProbe {
             if answers.len() > 1 {
                 answers.pop_front().unwrap()
             } else {
-                answers.front().copied().unwrap_or(false)
+                answers
+                    .front()
+                    .map_or(SocketState::Unreachable, |state| match state {
+                        SocketState::Reachable => SocketState::Reachable,
+                        SocketState::Incompatible(_) => {
+                            panic!("FakeProbe cannot repeat an Incompatible error")
+                        }
+                        SocketState::Unreachable => SocketState::Unreachable,
+                    })
             }
         })
     }
+}
+
+fn occupied() -> SocketState {
+    SocketState::Reachable
+}
+
+fn free() -> SocketState {
+    SocketState::Unreachable
 }
 
 #[derive(Clone, Default)]
@@ -95,7 +154,7 @@ fn paths(home: &Path) -> ServicePaths {
 fn service(
     manager: ServiceManager,
     home: &Path,
-    answers: &[bool],
+    answers: impl IntoIterator<Item = SocketState>,
     runner: FakeRunner,
     signaller: FakeSignaller,
 ) -> Service {
@@ -104,7 +163,7 @@ fn service(
         paths(home),
         Box::new(runner),
         Box::new(FakeProbe(Arc::new(Mutex::new(
-            answers.iter().copied().collect(),
+            answers.into_iter().collect(),
         )))),
         Box::new(signaller),
     )
@@ -124,7 +183,7 @@ async fn status_reports_installed_and_running() {
     let service = service(
         ServiceManager::Systemd,
         home.path(),
-        &[true],
+        [occupied()],
         runner,
         FakeSignaller::default(),
     );
@@ -141,7 +200,7 @@ async fn status_without_a_unit_does_not_call_the_manager() {
     let service = service(
         ServiceManager::Launchd,
         home.path(),
-        &[true],
+        [occupied()],
         runner.clone(),
         FakeSignaller::default(),
     );
@@ -156,13 +215,163 @@ async fn start_without_a_unit_is_not_installed() {
     let service = service(
         ServiceManager::Systemd,
         home.path(),
-        &[false],
+        [free()],
         FakeRunner::default(),
         FakeSignaller::default(),
     );
     let error = ServiceControl::start(&service).await.unwrap_err();
     assert!(matches!(error, ServiceError::NotInstalled));
     assert_eq!(error.exit_code(), 3);
+}
+
+#[tokio::test]
+async fn start_with_an_occupied_socket_does_not_call_the_manager() {
+    let home = tempfile::tempdir().unwrap();
+    let runner = FakeRunner::default();
+    let service = service(
+        ServiceManager::Systemd,
+        home.path(),
+        [occupied()],
+        runner.clone(),
+        FakeSignaller::default(),
+    );
+    write_unit(&service);
+    ServiceControl::start(&service).await.unwrap();
+    assert!(runner.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn start_with_an_occupied_socket_and_no_unit_succeeds() {
+    let home = tempfile::tempdir().unwrap();
+    let runner = FakeRunner::default();
+    let service = service(
+        ServiceManager::Systemd,
+        home.path(),
+        [occupied()],
+        runner.clone(),
+        FakeSignaller::default(),
+    );
+    ServiceControl::start(&service).await.unwrap();
+    assert!(runner.calls.lock().unwrap().is_empty());
+    assert!(!service.unit_path().exists());
+}
+
+#[test]
+fn the_budgets_match_the_contract() {
+    assert_eq!(START_TIMEOUT, Duration::from_secs(30));
+    assert_eq!(STOP_TIMEOUT, Duration::from_secs(10));
+}
+
+fn launchd_service(home: &Path, probe: FakeProbe, runner: ScriptedRunner) -> Service {
+    Service::with_seams(
+        spec(ServiceManager::Launchd),
+        paths(home),
+        Box::new(runner),
+        Box::new(probe),
+        Box::new(FakeSignaller::default()),
+    )
+}
+
+fn scripted_probe(answers: impl IntoIterator<Item = SocketState>) -> FakeProbe {
+    FakeProbe(Arc::new(Mutex::new(answers.into_iter().collect())))
+}
+
+#[tokio::test]
+async fn start_kickstarts_a_loaded_job_without_the_kill_flag() {
+    let home = tempfile::tempdir().unwrap();
+    let runner = ScriptedRunner::default();
+    runner.queue("print", true, "");
+    let service = launchd_service(
+        home.path(),
+        scripted_probe([free(), free(), occupied()]),
+        runner.clone(),
+    );
+    write_unit(&service);
+    ServiceControl::start(&service).await.unwrap();
+    let calls = runner.calls.lock().unwrap().clone();
+    assert!(
+        calls.contains(&vec![
+            "launchctl".into(),
+            "kickstart".into(),
+            "gui/501/com.rsia.daemon".into()
+        ]),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().all(|call| !call.iter().any(|arg| arg == "-k")),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_bootstrap_race_rechecks_and_kickstarts() {
+    let home = tempfile::tempdir().unwrap();
+    let runner = ScriptedRunner::default();
+    runner.queue("print", false, "");
+    runner.queue("bootstrap", false, "already bootstrapped");
+    runner.queue("print", true, "");
+    let service = launchd_service(
+        home.path(),
+        scripted_probe([free(), free(), occupied()]),
+        runner.clone(),
+    );
+    write_unit(&service);
+    ServiceControl::start(&service).await.unwrap();
+    let calls = runner.calls.lock().unwrap().clone();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.contains(&"kickstart".to_string())),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().all(|call| !call.iter().any(|arg| arg == "-k")),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_bootstrap_without_a_loaded_job_is_reported() {
+    let home = tempfile::tempdir().unwrap();
+    let runner = ScriptedRunner::default();
+    runner.queue("print", false, "");
+    runner.queue("bootstrap", false, "load failed");
+    runner.queue("print", false, "");
+    let service = launchd_service(home.path(), scripted_probe([free()]), runner);
+    write_unit(&service);
+    let error = ServiceControl::start(&service).await.unwrap_err();
+    assert!(matches!(error, ServiceError::ManagerFailed { .. }));
+    assert!(error.to_string().contains("load failed"), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_waits_for_the_socket_within_the_start_budget() {
+    let home = tempfile::tempdir().unwrap();
+    let runner = ScriptedRunner::default();
+    let service = launchd_service(home.path(), scripted_probe([free()]), runner);
+    write_unit(&service);
+    let started = tokio::time::Instant::now();
+    let error = ServiceControl::start(&service).await.unwrap_err();
+    assert!(matches!(error, ServiceError::StartFailed { .. }));
+    assert_eq!(started.elapsed(), START_TIMEOUT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_uses_the_stop_budget() {
+    let home = tempfile::tempdir().unwrap();
+    let runner = FakeRunner::default();
+    let service = service(
+        ServiceManager::Systemd,
+        home.path(),
+        [occupied()],
+        runner,
+        FakeSignaller::default(),
+    );
+    write_unit(&service);
+    let stopped = tokio::time::Instant::now();
+    let error = ServiceControl::stop(&service, false).await.unwrap_err();
+    assert!(matches!(error, ServiceError::AlreadyRunning { .. }));
+    assert_eq!(stopped.elapsed(), STOP_TIMEOUT);
 }
 
 #[tokio::test]
@@ -173,7 +382,7 @@ async fn systemd_stop_calls_stop_and_waits_for_the_socket() {
     let service = service(
         ServiceManager::Systemd,
         home.path(),
-        &[false],
+        [free()],
         runner.clone(),
         FakeSignaller::default(),
     );
@@ -199,7 +408,7 @@ async fn stop_force_sends_sigkill_before_stop() {
     let service = service(
         ServiceManager::Systemd,
         home.path(),
-        &[false],
+        [free()],
         runner.clone(),
         FakeSignaller::default(),
     );
@@ -234,7 +443,7 @@ async fn uninstall_is_idempotent_and_keeps_the_root() {
         },
         paths(home.path()),
         Box::new(runner.clone()),
-        Box::new(FakeProbe(Arc::new(Mutex::new(VecDeque::from([false]))))),
+        Box::new(FakeProbe(Arc::new(Mutex::new(VecDeque::from([free()]))))),
         Box::new(FakeSignaller::default()),
     );
     write_unit(&service);
@@ -258,7 +467,7 @@ async fn a_manager_failure_reports_raw_stderr() {
     let service = service(
         ServiceManager::Systemd,
         home.path(),
-        &[true],
+        [occupied()],
         runner,
         FakeSignaller::default(),
     );
@@ -284,7 +493,8 @@ async fn install_writes_the_unit_and_the_logs_dir() {
         paths(home.path()),
         Box::new(runner.clone()),
         Box::new(FakeProbe(Arc::new(Mutex::new(VecDeque::from([
-            false, true,
+            free(),
+            occupied(),
         ]))))),
         Box::new(FakeSignaller::default()),
     );
@@ -326,7 +536,9 @@ async fn install_stops_a_running_service_first() {
         paths(home.path()),
         Box::new(runner.clone()),
         Box::new(FakeProbe(Arc::new(Mutex::new(VecDeque::from([
-            true, false, true,
+            occupied(),
+            free(),
+            occupied(),
         ]))))),
         Box::new(FakeSignaller::default()),
     );
@@ -359,7 +571,9 @@ async fn install_terminates_an_unmanaged_daemon_by_lock_pid() {
         paths(home.path()),
         Box::new(FakeRunner::default()),
         Box::new(FakeProbe(Arc::new(Mutex::new(VecDeque::from([
-            true, false, true,
+            occupied(),
+            free(),
+            occupied(),
         ]))))),
         Box::new(signaller.clone()),
     );
@@ -379,7 +593,9 @@ async fn install_reports_a_daemon_it_cannot_stop() {
         },
         paths(home.path()),
         Box::new(FakeRunner::default()),
-        Box::new(FakeProbe(Arc::new(Mutex::new(VecDeque::from([true]))))),
+        Box::new(FakeProbe(Arc::new(Mutex::new(VecDeque::from(
+            [occupied()],
+        ))))),
         Box::new(FakeSignaller::default()),
     );
     let error = ServiceControl::install(&service).await.unwrap_err();
@@ -402,7 +618,7 @@ async fn install_keeps_the_unit_when_the_daemon_never_answers() {
         },
         paths(home.path()),
         Box::new(FakeRunner::default()),
-        Box::new(FakeProbe(Arc::new(Mutex::new(VecDeque::from([false]))))),
+        Box::new(FakeProbe(Arc::new(Mutex::new(VecDeque::from([free()]))))),
         Box::new(FakeSignaller::default()),
     );
     let error = ServiceControl::install(&service).await.unwrap_err();
@@ -420,7 +636,7 @@ async fn a_different_unit_is_a_conflict_and_an_identical_one_is_not() {
     let service = service(
         ServiceManager::Launchd,
         home.path(),
-        &[false],
+        [free()],
         runner,
         FakeSignaller::default(),
     );
@@ -438,4 +654,80 @@ async fn a_different_unit_is_a_conflict_and_an_identical_one_is_not() {
         service.unit_conflict().unwrap(),
         UnitConflict::Differs
     ));
+}
+
+#[test]
+fn a_missing_unit_is_not_installed() {
+    let home = tempfile::tempdir().unwrap();
+    let service = service(
+        ServiceManager::Systemd,
+        home.path(),
+        [free()],
+        FakeRunner::default(),
+        FakeSignaller::default(),
+    );
+    assert!(matches!(
+        service.validate_installed_unit(),
+        Err(ServiceError::NotInstalled)
+    ));
+}
+
+#[test]
+fn a_unit_declaring_another_root_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let service = service(
+        ServiceManager::Systemd,
+        home.path(),
+        [free()],
+        FakeRunner::default(),
+        FakeSignaller::default(),
+    );
+    let foreign = ServiceSpec {
+        root: "/tmp/other-root".into(),
+        ..service.spec().clone()
+    };
+    let path = service.unit_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, foreign.render()).unwrap();
+    let error = service.validate_installed_unit().unwrap_err();
+    assert!(matches!(error, ServiceError::UnitTargetsOtherRoot { .. }));
+    assert!(error.to_string().contains("service install --force"));
+}
+
+#[test]
+fn an_unreadable_unit_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let service = service(
+        ServiceManager::Systemd,
+        home.path(),
+        [free()],
+        FakeRunner::default(),
+        FakeSignaller::default(),
+    );
+    std::fs::create_dir_all(service.unit_path()).unwrap();
+    let error = service.validate_installed_unit().unwrap_err();
+    assert!(matches!(error, ServiceError::UnitUnreadable { .. }));
+    assert!(error.to_string().contains("service install --force"));
+}
+
+#[tokio::test]
+async fn start_refuses_a_unit_for_another_root() {
+    let home = tempfile::tempdir().unwrap();
+    let runner = FakeRunner::default();
+    let service = service(
+        ServiceManager::Systemd,
+        home.path(),
+        [free()],
+        runner.clone(),
+        FakeSignaller::default(),
+    );
+    let foreign = ServiceSpec {
+        root: "/tmp/other-root".into(),
+        ..service.spec().clone()
+    };
+    write_unit(&service);
+    std::fs::write(service.unit_path(), foreign.render()).unwrap();
+    let error = ServiceControl::start(&service).await.unwrap_err();
+    assert!(matches!(error, ServiceError::UnitTargetsOtherRoot { .. }));
+    assert!(runner.calls.lock().unwrap().is_empty());
 }

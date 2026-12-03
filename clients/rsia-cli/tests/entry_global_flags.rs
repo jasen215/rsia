@@ -93,3 +93,9 @@ fn repeated_no_color_and_json_are_exit_two() {
     assert_eq!(parse("--no-color --no-color").unwrap_err().exit_code(), 2);
     assert_eq!(parse("--json --json").unwrap_err().exit_code(), 2);
 }
+
+#[test]
+fn no_start_is_a_global_switch_and_repeats_are_exit_two() {
+    assert!(parse("--no-start").unwrap().no_start);
+    assert_eq!(parse("--no-start --no-start").unwrap_err().exit_code(), 2);
+}

@@ -60,6 +60,7 @@ fn help_prints_every_command_and_exits_zero() {
         "missing the built-in help row in:\n{text}"
     );
     assert!(text.contains("--approval <ask|deny|allow>"), "{text}");
+    assert!(text.contains("--no-start"), "{text}");
 }
 
 #[test]
