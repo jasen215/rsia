@@ -7,6 +7,22 @@ description: Download and install an rsia package on macOS or Linux, put the bin
 
 rsia v1 ships packages for macOS and Linux. Every release builds four targets. Windows has a compile gate in CI only and no runtime package in v1.
 
+## One-line install
+
+Install the latest release for your platform:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.sh | sh
+```
+
+Pin a version, or install a prerelease, with `RSIA_VERSION`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.sh | RSIA_VERSION=v0.1.0 sh
+```
+
+The script detects your platform, downloads the matching package and its `.sha256`, verifies the checksum, and runs the packaged installer. It writes `rsia` to `${RSIA_INSTALL_DIR:-${PREFIX:-$HOME/.local}/bin}`. The manual steps below are the alternative path.
+
 ## Choose your package
 
 | Platform | Target | Asset |
@@ -88,7 +104,7 @@ v1 binaries are not code-signed and not notarized. On first run, macOS may block
 
 ## Upgrade
 
-Download the asset for the same target from the new release, unpack it, and run `./install.sh` again. The script replaces the binary in the install directory.
+Rerun the one-line command to upgrade to the latest release. Pin an older tag with `RSIA_VERSION` to roll back. The manual path downloads the asset for the same target from the new release and runs `./install.sh` again. Both replace the binary in the install directory.
 
 Confirm the new version:
 

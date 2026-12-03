@@ -7,6 +7,22 @@ description: 在 macOS 或 Linux 上下载并安装 rsia 安装包，把可执�
 
 rsia v1 为 macOS 与 Linux 提供安装包。每次发布都会构建四个 target。Windows 只有 CI 里的编译门禁，v1 没有 Windows 运行时安装包。
 
+## 一行安装
+
+安装当前平台的最新稳定版：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.sh | sh
+```
+
+用 `RSIA_VERSION` 固定版本或安装预发布：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.sh | RSIA_VERSION=v0.1.0 sh
+```
+
+脚本会探测平台，下载对应安装包与 `.sha256`，校验后运行包内安装器。它把 `rsia` 写进 `${RSIA_INSTALL_DIR:-${PREFIX:-$HOME/.local}/bin}`。下面的手动步骤是备选路径。
+
 ## 选择安装包
 
 | 平台 | Target | 资产名 |
@@ -88,7 +104,7 @@ v1 的可执行文件没有代码签名，也没有经过公证。首次运行�
 
 ## 升级
 
-从新版本下载同一 target 的资产，解包后再次运行 `./install.sh`。脚本会替换安装目录里的可执行文件。
+重跑一行安装会升级到最新稳定版；用 `RSIA_VERSION` 指定旧 tag 即可回滚。手动路径是下载新发布中同一 target 的资产并再次运行 `./install.sh`。两种方式都会覆盖安装目录里的可执行文件。
 
 确认新版本：
 

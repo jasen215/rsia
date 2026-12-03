@@ -33,6 +33,7 @@ cd rsia-0.1.0-<platform>-<arch>
 ```
 
 The install directory must be on your `PATH`; `install.sh` prints the line to add if it is not.
+Rerun the same command to upgrade; pin an older tag with `RSIA_VERSION` to roll back.
 To uninstall, delete `$RSIA_INSTALL_DIR/rsia` (default `$HOME/.local/bin/rsia`).
 
 ```bash
