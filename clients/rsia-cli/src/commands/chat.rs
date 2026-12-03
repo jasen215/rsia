@@ -119,7 +119,7 @@ async fn run_chat<R: AsyncBufRead + Unpin + Send + 'static>(
     let json = mode == OutputMode::Json;
 
     let ResolvedContext {
-        root: _,
+        root,
         socket,
         agent_id,
         workspace_id,
@@ -128,6 +128,12 @@ async fn run_chat<R: AsyncBufRead + Unpin + Send + 'static>(
     } = resolve_context(connection, true)?;
     let diagnostics = Diagnostics::new(connection.output.verbose);
     diagnostics.socket(&socket);
+
+    await_activation(
+        super::service::ensure_started(connection, &socket, &root, true),
+        &mut interrupts,
+    )
+    .await?;
 
     // A shared line channel: one reader task feeds both the chat loop and the
     // approval prompt, so a raw stdin read never races the reader that owns
@@ -307,6 +313,28 @@ async fn run_chat<R: AsyncBufRead + Unpin + Send + 'static>(
     }
 }
 
+/// Race activation against an already-installed interrupt source.
+///
+/// `main` creates `Interrupts::ctrl_c()` before `chat::run`, so SIGINT is
+/// forwarded into the loop's channel instead of terminating the process.
+/// During activation that channel has no other reader; consume the interrupt
+/// here and return the documented 130 without stopping a service that has
+/// already started.
+async fn await_activation<F>(future: F, interrupts: &mut Interrupts) -> Result<(), CliError>
+where
+    F: std::future::Future<Output = Result<(), CliError>>,
+{
+    tokio::pin!(future);
+    tokio::select! {
+        result = &mut future => result,
+        interrupt = interrupts.recv() => match interrupt {
+            Some(()) => Err(CliError::Interrupted),
+            // A closed source cannot deliver another interrupt.
+            None => future.await,
+        },
+    }
+}
+
 /// Read lines from `reader` and forward them on `tx` until EOF or an error.
 async fn read_lines<R: AsyncBufRead + Unpin>(reader: R, tx: mpsc::Sender<String>) {
     let mut lines = reader.lines();
@@ -415,5 +443,24 @@ fn stream_delta(mode: OutputMode, envelope: &NotificationEnvelope) {
     {
         print!("{delta}");
         let _ = std::io::stdout().flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+
+    use crate::commands::stream::Interrupts;
+
+    use super::await_activation;
+
+    #[tokio::test]
+    async fn activation_stops_on_an_interrupt_with_exit_130() {
+        let (mut interrupts, tx) = Interrupts::channel();
+        tx.send(()).await.unwrap();
+        let error = await_activation(pending(), &mut interrupts)
+            .await
+            .unwrap_err();
+        assert_eq!(error.exit_code(), 130);
     }
 }

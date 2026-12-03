@@ -80,7 +80,8 @@ impl std::str::FromStr for ApprovalPolicy {
     }
 }
 
-/// The connection, output, and approval flags every subcommand accepts.
+/// The connection, output, and approval flags every subcommand accepts, plus
+/// the interactive start opt-out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GlobalArgs {
     pub socket: Option<PathBuf>,
@@ -89,6 +90,8 @@ pub struct GlobalArgs {
     pub output: OutputFlags,
     pub approval: Option<ApprovalPolicy>,
     pub allow_tool: Vec<String>,
+    /// Skip starting an installed daemon service from an interactive command.
+    pub no_start: bool,
 }
 
 impl GlobalArgs {
@@ -151,6 +154,7 @@ impl GlobalArgs {
             "--plain" => set_mode(&mut self.output, OutputMode::Plain, flag)?,
             "--quiet" => set_bool(&mut self.output.quiet, flag)?,
             "--verbose" => set_bool(&mut self.output.verbose, flag)?,
+            "--no-start" => set_bool(&mut self.no_start, flag)?,
             "--no-color" => {
                 set_bool(&mut self.output.no_color_given, flag)?;
                 self.output.no_color = true;
@@ -242,6 +246,9 @@ impl GlobalArgs {
         }
         for _ in 0..flags.no_color {
             args.apply("--no-color", None)?;
+        }
+        for _ in 0..flags.no_start {
+            args.apply("--no-start", None)?;
         }
         for policy in &flags.approval {
             args.set_approval(*policy, "--approval")?;

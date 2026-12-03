@@ -1,10 +1,14 @@
-//! `rsia daemon run|start|stop|gc` (spec 42, spec 185).
+//! `rsia daemon run|start|restart|stop|gc` (spec 42, spec 185, spec 194).
 
 #![cfg(unix)]
+
+mod support;
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+use support::service::temp_home;
 
 const BIN: &str = env!("CARGO_BIN_EXE_rsia");
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -16,12 +20,6 @@ fn temp_root() -> tempfile::TempDir {
         .prefix("rsia-cli-")
         .tempdir_in("/tmp")
         .unwrap()
-}
-
-fn temp_home() -> tempfile::TempDir {
-    let home = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(home.path().join(".config")).unwrap();
-    home
 }
 
 /// A foreground daemon child, killed and reaped on drop.
@@ -217,6 +215,26 @@ fn daemon_start_without_a_unit_exits_three() {
     let root = tempfile::tempdir().unwrap();
     let output = Command::new(BIN)
         .args(["daemon", "start", "--root"])
+        .arg(root.path())
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("rsia service install"));
+}
+
+#[test]
+fn daemon_restart_without_a_unit_exits_three() {
+    let home = temp_home();
+    let root = tempfile::tempdir().unwrap();
+    let output = Command::new(BIN)
+        .args(["daemon", "restart", "--root"])
         .arg(root.path())
         .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path().join(".config"))

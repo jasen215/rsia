@@ -37,6 +37,12 @@ pub async fn run(connection: GlobalArgs) -> u8 {
             return error.exit_code();
         }
     };
+    if let Err(error) =
+        super::service::ensure_started(&connection, &context.socket, &context.root, true).await
+    {
+        eprintln!("{error}");
+        return error.exit_code();
+    }
     let root = context.root.clone();
     let factory = SessionFactory::unix(context.socket);
     let startup = Startup {

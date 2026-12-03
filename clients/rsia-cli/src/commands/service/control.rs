@@ -13,12 +13,16 @@ use crate::commands::read_lock;
 
 use super::error::ServiceError;
 use super::host::{
-    CommandRunner, Reachable, RunOutput, Signaller, SocketProbe, SystemRunner, SystemSignaller,
+    CommandRunner, RunOutput, Signaller, SocketProbe, SocketState, SocketStateProbe, SystemRunner,
+    SystemSignaller,
 };
-use super::unit::{SYSTEMD_UNIT, ServiceManager, ServicePaths, ServiceSpec};
+use super::unit::{SYSTEMD_UNIT, ServiceManager, ServicePaths, ServiceSpec, system_unit_path};
 
-/// How long a start or stop waits for the socket to change state.
-pub const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a start waits for the socket to become reachable.
+pub const START_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a stop waits for the socket to disappear.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often the wait loop probes the socket.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -70,7 +74,7 @@ pub trait ServiceControl {
     /// Write the unit, load it, and wait for the daemon socket.
     fn install(&self) -> ControlFuture<'_, InstallReport>;
 
-    /// Load and start the unit, waiting for the socket.
+    /// Start the unit if it is not already running, then wait for the socket.
     fn start(&self) -> ControlFuture<'_, ()>;
 
     /// Stop the unit; `force` sends SIGKILL first.
@@ -88,7 +92,7 @@ pub struct Service {
     spec: ServiceSpec,
     paths: ServicePaths,
     runner: Box<dyn CommandRunner>,
-    probe: Box<dyn Reachable>,
+    probe: Box<dyn SocketStateProbe>,
     signaller: Box<dyn Signaller>,
 }
 
@@ -112,7 +116,7 @@ impl Service {
         spec: ServiceSpec,
         paths: ServicePaths,
         runner: Box<dyn CommandRunner>,
-        probe: Box<dyn Reachable>,
+        probe: Box<dyn SocketStateProbe>,
         signaller: Box<dyn Signaller>,
     ) -> Self {
         Self {
@@ -134,6 +138,11 @@ impl Service {
     #[must_use]
     pub fn unit_path(&self) -> PathBuf {
         self.spec.unit_path(&self.paths)
+    }
+
+    /// Probe the socket once and classify the result.
+    pub async fn socket_state(&self) -> SocketState {
+        self.probe.state().await
     }
 
     /// The user-scope unit text.
@@ -158,8 +167,43 @@ impl Service {
         }
     }
 
+    /// Whether the installed unit exists, is readable, declares this root, and
+    /// has no same-label system unit.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::NotInstalled`], [`ServiceError::UnitUnreadable`],
+    /// [`ServiceError::UnitTargetsOtherRoot`], or
+    /// [`ServiceError::SystemUnitPresent`].
+    pub fn validate_installed_unit(&self) -> Result<(), ServiceError> {
+        let path = self.unit_path();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ServiceError::NotInstalled);
+            }
+            Err(error) => {
+                return Err(ServiceError::UnitUnreadable {
+                    path,
+                    message: error.to_string(),
+                });
+            }
+        };
+        if !self.spec.declares_root(&text) {
+            return Err(ServiceError::UnitTargetsOtherRoot {
+                path,
+                root: self.spec.root.clone(),
+            });
+        }
+        let system = system_unit_path(self.spec.manager);
+        if system.exists() {
+            return Err(ServiceError::SystemUnitPresent { path: system });
+        }
+        Ok(())
+    }
+
     async fn install_once(&self) -> Result<InstallReport, ServiceError> {
-        if self.probe.reachable().await {
+        if self.probe.state().await.is_occupied() {
             if self.status()?.installed {
                 // `stop_once` already waits until the socket disappears.
                 self.stop_once(false).await?;
@@ -168,7 +212,7 @@ impl Service {
                     return Err(ServiceError::AlreadyRunning { pid: None });
                 };
                 self.signaller.terminate(pid)?;
-                if !self.wait_until(false).await {
+                if !self.wait_until(false, STOP_TIMEOUT).await {
                     return Err(ServiceError::AlreadyRunning { pid: Some(pid) });
                 }
             }
@@ -177,7 +221,7 @@ impl Service {
         self.write_unit()?;
         let report = self.report();
         let stderr = self.load_and_start()?;
-        if !self.wait_until(true).await {
+        if !self.wait_until(true, START_TIMEOUT).await {
             return Err(ServiceError::StartFailed {
                 stderr,
                 logs: self.spec.logs_dir(),
@@ -187,35 +231,43 @@ impl Service {
     }
 
     async fn start_once(&self) -> Result<(), ServiceError> {
-        if !self.unit_path().exists() {
-            return Err(ServiceError::NotInstalled);
-        }
-        if self.probe.reachable().await {
+        if self.probe.state().await.is_occupied() {
             return Ok(());
         }
+        self.validate_installed_unit()?;
         let stderr = match self.spec.manager {
             ServiceManager::Launchd => {
                 let domain = self.launchd_domain();
                 let loaded = self
                     .run("launchctl", &["print".to_string(), domain.clone()])?
                     .success;
-                let output = if loaded {
-                    self.checked(
-                        "launchctl",
-                        &["kickstart".to_string(), "-k".to_string(), domain],
-                    )?
+                if loaded {
+                    self.checked("launchctl", &["kickstart".to_string(), domain])?
                 } else {
                     let target = format!("gui/{}", self.paths.uid);
-                    self.checked(
-                        "launchctl",
-                        &[
-                            "bootstrap".to_string(),
-                            target,
-                            self.unit_path().to_string_lossy().into_owned(),
-                        ],
-                    )?
-                };
-                output.stderr
+                    let bootstrap = [
+                        "bootstrap".to_string(),
+                        target,
+                        self.unit_path().to_string_lossy().into_owned(),
+                    ];
+                    match self.checked("launchctl", &bootstrap) {
+                        Ok(output) => output,
+                        Err(error) => {
+                            // Another client may have loaded the unit between
+                            // our `print` and `bootstrap`; recheck before
+                            // reporting the original failure.
+                            let loaded_now = self
+                                .run("launchctl", &["print".to_string(), domain.clone()])?
+                                .success;
+                            if loaded_now {
+                                self.checked("launchctl", &["kickstart".to_string(), domain])?
+                            } else {
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
+                .stderr
             }
             ServiceManager::Systemd => {
                 self.checked(
@@ -229,7 +281,7 @@ impl Service {
                 .stderr
             }
         };
-        if !self.wait_until(true).await {
+        if !self.wait_until(true, START_TIMEOUT).await {
             return Err(ServiceError::StartFailed {
                 stderr,
                 logs: self.spec.logs_dir(),
@@ -276,7 +328,7 @@ impl Service {
                 )?;
             }
         }
-        if !self.wait_until(false).await {
+        if !self.wait_until(false, STOP_TIMEOUT).await {
             return Err(ServiceError::AlreadyRunning {
                 pid: read_lock(&self.spec.root).pid,
             });
@@ -359,11 +411,11 @@ impl Service {
         })
     }
 
-    /// Poll until the socket matches `want` or the start budget expires.
-    async fn wait_until(&self, want: bool) -> bool {
-        let deadline = tokio::time::Instant::now() + START_TIMEOUT;
+    /// Poll until the socket matches `want` or `budget` expires.
+    async fn wait_until(&self, want: bool, budget: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + budget;
         loop {
-            if self.probe.reachable().await == want {
+            if self.probe.state().await.is_occupied() == want {
                 return true;
             }
             if tokio::time::Instant::now() >= deadline {

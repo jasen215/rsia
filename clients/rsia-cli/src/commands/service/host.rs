@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
 
-use rsia_client::{Client, ConnectOptions, Transport};
+use rsia_client::{Client, ClientError, ConnectOptions, Transport};
 
 use super::error::ServiceError;
 
@@ -51,13 +51,33 @@ impl CommandRunner for SystemRunner {
     }
 }
 
-/// A boxed probe future, so [`Reachable`] stays object safe.
-pub type ReachFuture<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+/// What one probe of the daemon socket found.
+#[derive(Debug)]
+pub enum SocketState {
+    /// Nothing usable is listening: missing, refused, timed out, or transport.
+    Unreachable,
+    /// A compatible daemon answered the handshake.
+    Reachable,
+    /// Something holds the socket, but the client must not start a service:
+    /// a version mismatch, a failed handshake, or a permission refusal.
+    Incompatible(ClientError),
+}
 
-/// Whether a daemon answers on its socket right now.
-pub trait Reachable: Send + Sync {
-    /// Connect with a short budget; any failure means "not reachable".
-    fn reachable(&self) -> ReachFuture<'_>;
+impl SocketState {
+    /// Whether a daemon or something else occupies the socket.
+    #[must_use]
+    pub const fn is_occupied(&self) -> bool {
+        !matches!(self, Self::Unreachable)
+    }
+}
+
+/// A boxed probe future, so [`SocketStateProbe`] stays object safe.
+pub type StateFuture<'a> = Pin<Box<dyn Future<Output = SocketState> + Send + 'a>>;
+
+/// What one probe of the daemon socket reports.
+pub trait SocketStateProbe: Send + Sync {
+    /// Connect with a short budget and classify the result.
+    fn state(&self) -> StateFuture<'_>;
 }
 
 /// The production probe: one client handshake against the Unix socket.
@@ -66,8 +86,8 @@ pub struct SocketProbe {
     pub socket: PathBuf,
 }
 
-impl Reachable for SocketProbe {
-    fn reachable(&self) -> ReachFuture<'_> {
+impl SocketStateProbe for SocketProbe {
+    fn state(&self) -> StateFuture<'_> {
         Box::pin(async move {
             let options = ConnectOptions {
                 connect_timeout: Duration::from_millis(500),
@@ -76,11 +96,25 @@ impl Reachable for SocketProbe {
             match Client::connect(Transport::Unix(self.socket.clone()), options).await {
                 Ok(client) => {
                     let _ = client.close().await;
-                    true
+                    SocketState::Reachable
                 }
-                Err(_) => false,
+                Err(error) => classify(error),
             }
         })
+    }
+}
+
+/// Classify one connect failure.
+///
+/// Only a peer that answered but cannot be used is `Incompatible`; a missing
+/// socket, a refused connection, a timeout, and a transport failure are
+/// `Unreachable`, which is the only state that permits starting a service.
+fn classify(error: ClientError) -> SocketState {
+    match &error {
+        ClientError::VersionMismatch { .. }
+        | ClientError::HandshakeFailed { .. }
+        | ClientError::PermissionDenied { .. } => SocketState::Incompatible(error),
+        _ => SocketState::Unreachable,
     }
 }
 
@@ -115,5 +149,55 @@ impl Signaller for SystemSignaller {
 impl Signaller for SystemSignaller {
     fn terminate(&self, _pid: u32) -> Result<(), ServiceError> {
         Err(ServiceError::Unsupported)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rsia_protocol::{ProtocolVersion, V1};
+
+    use super::{ClientError, SocketState, classify};
+
+    fn version_mismatch() -> ClientError {
+        ClientError::VersionMismatch {
+            client: ProtocolVersion { major: 2, minor: 0 },
+            server: Some(ProtocolVersion { major: 1, minor: 0 }),
+            supported: V1,
+        }
+    }
+
+    #[test]
+    fn only_protocol_and_permission_failures_are_incompatible() {
+        assert!(SocketState::Reachable.is_occupied());
+        assert!(SocketState::Incompatible(version_mismatch()).is_occupied());
+        assert!(!SocketState::Unreachable.is_occupied());
+    }
+
+    #[test]
+    fn a_connect_failure_classifies_as_unreachable() {
+        let error = ClientError::DaemonUnavailable {
+            path: "/tmp/rsia.sock".into(),
+            source: std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+        };
+        assert!(matches!(classify(error), SocketState::Unreachable));
+    }
+
+    #[test]
+    fn a_version_mismatch_classifies_as_incompatible() {
+        assert!(matches!(
+            classify(version_mismatch()),
+            SocketState::Incompatible(ClientError::VersionMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn a_permission_failure_classifies_as_incompatible() {
+        let error = ClientError::PermissionDenied {
+            path: "/tmp/rsia.sock".into(),
+        };
+        assert!(matches!(
+            classify(error),
+            SocketState::Incompatible(ClientError::PermissionDenied { .. })
+        ));
     }
 }

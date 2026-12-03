@@ -2,19 +2,14 @@
 
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const BIN: &str = env!("CARGO_BIN_EXE_rsia");
+use support::service::{fake_manager, manager_name, temp_home};
 
-fn manager_name() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "launchctl"
-    } else {
-        "systemctl"
-    }
-}
+const BIN: &str = env!("CARGO_BIN_EXE_rsia");
 
 fn unit_path(home: &Path) -> PathBuf {
     if cfg!(target_os = "macos") {
@@ -22,26 +17,6 @@ fn unit_path(home: &Path) -> PathBuf {
     } else {
         home.join(".config/systemd/user/rsia.service")
     }
-}
-
-fn temp_home() -> tempfile::TempDir {
-    let home = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(home.path().join(".config")).unwrap();
-    home
-}
-
-fn fake_manager(dir: &Path, name: &str, log: &Path) -> PathBuf {
-    let path = dir.join(name);
-    std::fs::write(
-        &path,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\necho 'manager says no' >&2\nexit 1\n",
-            log.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    path
 }
 
 #[test]
