@@ -7,6 +7,22 @@
 
 官网与文档：<https://jasen215.github.io/rsia/>
 
+## 快速开始
+
+一行安装当前平台的最新稳定版：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.sh | sh
+```
+
+固定版本或安装预发布：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.sh | RSIA_VERSION=v0.1.0 sh
+```
+
+安装目录是 `${RSIA_INSTALL_DIR:-${PREFIX:-$HOME/.local}/bin}`，需要把它加入 `PATH`。卸载只需删除 `$RSIA_INSTALL_DIR/rsia`。手动下载安装包见[安装](https://jasen215.github.io/rsia/zh-CN/getting-started/installation)，安装后的初始化与服务步骤见[快速上手](https://jasen215.github.io/rsia/zh-CN/getting-started/quick-start)。
+
 ## 目录结构
 
 | 路径 | 职责 |
