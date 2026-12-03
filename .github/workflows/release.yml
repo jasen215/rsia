@@ -1,41 +1,49 @@
 name: release
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Create the tag and GitHub Release after the build passes"
+        required: true
+        type: boolean
+        default: false
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 jobs:
   validate:
-    name: validate tag
+    name: validate ref and version
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
-      - name: tag matches workspace version
+      - name: require main
         run: |
-          tag="${GITHUB_REF_NAME#v}"
-          base="${tag%%-*}"
-          declared=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          if [ -z "$declared" ]; then
-            echo "::error::cannot read [workspace.package] version from Cargo.toml"
-            exit 1
-          fi
-          if [ "$base" != "$declared" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${declared}"
-            exit 1
-          fi
+          [ "${GITHUB_REF}" = refs/heads/main ] || {
+            echo "::error::publish only from main, got ${GITHUB_REF}"; exit 1; }
+      - name: read workspace version
+        id: version
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || {
+            echo "::error::bad workspace version: ${version}"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
   build:
     name: build (${{ matrix.target }})
     needs: validate
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -64,7 +72,7 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }} -p rsia-cli
       - name: assemble package
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${{ needs.validate.outputs.version }}"
           stage="dist/rsia-${version}-${{ matrix.asset }}"
           mkdir -p "$stage"
           cp "target/${{ matrix.target }}/release/rsia" "$stage/rsia"
@@ -84,12 +92,14 @@ jobs:
           path: dist/*
 
   # Installs each package on a runner whose architecture matches the target
-  # (AC-5). A red verify job blocks the release job, so a broken or
+  # (AC-5). A red verify job blocks the publish job, so a broken or
   # wrong-architecture package never publishes (spec 74 §5).
   verify-install:
     name: verify install (${{ matrix.target }})
     needs: build
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -127,19 +137,55 @@ jobs:
         run: |
           "$HOME/prefix/bin/rsia" --version
 
-  release:
-    needs: verify-install
+  publish:
+    if: inputs.publish
+    needs: [validate, verify-install]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: v${{ needs.validate.outputs.version }}
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
         with:
           pattern: "*"
           merge-multiple: true
           path: dist
-      - uses: softprops/action-gh-release@v2
-        with:
-          name: rsia ${{ github.ref_name }}
-          generate_release_notes: true
-          draft: false
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          files: dist/*
+      # Query the tag ref and its peeled commit: an annotated tag returns both
+      # lines, while a lightweight tag returns only the first.
+      - name: create or confirm the tag
+        run: |
+          set -euo pipefail
+          remote=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          if [ -z "$remote" ]; then
+            git tag -a "$TAG" -m "$TAG" "$GITHUB_SHA"
+            git push origin "refs/tags/$TAG"
+          else
+            peeled=$(awk '/\^\{\}$/ {print $1}' <<<"$remote")
+            [ "$peeled" = "$GITHUB_SHA" ] || {
+              if [ -z "$peeled" ]; then
+                echo "::error::$TAG exists as a lightweight tag; an annotated tag is required"
+              else
+                echo "::error::$TAG already exists at $peeled; refusing to move it"
+              fi
+              exit 1; }
+          fi
+      # Create a draft first, upload every asset, and only then make it public.
+      - name: create or complete the release
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ] || {
+              echo "::error::$TAG is already published; ship the next patch"; exit 1; }
+          else
+            args=(--draft --verify-tag --generate-notes --title "rsia $TAG")
+            if [[ "$TAG" == *-* ]]; then
+              args+=(--prerelease)
+            fi
+            gh release create "$TAG" "${args[@]}"
+          fi
+          gh release upload "$TAG" dist/* --clobber
+          gh release edit "$TAG" --draft=false

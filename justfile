@@ -151,7 +151,7 @@ docs-dev: docs-install
 # Step 1 — release transaction: stamp Cargo.toml + CHANGELOG <date> and commit
 # on the current branch. Run it on a branch cut from up-to-date `main`
 # (rule 12: the transaction goes through a PR like any other change). After the
-# PR merges, run `just release-tag <version>` on updated `main`.
+# PR merges, run `just release-publish`.
 release version *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -174,7 +174,7 @@ release version *args:
     elif grep -q "^## ${ver} — ${today}" CHANGELOG.md; then
       echo "CHANGELOG ${ver} already dated"
     else
-      echo "warning: no CHANGELOG section for ${ver}; notes rely on generate_release_notes" >&2
+      echo "warning: no CHANGELOG section for ${ver}; notes rely on --generate-notes" >&2
     fi
     if [ -n "$(git status --porcelain -- Cargo.toml CHANGELOG.md)" ]; then
       git add Cargo.toml CHANGELOG.md
@@ -184,38 +184,26 @@ release version *args:
     fi
     if [[ "{{args}}" == *--push* ]]; then
       git push -u origin HEAD
-      echo "==> branch pushed; open the PR, merge it, then run: just release-tag ${ver}"
+      echo "==> branch pushed; open the PR, merge it, then run: just release-publish"
     else
-      echo "==> stamped on $(git branch --show-current); open the PR, merge it, then run: just release-tag ${ver}"
+      echo "==> stamped on $(git branch --show-current); open the PR, merge it, then run: just release-publish"
     fi
 
-# Step 2 — tag the merged release on updated `main` and push the tag. The tag
-# push triggers release.yml; branch protection guards refs/heads/main only, so
-# a tag push is not blocked.
-release-tag version:
+# Step 2 — dispatch the release workflow on remote `main`. The workflow builds
+# every target, verifies the installers, then creates the annotated `v<version>`
+# tag and the GitHub Release at the commit it built. `just release-publish false`
+# is the rehearsal: same build and install checks, no tag and no Release.
+release-publish publish="true":
     #!/usr/bin/env bash
     set -euo pipefail
-    ver="{{version}}"
-    echo "==> release-tag v${ver}"
-    if ! git diff --quiet || ! git diff --cached --quiet; then
-      echo "working tree not clean" >&2; exit 1
-    fi
-    branch="$(git branch --show-current)"
-    if [ "${branch}" != "main" ]; then
-      echo "run on main after the release PR merges (current: ${branch})" >&2; exit 1
-    fi
-    stamped="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)"
-    if [ "${stamped}" != "${ver}" ]; then
-      echo "Cargo.toml is ${stamped}, not ${ver}; merge the release PR first" >&2; exit 1
-    fi
-    if git rev-parse -q --verify "refs/tags/v${ver}" >/dev/null; then
-      [ "$(git rev-parse "v${ver}^{}")" = "$(git rev-parse HEAD)" ] \
-        || { echo "tag v${ver} points at another commit" >&2; exit 1; }
-    else
-      git tag "v${ver}"
-    fi
-    git push origin "v${ver}"
-    echo "==> v${ver} pushed; validate gates the build in release.yml"
+    echo "==> release-publish {{publish}}"
+    case "{{publish}}" in
+      true|false) ;;
+      *) echo "publish must be true or false, got: {{publish}}" >&2; exit 1 ;;
+    esac
+    gh workflow run release.yml --ref main -f "publish={{publish}}"
+    echo "==> latest release run:"
+    gh run list --workflow release.yml --limit 1
 
 provider-smoke:
     @echo "==> provider-smoke"
