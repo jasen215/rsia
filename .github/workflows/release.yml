@@ -50,21 +50,17 @@ jobs:
             os: ubuntu-latest
             asset: linux-amd64
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04-arm
             asset: linux-arm64
     steps:
       - uses: actions/checkout@v7
-      # rusqlite is bundled: the C sources need the target's compiler too.
-      - name: install cross toolchain (linux aarch64)
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      # keyring -> dbus-secret-service -> libdbus-sys needs the dbus headers on Linux.
+      - name: install linux system dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libdbus-1-dev
       - name: add rust target
         run: rustup target add ${{ matrix.target }}
       - name: build
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
         run: cargo build --release --target ${{ matrix.target }} -p rsia-cli
       - name: assemble package
         run: |
@@ -110,6 +106,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: ${{ matrix.target }}
+      - name: install linux system dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-3
       - name: install
         run: |
           set -- rsia-*.tar.gz
