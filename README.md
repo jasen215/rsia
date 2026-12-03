@@ -10,13 +10,30 @@ Website and documentation: <https://jasen215.github.io/rsia/>
 
 One path: install → init → ask → replay.
 
+One line installs the latest release for your platform into
+`${RSIA_INSTALL_DIR:-${PREFIX:-$HOME/.local}/bin}`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.sh | sh
+```
+
+Pin a version, or install a prerelease, by setting `RSIA_VERSION`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.sh | RSIA_VERSION=v0.1.0 sh
+```
+
+Or download a package manually and run the packaged installer (the four suffixes are
+`macos-arm64`, `macos-amd64`, `linux-amd64`, `linux-arm64`):
+
 ```bash
 tar xzf rsia-0.1.0-<platform>-<arch>.tar.gz
 cd rsia-0.1.0-<platform>-<arch>
 ./install.sh        # installs rsia into ${PREFIX:-$HOME/.local}/bin
 ```
 
-`~/.local/bin` must be on your `PATH`; `install.sh` prints the line to add if it is not.
+The install directory must be on your `PATH`; `install.sh` prints the line to add if it is not.
+To uninstall, delete `$RSIA_INSTALL_DIR/rsia` (default `$HOME/.local/bin/rsia`).
 
 ```bash
 rsia service install   # writes and starts the user service unit (the only daemon path)

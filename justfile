@@ -120,7 +120,11 @@ fetch:
     @echo "==> fetch"
     cargo fetch
 
-ci: fmt lint fetch test-selection test bound audit
+ci: fmt lint fetch test-selection test bound audit installer
+
+installer:
+    @echo "==> installer"
+    bash scripts/tests/install-test.sh
 
 docs_site := "docs/site"
 

@@ -74,10 +74,18 @@ jobs:
           cp "target/${{ matrix.target }}/release/rsia" "$stage/rsia"
           cp install.sh "$stage/install.sh"
           tar czf "dist/rsia-${version}-${{ matrix.asset }}.tar.gz" -C dist "rsia-${version}-${{ matrix.asset }}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            ( cd dist && sha256sum "rsia-${version}-${{ matrix.asset }}.tar.gz" \
+              > "rsia-${version}-${{ matrix.asset }}.tar.gz.sha256" )
+          else
+            ( cd dist && shasum -a 256 "rsia-${version}-${{ matrix.asset }}.tar.gz" \
+              > "rsia-${version}-${{ matrix.asset }}.tar.gz.sha256" )
+          fi
+          rm -rf "$stage"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: dist/*.tar.gz
+          path: dist/*
 
   # Installs each package on a runner whose architecture matches the target
   # (AC-5). A red verify job blocks the release job, so a broken or
@@ -104,7 +112,15 @@ jobs:
           name: ${{ matrix.target }}
       - name: install
         run: |
-          tarball=$(ls rsia-*.tar.gz)
+          set -- rsia-*.tar.gz
+          tarball=$1
+          expected=$(cut -d' ' -f1 < "$tarball.sha256")
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual=$(sha256sum "$tarball" | cut -d' ' -f1)
+          else
+            actual=$(shasum -a 256 "$tarball" | cut -d' ' -f1)
+          fi
+          test "$actual" = "$expected"
           tar xzf "$tarball"
           cd rsia-*/
           PREFIX="$HOME/prefix" sh install.sh

@@ -71,6 +71,7 @@ jobs:
       - run: just fmt
       - run: just bound
       - run: just audit
+      - run: just installer
 
   # Clippy checks don't link final binaries, so the root volume is enough on
   # linux. The dbus headers are needed because --all-targets compiles the
