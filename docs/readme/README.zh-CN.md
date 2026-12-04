@@ -26,6 +26,8 @@ RSIA 在你的机器上运行，状态也留在本机。会话、事件日志与
 客户端通过 Unix socket 附加。内核的目标是保持小，整个二进制以启动快、内存占用低为目标：
 Agent 只能修改配置、记忆与产物，不能修改内核本身。
 
+<img src="screenshot-tui.png" width="80%" alt="RSIA TUI running a turn">
+
 ## 能力清单
 
 - **一个二进制。** `rsia` 同时是 CLI、TUI 与 daemon 入口。daemon 作为用户服务运行，
@@ -85,8 +87,6 @@ rsia session attach <id>   # 从第一个事件起重放对话
 用 `rsia doctor` 诊断；每个失败项都会给出可复制的修复命令。运行时错误带
 `data.code`、`data.message`、`data.class` 与 `data.retryable`，目录见
 `crates/rsia-protocol/src/catalog.rs`。安全模型见 `../../SECURITY.md`。
-
-![RSIA TUI running a turn](screenshot-tui.png)
 
 ## 安全
 
