@@ -7,7 +7,6 @@ on:
       - 'docs/site/**'
       - 'docs/error-codes.md'
       - 'docs/doctor-checks.md'
-      - 'CHANGELOG.md'
       - 'SECURITY.md'
       - 'justfile'
       - '.github/workflows/release.yml'

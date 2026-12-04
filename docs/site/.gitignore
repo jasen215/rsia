@@ -5,9 +5,7 @@ node_modules
 # Reference pages generated from repository sources by scripts/sync-reference.mjs.
 reference/error-codes.md
 reference/doctor-checks.md
-project/changelog.md
 project/security.md
 zh-CN/reference/error-codes.md
 zh-CN/reference/doctor-checks.md
-zh-CN/project/changelog.md
 zh-CN/project/security.md

@@ -32,16 +32,6 @@ const sources = [
     },
   },
   {
-    source: 'CHANGELOG.md',
-    english: 'project/changelog.md',
-    chinese: 'zh-CN/project/changelog.md',
-    title: { en: 'Changelog', zh: '变更日志' },
-    description: {
-      en: 'Release notes for rsia.',
-      zh: 'rsia 的版本变更记录。',
-    },
-  },
-  {
     source: 'SECURITY.md',
     english: 'project/security.md',
     chinese: 'zh-CN/project/security.md',
