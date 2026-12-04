@@ -26,7 +26,9 @@ RSIA 在你的机器上运行，状态也留在本机。会话、事件日志与
 客户端通过 Unix socket 附加。内核的目标是保持小，整个二进制以启动快、内存占用低为目标：
 Agent 只能修改配置、记忆与产物，不能修改内核本身。
 
-<img src="screenshot-tui.png" width="80%" alt="RSIA TUI running a turn">
+<p align="center">
+  <img src="screenshot-tui.png" width="80%" alt="RSIA TUI running a turn">
+</p>
 
 ## 能力清单
 

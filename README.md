@@ -29,7 +29,9 @@ to stay small, and the binary is meant to start fast and keep a low memory
 footprint: agents change configuration, memory, and artifacts, never the kernel
 itself.
 
-<img src="docs/readme/screenshot-tui.png" width="80%" alt="RSIA TUI running a turn">
+<p align="center">
+  <img src="docs/readme/screenshot-tui.png" width="80%" alt="RSIA TUI running a turn">
+</p>
 
 ## What you get
 
