@@ -270,7 +270,8 @@ fn approval_and_turn_events_patch_facts_without_nodes() {
             "tool_id": "shell",
             "turn_id": TURN,
             "summary": "run rm",
-            "deadline": 0
+            "deadline": 0,
+            "can_remember": true
         }),
     );
     mapper.apply(&mut page, &requested);
@@ -336,6 +337,44 @@ fn a_live_approval_without_can_remember_omits_the_project_option() {
             "turn_id": TURN,
             "summary": "run rm",
             "deadline": 0,
+            "suggestions": [{
+                "scope": "project",
+                "matcher": {"type": "command_prefix", "argv": ["rm"]},
+                "summary": "always allow rm (this project)"
+            }]
+        }),
+    );
+    mapper.apply(&mut page, &requested);
+    let pending = page.facts.pending_interaction.clone().unwrap();
+    let ids: Vec<&str> = pending
+        .options
+        .iter()
+        .map(|option| option.id.as_str())
+        .collect();
+    assert_eq!(ids, ["allow_once", "deny"], "`a` is not offered");
+    assert_eq!(pending.can_remember, None);
+    assert_eq!(pending.suggestions.len(), 1);
+    assert_eq!(
+        pending.suggestions[0].summary,
+        "always allow rm (this project)"
+    );
+}
+
+#[test]
+fn a_live_approval_with_can_remember_false_omits_the_project_option() {
+    let mut page = empty_page();
+    let mut mapper = Mapper::new();
+    let requested = session_envelope(
+        "approval.requested",
+        1,
+        2,
+        json!({
+            "approval_id": "a",
+            "kind": "tool",
+            "tool_id": "shell",
+            "turn_id": TURN,
+            "summary": "run rm",
+            "deadline": 0,
             "can_remember": false,
             "suggestions": [{
                 "scope": "project",
@@ -353,11 +392,36 @@ fn a_live_approval_without_can_remember_omits_the_project_option() {
         .collect();
     assert_eq!(ids, ["allow_once", "deny"], "`a` is not offered");
     assert_eq!(pending.can_remember, Some(false));
-    assert_eq!(pending.suggestions.len(), 1);
-    assert_eq!(
-        pending.suggestions[0].summary,
-        "always allow rm (this project)"
+}
+
+#[test]
+fn a_live_approval_with_an_undecodable_suggestion_keeps_the_fallback_label() {
+    let mut page = empty_page();
+    let mut mapper = Mapper::new();
+    let requested = session_envelope(
+        "approval.requested",
+        1,
+        2,
+        json!({
+            "approval_id": "a",
+            "kind": "tool",
+            "tool_id": "shell",
+            "turn_id": TURN,
+            "summary": "run rm",
+            "deadline": 0,
+            "can_remember": true,
+            "suggestions": "not-an-array"
+        }),
     );
+    mapper.apply(&mut page, &requested);
+    let pending = page.facts.pending_interaction.clone().unwrap();
+    let project = pending
+        .options
+        .iter()
+        .find(|option| option.id == "always_allow")
+        .expect("the project option exists");
+    assert_eq!(project.label, "Always allow");
+    assert_eq!(pending.can_remember, Some(true));
 }
 
 #[test]

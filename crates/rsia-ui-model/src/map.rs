@@ -435,7 +435,7 @@ impl Mapper {
                             title: title.to_string(),
                             detail: detail.to_string(),
                             options: approval_options(
-                                can_remember != Some(false),
+                                can_remember == Some(true),
                                 can_remember_session == Some(true),
                                 suggestions
                                     .first()
