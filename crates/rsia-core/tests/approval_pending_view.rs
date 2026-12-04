@@ -156,3 +156,16 @@ fn a_network_request_publishes_no_tool_ids_and_a_host_display() {
         Some(rsia_protocol::ApprovalKind::Network),
     );
 }
+
+#[test]
+fn a_non_rememberable_tool_request_publishes_an_explicit_false() {
+    let (broker, sender, clock, session, agent) = wait_fixture();
+    let abort = rsia_core::turn::AbortCell::new();
+    let mut request = pending_request(session, agent);
+    request.meta.rememberable = false;
+    let _pending = broker.request(request, &clock, &abort);
+
+    let requests = sender.requests.lock().unwrap();
+    let (_, payload) = requests.last().expect("the request was sent");
+    assert_eq!(payload.can_remember, Some(false));
+}

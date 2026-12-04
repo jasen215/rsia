@@ -26,7 +26,17 @@ pub fn approval_requested(session: SessionId, approval_id: &str) -> Notification
         session,
         1,
         Timestamp::from_millis(0),
-        serde_json::json!({"approval_id": approval_id, "tool_id": "bash", "summary": "run ls"}),
+        serde_json::json!({
+            "approval_id": approval_id,
+            "tool_id": "bash",
+            "summary": "run ls",
+            "can_remember": true,
+            "suggestions": [{
+                "scope": "project",
+                "matcher": {"type": "command_prefix", "argv": ["ls"]},
+                "summary": "always allow ls (this project)"
+            }]
+        }),
     )
 }
 

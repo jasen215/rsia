@@ -362,13 +362,10 @@ impl ApprovalBroker {
                 .iter()
                 .map(suggestion_view)
                 .collect(),
-            // A network approval always states that no rule may be persisted
-            // (spec 45.5 §3.2); a tool approval keeps the older omitted form.
-            can_remember: if request.kind == ApprovalKind::Network {
-                Some(request.meta.rememberable)
-            } else {
-                request.meta.rememberable.then_some(true)
-            },
+            // Every approval states whether a rule may be persisted, so a
+            // client can treat a missing field as "not rememberable" without
+            // guessing (spec 198).
+            can_remember: Some(request.meta.rememberable),
             can_remember_session: can_remember_session.then_some(true),
             display: request.display.clone(),
         };

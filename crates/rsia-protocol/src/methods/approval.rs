@@ -134,6 +134,9 @@ pub struct ApprovalRequestedPayload {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suggestions: Vec<crate::methods::permissions::ApprovalSuggestionView>,
     /// Whether a persistent rule may let this call run without a prompt.
+    ///
+    /// The current producer always sets this; `None` is only produced by
+    /// older producers and means the same as `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_remember: Option<bool>,
     /// Whether a session grant may let matching calls run without a prompt.
