@@ -49,6 +49,9 @@ itself.
 
 ## Quick start
 
+**Requirements:** macOS or Linux; no Node.js, Python, or other runtime is needed;
+the install directory must be on your `PATH`.
+
 One path: install → init → ask → replay.
 
 One line installs the latest release for your platform into
@@ -88,6 +91,8 @@ rsia session attach <id>   # replay the transcript from the first event
 Diagnose with `rsia doctor`; every failure names a copyable command. Runtime errors carry
 `data.code`, `data.message`, `data.class`, and `data.retryable`; the catalog is in
 `crates/rsia-protocol/src/catalog.rs`. The security model is in `SECURITY.md`.
+
+![RSIA TUI running a turn](docs/readme/screenshot-tui.png)
 
 ## Layout
 

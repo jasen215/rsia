@@ -44,19 +44,46 @@ Agent 只能修改配置、记忆与产物，不能修改内核本身。
 
 ## 快速开始
 
-一行安装当前平台的最新稳定版：
+**环境要求：** macOS 或 Linux；不需要 Node.js、Python 或其它运行时；安装目录需要在 `PATH` 中。
+
+一行安装当前平台的最新版本到 `${RSIA_INSTALL_DIR:-${PREFIX:-$HOME/.local}/bin}`：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.sh | sh
 ```
 
-固定版本或安装预发布：
+固定版本或安装预发布，设置 `RSIA_VERSION`：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.sh | RSIA_VERSION=v0.1.0 sh
 ```
 
-安装目录是 `${RSIA_INSTALL_DIR:-${PREFIX:-$HOME/.local}/bin}`，需要把它加入 `PATH`。卸载只需删除 `$RSIA_INSTALL_DIR/rsia`。手动下载安装包见[安装](https://jasen215.github.io/rsia/zh-CN/getting-started/installation)，安装后的初始化与服务步骤见[快速上手](https://jasen215.github.io/rsia/zh-CN/getting-started/quick-start)。
+也可以手动下载安装包并运行包内安装器（四个后缀为
+`macos-arm64`、`macos-amd64`、`linux-amd64`、`linux-arm64`）：
+
+```bash
+tar xzf rsia-0.1.0-<platform>-<arch>.tar.gz
+cd rsia-0.1.0-<platform>-<arch>
+./install.sh        # 安装到 ${PREFIX:-$HOME/.local}/bin
+```
+
+安装目录需要在 `PATH` 中；`install.sh` 会打印需要添加的那一行。
+重复同一命令即升级；用 `RSIA_VERSION` 固定旧 tag 即回滚。
+卸载只需删除 `$RSIA_INSTALL_DIR/rsia`（默认 `$HOME/.local/bin/rsia`）。
+
+```bash
+rsia service install   # 写入并启动用户服务单元（唯一的 daemon 路径）
+rsia init              # 依次询问 Provider、模型、密钥与工作区，写入配置
+rsia ask "hello"       # 运行一个回合，打印回复
+rsia session list      # 找到该回合的会话 id
+rsia session attach <id>   # 从第一个事件起重放对话
+```
+
+用 `rsia doctor` 诊断；每个失败项都会给出可复制的修复命令。运行时错误带
+`data.code`、`data.message`、`data.class` 与 `data.retryable`，目录见
+`crates/rsia-protocol/src/catalog.rs`。安全模型见 `../../SECURITY.md`。
+
+![RSIA TUI running a turn](screenshot-tui.png)
 
 ## 目录结构
 
