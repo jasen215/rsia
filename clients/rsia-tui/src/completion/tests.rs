@@ -287,7 +287,7 @@ fn the_anchor_falls_back_to_the_editor() {
             width: 80,
             height: 6,
         },
-        todo_strip: None,
+        activity_strip: None,
         composer_status: None,
         editor: ratatui::layout::Rect {
             x: 0,

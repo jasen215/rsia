@@ -293,13 +293,22 @@ pub fn assistant_with_reasoning_and_tool_result(result_lines: usize) -> UiNode {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    tool_node(None, ToolStatus::Ok, Some(1_200), &body, false, None)
+    tool_node(
+        "bash",
+        None,
+        ToolStatus::Ok,
+        Some(1_200),
+        &body,
+        false,
+        None,
+    )
 }
 
 /// A running child tool call.
 pub fn child_call() -> UiNode {
     let parent = ToolCallId::new();
     tool_node(
+        "bash",
         Some(parent),
         ToolStatus::Running,
         Some(300),
@@ -312,6 +321,7 @@ pub fn child_call() -> UiNode {
 /// A failed call that still carries a receipt.
 pub fn failed_call_with_receipt() -> UiNode {
     tool_node(
+        "bash",
         None,
         ToolStatus::Failed,
         Some(40),
@@ -322,6 +332,7 @@ pub fn failed_call_with_receipt() -> UiNode {
 }
 
 fn tool_node(
+    tool: &str,
     parent_call_id: Option<ToolCallId>,
     status: ToolStatus,
     elapsed_ms: Option<u64>,
@@ -332,7 +343,7 @@ fn tool_node(
     node(UiNodeKind::ToolCall {
         call_id: ToolCallId::new(),
         parent_call_id,
-        tool: "bash".to_string(),
+        tool: tool.to_string(),
         args_summary: "echo fixture".to_string(),
         status,
         elapsed_ms,
@@ -340,6 +351,13 @@ fn tool_node(
         truncated,
         receipt,
     })
+}
+
+/// A `ToolCall` card with the given id, tool name, and status.
+pub fn activity_card(id: &str, tool: &str, status: ToolStatus) -> UiNode {
+    let mut node = tool_node(tool, None, status, None, "", false, None);
+    node.id = UiNodeId(id.to_string());
+    node
 }
 
 fn node(kind: UiNodeKind) -> UiNode {
@@ -392,7 +410,15 @@ pub fn tool_card(
     truncated: bool,
     receipt: Option<ReceiptId>,
 ) -> UiNode {
-    let mut node = tool_node(None, status, elapsed_ms, result_summary, truncated, receipt);
+    let mut node = tool_node(
+        "bash",
+        None,
+        status,
+        elapsed_ms,
+        result_summary,
+        truncated,
+        receipt,
+    );
     if let UiNodeKind::ToolCall {
         args_summary: args, ..
     } = &mut node.kind
@@ -460,47 +486,19 @@ pub fn view_with_unknown_middle() -> TuiView {
     ])
 }
 
-fn todo(version: u64, items: Vec<(&str, TodoStatus)>) -> TodoView {
+/// A todo list built from `(content, status)` pairs.
+pub fn todo(version: u64, items: &[(&str, TodoStatus)]) -> TodoView {
     TodoView {
         version,
         items: items
-            .into_iter()
+            .iter()
             .map(|(content, status)| TodoItemView {
-                content: content.to_string(),
-                status,
+                content: (*content).to_string(),
+                status: *status,
             })
             .collect(),
         fingerprint: "fixture".to_string(),
     }
-}
-
-/// A list whose every item is cancelled, so the strip is omitted.
-pub fn all_cancelled() -> TodoView {
-    todo(
-        1,
-        vec![
-            ("gone", TodoStatus::Cancelled),
-            ("also gone", TodoStatus::Cancelled),
-        ],
-    )
-}
-
-/// A todo with no items at all.
-pub fn empty_todo() -> TodoView {
-    todo(1, Vec::new())
-}
-
-/// Four items, one completed, two in progress; the strip names the first.
-pub fn todo_with_two_in_progress() -> TodoView {
-    todo(
-        2,
-        vec![
-            ("done", TodoStatus::Completed),
-            ("first", TodoStatus::InProgress),
-            ("second", TodoStatus::InProgress),
-            ("later", TodoStatus::Pending),
-        ],
-    )
 }
 
 /// Facts with a model, effort, half-full context, and a cost.

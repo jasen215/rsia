@@ -182,12 +182,12 @@ pub fn render_buffer(view: &TuiView, width: u16, height: u16) -> Buffer {
     draw_top_bar(view, plan.top_bar, &mut buffer);
     view::draw_transcript(view, plan.transcript, &mut buffer);
 
-    // The unified panel owns the content area when open, so the todo strip
+    // The unified panel owns the content area when open, so the activity strip
     // yields along with the composer status row and returns on close
     // (spec 60.18 §3.5).
     if !overlay_open
-        && let Some(rect) = plan.todo_strip
-        && let Some(strip) = render_strip(view.page.facts.todo.as_ref(), rect.width)
+        && let Some(rect) = plan.activity_strip
+        && let Some(strip) = render_strip(&view.page, rect.width)
     {
         Paragraph::new(strip).render(rect, &mut buffer);
     }

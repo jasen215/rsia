@@ -1,71 +1,14 @@
-//! The one-row Todo strip and the unified todos panel content (spec 62 §3,
-//! 62.1 §3).
+//! The unified todos panel content (spec 62 §3, 62.1 §3).
 //!
-//! Both borrow `UiFacts.todo` directly. They never re-project, never cache, and
-//! never treat `content` as a key: duplicate content stays separate rows.
-//! `None`, an empty list, an all-cancelled list, and an all-completed list
-//! produce no strip.
+//! It borrows `UiFacts.todo` directly. It never re-projects, never caches, and
+//! never treats `content` as a key: duplicate content stays separate rows.
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use rsia_ui_model::{TodoCounts, TodoItemView, TodoStatus, TodoView, current_todo, todo_counts};
-use unicode_width::UnicodeWidthStr;
+use rsia_ui_model::{TodoItemView, TodoStatus, TodoView, todo_counts};
 
 use crate::theme::theme;
-use crate::view::surface::clean_single_line;
-pub use crate::view::surface::truncate_display;
-
-/// The minimum width at which the strip shows ` · current`.
-pub const STRIP_FULL_WIDTH: u16 = 40;
-
-/// The minimum width at which the strip is drawn at all.
-pub const STRIP_MIN_WIDTH: u16 = 12;
-
-/// The strip summary: `[todo] done/total · first in_progress`.
-///
-/// Returns `None` when there is no list, nothing unfinished, or the width is
-/// below [`STRIP_MIN_WIDTH`]. Only `current` is truncated; `[todo]` and the
-/// counts keep their columns.
-#[must_use]
-pub fn render_strip(todo: Option<&TodoView>, width: u16) -> Option<Line<'static>> {
-    let todo = todo?;
-    let counts = todo_counts(todo);
-    if !strip_visible_counts(counts, width) {
-        return None;
-    }
-
-    let prefix = format!("[todo] {}/{}", counts.completed, counts.total);
-    if width < STRIP_FULL_WIDTH {
-        return Some(Line::from(truncate_display(&prefix, width)));
-    }
-    let Some(item) = current_todo(todo) else {
-        return Some(Line::from(truncate_display(&prefix, width)));
-    };
-    let current = clean_single_line(&item.content);
-    let remaining = usize::from(width).saturating_sub(prefix.width() + 3);
-    if current.is_empty() || remaining == 0 {
-        return Some(Line::from(truncate_display(&prefix, width)));
-    }
-    let budget = u16::try_from(remaining).unwrap_or(u16::MAX);
-    let current = truncate_display(&current, budget);
-    Some(Line::from(format!("{prefix} · {current}")))
-}
-
-/// Whether the strip reserves a row for `counts` at `width`.
-///
-/// `todo_counts` excludes cancelled items from `total`, so
-/// `completed < total` is exactly "some pending or in-progress item remains".
-fn strip_visible_counts(counts: TodoCounts, width: u16) -> bool {
-    width >= STRIP_MIN_WIDTH && counts.completed < counts.total
-}
-
-/// Whether the strip reserves a row at `width`.
-///
-/// It shows only while some item is still pending or in progress: an empty,
-/// all-cancelled, or all-completed list reserves no row (spec 62.1 §3.4).
-pub(crate) fn strip_visible(todo: Option<&TodoView>, width: u16) -> bool {
-    todo.is_some_and(|todo| strip_visible_counts(todo_counts(todo), width))
-}
+use crate::view::surface::{clean_single_line, truncate_display};
 
 /// The unified panel title for the current list (spec 60.18).
 ///

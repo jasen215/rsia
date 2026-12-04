@@ -1,4 +1,4 @@
-//! Bottom bar, Todo strip and panel, and the approval modal.
+//! Bottom bar, the activity strip, the todos panel, and the approval modal.
 
 mod support;
 
@@ -6,25 +6,338 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
 use ratatui::text::Line;
 use rsia_tui::approval::ApprovalFocus;
-use rsia_tui::{ResumeStatus, interaction_modal, layout, render_strip, status_rows};
-use rsia_ui_model::{UiFacts, UiModel, UsageView};
+use rsia_tui::view::activity::strip_visible;
+use rsia_tui::{
+    ResumeStatus, TuiView, interaction_modal, layout, render_buffer, render_strip, status_rows,
+};
+use rsia_ui_model::{TodoItemView, TodoStatus, TodoView, ToolStatus, UiFacts, UiModel, UsageView};
 use support::{
-    all_cancelled, empty_todo, facts, headless_text, interaction, todo_with_two_in_progress, view,
-    view_with_interaction,
+    activity_card, facts, headless_text, interaction, notice, todo, view, view_with_interaction,
+    view_with_nodes, view_with_todo,
 };
 use unicode_width::UnicodeWidthStr;
 
-#[test]
-fn no_todo_strip_when_there_is_no_todo_or_everything_is_cancelled() {
-    assert!(render_strip(None, 80).is_none());
-    assert!(render_strip(Some(&all_cancelled()), 80).is_none());
-    assert!(render_strip(Some(&empty_todo()), 80).is_none());
+fn activity_view() -> TuiView {
+    let mut view = view();
+    view.page.facts.todo = Some(todo(
+        1,
+        &[
+            ("a", TodoStatus::Completed),
+            ("b", TodoStatus::Completed),
+            ("c", TodoStatus::Completed),
+            ("d", TodoStatus::Completed),
+            ("hidden current", TodoStatus::Pending),
+            ("f", TodoStatus::InProgress),
+        ],
+    ));
+    view.page.nodes = (0..5)
+        .map(|index| {
+            activity_card(
+                &format!("call:delegate:{index}"),
+                "task_delegate",
+                ToolStatus::Running,
+            )
+        })
+        .chain((0..3).map(|index| {
+            activity_card(
+                &format!("call:shell:{index}"),
+                "shell_exec",
+                ToolStatus::Running,
+            )
+        }))
+        .collect();
+    view
 }
 
 #[test]
-fn the_strip_shows_completed_over_total_and_the_first_in_progress() {
-    let line = render_strip(Some(&todo_with_two_in_progress()), 80).unwrap();
-    assert!(line.to_string().contains("[todo] 1/4 · first"));
+fn ac1_the_strip_shows_todo_progress_and_both_running_counts() {
+    let view = activity_view();
+    assert_eq!(
+        render_strip(&view.page, 80).unwrap().to_string(),
+        "[todo] 4/6 · [subagent] 5 · [shell] 3"
+    );
+}
+
+#[test]
+fn ac2_the_strip_never_prints_a_todo_item() {
+    let view = activity_view();
+    let line = render_strip(&view.page, 200).unwrap().to_string();
+    assert_eq!(line, "[todo] 4/6 · [subagent] 5 · [shell] 3");
+    assert!(!line.contains("hidden current"), "line: {line}");
+    assert_eq!(line.matches(" · ").count(), 2, "line: {line}");
+}
+
+#[test]
+fn ac3_a_todo_without_an_open_item_yields_no_segment() {
+    for list in [
+        todo(
+            1,
+            &[("a", TodoStatus::Completed), ("b", TodoStatus::Completed)],
+        ),
+        todo(1, &[("a", TodoStatus::Cancelled)]),
+        todo(1, &[]),
+    ] {
+        let mut view = view();
+        view.page.facts.todo = Some(list);
+        assert!(render_strip(&view.page, 80).is_none());
+        assert!(
+            layout::plan(Rect::new(0, 0, 80, 24), &view)
+                .activity_strip
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn a_finished_todo_keeps_the_row_when_another_segment_has_content() {
+    let mut view = view();
+    view.page.facts.todo = Some(todo(
+        1,
+        &[("a", TodoStatus::Completed), ("b", TodoStatus::Completed)],
+    ));
+    view.page.nodes = vec![activity_card(
+        "call:1",
+        "task.delegate",
+        ToolStatus::Running,
+    )];
+    assert_eq!(
+        render_strip(&view.page, 80).unwrap().to_string(),
+        "[subagent] 1"
+    );
+    assert!(
+        layout::plan(Rect::new(0, 0, 80, 24), &view)
+            .activity_strip
+            .is_some()
+    );
+}
+
+#[test]
+fn ac4_zero_segments_do_not_print() {
+    let mut view = view();
+    view.page.nodes = vec![
+        activity_card("call:1", "task_delegate", ToolStatus::Ok),
+        activity_card("call:2", "shell_exec", ToolStatus::Cancelled),
+    ];
+    assert!(render_strip(&view.page, 80).is_none());
+
+    let mut with_todo = view_with_todo();
+    with_todo.page.nodes = view.page.nodes.clone();
+    assert_eq!(
+        render_strip(&with_todo.page, 80).unwrap().to_string(),
+        "[todo] 0/1"
+    );
+}
+
+#[test]
+fn ac5_visibility_and_layout_agree() {
+    let empty = view();
+    assert!(!strip_visible(&empty.page, 80));
+    assert!(
+        layout::plan(Rect::new(0, 0, 80, 24), &empty)
+            .activity_strip
+            .is_none()
+    );
+
+    let todo = view_with_todo();
+    assert!(strip_visible(&todo.page, 80));
+    assert_eq!(
+        layout::plan(Rect::new(0, 0, 80, 24), &todo)
+            .activity_strip
+            .map(|rect| rect.height),
+        Some(1)
+    );
+}
+
+#[test]
+fn queued_and_preparing_calls_count_as_activity() {
+    for status in [
+        ToolStatus::Queued,
+        ToolStatus::Preparing,
+        ToolStatus::Running,
+    ] {
+        let mut view = view();
+        view.page.nodes = vec![activity_card("call:1", "task.delegate", status)];
+        assert_eq!(
+            render_strip(&view.page, 80).unwrap().to_string(),
+            "[subagent] 1",
+            "status: {status:?}"
+        );
+    }
+}
+
+#[test]
+fn ac7_both_tool_name_spellings_count() {
+    for (tool, expected) in [
+        ("task_delegate", "[subagent] 1"),
+        ("task.delegate", "[subagent] 1"),
+        ("shell_exec", "[shell] 1"),
+        ("shell.exec", "[shell] 1"),
+    ] {
+        let mut view = view();
+        view.page.nodes = vec![activity_card("call:1", tool, ToolStatus::Running)];
+        assert_eq!(
+            render_strip(&view.page, 80).unwrap().to_string(),
+            expected,
+            "tool: {tool}"
+        );
+    }
+
+    let mut mixed = view();
+    mixed.page.nodes = vec![
+        activity_card("call:1", "task.delegate", ToolStatus::Running),
+        activity_card("call:2", "shell_exec", ToolStatus::Running),
+    ];
+    assert_eq!(
+        render_strip(&mixed.page, 80).unwrap().to_string(),
+        "[subagent] 1 · [shell] 1"
+    );
+}
+
+#[test]
+fn ac8_terminal_and_unknown_cards_do_not_count() {
+    for status in [
+        ToolStatus::Ok,
+        ToolStatus::Failed,
+        ToolStatus::Denied,
+        ToolStatus::Timeout,
+        ToolStatus::Cancelled,
+        ToolStatus::Unknown,
+    ] {
+        let mut view = view();
+        view.page.nodes = vec![
+            activity_card("call:1", "task_delegate", status),
+            activity_card("call:2", "shell_exec", status),
+        ];
+        assert!(render_strip(&view.page, 80).is_none(), "status: {status:?}");
+    }
+}
+
+#[test]
+fn ac9_the_strip_uses_the_hint_style() {
+    let mut view = view_with_nodes(vec![notice("body")]);
+    view.page.facts.todo = Some(todo(1, &[("open", TodoStatus::Pending)]));
+    let line = render_strip(&view.page, 80).unwrap();
+    assert_eq!(line.style.fg, None);
+    assert!(line.style.add_modifier.contains(Modifier::DIM));
+
+    let frame = render_buffer(&view, 80, 24);
+    let rect = layout::plan(Rect::new(0, 0, 80, 24), &view)
+        .activity_strip
+        .expect("the strip reserves a row");
+    let expected = "[todo] 0/1";
+    let text_width = u16::try_from(expected.width()).expect("the text fits in u16");
+    let rendered: String = (rect.x..rect.x + text_width)
+        .map(|x| frame[(x, rect.y)].symbol().to_string())
+        .collect();
+    assert_eq!(rendered, expected);
+    for x in rect.x..rect.x + text_width {
+        let cell = &frame[(x, rect.y)];
+        assert!(
+            cell.style().add_modifier.contains(Modifier::DIM),
+            "cell at ({x}, {}) is not dim",
+            rect.y
+        );
+        assert_eq!(
+            cell.style().fg,
+            Some(Color::Reset),
+            "cell at ({x}, {}) is not default coloured",
+            rect.y
+        );
+    }
+}
+
+#[test]
+fn the_strip_drops_segments_from_the_tail() {
+    let view = activity_view();
+    for (width, expected) in [
+        (80_u16, "[todo] 4/6 · [subagent] 5 · [shell] 3"),
+        (37, "[todo] 4/6 · [subagent] 5 · [shell] 3"),
+        (25, "[todo] 4/6 · [subagent] 5"),
+        (20, "[todo] 4/6"),
+        (12, "[todo] 4/6"),
+    ] {
+        assert_eq!(
+            render_strip(&view.page, width).unwrap().to_string(),
+            expected,
+            "width: {width}"
+        );
+    }
+    assert!(render_strip(&view.page, 11).is_none());
+}
+
+#[test]
+fn a_lone_wide_segment_is_truncated_to_the_width() {
+    let mut view = view();
+    view.page.nodes = (0..12)
+        .map(|index| {
+            activity_card(
+                &format!("call:{index}"),
+                "task_delegate",
+                ToolStatus::Running,
+            )
+        })
+        .collect();
+    assert_eq!(
+        render_strip(&view.page, 12).unwrap().to_string(),
+        "[subagent] …"
+    );
+    assert_eq!(
+        render_strip(&view.page, 13).unwrap().to_string(),
+        "[subagent] 12"
+    );
+}
+
+#[test]
+fn a_three_digit_todo_count_truncates_at_the_minimum_width() {
+    let items = (0..200)
+        .map(|index| TodoItemView {
+            content: format!("item {index}"),
+            status: if index < 100 {
+                TodoStatus::Completed
+            } else {
+                TodoStatus::Pending
+            },
+        })
+        .collect();
+    let mut view = view();
+    view.page.facts.todo = Some(TodoView {
+        version: 1,
+        items,
+        fingerprint: "fixture".to_string(),
+    });
+    assert_eq!(
+        render_strip(&view.page, 12).unwrap().to_string(),
+        "[todo] 100/…"
+    );
+}
+
+fn activity_pages() -> Vec<TuiView> {
+    let mut subagent = view();
+    subagent.page.nodes = vec![activity_card(
+        "call:1",
+        "task.delegate",
+        ToolStatus::Running,
+    )];
+    let mut shell = view();
+    shell.page.nodes = vec![activity_card("call:1", "shell.exec", ToolStatus::Running)];
+    vec![view(), view_with_todo(), subagent, shell, activity_view()]
+}
+
+#[test]
+fn ac6_visibility_and_width_hold_at_every_width() {
+    for view in activity_pages() {
+        for width in 0..=200 {
+            let visible = strip_visible(&view.page, width);
+            let rendered = render_strip(&view.page, width);
+            assert_eq!(visible, rendered.is_some(), "width: {width}");
+            if let Some(line) = rendered {
+                assert!(
+                    line.to_string().width() <= usize::from(width),
+                    "width: {width}, line: {line}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

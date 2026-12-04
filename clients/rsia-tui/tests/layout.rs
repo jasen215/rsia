@@ -59,7 +59,7 @@ fn a_normal_screen_has_every_region() {
 fn a_fully_decorated_screen_shows_every_region() {
     let plan = plan(Rect::new(0, 0, 120, 40), &decorated(5, 8));
     assert!(plan.hints.is_some());
-    assert_eq!(plan.todo_strip.map(|rect| rect.height), Some(1));
+    assert_eq!(plan.activity_strip.map(|rect| rect.height), Some(1));
     assert!(plan.composer_status.is_some());
     assert_eq!(plan.editor.height, 8);
     assert!(plan.transcript.height > 3);
@@ -73,7 +73,7 @@ fn height_compression_hides_hints_then_merges_status_then_drops_context() {
     let tight = plan(Rect::new(0, 0, 80, 14), &view());
     assert!(tight.hints.is_none());
     let tighter = plan(Rect::new(0, 0, 80, 12), &view_with_todo());
-    assert!(tighter.todo_strip.is_some());
+    assert!(tighter.activity_strip.is_some());
     assert!(tighter.transcript.height >= 3);
     assert!(tighter.transcript.height < full.transcript.height);
 }
@@ -85,14 +85,14 @@ fn decorated_compression_hides_hints_before_dropping_context() {
     let full = plan(Rect::new(0, 0, 120, 23), &view);
     assert!(full.hints.is_some());
     assert_eq!(full.status.height, 1);
-    assert!(full.todo_strip.is_some());
+    assert!(full.activity_strip.is_some());
     assert!(full.composer_status.is_some());
 
     // Hints go first, while status, the strip, and the context survive.
     let hints_dropped = plan(Rect::new(0, 0, 120, 15), &view);
     assert!(hints_dropped.hints.is_none());
     assert_eq!(hints_dropped.status.height, 1);
-    assert!(hints_dropped.todo_strip.is_some());
+    assert!(hints_dropped.activity_strip.is_some());
     assert!(hints_dropped.composer_status.is_some());
     assert!(hints_dropped.transcript.height >= 3);
 
@@ -100,7 +100,7 @@ fn decorated_compression_hides_hints_before_dropping_context() {
     let tightest = plan(Rect::new(0, 0, 120, 13), &view);
     assert!(tightest.composer_status.is_none());
     assert!(tightest.transcript.height >= 3);
-    assert!(tightest.todo_strip.is_some());
+    assert!(tightest.activity_strip.is_some());
 }
 
 #[test]
@@ -119,6 +119,13 @@ fn below_the_minimum_reports_too_small_and_never_underflows() {
     let degraded = plan(Rect::new(0, 0, 39, 24), &view());
     assert!(!degraded.too_small);
     assert_eq!(degraded.status.height, 1);
+
+    let narrow_view = view_with_todo();
+    let narrow_plan = plan(Rect::new(0, 0, 19, 24), &narrow_view);
+    assert!(narrow_plan.too_small);
+    assert!(narrow_plan.activity_strip.is_none());
+    let narrow = support::headless_text(&narrow_view, 19, 24);
+    assert!(!narrow.contains("[todo]"), "{narrow}");
 }
 
 #[test]
@@ -133,8 +140,16 @@ fn an_open_todo_panel_does_not_reserve_layout_rows() {
 #[test]
 fn the_layout_strip_matches_the_strip_width_floor() {
     let view = view_with_todo();
-    assert!(plan(Rect::new(0, 0, 20, 24), &view).todo_strip.is_some());
-    assert!(plan(Rect::new(0, 0, 40, 24), &view).todo_strip.is_some());
+    assert!(
+        plan(Rect::new(0, 0, 20, 24), &view)
+            .activity_strip
+            .is_some()
+    );
+    assert!(
+        plan(Rect::new(0, 0, 40, 24), &view)
+            .activity_strip
+            .is_some()
+    );
 }
 
 #[test]
@@ -195,7 +210,7 @@ fn a_decorated_minimum_screen_still_tiles_and_keeps_the_transcript_floor() {
     let regions = [
         Some(plan.top_bar),
         Some(plan.transcript),
-        plan.todo_strip,
+        plan.activity_strip,
         plan.composer_status,
         Some(plan.editor),
         Some(plan.status),
@@ -210,7 +225,7 @@ fn a_decorated_minimum_screen_still_tiles_and_keeps_the_transcript_floor() {
     assert_eq!(y, area.y + area.height);
 }
 
-/// A view with a todo strip, a transcript node, and a long draft.
+/// A view with an activity strip, a transcript node, and a long draft.
 fn decorated(items: usize, draft_lines: usize) -> TuiView {
     let mut view = view();
     view.page.facts.todo = Some(TodoView {

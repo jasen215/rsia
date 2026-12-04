@@ -85,7 +85,7 @@ fn ac20_terminal_and_headless_use_the_same_buffer() {
 #[test]
 fn ac7_a_todo_notification_without_todos_leaves_the_strip_empty_until_a_page_arrives() {
     let mut view = view();
-    assert!(render_strip(view.page.facts.todo.as_ref(), 80).is_none());
+    assert!(render_strip(&view.page, 80).is_none());
 
     let mut mapper = Mapper::new();
     // A partial `todo.updated` payload has no `todos` array at all.
@@ -95,13 +95,13 @@ fn ac7_a_todo_notification_without_todos_leaves_the_strip_empty_until_a_page_arr
         ApplyReport::NeedsPage
     );
     assert!(
-        render_strip(view.page.facts.todo.as_ref(), 80).is_none(),
+        render_strip(&view.page, 80).is_none(),
         "a partial todo event must not render a partial strip"
     );
 
     // The follow-up page carries the complete facts.
     view.page = view_with_todo().page;
-    let strip = render_strip(view.page.facts.todo.as_ref(), 80).unwrap();
+    let strip = render_strip(&view.page, 80).unwrap();
     assert!(strip.to_string().contains("[todo] 0/1"), "strip: {strip}");
 }
 
@@ -133,8 +133,8 @@ fn ac17_reset_rewinds_the_transcript_and_the_todo_facts() {
 
     let todo = view.page.facts.todo.as_ref().unwrap();
     assert_eq!(todo.version, 1, "rewind may lower the todo version");
-    let strip = render_strip(Some(todo), 80).unwrap();
-    assert!(strip.to_string().contains("[todo] 0/1 · restart"));
+    let strip = render_strip(&view.page, 80).unwrap();
+    assert!(strip.to_string().contains("[todo] 0/1"));
 }
 
 /// A `todo.updated` envelope whose payload omits the complete `todos` array.

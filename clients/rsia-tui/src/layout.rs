@@ -3,8 +3,8 @@
 //! [`plan`] turns a terminal [`Rect`] and a [`TuiView`] into named regions. It
 //! never renders: the renderer reads the regions and fills cells. Degradation
 //! is height-first, in the order fixed by §7.3, and width decides the status
-//! rows, the hints, the degraded hint below 40 columns, and whether the todo
-//! strip is visible.
+//! rows, the hints, the degraded hint below 40 columns, and whether the
+//! activity strip is visible.
 
 use ratatui::layout::{Constraint, Layout, Rect};
 
@@ -42,7 +42,7 @@ const EDITOR_CAP: u16 = 8;
 pub struct LayoutPlan {
     pub top_bar: Rect,
     pub transcript: Rect,
-    pub todo_strip: Option<Rect>,
+    pub activity_strip: Option<Rect>,
     pub composer_status: Option<Rect>,
     pub editor: Rect,
     pub status: Rect,
@@ -64,7 +64,7 @@ pub fn plan(area: Rect, view: &TuiView) -> LayoutPlan {
     constraints.push(Constraint::Length(heights.top_bar));
     constraints.push(Constraint::Min(TRANSCRIPT_FLOOR));
 
-    let todo_strip_slot = push_optional(&mut constraints, heights.todo_strip);
+    let activity_strip_slot = push_optional(&mut constraints, heights.activity_strip);
     let composer_status_slot = push_optional(&mut constraints, heights.composer_status);
 
     constraints.push(Constraint::Length(heights.editor));
@@ -84,7 +84,7 @@ pub fn plan(area: Rect, view: &TuiView) -> LayoutPlan {
     LayoutPlan {
         top_bar: rows[0],
         transcript: rows[1],
-        todo_strip: take(todo_strip_slot),
+        activity_strip: take(activity_strip_slot),
         composer_status: take(composer_status_slot),
         editor: rows[next],
         status: rows[next + 1],
@@ -97,7 +97,7 @@ pub fn plan(area: Rect, view: &TuiView) -> LayoutPlan {
 #[derive(Debug, Clone, Copy)]
 struct Heights {
     top_bar: u16,
-    todo_strip: Option<u16>,
+    activity_strip: Option<u16>,
     composer_status: Option<u16>,
     editor: u16,
     status: u16,
@@ -107,7 +107,7 @@ struct Heights {
 impl Heights {
     fn fixed_rows(self) -> u16 {
         let optional = self
-            .todo_strip
+            .activity_strip
             .into_iter()
             .chain(self.composer_status)
             .chain(self.hints)
@@ -117,11 +117,11 @@ impl Heights {
 }
 
 fn desired_heights(area: Rect, view: &TuiView) -> Heights {
-    let todo_strip = strip_visible(view.page.facts.todo.as_ref(), area.width);
+    let activity_strip = strip_visible(&view.page, area.width);
 
     Heights {
         top_bar: 1,
-        todo_strip: todo_strip.then_some(1),
+        activity_strip: activity_strip.then_some(1),
         composer_status: view.shows_composer_status().then_some(1),
         editor: editor_height(&view.draft, area.width),
         status: 1,
@@ -142,8 +142,8 @@ fn editor_height(draft: &str, width: u16) -> u16 {
 /// Applies the §7.3 yield order until the transcript floor fits.
 ///
 /// Each pass runs only while the transcript would still fall below its floor,
-/// so a tall terminal never degrades. The todo strip is one row whenever it is
-/// visible; its width-driven content degradation changes no row count.
+/// so a tall terminal never degrades. The activity strip is one row whenever
+/// it is visible; its width-driven content degradation changes no row count.
 fn compress(height: u16, heights: &mut Heights) {
     let over = |heights: &Heights| heights.fixed_rows() + TRANSCRIPT_FLOOR > height;
 
@@ -156,7 +156,7 @@ fn compress(height: u16, heights: &mut Heights) {
     if over(heights) {
         heights.composer_status = None;
     }
-    // 4. The todo strip stays one row; its renderer already degrades by width.
+    // 4. The activity strip stays one row; its renderer already degrades by width.
     // 5. Shrink the editor to its floor.
     if over(heights) {
         heights.editor = heights.editor.min(EDITOR_FLOOR);
@@ -178,7 +178,7 @@ fn too_small(area: Rect) -> LayoutPlan {
     LayoutPlan {
         top_bar: empty,
         transcript: empty,
-        todo_strip: None,
+        activity_strip: None,
         composer_status: None,
         editor: empty,
         status: empty,

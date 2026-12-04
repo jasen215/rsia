@@ -1,23 +1,12 @@
-//! Pure renders for the p62 todo strip and the unified todos panel.
+//! Pure renders for the unified todos panel.
+
+mod support;
 
 use ratatui::style::{Color, Modifier};
-use rsia_tui::view::todo::{panel_row_count, panel_rows, panel_title, render_strip};
-use rsia_ui_model::{TodoItemView, TodoStatus, TodoView};
+use rsia_tui::view::todo::{panel_row_count, panel_rows, panel_title};
+use rsia_ui_model::{TodoStatus, TodoView};
+use support::todo;
 use unicode_width::UnicodeWidthStr;
-
-fn todo(version: u64, items: &[(&str, TodoStatus)]) -> TodoView {
-    TodoView {
-        version,
-        items: items
-            .iter()
-            .map(|(content, status)| TodoItemView {
-                content: (*content).to_string(),
-                status: *status,
-            })
-            .collect(),
-        fingerprint: "fixture".to_string(),
-    }
-}
 
 #[test]
 fn the_panel_title_names_version_and_counts() {
@@ -54,121 +43,6 @@ fn an_empty_list_is_one_no_todos_row() {
     assert_eq!(
         panel_rows(Some(&todo(1, &[])), 80)[0].to_string(),
         "No todos"
-    );
-}
-
-#[test]
-fn the_strip_names_counts_and_the_first_in_progress() {
-    let list = todo(
-        2,
-        &[
-            ("done", TodoStatus::Completed),
-            ("first", TodoStatus::InProgress),
-            ("second", TodoStatus::InProgress),
-            ("later", TodoStatus::Pending),
-        ],
-    );
-    assert_eq!(
-        render_strip(Some(&list), 80).unwrap().to_string(),
-        "[todo] 1/4 · first"
-    );
-}
-
-#[test]
-fn the_strip_is_absent_when_nothing_is_unfinished() {
-    assert!(render_strip(None, 80).is_none());
-    assert!(render_strip(Some(&todo(1, &[])), 80).is_none());
-    assert!(render_strip(Some(&todo(1, &[("gone", TodoStatus::Cancelled)])), 80).is_none());
-    assert!(
-        render_strip(
-            Some(&todo(
-                1,
-                &[
-                    ("done", TodoStatus::Completed),
-                    ("also done", TodoStatus::Completed),
-                ]
-            )),
-            80
-        )
-        .is_none(),
-        "an all-completed list must not reserve a strip row"
-    );
-}
-
-#[test]
-fn the_strip_follows_the_width_bands() {
-    let list = todo(
-        1,
-        &[
-            ("done", TodoStatus::Completed),
-            ("first", TodoStatus::InProgress),
-            ("other", TodoStatus::Pending),
-        ],
-    );
-    assert_eq!(
-        render_strip(Some(&list), 120).unwrap().to_string(),
-        "[todo] 1/3 · first"
-    );
-    assert_eq!(
-        render_strip(Some(&list), 80).unwrap().to_string(),
-        "[todo] 1/3 · first"
-    );
-    assert_eq!(
-        render_strip(Some(&list), 40).unwrap().to_string(),
-        "[todo] 1/3 · first"
-    );
-    assert_eq!(
-        render_strip(Some(&list), 39).unwrap().to_string(),
-        "[todo] 1/3"
-    );
-    assert_eq!(
-        render_strip(Some(&list), 12).unwrap().to_string(),
-        "[todo] 1/3"
-    );
-    assert!(render_strip(Some(&list), 11).is_none());
-    assert!(render_strip(Some(&list), 0).is_none());
-}
-
-#[test]
-fn only_the_current_item_is_truncated_at_width_40() {
-    let list = todo(
-        1,
-        &[(
-            "Write the whole plan very carefully and completely",
-            TodoStatus::InProgress,
-        )],
-    );
-    let line = render_strip(Some(&list), 40).unwrap().to_string();
-    assert!(line.starts_with("[todo] 0/1 · "), "line: {line}");
-    assert_eq!(line.width(), 40, "line: {line}");
-    assert!(line.ends_with('…'), "line: {line}");
-    assert_eq!(
-        render_strip(Some(&list), 39).unwrap().to_string(),
-        "[todo] 0/1"
-    );
-}
-
-#[test]
-fn control_characters_and_ansi_are_stripped_from_the_current_item() {
-    let list = todo(
-        1,
-        &[(
-            "run\u{1b}[31m tests\nnow\tplease\u{7}\u{1b}]8;;http://example\u{7}link\u{1b}]8;;\u{7}",
-            TodoStatus::InProgress,
-        )],
-    );
-    assert_eq!(
-        render_strip(Some(&list), 120).unwrap().to_string(),
-        "[todo] 0/1 · run tests now please link"
-    );
-}
-
-#[test]
-fn an_empty_current_item_omits_the_separator() {
-    let list = todo(1, &[("", TodoStatus::InProgress)]);
-    assert_eq!(
-        render_strip(Some(&list), 80).unwrap().to_string(),
-        "[todo] 0/1"
     );
 }
 
