@@ -135,6 +135,10 @@ jobs:
       TAG: v${{ needs.validate.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+      - name: configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
       - uses: actions/download-artifact@v4
         with:
           pattern: "*"
