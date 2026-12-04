@@ -1,0 +1,28 @@
+name: pr-title
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  conventional-title:
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The auto-label workflow already reads this prefix; this check makes the
+      # scope mandatory instead of silently leaving a malformed title unlabeled.
+      - name: "require <type>(<scope>): <summary>"
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if ! printf '%s\n' "$TITLE" | grep -Eq '^(feat|fix|docs|chore|ci|refactor|perf)\([a-z][a-z0-9-]*\)!?: .+'; then
+            echo "::error::PR title must match <type>(<scope>): <summary>; use a component scope such as core, daemon, tui, or docs."
+            exit 1
+          fi
+          if printf '%s\n' "$TITLE" | grep -Eq '^[a-z]+\(p[0-9]+\)!?:'; then
+            echo "::error::use a component scope, not a spec or issue number."
+            exit 1
+          fi
