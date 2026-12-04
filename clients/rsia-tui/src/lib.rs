@@ -14,6 +14,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Clear, Paragraph, Widget};
 use rsia_keymap::{ActionId, Binding, DEFAULT_BINDINGS, primary_chord};
 use rsia_ui_model::UiPage;
+use unicode_width::UnicodeWidthStr;
 
 pub mod activation;
 pub mod approval;
@@ -304,16 +305,16 @@ pub fn editor_cursor_position(view: &TuiView, area: Rect) -> Option<(u16, u16)> 
     ))
 }
 
-/// Draws the connection glyph and the session title on one row.
+/// Draws the product name, session title, deployment counts, and connection
+/// glyph on one row.
 fn draw_top_bar(view: &TuiView, area: Rect, buffer: &mut Buffer) {
     if area.width == 0 || area.height == 0 {
         return;
     }
     let glyph = connection_glyph(&view.connection);
-    let left = format!("RSIA · {}", view.page.title);
     let reserve = usize::from(area.width).saturating_sub(1);
-    let left = truncate_chars(&left, reserve);
-    let padding = reserve.saturating_sub(left.chars().count());
+    let left = view::top_bar::render(view, reserve);
+    let padding = reserve.saturating_sub(left.width());
     let text = format!("{left}{}{glyph}", " ".repeat(padding));
     Paragraph::new(text).render(area, buffer);
 }

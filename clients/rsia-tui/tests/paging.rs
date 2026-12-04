@@ -31,7 +31,14 @@ fn sessions(
 #[tokio::test(start_paused = true)]
 async fn a_two_thousand_event_session_makes_at_most_two_page_requests() {
     let mut harness = Harness::new(fake_paged(2000), 80, 24);
-    harness.run_until_quiet().await;
+    harness
+        .wait_until("the prefetched page", |frames, daemon| {
+            daemon.ui_page_requests() == 2
+                && frames
+                    .last()
+                    .is_some_and(|frame| frame.page.nodes.len() == 250)
+        })
+        .await;
     assert_eq!(harness.daemon.ui_page_requests(), 2);
     let page = harness.last_page().expect("a frame");
     assert_eq!(
@@ -72,7 +79,14 @@ async fn alt_p_loads_one_page_and_merges_without_duplicates() {
 #[tokio::test(start_paused = true)]
 async fn a_failed_older_page_keeps_nodes_and_shows_load_older_failed() {
     let mut harness = Harness::new(fake_paged_then_failing(2000), 80, 24);
-    harness.run_until_quiet().await;
+    harness
+        .wait_until("the prefetched page", |frames, daemon| {
+            daemon.ui_page_requests() == 2
+                && frames
+                    .last()
+                    .is_some_and(|frame| frame.page.nodes.len() == 250)
+        })
+        .await;
     let before = harness.last_page().expect("a frame").nodes.len();
 
     harness.press(KeyCode::Char('p'), KeyModifiers::ALT).await;

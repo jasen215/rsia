@@ -23,6 +23,7 @@ pub mod picker;
 mod surface;
 pub mod todo;
 pub mod tool;
+pub mod top_bar;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;

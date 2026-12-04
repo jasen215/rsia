@@ -185,6 +185,14 @@ struct State {
     apply_requests: Mutex<Vec<Value>>,
     /// The coded error `skills.list` returns instead of an answer.
     skills_error: Mutex<Option<ErrorCode>>,
+    /// The `mcp` rows `security.status` answers with; `None` answers `null`.
+    security_mcp: Mutex<Option<Value>>,
+    /// The coded error `security.status` returns instead of an answer.
+    security_error: Mutex<Option<ErrorCode>>,
+    /// A coded error `security.status` returns once, then forgets.
+    security_error_once: Mutex<Option<ErrorCode>>,
+    /// How many `security.status` requests the daemon received.
+    security_status_requests: AtomicU32,
     /// The coded error `session.model` returns instead of an answer.
     session_model_error: Mutex<Option<ErrorCode>>,
     /// The source a successful `session.model` response reports.
@@ -424,6 +432,50 @@ impl FakeDaemon {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(code);
         self
+    }
+
+    /// Makes `security.status` answer with `rows` as its `mcp` list.
+    #[must_use]
+    pub fn with_mcp_rows(self, rows: Value) -> Self {
+        *self
+            .state
+            .security_mcp
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(rows);
+        self
+    }
+
+    /// Makes `security.status` answer with `code` instead of a status view.
+    #[must_use]
+    pub fn with_security_error(self, code: ErrorCode) -> Self {
+        *self
+            .state
+            .security_error
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(code);
+        self
+    }
+
+    /// Makes the next `security.status` answer with `code`, then succeed again.
+    pub fn set_security_error_once(&self, code: ErrorCode) {
+        *self
+            .state
+            .security_error_once
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(code);
+    }
+
+    /// Makes both top-bar count queries fail transiently, so they publish no
+    /// notice and add no frame.
+    #[must_use]
+    pub fn with_quiet_counts(self) -> Self {
+        self.with_skills_error(ErrorCode::InternalError)
+            .with_security_error(ErrorCode::InternalError)
+    }
+
+    /// How many `security.status` requests the daemon received.
+    pub fn security_status_requests(&self) -> u32 {
+        self.state.security_status_requests.load(Ordering::SeqCst)
     }
 
     /// Sets the source a successful `session.model` response reports.
@@ -1107,6 +1159,10 @@ fn spawn(options: Options) -> (SessionFactory, FakeDaemon) {
         apply_error: Mutex::new(None),
         apply_requests: Mutex::new(Vec::new()),
         skills_error: Mutex::new(None),
+        security_mcp: Mutex::new(None),
+        security_error: Mutex::new(None),
+        security_error_once: Mutex::new(None),
+        security_status_requests: AtomicU32::new(0),
         session_model_error: Mutex::new(None),
         session_model_source: Mutex::new(ModelSourceView::SessionOverride),
         session_model_requests: Mutex::new(Vec::new()),
@@ -1191,6 +1247,7 @@ async fn serve(stream: DuplexStream, state: Arc<State>) {
                     "session.model".to_string(),
                     "session.effort".to_string(),
                     "skills.list".to_string(),
+                    "security.status".to_string(),
                 ];
                 if state.options.declare_ui_page {
                     methods.push("session.ui_page".to_string());
@@ -1381,6 +1438,36 @@ async fn serve(stream: DuplexStream, state: Arc<State>) {
                     .await;
                 } else {
                     respond(&mut write, id, json!({"names": ["foo"]})).await;
+                }
+            }
+            "security.status" => {
+                state
+                    .security_status_requests
+                    .fetch_add(1, Ordering::SeqCst);
+                let once = state
+                    .security_error_once
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .take();
+                if let Some(code) = locked_code(&state.security_error).or(once) {
+                    let error = ErrorObject::from_code(code, "security.status unavailable");
+                    write_frame(
+                        &mut write,
+                        &Outgoing::Response(Response::error(Some(id), error)),
+                    )
+                    .await;
+                } else {
+                    let mcp = state
+                        .security_mcp
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .clone();
+                    respond(
+                        &mut write,
+                        id,
+                        json!({"engaged": false, "scope": "global", "mcp": mcp}),
+                    )
+                    .await;
                 }
             }
             "session.list" => {

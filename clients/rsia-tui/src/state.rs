@@ -212,6 +212,9 @@ pub struct TuiState {
     pub skills: Vec<String>,
     /// Whether the daemon answered `skills.list` successfully.
     pub skills_available: bool,
+    /// The configured MCP server count from `security.status`; `None` is unknown
+    /// or the interface is permanently unavailable.
+    pub mcp_configured: Option<usize>,
     /// A loop-refreshed mirror of `Projection::replay_active`.
     ///
     /// The renderer has no projection, and 61.5 hides the completion overlay

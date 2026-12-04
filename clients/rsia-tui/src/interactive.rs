@@ -1318,6 +1318,7 @@ impl Running {
             completion: crate::state::CompletionState::default(),
             skills: Vec::new(),
             skills_available: false,
+            mcp_configured: None,
             replay_active: false,
             replay: None,
             catching_up: false,
@@ -1384,6 +1385,9 @@ impl Running {
         // One query at attach (and again on every reconnect) seeds `/skill`;
         // the daemon pushes nothing for skills.
         running.sender.load_skills();
+        // The MCP count is a deployment fact, so it shares the attach-time
+        // snapshot and is not pushed either.
+        running.sender.load_mcp_count();
         // One catalogue query at attach seeds the paste capability gate
         // (spec 70.2 §4 rule 3); the model picker re-queries on demand.
         running.sender.load_models(agent_id);
@@ -4164,13 +4168,10 @@ fn report_notices_closed(running: &mut Running) -> bool {
 
 /// Whether one notice changes what the user sees.
 ///
-/// The cached skill list feeds completion and the model catalogue feeds the
-/// paste gate; neither may force a frame (an idle screen stays idle).
+/// The model catalogue only feeds the paste gate and may not force a frame.
+/// The skill and MCP counts are drawn in the top bar, so their notices must.
 fn notice_needs_redraw(notice: &SessionNotice) -> bool {
-    !matches!(
-        notice,
-        SessionNotice::SkillsListed(_) | SessionNotice::ModelsListed(_)
-    )
+    !matches!(notice, SessionNotice::ModelsListed(_))
 }
 
 /// Everything the catch-up notice poll found.
@@ -4393,6 +4394,11 @@ fn apply_notice(running: &mut Running, notice: SessionNotice) {
             // The daemon has no skills API; the names retry on reconnect, so
             // `/skill` has no names until then.
             running.state.skills_available = false;
+        }
+        SessionNotice::McpCountListed(count) => {
+            // `None` means the daemon has no `security.status` API, which
+            // hides the segment.
+            running.state.mcp_configured = count;
         }
     }
 }
@@ -4866,6 +4872,7 @@ fn error_state(reason: String) -> TuiState {
         completion: crate::state::CompletionState::default(),
         skills: Vec::new(),
         skills_available: false,
+        mcp_configured: None,
         replay_active: false,
         replay: None,
         catching_up: false,
@@ -4922,6 +4929,7 @@ fn startup_state(note: Option<&str>) -> TuiState {
         completion: crate::state::CompletionState::default(),
         skills: Vec::new(),
         skills_available: false,
+        mcp_configured: None,
         replay_active: false,
         replay: None,
         catching_up: false,
@@ -5089,8 +5097,9 @@ mod tests {
 
     #[test]
     fn only_visible_notices_request_a_frame() {
-        assert!(!notice_needs_redraw(&SessionNotice::SkillsListed(None)));
+        assert!(notice_needs_redraw(&SessionNotice::SkillsListed(None)));
         assert!(!notice_needs_redraw(&SessionNotice::ModelsListed(None)));
+        assert!(notice_needs_redraw(&SessionNotice::McpCountListed(None)));
         assert!(notice_needs_redraw(&SessionNotice::Cancelled));
     }
 

@@ -657,7 +657,7 @@ async fn fetch_catalog(
     };
     let value = match query(sender, "config.models", params).await {
         Ok(value) => value,
-        Err(error) if catalogue_unavailable(&error) => {
+        Err(error) if method_unavailable(&error) => {
             return Err(CatalogFailure::Unavailable);
         }
         Err(error) => return Err(CatalogFailure::Client(error)),
@@ -701,7 +701,7 @@ async fn execute_config(
     require_attached(model)?;
     let value = match query(sender, "config.status", json!({})).await {
         Ok(value) => value,
-        Err(error) if catalogue_unavailable(&error) => {
+        Err(error) if method_unavailable(&error) => {
             return Ok(CommandEffect::Notice(
                 "config status unavailable".to_string(),
             ));
@@ -744,7 +744,7 @@ fn require_attached(model: &CommandModel<'_>) -> Result<(), CommandError> {
 }
 
 /// Whether the daemon does not implement the query at all.
-pub(crate) fn catalogue_unavailable(error: &ClientError) -> bool {
+pub(crate) fn method_unavailable(error: &ClientError) -> bool {
     matches!(
         error,
         ClientError::Server {

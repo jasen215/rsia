@@ -1,8 +1,11 @@
 mod support;
 
+use std::time::Duration;
+
 use crossterm::event::{KeyCode, KeyModifiers};
-use rsia_tui::ResumeStatus;
-use serde_json::json;
+use rsia_protocol::{ErrorCode, SessionId};
+use rsia_tui::{ResumeStatus, SessionCommandSender, SessionFactory, SessionNotice, spawn_session};
+use serde_json::{Value, json};
 use support::fake_daemon::fake_with_active_turn;
 
 #[tokio::test(start_paused = true)]
@@ -271,4 +274,137 @@ async fn ac11_ac12_queries_require_an_attached_session() {
         assert_eq!(harness.daemon.config_status_requests(), 0);
         harness.close_input();
     }
+}
+
+fn mcp_rows(count: usize) -> Value {
+    Value::Array(
+        (0..count)
+            .map(|index| {
+                json!({"name": format!("server-{index}"), "state": "ready", "tool_count": 0})
+            })
+            .collect(),
+    )
+}
+
+async fn actor_with(
+    factory: &SessionFactory,
+) -> (
+    SessionCommandSender,
+    tokio::sync::mpsc::Receiver<SessionNotice>,
+) {
+    let session_id = SessionId::new();
+    let (mut client, _events) = factory.resume(session_id, 0);
+    client.connect().await.expect("connect");
+    spawn_session(session_id, client, Duration::from_secs(1))
+}
+
+#[tokio::test]
+async fn ac5_the_mcp_count_reads_the_configured_server_rows() {
+    for (mcp, expected) in [
+        (json!(null), 0_usize),
+        (json!([]), 0),
+        (mcp_rows(1), 1),
+        (mcp_rows(3), 3),
+    ] {
+        let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+        let daemon = daemon.with_mcp_rows(mcp);
+        let (sender, mut notices) = actor_with(&factory).await;
+        sender.load_mcp_count();
+        let notice = notices.recv().await.expect("the mcp count");
+        assert!(
+            matches!(notice, SessionNotice::McpCountListed(Some(count)) if count == expected),
+            "{notice:?}"
+        );
+        assert_eq!(daemon.security_status_requests(), 1);
+    }
+}
+
+#[tokio::test]
+async fn ac5_an_unknown_method_hides_the_mcp_count() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let _daemon = daemon.with_security_error(ErrorCode::MethodNotFound);
+    let (sender, mut notices) = actor_with(&factory).await;
+    sender.load_mcp_count();
+    let notice = notices.recv().await.expect("the unavailable notice");
+    assert!(
+        matches!(notice, SessionNotice::McpCountListed(None)),
+        "{notice:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn ac5_a_transient_security_error_keeps_the_last_count() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let daemon = daemon.with_mcp_rows(mcp_rows(2));
+    let (sender, mut notices) = actor_with(&factory).await;
+
+    sender.load_mcp_count();
+    let first = notices.recv().await.expect("the first count");
+    assert!(
+        matches!(first, SessionNotice::McpCountListed(Some(2))),
+        "{first:?}"
+    );
+
+    daemon.set_security_error_once(ErrorCode::InternalError);
+    sender.reconnect();
+    assert!(matches!(
+        notices.recv().await.expect("reconnected"),
+        SessionNotice::Reconnected(_)
+    ));
+    assert!(matches!(
+        notices.recv().await.expect("the re-queried skills"),
+        SessionNotice::SkillsListed(Some(_))
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), notices.recv())
+            .await
+            .is_err(),
+        "a transient error must not publish a new count"
+    );
+}
+
+#[tokio::test]
+async fn ac6_a_manual_reconnect_requeries_the_mcp_count() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let daemon = daemon.with_mcp_rows(mcp_rows(2));
+    let (sender, mut notices) = actor_with(&factory).await;
+
+    sender.load_mcp_count();
+    assert!(matches!(
+        notices.recv().await.expect("the first count"),
+        SessionNotice::McpCountListed(Some(2))
+    ));
+
+    sender.reconnect();
+    assert!(matches!(
+        notices.recv().await.expect("reconnected"),
+        SessionNotice::Reconnected(_)
+    ));
+    assert!(matches!(
+        notices.recv().await.expect("the re-queried skills"),
+        SessionNotice::SkillsListed(Some(_))
+    ));
+    assert!(matches!(
+        notices.recv().await.expect("the re-queried count"),
+        SessionNotice::McpCountListed(Some(2))
+    ));
+    assert_eq!(daemon.security_status_requests(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ac6_attach_queries_the_mcp_count_once_and_draws_it() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let daemon = daemon.with_mcp_rows(mcp_rows(2));
+    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
+    harness
+        .wait_until("the top bar MCP count", |frames, daemon| {
+            daemon.security_status_requests() == 1
+                && frames
+                    .last()
+                    .is_some_and(|frame| frame.text.contains("[MCP] 2"))
+        })
+        .await;
+
+    assert_eq!(harness.daemon.security_status_requests(), 1);
+    harness.close_input();
 }

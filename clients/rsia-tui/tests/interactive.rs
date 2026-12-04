@@ -18,7 +18,7 @@ use rsia_ui_model::UiNodeId;
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
-use support::fake_daemon::{fake_vanishing_page, fake_with_page_text};
+use support::fake_daemon::{fake_vanishing_page, fake_with_burst, fake_with_page_text};
 use support::harness::Harness;
 
 fn key(code: KeyCode, modifiers: KeyModifiers) -> InputEvent {
@@ -64,7 +64,11 @@ async fn esc_with_an_empty_draft_does_not_redraw() {
 
 #[tokio::test(start_paused = true)]
 async fn a_burst_draws_once_with_every_event_applied() {
-    let mut harness = Harness::burst(80, 24, 100);
+    // The top bar's attach-time count queries would add their own frames;
+    // transient failures publish no notice, so this test measures the burst.
+    let (factory, daemon) = fake_with_burst(100);
+    let daemon = daemon.with_quiet_counts();
+    let mut harness = Harness::with_daemon(factory, daemon, 80, 24);
     harness.run_until_quiet().await;
     assert_eq!(harness.draws(), 1);
     // Every one of the 100 `"all"` deltas landed, in order.
@@ -1449,6 +1453,7 @@ async fn ac14_thinking_keeps_redrawing_at_the_animation_deadline() {
 async fn ac14_approval_and_idle_do_not_animate() {
     let mut approval = Harness::approval(80, 24);
     approval.prime_frame(80, 24);
+    approval.wait_for_top_bar_counts().await;
     approval.run_until_quiet().await;
     let before = approval.draws();
     tokio::time::advance(Duration::from_secs(1)).await;
@@ -1464,6 +1469,7 @@ async fn ac14_approval_and_idle_do_not_animate() {
 
     let mut idle = Harness::first_page(80, 24);
     idle.prime_frame(80, 24);
+    idle.wait_for_top_bar_counts().await;
     idle.run_until_quiet().await;
     let before = idle.draws();
     tokio::time::advance(Duration::from_secs(1)).await;
