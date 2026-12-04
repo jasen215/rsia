@@ -85,6 +85,15 @@ rsia session attach <id>   # 从第一个事件起重放对话
 
 ![RSIA TUI running a turn](screenshot-tui.png)
 
+## 安全
+
+每次工具调用在执行前都要通过能力、审批与超时检查。审批绑定到具体操作与目标，可以在本
+会话内记住。工作区写租约防止两个会话写同一个 checkout。沙箱会探测可用后端并报告实际
+强制的范围，出网由策略控制。从渠道发起的审批请求可以在该渠道里批准或拒绝。
+
+信任模型及其边界见 [SECURITY.md](../../SECURITY.md) 与
+[安全指南](https://jasen215.github.io/rsia/zh-CN/guide/security-model)。
+
 ## 目录结构
 
 | 路径 | 职责 |

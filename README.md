@@ -94,6 +94,18 @@ Diagnose with `rsia doctor`; every failure names a copyable command. Runtime err
 
 ![RSIA TUI running a turn](docs/readme/screenshot-tui.png)
 
+## Security
+
+Every tool call passes capability, approval, and timeout checks before it runs.
+Approvals are scoped to an operation and a target, and can be remembered for the
+session. A workspace write lease keeps two sessions from writing the same checkout.
+The sandbox probes its backend and reports what it enforces, and network egress is
+policy-driven. A tool call that needs an approval started from a channel can be
+approved or denied in that channel.
+
+The trust model and its limits are in [SECURITY.md](SECURITY.md) and the
+[security guide](https://jasen215.github.io/rsia/guide/security-model).
+
 ## Layout
 
 | Path | Role |
