@@ -6,6 +6,7 @@
 //! newest-200 tool-card fold, and cell diffing is ratatui's job (spec 60.0
 //! §7.0 rules 3 and 4).
 
+pub mod activity;
 pub mod bottom;
 pub mod card;
 mod effort_picker;
@@ -31,6 +32,10 @@ use rsia_ui_model::{UiBlock, UiNode, UiNodeId, UiNodeKind};
 
 use crate::{DetailLevel, TuiView};
 
+pub(crate) const SEPARATOR: &str = " · ";
+
+pub use activity::render_strip;
+pub(crate) use activity::strip_visible;
 pub use bottom::{status_rows, status_rows_with_override, status_rows_with_session};
 pub use card::LocalCard;
 pub use effort_picker::{EffortPickerData, EffortPickerState, effort_picker_lines};
@@ -50,12 +55,11 @@ pub(crate) use picker::picker_trailing;
 pub use picker::{SessionPickerState, picker_lines, relative_age};
 pub use surface::RowBreak;
 pub(crate) use surface::SURFACE_PAD;
+pub use surface::truncate_display;
 pub(crate) use surface::{
     clean_single_line, clean_text, cursor_cell, editor_line_bounds, editor_lines, editor_offset_at,
     editor_row_count, editor_vertical_offset, editor_vertical_position, next_cluster_end,
 };
-pub(crate) use todo::strip_visible;
-pub use todo::{render_strip, truncate_display};
 pub use tool::{MAX_TOOL_CARDS, bash_lines, status_glyph, tool_lines};
 
 /// One display row and the node that produced it (spec 60.12 §4.1).

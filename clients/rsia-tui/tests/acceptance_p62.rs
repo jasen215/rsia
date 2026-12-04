@@ -71,10 +71,10 @@ async fn ac1_a_complete_todo_event_updates_the_next_frame_without_a_page_query()
     tx.send(event).await.expect("the injected queue is open");
 
     harness
-        .wait_until("the todo strip", |frames, _| {
+        .wait_until("the activity strip", |frames, _| {
             frames
                 .last()
-                .is_some_and(|frame| frame.text.contains("[todo] 0/2 · write"))
+                .is_some_and(|frame| frame.text.contains("[todo] 0/2"))
         })
         .await;
     assert_eq!(
@@ -94,7 +94,7 @@ fn ac3_reset_replaces_the_whole_list_even_when_the_version_drops() {
     view.page = apply(view.page.clone(), UiDelta::Reset { page: replacement });
 
     let text = frame_text(&view, 80, 24);
-    assert!(text.contains("[todo] 0/1 · new"), "frame: {text}");
+    assert!(text.contains("[todo] 0/1"), "frame: {text}");
     assert!(!text.contains("old"), "frame: {text}");
     assert!(!text.contains("v7"), "frame: {text}");
 }
@@ -110,20 +110,20 @@ fn ac4_the_strip_and_panel_track_the_same_facts() {
         ],
     ));
     let closed = frame_text(&view, 80, 24);
-    assert!(closed.contains("[todo] 0/2 · work"));
+    assert!(closed.contains("[todo] 0/2"));
     assert!(!closed.contains("todos · v1"));
 
     view.show_todos();
     let open = frame_text(&view, 80, 24);
     // 60.18 v1.6: the open panel owns the content area, so the strip yields
     // to it and comes back when the panel closes.
-    assert!(!open.contains("[todo] 0/2 · work"));
+    assert!(!open.contains("[todo] 0/2"));
     assert!(open.contains("todos · v1 · 0/2"));
     assert!(open.contains("▶ work"));
 
     view.panel.close();
     let closed_again = frame_text(&view, 80, 24);
-    assert!(closed_again.contains("[todo] 0/2 · work"));
+    assert!(closed_again.contains("[todo] 0/2"));
 }
 
 #[test]
@@ -136,7 +136,7 @@ fn ac7_clearing_the_fact_removes_the_strip() {
             ..Default::default()
         },
     );
-    assert!(render_strip(view.page.facts.todo.as_ref(), 80).is_none());
+    assert!(render_strip(&view.page, 80).is_none());
     assert!(view.page.facts.todo.is_none());
 }
 
@@ -166,7 +166,7 @@ fn ac12_the_panel_never_starves_the_transcript_or_panics_on_zero_area() {
         assert_eq!(frame.area.width, width);
         assert_eq!(frame.area.height, height);
     }
-    assert!(render_strip(view.page.facts.todo.as_ref(), 0).is_none());
+    assert!(render_strip(&view.page, 0).is_none());
 }
 
 #[test]
@@ -213,13 +213,21 @@ fn p621_ac6_a_finished_list_frees_the_strip_row() {
         1,
         &[("a", TodoStatus::Completed), ("b", TodoStatus::Completed)],
     ));
-    assert!(plan(Rect::new(0, 0, 80, 24), &view).todo_strip.is_none());
+    assert!(
+        plan(Rect::new(0, 0, 80, 24), &view)
+            .activity_strip
+            .is_none()
+    );
 
     view.page.facts.todo = Some(todo(
         1,
         &[("a", TodoStatus::Completed), ("b", TodoStatus::Pending)],
     ));
-    assert!(plan(Rect::new(0, 0, 80, 24), &view).todo_strip.is_some());
+    assert!(
+        plan(Rect::new(0, 0, 80, 24), &view)
+            .activity_strip
+            .is_some()
+    );
 }
 
 #[test]

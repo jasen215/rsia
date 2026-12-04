@@ -15,13 +15,10 @@ use unicode_width::UnicodeWidthStr;
 use crate::state::{DetailLevel, StatusNote, TuiState};
 use crate::theme::{hint_style, theme};
 use crate::view::tool::bash_status;
-use crate::view::{clean_single_line, truncate_display};
+use crate::view::{SEPARATOR, clean_single_line, truncate_display};
 
 /// The ten spinner phases (spec 61.4 §4.2 rule 4).
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
-/// The separator between two left pieces.
-const SEPARATOR: &str = " · ";
 
 /// The runtime state of the composer line, in precedence order.
 #[derive(Debug, Clone, PartialEq, Eq)]
