@@ -56,4 +56,3 @@ rsia provider list
 - [Quick start](/getting-started/quick-start)
 - [Providers and models](/guide/providers-and-models)
 - [Tools and MCP](/guide/tools-and-mcp)
-- [Error codes](/reference/error-codes)

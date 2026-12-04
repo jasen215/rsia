@@ -50,5 +50,5 @@ body:
     id: logs
     attributes:
       label: Relevant Logs
-      description: Paste the output of `rsia doctor` and any error codes (see docs/error-codes.md)
+      description: Paste the output of `rsia doctor`; runtime errors carry `data.code` and `data.message` (catalog at `crates/rsia-protocol/src/catalog.rs`)
       render: text

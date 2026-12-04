@@ -12,26 +12,6 @@ const repository = 'https://github.com/jasen215/rsia'
 
 const sources = [
   {
-    source: 'docs/error-codes.md',
-    english: 'reference/error-codes.md',
-    chinese: 'zh-CN/reference/error-codes.md',
-    title: { en: 'Error codes', zh: '错误码' },
-    description: {
-      en: 'Every rsia protocol and runtime error code, generated from the protocol catalog.',
-      zh: 'rsia 协议与运行时错误码，由协议目录生成。',
-    },
-  },
-  {
-    source: 'docs/doctor-checks.md',
-    english: 'reference/doctor-checks.md',
-    chinese: 'zh-CN/reference/doctor-checks.md',
-    title: { en: 'Doctor checks', zh: 'doctor 检查' },
-    description: {
-      en: 'What rsia doctor checks, what each status means, and how to repair a failure.',
-      zh: 'rsia doctor 检查哪些项目、每个状态的含义以及失败后的修复方式。',
-    },
-  },
-  {
     source: 'SECURITY.md',
     english: 'project/security.md',
     chinese: 'zh-CN/project/security.md',

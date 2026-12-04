@@ -19,7 +19,6 @@ const ALLOWED_IGNORED: &[&str] = &[
     "rsia-core/append_only_replay::the_real_87_2_session_keeps_the_original_goal_when_requested",
     "rsia-core/turn_context_golden::print_golden",
     "rsia-daemon/shell_user::the_deadline_ends_a_long_command",
-    "rsia-protocol/rsia_protocol::manual::tests::write_manual",
     "rsia-provider/real_endpoint::a_real_endpoint_answers_a_short_request",
     "rsia-provider/secret_keychain::secret_keychain_real",
     "rsia-tui/rsia_tui::view::markdown::tests::perf_20kb_node_parses_within_frame_gate",
