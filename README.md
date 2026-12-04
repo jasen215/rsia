@@ -29,6 +29,24 @@ to stay small, and the binary is meant to start fast and keep a low memory
 footprint: agents change configuration, memory, and artifacts, never the kernel
 itself.
 
+## What you get
+
+- **One binary.** `rsia` is the CLI, the TUI, and the daemon entry point. The daemon
+  runs as a user service and clients reach it over a Unix socket.
+- **Replayable sessions.** An append-only JSONL event log plus a SQLite index; any
+  client can replay a session from its first event, and a reconnect resumes at
+  `last_seq`. Several clients can attach to the same session.
+- **Bring your own model.** Multiple providers, OAuth, a Keychain or encrypted
+  credential store, candidate-based routing, and a separate path for quota 429s.
+- **Boundaries before the tool runs.** Capability, approval, and timeout checks;
+  a workspace write lease; sandbox backend probing; and an egress policy.
+- **Extend without forking.** MCP over stdio, Streamable HTTP, and OAuth, with a
+  circuit breaker; skills from three roots; subagents; cron jobs.
+- **Where you already are.** Feishu and Telegram channels with approval cards; a TUI
+  with Markdown, attachments, `/model`, and `/effort`.
+- **Long sessions stay usable.** Compaction, budget warnings, in-turn steering,
+  output-cap continuation, and `MEMORY.md`.
+
 ## Quick start
 
 One path: install → init → ask → replay.
