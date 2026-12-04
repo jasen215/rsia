@@ -120,6 +120,9 @@ async fn an_unchanged_config_theme_adds_no_frame() {
     let (factory, daemon) = fake_with_keybindings(serde_json::json!({
         "content": "", "version": "v1", "tui_theme": "light",
     }));
+    // Transient count failures publish no notice, so no top-bar frame can
+    // hide the unchanged-theme result.
+    let daemon = daemon.with_quiet_counts();
     let mut harness = Harness::with_theme(factory, daemon, 80, 24, None, None);
     harness.run_until_quiet().await;
     assert!(

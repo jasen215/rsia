@@ -16,8 +16,8 @@ use tokio::time::Instant as TokioInstant;
 
 use super::fake_daemon::{
     FakeDaemon, fake_active_turn_with_text, fake_flaky, fake_flaky_with_text,
-    fake_with_active_turn, fake_with_approval, fake_with_burst, fake_with_cancellable_turn,
-    fake_with_page, fake_with_page_text, start_against,
+    fake_with_active_turn, fake_with_approval, fake_with_cancellable_turn, fake_with_page,
+    fake_with_page_text, start_against,
 };
 
 /// One recorded frame, including the state the frontend was asked to draw.
@@ -490,11 +490,6 @@ impl Harness {
         self.push(InputEvent::Resize(width, height));
     }
 
-    /// Starts the loop against a daemon that injects a burst after attach.
-    pub fn burst(width: u16, height: u16, count: usize) -> Self {
-        Self::new(fake_with_burst(count), width, height)
-    }
-
     /// Starts the loop against a page whose single message has 120 lines, so
     /// the transcript overflows the window and both edges have scroll room.
     pub fn tall_transcript(width: u16, height: u16) -> Self {
@@ -712,6 +707,16 @@ impl Harness {
             frames
                 .iter()
                 .any(|frame| matches!(frame.connection, ResumeStatus::Reconnecting { .. }))
+        })
+        .await;
+    }
+
+    /// Waits until the top bar shows both deployment counts.
+    pub async fn wait_for_top_bar_counts(&mut self) {
+        self.wait_until("the top bar counts", |frames, _| {
+            frames
+                .last()
+                .is_some_and(|frame| frame.text.contains("[MCP]") && frame.text.contains("[Skill]"))
         })
         .await;
     }

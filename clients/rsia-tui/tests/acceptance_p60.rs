@@ -505,7 +505,11 @@ async fn ac6_cancel_finishes_the_turn() {
 
 #[tokio::test(start_paused = true)]
 async fn ac7_burst_draws_once() {
-    let mut harness = Harness::new(fake_with_burst(100), 80, 24);
+    // The top bar's attach-time count queries would add their own frames;
+    // transient failures publish no notice, so this test measures the burst.
+    let (factory, daemon) = fake_with_burst(100);
+    let daemon = daemon.with_quiet_counts();
+    let mut harness = Harness::with_daemon(factory, daemon, 80, 24);
     harness.run_until_quiet().await;
 
     assert_eq!(

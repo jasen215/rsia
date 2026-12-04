@@ -136,6 +136,7 @@ pub fn view() -> TuiView {
         completion: rsia_tui::CompletionState::default(),
         skills: Vec::new(),
         skills_available: false,
+        mcp_configured: None,
         replay_active: false,
         replay: None,
         catching_up: false,

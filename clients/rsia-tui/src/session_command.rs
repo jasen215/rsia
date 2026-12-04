@@ -20,9 +20,9 @@ use rsia_client::attachment::PreparedAttachment;
 use rsia_client::{ClientError, ResumeClient, ResumeStatus};
 use rsia_protocol::{
     AgentId, ApprovalDecision, ApprovalGrantScope, ApprovalId, ApprovalRespondParams, Disposition,
-    ErrorCode, IdempotencyKey, MessageId, ModelCatalogView, SessionId, SessionIdParams,
-    SessionMessage, ShellUserExecView, SkillsList, Timestamp, TurnInput, TurnReceipt,
-    UserShellRunId,
+    ErrorCode, IdempotencyKey, MessageId, ModelCatalogView, SecurityStatusView, SessionId,
+    SessionIdParams, SessionMessage, ShellUserExecView, SkillsList, Timestamp, TurnInput,
+    TurnReceipt, UserShellRunId,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -103,6 +103,9 @@ pub enum SessionNotice {
     },
     /// The daemon's skill names, or `None` when it has no skills API.
     SkillsListed(Option<Vec<String>>),
+    /// The configured MCP server count, or `None` when the daemon has no
+    /// `security.status` API.
+    McpCountListed(Option<usize>),
     /// One `config.models` result for the paste capability gate; `None` means
     /// the query failed, so the gate refuses image pastes (spec 70.2 §3 rule 4).
     ModelsListed(Option<ModelCatalogView>),
@@ -168,6 +171,7 @@ enum SessionCommand {
     Reconnect,
     ReloadPage,
     LoadSkills,
+    LoadMcpCount,
     LoadModels(AgentId),
     LoadPage {
         before_seq: Option<u64>,
@@ -254,6 +258,11 @@ impl SessionCommandSender {
     /// Asks for the daemon's skill names, to seed `/skill`.
     pub fn load_skills(&self) {
         let _ = self.commands.send(SessionCommand::LoadSkills);
+    }
+
+    /// Asks for the configured MCP server count shown in the top bar.
+    pub fn load_mcp_count(&self) {
+        let _ = self.commands.send(SessionCommand::LoadMcpCount);
     }
 
     /// Asks for the model catalogue the paste gate reads at paste time.
@@ -457,6 +466,12 @@ async fn run(
                 {
                     break;
                 }
+                if reconnected
+                    && let Some(notice) = mcp_notice(&mut client).await
+                    && notices.send(notice).await.is_err()
+                {
+                    break;
+                }
             }
             SessionCommand::ReloadPage => {
                 let notice = reload(&mut client, &mut status, session_id, attempt_timeout).await;
@@ -466,6 +481,13 @@ async fn run(
             }
             SessionCommand::LoadSkills => {
                 if let Some(notice) = skills_notice(&mut client).await
+                    && notices.send(notice).await.is_err()
+                {
+                    break;
+                }
+            }
+            SessionCommand::LoadMcpCount => {
+                if let Some(notice) = mcp_notice(&mut client).await
                     && notices.send(notice).await.is_err()
                 {
                     break;
@@ -561,8 +583,35 @@ async fn models_notice(client: &mut ResumeClient, agent_id: AgentId) -> SessionN
 async fn skills_notice(client: &mut ResumeClient) -> Option<SessionNotice> {
     match skills_list(client).await {
         Ok(names) => Some(SessionNotice::SkillsListed(Some(names))),
-        Err(error) if crate::command::catalogue_unavailable(&error) => {
+        Err(error) if crate::command::method_unavailable(&error) => {
             Some(SessionNotice::SkillsListed(None))
+        }
+        Err(_) => None,
+    }
+}
+
+/// Sends one `security.status` and counts the configured MCP servers.
+async fn mcp_server_count(client: &mut ResumeClient) -> Result<usize, ClientError> {
+    let value = client
+        .request("security.status", serde_json::json!({}), None)
+        .await?;
+    let view: SecurityStatusView =
+        serde_json::from_value(value).map_err(|error| ClientError::HandshakeFailed {
+            reason: format!("security.status result: {error}"),
+        })?;
+    Ok(view.mcp.map_or(0, |servers| servers.len()))
+}
+
+/// One `security.status` as a notice, or `None` on a transient failure.
+///
+/// A permanent "no status API" surfaces as [`SessionNotice::McpCountListed`]
+/// with `None`; a transient error says nothing so the top bar keeps the last
+/// known count.
+async fn mcp_notice(client: &mut ResumeClient) -> Option<SessionNotice> {
+    match mcp_server_count(client).await {
+        Ok(count) => Some(SessionNotice::McpCountListed(Some(count))),
+        Err(error) if crate::command::method_unavailable(&error) => {
+            Some(SessionNotice::McpCountListed(None))
         }
         Err(_) => None,
     }
