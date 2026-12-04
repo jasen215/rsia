@@ -18,7 +18,7 @@
 ## 状态
 
 > [!NOTE]
-> RSIA 处于 1.0 之前（v0.1.1），wire 协议为 v1，1.0 前仍可能变更。
+> RSIA 处于 1.0 之前（v0.1.1），线上协议为 v1，1.0 前仍可能变更。
 > 它面向单用户、单机：daemon 只监听 Unix socket，不提供多租户隔离。
 > 发布物覆盖 macOS 与 Linux；Windows 只有编译门禁。
 
@@ -32,7 +32,7 @@ Agent 只能修改配置、记忆与产物，不能修改内核本身。
   客户端通过 Unix socket 访问。
 - **可重放的会话。** 追加写入的 JSONL 事件日志加一个 SQLite 索引；任何客户端都能从
   第一个事件起重放会话，重连时从 `last_seq` 继续。多个客户端可以附加同一会话。
-- **自带模型。** 多 Provider、OAuth、Keychain 或加密凭据库、按候选顺序路由，并为配额
+- **接入你自己的模型。** 多 Provider、OAuth、Keychain 或加密凭据库、按候选顺序路由，并为配额
   型 429 单独处理。
 - **工具运行之前先定边界。** 能力、审批与超时检查；工作区写租约；沙箱后端探测；出网
   策略。
@@ -46,6 +46,8 @@ Agent 只能修改配置、记忆与产物，不能修改内核本身。
 
 **环境要求：** macOS 或 Linux；不需要 Node.js、Python 或其它运行时；安装目录需要在 `PATH` 中。
 
+一条路径：安装 → 初始化 → 提问 → 重放。
+
 一行安装当前平台的最新版本到 `${RSIA_INSTALL_DIR:-${PREFIX:-$HOME/.local}/bin}`：
 
 ```bash
@@ -55,24 +57,25 @@ curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.
 固定版本或安装预发布，设置 `RSIA_VERSION`：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.sh | RSIA_VERSION=v0.1.0 sh
+curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.sh | RSIA_VERSION=v0.1.1 sh
 ```
 
 也可以手动下载安装包并运行包内安装器（四个后缀为
 `macos-arm64`、`macos-amd64`、`linux-amd64`、`linux-arm64`）：
 
 ```bash
-tar xzf rsia-0.1.0-<platform>-<arch>.tar.gz
-cd rsia-0.1.0-<platform>-<arch>
+tar xzf rsia-0.1.1-<platform>-<arch>.tar.gz
+cd rsia-0.1.1-<platform>-<arch>
 ./install.sh        # 安装到 ${PREFIX:-$HOME/.local}/bin
 ```
 
-安装目录需要在 `PATH` 中；`install.sh` 会打印需要添加的那一行。
-重复同一命令即升级；用 `RSIA_VERSION` 固定旧 tag 即回滚。
-卸载只需删除 `$RSIA_INSTALL_DIR/rsia`（默认 `$HOME/.local/bin/rsia`）。
+安装目录需要在 `PATH` 中；不在时，`install.sh` 会打印需要添加的那一行。
+重复同一命令即升级；把 `RSIA_VERSION` 设为更早的已发布 tag 即回滚。daemon 在运行时，
+先用 `rsia daemon stop` 停止它，下一条命令会使用新二进制。卸载时先运行
+`rsia service uninstall`，再删除 `$RSIA_INSTALL_DIR/rsia`（默认 `$HOME/.local/bin/rsia`）。
 
 ```bash
-rsia service install   # 写入并启动用户服务单元（唯一的 daemon 路径）
+rsia service install   # 写入并启动用户服务单元
 rsia init              # 依次询问 Provider、模型、密钥与工作区，写入配置
 rsia ask "hello"       # 运行一个回合，打印回复
 rsia session list      # 找到该回合的会话 id
@@ -119,7 +122,7 @@ rsia session attach <id>   # 从第一个事件起重放对话
 
 ## 开发
 
-`just ci` 运行与 CI 相同的检查：格式、lint、测试、依赖边界、审计与安装器。只构建并测试
+`just ci` 运行可在本地执行的 CI 检查：格式、lint、测试、依赖边界、审计与安装器。只构建并测试
 你改动的包。改动从 worktree 的分支开始，不直接改 `main`。
 
 | 命令 | 作用 |

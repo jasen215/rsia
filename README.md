@@ -64,24 +64,27 @@ curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.
 Pin a version, or install a prerelease, by setting `RSIA_VERSION`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.sh | RSIA_VERSION=v0.1.0 sh
+curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.sh | RSIA_VERSION=v0.1.1 sh
 ```
 
 Or download a package manually and run the packaged installer (the four suffixes are
 `macos-arm64`, `macos-amd64`, `linux-amd64`, `linux-arm64`):
 
 ```bash
-tar xzf rsia-0.1.0-<platform>-<arch>.tar.gz
-cd rsia-0.1.0-<platform>-<arch>
+tar xzf rsia-0.1.1-<platform>-<arch>.tar.gz
+cd rsia-0.1.1-<platform>-<arch>
 ./install.sh        # installs rsia into ${PREFIX:-$HOME/.local}/bin
 ```
 
-The install directory must be on your `PATH`; `install.sh` prints the line to add if it is not.
-Rerun the same command to upgrade; pin an older tag with `RSIA_VERSION` to roll back.
-To uninstall, delete `$RSIA_INSTALL_DIR/rsia` (default `$HOME/.local/bin/rsia`).
+The install directory must be on your `PATH`; when it is not, `install.sh` prints
+the exact line to add. Rerun the same command to upgrade; set `RSIA_VERSION` to an
+earlier published tag to roll back. If the daemon is running, stop it with
+`rsia daemon stop` so the next command uses the new binary. To uninstall, run
+`rsia service uninstall`, then delete `$RSIA_INSTALL_DIR/rsia` (default
+`$HOME/.local/bin/rsia`).
 
 ```bash
-rsia service install   # writes and starts the user service unit (the only daemon path)
+rsia service install   # writes and starts the user service unit
 rsia init              # prompts for provider, model, key, and workspace; writes the config
 rsia ask "hello"       # one turn, prints the reply
 rsia session list      # find the session id of that turn
@@ -100,8 +103,8 @@ Every tool call passes capability, approval, and timeout checks before it runs.
 Approvals are scoped to an operation and a target, and can be remembered for the
 session. A workspace write lease keeps two sessions from writing the same checkout.
 The sandbox probes its backend and reports what it enforces, and network egress is
-policy-driven. A tool call that needs an approval started from a channel can be
-approved or denied in that channel.
+policy-driven. An approval requested from a channel can be approved or denied in that
+channel.
 
 The trust model and its limits are in [SECURITY.md](SECURITY.md) and the
 [security guide](https://jasen215.github.io/rsia/guide/security-model).
@@ -131,8 +134,8 @@ The trust model and its limits are in [SECURITY.md](SECURITY.md) and the
 
 ## Development
 
-`just ci` runs the same checks as CI: format, lint, test, boundary, audit, and
-installer. Build and test only the packages you touched. Changes start on a branch
+`just ci` runs the CI checks that run locally: format, lint, test, boundary,
+audit, and installer. Build and test only the packages you touched. Changes start on a branch
 in a worktree, never on `main`.
 
 | Command | Does |
