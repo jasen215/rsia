@@ -12,7 +12,6 @@ const distDir = join(siteDir, '.vitepress', 'dist')
 const generated = new Set([
   'reference/error-codes.md',
   'reference/doctor-checks.md',
-  'project/changelog.md',
   'project/security.md',
 ])
 

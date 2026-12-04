@@ -148,8 +148,8 @@ docs-dev: docs-install
     @echo "==> docs-dev"
     pnpm --dir {{docs_site}} docs:dev
 
-# Step 1 — release transaction: stamp Cargo.toml + CHANGELOG <date> and commit
-# on the current branch. Run it on a branch cut from up-to-date `main`
+# Step 1 — release transaction: stamp Cargo.toml and commit on the current
+# branch. Run it on a branch cut from up-to-date `main`
 # (rule 12: the transaction goes through a PR like any other change). After the
 # PR merges, run `just release-publish`.
 release version *args:
@@ -166,21 +166,11 @@ release version *args:
     RELEASE_VER="${ver}" perl -pi -e \
       'if (!$done && /^version = "/) { s/^version = "[^"]*"/version = "$ENV{RELEASE_VER}"/; $done = 1 }' \
       Cargo.toml
-    today="$(date +%F)"
-    if grep -q "^## ${ver} — <date>" CHANGELOG.md; then
-      TODAY="${today}" RELEASE_VER="${ver}" perl -pi -e \
-        's/^## (\Q$ENV{RELEASE_VER}\E) — <date>$/## $1 — $ENV{TODAY}/' \
-        CHANGELOG.md
-    elif grep -q "^## ${ver} — ${today}" CHANGELOG.md; then
-      echo "CHANGELOG ${ver} already dated"
-    else
-      echo "warning: no CHANGELOG section for ${ver}; notes rely on --generate-notes" >&2
-    fi
-    if [ -n "$(git status --porcelain -- Cargo.toml CHANGELOG.md)" ]; then
-      git add Cargo.toml CHANGELOG.md
+    if [ -n "$(git status --porcelain -- Cargo.toml)" ]; then
+      git add Cargo.toml
       git commit -m "chore: release v${ver}"
     else
-      echo "Cargo.toml/CHANGELOG already stamped for ${ver}"
+      echo "Cargo.toml already stamped for ${ver}"
     fi
     if [[ "{{args}}" == *--push* ]]; then
       git push -u origin HEAD
