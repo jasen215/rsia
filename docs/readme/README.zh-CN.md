@@ -1,11 +1,30 @@
-[English](../../README.md) | 中文
+<div align="center">
+  <img src="logo.png" width="128" alt="RSIA logo"><br>
+  <h1>RSIA</h1>
+  <p><strong>本机优先、以单个 Rust 二进制运行的编码 Agent 与个人助手。</strong></p>
+  <p>
+    <a href="../../README.md">English</a> |
+    <strong>简体中文</strong>
+  </p>
+  <p>
+    <a href="https://github.com/jasen215/rsia/actions/workflows/ci.yml"><img src="https://github.com/jasen215/rsia/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+    <a href="https://github.com/jasen215/rsia/releases"><img src="https://img.shields.io/github/v/release/jasen215/rsia" alt="Release"></a>
+    <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
+    <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-blue" alt="Platform">
+    <img src="https://img.shields.io/badge/rust-1.93%20%C2%B7%20edition%202024-orange?logo=rust" alt="Rust 1.93, edition 2024">
+  </p>
+</div>
 
-# rsia
+## 状态
 
-本机优先、协议优先的 Agent 运行时。内核保持小而不可变；Agent 只能修改配置、记忆与产物，
-且所有修改都要经过快照、评估与回滚。
+> [!NOTE]
+> RSIA 处于 1.0 之前（v0.1.1），wire 协议为 v1，1.0 前仍可能变更。
+> 它面向单用户、单机：daemon 只监听 Unix socket，不提供多租户隔离。
+> 发布物覆盖 macOS 与 Linux；Windows 只有编译门禁。
 
-官网与文档：<https://jasen215.github.io/rsia/>
+RSIA 在你的机器上运行，状态也留在本机。会话、事件日志与凭据由同一个 daemon 持有，
+客户端通过 Unix socket 附加。内核的目标是保持小，整个二进制以启动快、内存占用低为目标：
+Agent 只能修改配置、记忆与产物，不能修改内核本身。
 
 ## 快速开始
 

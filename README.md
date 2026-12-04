@@ -1,10 +1,33 @@
-# rsia
+<div align="center">
+  <img src="docs/readme/logo.png" width="128" alt="RSIA logo"><br>
+  <h1>RSIA</h1>
+  <p><strong>A local-first coding agent and personal assistant in one Rust binary.</strong></p>
+  <p>
+    <strong>English</strong> |
+    <a href="docs/readme/README.zh-CN.md">简体中文</a>
+  </p>
+  <p>
+    <a href="https://github.com/jasen215/rsia/actions/workflows/ci.yml"><img src="https://github.com/jasen215/rsia/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+    <a href="https://github.com/jasen215/rsia/releases"><img src="https://img.shields.io/github/v/release/jasen215/rsia" alt="Release"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
+    <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-blue" alt="Platform">
+    <img src="https://img.shields.io/badge/rust-1.93%20%C2%B7%20edition%202024-orange?logo=rust" alt="Rust 1.93, edition 2024">
+  </p>
+</div>
 
-A local-first, protocol-first agent runtime. The kernel stays small and immutable;
-agents may change only configuration, memory, and artifacts, always through
-snapshot, evaluation, and rollback.
+## Status
 
-Website and documentation: <https://jasen215.github.io/rsia/>
+> [!NOTE]
+> RSIA is pre-1.0 (v0.1.1). The wire protocol is v1 and may change before 1.0.
+> It is built for a single user on one machine: the daemon listens on a Unix
+> socket, and there is no multi-tenant isolation. Published builds cover macOS
+> and Linux; Windows has a compile gate but no published build.
+
+RSIA runs on your machine and keeps its state there. One daemon owns sessions, the
+event log, and credentials; clients attach over a Unix socket. The kernel is meant
+to stay small, and the binary is meant to start fast and keep a low memory
+footprint: agents change configuration, memory, and artifacts, never the kernel
+itself.
 
 ## Quick start
 
