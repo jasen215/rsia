@@ -77,6 +77,7 @@ jobs:
           mkdir -p "$stage"
           cp "target/${{ matrix.target }}/release/rsia" "$stage/rsia"
           cp install.sh "$stage/install.sh"
+          cp LICENSE "$stage/LICENSE"
           tar czf "dist/rsia-${version}-${{ matrix.asset }}.tar.gz" -C dist "rsia-${version}-${{ matrix.asset }}"
           rm -rf "$stage"
       - uses: actions/upload-artifact@v4

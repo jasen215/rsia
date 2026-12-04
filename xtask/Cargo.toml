@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 
 # Intentionally small: xtask must not depend on the crates it checks, and must
 # not pull in a runtime (spec 10 §5, spec 11 §6).

@@ -74,3 +74,7 @@ Diagnose with `rsia doctor`; every failure names a copyable command. Error codes
 | `cargo bound` | dependency boundary check (feature 11) |
 
 `fmt` and `test` are deliberately not offered as aliases; see `.cargo/config.toml`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

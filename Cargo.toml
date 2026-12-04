@@ -8,6 +8,7 @@ default-members = ["crates/*", "services/*", "clients/rsia-*"]
 version = "0.1.1"
 edition = "2024"
 rust-version = "1.93"
+license = "MIT"
 # Internal crates are not published yet; the three crates destined for
 # crates.io (protocol, client, testkit) flip this in their release feature.
 publish = false
