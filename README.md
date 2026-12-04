@@ -44,9 +44,9 @@ rsia session list      # find the session id of that turn
 rsia session attach <id>   # replay the transcript from the first event
 ```
 
-Diagnose with `rsia doctor`; every failure names a copyable command. Error codes are listed in
-`docs/error-codes.md`, the doctor checks in `docs/doctor-checks.md`, and the security model in
-`SECURITY.md`.
+Diagnose with `rsia doctor`; every failure names a copyable command. Runtime errors carry
+`data.code`, `data.message`, `data.class`, and `data.retryable`; the catalog is in
+`crates/rsia-protocol/src/catalog.rs`. The security model is in `SECURITY.md`.
 
 ## Layout
 

@@ -56,4 +56,3 @@ rsia provider list
 - [快速上手](/zh-CN/getting-started/quick-start)
 - [Provider 与模型](/zh-CN/guide/providers-and-models)
 - [工具与 MCP](/zh-CN/guide/tools-and-mcp)
-- [错误码](/zh-CN/reference/error-codes)

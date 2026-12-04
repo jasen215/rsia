@@ -1111,7 +1111,7 @@ async fn check_cron(connection: &GlobalArgs) -> Check {
 }
 
 /// `version`: `ok` when the daemon lock record's version matches this client,
-/// `fail` on a mismatch with the restart commands, `unavailable` without a
+/// `fail` on a mismatch with the restart command, `unavailable` without a
 /// readable record (spec 74 §3).
 ///
 /// The lock is the one place a running daemon records its own build, so this
@@ -1150,7 +1150,7 @@ fn version_verdict(recorded: Option<&str>, client: &str) -> Check {
             status: CheckStatus::Fail,
             detail: format!(
                 "client {client} but daemon {recorded}; restart the daemon: \
-                 `rsia daemon stop && rsia daemon start`"
+                 `rsia daemon restart`"
             ),
         }
     }
@@ -1486,9 +1486,7 @@ mod tests {
         assert!(check.detail.contains("client 0.1.0"), "{}", check.detail);
         assert!(check.detail.contains("daemon 0.0.9"), "{}", check.detail);
         assert!(
-            check
-                .detail
-                .contains("rsia daemon stop && rsia daemon start"),
+            check.detail.contains("rsia daemon restart"),
             "{}",
             check.detail
         );

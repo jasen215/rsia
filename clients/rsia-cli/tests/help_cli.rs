@@ -395,3 +395,21 @@ fn root_help_lists_commands_in_the_declared_order() {
         ]
     );
 }
+
+#[test]
+fn doctor_help_explains_statuses_and_exit_codes() {
+    let raw = help(&["doctor", "--help"]);
+    let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        "ok",
+        "warn",
+        "fail",
+        "unavailable",
+        "exits 1",
+        "exits 3",
+        "otherwise 0",
+        "copyable",
+    ] {
+        assert!(text.contains(needle), "missing {needle} in:\n{raw}");
+    }
+}

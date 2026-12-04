@@ -121,8 +121,6 @@ export default defineConfig({
               text: 'Reference',
               items: [
                 { text: 'CLI', link: '/reference/cli' },
-                { text: 'Error codes', link: '/reference/error-codes' },
-                { text: 'Doctor checks', link: '/reference/doctor-checks' },
               ],
             },
           ],
@@ -292,8 +290,6 @@ export default defineConfig({
               text: '参考',
               items: [
                 { text: 'CLI', link: '/zh-CN/reference/cli' },
-                { text: '错误码', link: '/zh-CN/reference/error-codes' },
-                { text: 'doctor 检查', link: '/zh-CN/reference/doctor-checks' },
               ],
             },
           ],

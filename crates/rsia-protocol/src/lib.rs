@@ -15,7 +15,6 @@ pub mod id;
 pub mod idempotency;
 pub mod ids;
 pub mod log;
-pub mod manual;
 pub mod message;
 pub mod methods;
 pub mod notification;
@@ -70,7 +69,6 @@ pub use log::{
     Level, LogRecordInput, LogSource, MAX_LOG_CATEGORY_BYTES, MAX_LOG_FIELDS_BYTES,
     MAX_LOG_MESSAGE_BYTES, MAX_LOG_RECORDS_PER_CALL,
 };
-pub use manual::manual_markdown;
 pub use message::{BlobRef, ContentBlock, ContextForm, MessageRole, MessageSource, SessionMessage};
 pub use methods::*;
 pub use notification::{

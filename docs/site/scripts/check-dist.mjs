@@ -10,8 +10,6 @@ const repoRoot = resolve(siteDir, '..', '..')
 const distDir = join(siteDir, '.vitepress', 'dist')
 
 const generated = new Set([
-  'reference/error-codes.md',
-  'reference/doctor-checks.md',
   'project/security.md',
 ])
 

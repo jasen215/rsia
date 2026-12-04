@@ -71,6 +71,12 @@ pub enum Command {
         connection: GlobalArgs,
     },
     /// diagnose the local installation
+    ///
+    /// By default, each check prints as `<status> <name> <detail>`. Statuses
+    /// are `ok`, `warn`, `fail`, and `unavailable`; `warn` never changes the
+    /// exit code. After the checks run, a `fail` exits 1; otherwise a `socket`
+    /// check reporting `unavailable` exits 3; otherwise 0. Every failure names
+    /// a copyable repair command.
     #[command(display_order = 6)]
     Doctor {
         #[arg(skip)]

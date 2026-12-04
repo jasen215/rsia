@@ -3,9 +3,5 @@ node_modules
 .vitepress/cache
 
 # Reference pages generated from repository sources by scripts/sync-reference.mjs.
-reference/error-codes.md
-reference/doctor-checks.md
 project/security.md
-zh-CN/reference/error-codes.md
-zh-CN/reference/doctor-checks.md
 zh-CN/project/security.md
