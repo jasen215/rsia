@@ -94,6 +94,15 @@ rsia session attach <id>   # 从第一个事件起重放对话
 信任模型及其边界见 [SECURITY.md](../../SECURITY.md) 与
 [安全指南](https://jasen215.github.io/rsia/zh-CN/guide/security-model)。
 
+## 文档
+
+- [什么是 RSIA](https://jasen215.github.io/rsia/zh-CN/getting-started/what-is-rsia)
+- [安装](https://jasen215.github.io/rsia/zh-CN/getting-started/installation)
+- [快速上手](https://jasen215.github.io/rsia/zh-CN/getting-started/quick-start)
+- [架构](https://jasen215.github.io/rsia/zh-CN/guide/architecture)
+- [安全模型](https://jasen215.github.io/rsia/zh-CN/guide/security-model)
+- [生态全景](https://jasen215.github.io/rsia/zh-CN/ecosystem/agents/general-agent-frameworks)
+
 ## 目录结构
 
 | 路径 | 职责 |
@@ -108,15 +117,18 @@ rsia session attach <id>   # 从第一个事件起重放对话
 | `clients/rsia-cli` | CLI 可执行文件 |
 | `xtask/` | 仓库任务器，不在 `default-members` 中 |
 
-## 常用命令
+## 开发
+
+`just ci` 运行与 CI 相同的检查：格式、lint、测试、依赖边界、审计与安装器。只构建并测试
+你改动的包。改动从 worktree 的分支开始，不直接改 `main`。
 
 | 命令 | 作用 |
 |---|---|
-| `cargo check --workspace --all-targets` | 对全部成员做类型检查 |
-| `cargo fmt-all` | 格式化全部成员 |
-| `cargo lint` | 对默认成员运行 clippy，警告视为错误 |
-| `cargo test-all` | 运行全部成员的测试 |
+| `just ci` | 格式、lint、测试、依赖边界、审计、安装器 |
 | `cargo xtask --help` | 查看任务器用法 |
-| `cargo bound` | 依赖边界检查（功能 11） |
+| `cargo bound` | 依赖边界检查 |
+| `cargo test-all` | 运行全部成员的测试 |
 
-`fmt` 与 `test` 刻意不作为别名提供；原因见 `.cargo/config.toml`。
+## 许可证
+
+MIT。见 [LICENSE](../../LICENSE)。

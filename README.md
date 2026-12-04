@@ -106,6 +106,15 @@ approved or denied in that channel.
 The trust model and its limits are in [SECURITY.md](SECURITY.md) and the
 [security guide](https://jasen215.github.io/rsia/guide/security-model).
 
+## Documentation
+
+- [What is RSIA](https://jasen215.github.io/rsia/getting-started/what-is-rsia)
+- [Installation](https://jasen215.github.io/rsia/getting-started/installation)
+- [Quick start](https://jasen215.github.io/rsia/getting-started/quick-start)
+- [Architecture](https://jasen215.github.io/rsia/guide/architecture)
+- [Security model](https://jasen215.github.io/rsia/guide/security-model)
+- [Ecosystem landscape](https://jasen215.github.io/rsia/ecosystem/agents/general-agent-frameworks)
+
 ## Layout
 
 | Path | Role |
@@ -120,18 +129,18 @@ The trust model and its limits are in [SECURITY.md](SECURITY.md) and the
 | `clients/rsia-cli` | CLI source; builds the `rsia` binary |
 | `xtask/` | repository task runner, not in `default-members` |
 
-## Commands
+## Development
+
+`just ci` runs the same checks as CI: format, lint, test, boundary, audit, and
+installer. Build and test only the packages you touched. Changes start on a branch
+in a worktree, never on `main`.
 
 | Command | Does |
 |---|---|
-| `cargo check --workspace --all-targets` | type-check every member |
-| `cargo fmt-all` | format every member |
-| `cargo lint` | clippy over default members, warnings denied |
-| `cargo test-all` | run tests of every member |
+| `just ci` | format, lint, test, boundary, audit, installer |
 | `cargo xtask --help` | task runner usage |
-| `cargo bound` | dependency boundary check (feature 11) |
-
-`fmt` and `test` are deliberately not offered as aliases; see `.cargo/config.toml`.
+| `cargo bound` | dependency boundary check |
+| `cargo test-all` | tests of every member |
 
 ## License
 
