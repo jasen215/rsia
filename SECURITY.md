@@ -19,5 +19,5 @@ rsia is a local-first, single-user agent runtime. Untrusted model output runs
 inside a sandbox whose coverage is shell-only, the daemon is the single
 supervised process per data root, and provider credentials live in the system
 keychain rather than in config or logs. The kernel is immutable to agents;
-they may change only configuration, memory, and artifacts, always through
-snapshot, evaluation, and rollback.
+they may change only configuration, memory, and artifacts. Snapshot, evaluation,
+and rollback are design targets, not yet enforced.
