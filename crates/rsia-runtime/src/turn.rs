@@ -62,8 +62,8 @@ use rsia_extension::{
 use rsia_protocol::attachment::is_text_mime;
 use rsia_protocol::{
     AbortCauseView, Budget, ContentBlock, ErrorCode, Event, FinishReasonView, MessageId,
-    MessageRole, MessageSource, SessionEvent, SessionId, SessionMessage, Timestamp, ToolCallId,
-    TurnEndReason, TurnId, TurnUsage,
+    MessageRole, MessageSource, PROVIDER_RETRY_KIND, ProviderRetryPayload, SessionEvent, SessionId,
+    SessionMessage, Timestamp, ToolCallId, TurnEndReason, TurnId, TurnUsage,
 };
 
 /// The configured default for tool batches per turn (spec 44.3).
@@ -829,7 +829,7 @@ pub(crate) async fn run_turn(
                 );
             }
 
-            let (termination, sink, call_wall_ms) = stream_completion(
+            let (termination, sink, call_wall_ms, retry) = stream_completion(
                 deps,
                 session_id,
                 turn_id,
@@ -839,6 +839,10 @@ pub(crate) async fn run_turn(
                 &token,
             )
             .await;
+
+            if let Some(summary) = retry {
+                append_provider_retry(&mut journal, deps, turn_id, summary);
+            }
 
             match termination {
                 Termination::Completed(Ok(completion)) => {
@@ -2578,6 +2582,38 @@ enum Termination {
     Cancelled,
 }
 
+/// Writes one model call's retry summary, logging a failed append.
+fn append_provider_retry(
+    journal: &mut Journal<'_>,
+    deps: &Host<'_>,
+    turn_id: TurnId,
+    summary: crate::retry::RetrySummary,
+) {
+    let payload = ProviderRetryPayload {
+        attempts: summary.attempts,
+        message: crate::retry::notice_message(&summary),
+    };
+    let payload = match serde_json::to_value(payload) {
+        Ok(value) => value,
+        Err(error) => {
+            deps.log_line(format!(
+                "provider.retry serialize failed turn={turn_id} error={error}"
+            ));
+            return;
+        }
+    };
+    let event = SessionEvent::Custom {
+        kind: PROVIDER_RETRY_KIND.into(),
+        payload,
+        display: true,
+    };
+    if let Err(error) = journal.append(event) {
+        deps.log_line(format!(
+            "provider.retry append failed turn={turn_id} error={error}"
+        ));
+    }
+}
+
 /// Runs one provider attempt and drains its stream into the sink.
 ///
 /// Every attempt owns its sink, so a retry never inherits the fragments of the
@@ -2591,10 +2627,17 @@ async fn stream_completion(
     model_request: CompletionRequest,
     remaining_wall: u64,
     token: &CancelToken,
-) -> (Termination, TurnSink, u64) {
+) -> (
+    Termination,
+    TurnSink,
+    u64,
+    Option<crate::retry::RetrySummary>,
+) {
+    let retries = crate::retry::RetryAccumulator::new();
     let sink = TurnSink::new(token.clone());
     let call_limits = Limits::new(remaining_wall, MAX_STREAM_OUTPUT_BYTES);
-    let call_ctx = CallCtx::new(Some(turn_id), None, &call_limits, token);
+    let call_ctx =
+        CallCtx::new(Some(turn_id), None, &call_limits, token).with_retry_recorder(&retries);
     let call_started = deps.clock.now();
     // The pinned future borrows the sink, so it is confined to this block and
     // dropped before the sink is returned.
@@ -2651,7 +2694,7 @@ async fn stream_completion(
         termination
     };
     let call_wall_ms = elapsed_wall_ms(deps.clock.now(), call_started);
-    (termination, sink, call_wall_ms)
+    (termination, sink, call_wall_ms, retries.summary())
 }
 
 /// The output ceiling for one model call, with a zero limit meaning "no turn

@@ -8,6 +8,7 @@ use crate::event::payload::{
     SegmentMeta, SessionHeader, SkillSkipMeta, TruncationRecord, TurnEndReason, TurnUsage,
 };
 use crate::goal::GOAL_UPDATED_KIND;
+use crate::provider_retry::PROVIDER_RETRY_KIND;
 use crate::route::{ROUTE_ATTEMPT_KIND, ROUTE_DECISION_KIND};
 use crate::{
     AgentMessageId, ApprovalId, DomainError, ErrorCode, EventId, FileChangeId, FinishReasonView,
@@ -47,6 +48,7 @@ pub const CUSTOM_KIND_WHITELIST: &[&str] = &[
     "approval_rule",
     SESSION_MODEL_KIND,
     SESSION_EFFORT_KIND,
+    PROVIDER_RETRY_KIND,
 ];
 
 /// One stable kind per event variant. The wire tag and this table are the

@@ -2602,3 +2602,24 @@ fn a_duplicate_turn_finished_is_idempotent() {
     mapper.apply(&mut page, &envelope);
     assert_eq!(page.facts.usage, first);
 }
+
+#[test]
+fn a_provider_retry_notice_is_a_warning() {
+    let mut page = empty_page();
+    let mut mapper = Mapper::new();
+    let notice = session_envelope(
+        "notice.appended",
+        12,
+        12,
+        json!({
+            "kind": "provider.retry",
+            "text": "provider scheduled 1 retry; last failure: provider_unavailable (HTTP 429) from p/m"
+        }),
+    );
+    mapper.apply(&mut page, &notice);
+    assert!(page.nodes.iter().any(|node| matches!(
+        &node.kind,
+        UiNodeKind::Notice { level: NoticeLevel::Warning, text }
+            if text.starts_with("provider scheduled 1 retry")
+    )));
+}

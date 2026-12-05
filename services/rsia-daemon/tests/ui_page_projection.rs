@@ -9,8 +9,8 @@ use rsia_protocol::ui_page::{
 };
 use rsia_protocol::{
     AgentId, ClientId, ContentBlock, ErrorCode, Event, EventId, MessageId, MessageRole,
-    MessageSource, PresetId, SessionEvent, SessionId, SessionMessage, Timestamp, ToolCallId,
-    TurnEndReason, TurnId, WorkspaceId,
+    MessageSource, PROVIDER_RETRY_KIND, PresetId, SessionEvent, SessionId, SessionMessage,
+    Timestamp, ToolCallId, TurnEndReason, TurnId, WorkspaceId,
 };
 
 const SESSION: &str = "01JCE7Y8Z6QK4M2N8V3T5B9X1B";
@@ -506,4 +506,28 @@ fn runtime_context_snapshots_stay_out_of_the_transcript() {
         })
         .collect();
     assert_eq!(texts, vec!["message 1", "message 3"]);
+}
+
+#[test]
+fn a_provider_retry_event_projects_a_warning_notice() {
+    let events = vec![event(
+        1,
+        SessionEvent::Custom {
+            kind: PROVIDER_RETRY_KIND.into(),
+            payload: serde_json::json!({
+                "attempts": 1,
+                "message": "provider scheduled 1 retry; last failure: provider_unavailable (HTTP 429) from p/m"
+            }),
+            display: true,
+        },
+    )];
+    let session = session_row(1);
+    let page = page_for(&events, &session, None, 50);
+    assert!(page.nodes.iter().any(|node| matches!(
+        &node.kind,
+        UiNodeKindWire::Notice {
+            level: NoticeLevelWire::Warning,
+            text,
+        } if text.starts_with("provider scheduled 1 retry")
+    )));
 }

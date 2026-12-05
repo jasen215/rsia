@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use rsia_core::config::{Compat, ModelSpec, ProviderConfig, RetryPolicy, Timeouts};
 use rsia_extension::{CancelToken, ProviderError, ProviderFailure};
+use rsia_protocol::ErrorCode;
 use rsia_provider::diagnostics::NoDiagnostics;
 use rsia_provider::exchange::open_stream;
 use rsia_provider::retry::{
@@ -13,6 +14,11 @@ use rsia_provider::retry::{
 };
 use rsia_provider::transport::HttpRequest;
 use rsia_testkit::sse::{ScriptedChunk, ScriptedResponse, ScriptedTransport};
+
+#[path = "support/retry_log.rs"]
+mod retry_log;
+
+use retry_log::{RetryLog, RetryRecord};
 
 fn policy() -> RetryPolicy {
     RetryPolicy::default()
@@ -38,6 +44,12 @@ fn config() -> ProviderConfig {
         timeouts: Timeouts::default(),
         retry: policy(),
     }
+}
+
+fn config_with_retry(retry: RetryPolicy) -> ProviderConfig {
+    let mut config = config();
+    config.retry = retry;
+    config
 }
 
 fn request() -> HttpRequest {
@@ -192,6 +204,7 @@ async fn five_hundred_is_attempted_max_retries_plus_one_times() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap_err();
@@ -207,6 +220,7 @@ async fn five_hundred_is_attempted_max_retries_plus_one_times() {
 
 #[tokio::test(start_paused = true)]
 async fn retry_after_120_fails_without_waiting_or_retrying() {
+    let log = RetryLog::default();
     let transport = ScriptedTransport::new(vec![
         ScriptedResponse::json(429, "{}").with_header("retry-after", "120"),
     ]);
@@ -225,6 +239,7 @@ async fn retry_after_120_fails_without_waiting_or_retrying() {
         None,
         None,
         None,
+        Some(&log),
     )
     .await
     .unwrap_err();
@@ -236,6 +251,7 @@ async fn retry_after_120_fails_without_waiting_or_retrying() {
         }
     );
     assert_eq!(transport.request_count(), 1);
+    assert!(log.events().is_empty(), "an over-long hint is not a retry");
     assert_eq!(started.elapsed(), Duration::ZERO);
 }
 
@@ -251,6 +267,7 @@ async fn a_transport_error_is_retried_then_unavailable() {
         &NoDiagnostics,
         "p",
         "m",
+        None,
         None,
         None,
         None,
@@ -286,6 +303,7 @@ async fn a_408_exhausted_is_a_timeout() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap_err();
@@ -315,6 +333,7 @@ async fn cancellation_during_backoff_returns_aborted() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap_err();
@@ -334,6 +353,7 @@ async fn a_non_sse_success_is_a_decode_error() {
         &NoDiagnostics,
         "p",
         "m",
+        None,
         None,
         None,
         None,
@@ -365,9 +385,172 @@ async fn an_sse_success_returns_the_response() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
     assert_eq!(response.status, 200);
     assert_eq!(attempt, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_429_retry_is_recorded_with_its_status() {
+    let log = RetryLog::default();
+    let transport = ScriptedTransport::new(vec![
+        ScriptedResponse::json(429, r#"{"error":{"message":"rate limit reached"}}"#),
+        ScriptedResponse::sse(
+            200,
+            vec![ScriptedChunk::Bytes(b"data: [DONE]\n\n".to_vec())],
+        ),
+    ]);
+    let (response, _) = open_stream(
+        &transport,
+        &request(),
+        &config(),
+        &CancelToken::new(),
+        &NoDiagnostics,
+        "p",
+        "m",
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&log),
+    )
+    .await
+    .expect("the retry succeeds");
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        log.events(),
+        vec![RetryRecord {
+            provider_id: "p".into(),
+            model: "m".into(),
+            code: ErrorCode::ProviderUnavailable,
+            status: Some(429),
+        }]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_non_retryable_status_records_nothing() {
+    let log = RetryLog::default();
+    let transport = ScriptedTransport::new(vec![status_response(400)]);
+    let _ = open_stream(
+        &transport,
+        &request(),
+        &config(),
+        &CancelToken::new(),
+        &NoDiagnostics,
+        "p",
+        "m",
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&log),
+    )
+    .await
+    .unwrap_err();
+    assert!(log.events().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_that_would_wait_past_the_deadline_records_nothing() {
+    let log = RetryLog::default();
+    let mut config = config();
+    config.timeouts.total_ms = 10;
+    config.retry = RetryPolicy {
+        base_delay_ms: 60_000,
+        max_delay_ms: 60_000,
+        jitter_ratio: 0.0,
+        ..RetryPolicy::default()
+    };
+    let transport = ScriptedTransport::new(vec![status_response(500)]);
+    let _ = open_stream(
+        &transport,
+        &request(),
+        &config,
+        &CancelToken::new(),
+        &NoDiagnostics,
+        "p",
+        "m",
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&log),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        log.events().is_empty(),
+        "a wait past the deadline is not a retry"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_retry_budget_records_only_the_scheduled_retries() {
+    let log = RetryLog::default();
+    let transport = ScriptedTransport::new((0..4).map(|_| status_response(500)).collect());
+    let _ = open_stream(
+        &transport,
+        &request(),
+        &config(),
+        &CancelToken::new(),
+        &NoDiagnostics,
+        "p",
+        "m",
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&log),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(log.events().len(), 3);
+    assert!(log.events().iter().all(|record| {
+        record.code == ErrorCode::ProviderUnavailable && record.status == Some(500)
+    }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_abort_during_backoff_keeps_the_scheduled_retry() {
+    let log = RetryLog::default();
+    let config = config_with_retry(RetryPolicy {
+        base_delay_ms: 60_000,
+        max_delay_ms: 60_000,
+        jitter_ratio: 0.0,
+        ..RetryPolicy::default()
+    });
+    let transport = ScriptedTransport::new(vec![status_response(500)]);
+    let cancel = CancelToken::new();
+    let token = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        token.cancel();
+    });
+    let error = open_stream(
+        &transport,
+        &request(),
+        &config,
+        &cancel,
+        &NoDiagnostics,
+        "p",
+        "m",
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&log),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error, ProviderError::Aborted);
+    assert_eq!(log.events().len(), 1);
 }

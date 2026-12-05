@@ -13,6 +13,7 @@ pub mod delegating;
 pub mod lease_fixture;
 pub mod method_fixture;
 pub mod projection_failure;
+pub mod provider_fixture;
 pub mod sequence;
 pub mod session_seed;
 pub mod turn_fixture;

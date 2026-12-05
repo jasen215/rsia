@@ -45,6 +45,7 @@ async fn credentials_are_redacted_from_body_excerpt() {
         None,
         None,
         None,
+        None,
     )
     .await;
     let events = recorder.events();
@@ -74,6 +75,7 @@ async fn diagnostics_never_include_headers_or_the_request_body() {
         "m",
         None,
         Some("sentinel-secret"),
+        None,
         None,
         None,
         None,
@@ -166,6 +168,7 @@ async fn open_stream_attaches_the_shape_to_failure() {
         None,
         None,
         Some(&shape),
+        None,
     )
     .await;
     assert_eq!(recorder.events()[0].request_shape, Some(shape));
@@ -191,6 +194,7 @@ async fn open_stream_attaches_the_shape_to_cancellation() {
             None,
             None,
             Some(&shape),
+            None,
         )
         .await,
         Err(ProviderError::Aborted)

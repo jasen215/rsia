@@ -18,6 +18,7 @@ pub mod log;
 pub mod message;
 pub mod methods;
 pub mod notification;
+pub mod provider_retry;
 pub mod reject;
 pub mod route;
 pub mod search;
@@ -75,6 +76,7 @@ pub use notification::{
     Accept, MAX_STREAM_MESSAGES_PER_SESSION, NotificationEnvelope, NotificationInbox,
     NotificationScope,
 };
+pub use provider_retry::{PROVIDER_RETRY_KIND, ProviderRetryPayload};
 pub use reject::ProtocolRejection;
 pub use route::{
     CandidateRef, DEFAULT_ROUTE_ATTEMPTS, ROUTE_ATTEMPT_KIND, ROUTE_DECISION_KIND,

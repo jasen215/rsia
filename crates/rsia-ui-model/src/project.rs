@@ -8,7 +8,8 @@
 
 use rsia_protocol::{
     ApprovalStatus, ContentBlock, ContextForm, Event, EventId, MessageId, MessageRole,
-    SessionEvent, SessionMessage, Timestamp, ToolCallId, TurnEndReason, TurnId,
+    PROVIDER_RETRY_KIND, SessionEvent, SessionMessage, Timestamp, ToolCallId, TurnEndReason,
+    TurnId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -313,6 +314,16 @@ pub fn notice_node(stamp: NodeStamp, text: String) -> UiNode {
     notice_node_with(stamp, NoticeLevel::Info, text)
 }
 
+/// The notice level a custom event kind is rendered at.
+#[must_use]
+pub(crate) fn notice_level(kind: &str) -> NoticeLevel {
+    if kind == PROVIDER_RETRY_KIND {
+        NoticeLevel::Warning
+    } else {
+        NoticeLevel::Info
+    }
+}
+
 /// Project an ordered event log into transcript nodes.
 ///
 /// This is the daemon's whole projection rule; the client reaches the same
@@ -416,15 +427,18 @@ impl TranscriptProjector {
                 kind,
                 payload,
                 display,
-            } if *display => self.nodes.push(notice_node(
-                NodeStamp {
-                    seq: event.seq,
-                    event_id: event.id,
-                    turn_id: self.current_turn,
-                    created_at: event.created_at,
-                },
-                notice_text(kind, payload),
-            )),
+            } if *display => {
+                self.nodes.push(notice_node_with(
+                    NodeStamp {
+                        seq: event.seq,
+                        event_id: event.id,
+                        turn_id: self.current_turn,
+                        created_at: event.created_at,
+                    },
+                    notice_level(kind),
+                    notice_text(kind, payload),
+                ));
+            }
             SessionEvent::Header(_)
             | SessionEvent::ContextBuilt { .. }
             | SessionEvent::Branch { .. }

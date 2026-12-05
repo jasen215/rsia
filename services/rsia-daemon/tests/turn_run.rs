@@ -19,9 +19,14 @@ use rsia_daemon::turn::TurnError;
 use rsia_extension::{FinishReason, SnapshotInput, Usage};
 use rsia_protocol::{
     Budget, ContentBlock, ContextForm, ErrorCode, Event, EventKind, MessageId, MessageRole,
-    SessionEvent, SessionMessage, TurnEndReason, TurnUsage,
+    PROVIDER_RETRY_KIND, SessionEvent, SessionMessage, TurnEndReason, TurnUsage,
 };
+use rsia_provider::OpenAiCompatibleProvider;
+use rsia_provider::diagnostics::NoDiagnostics;
+use rsia_provider::transport::Transport;
 use rsia_testkit::ScriptedTurn;
+use rsia_testkit::sse::{ScriptedResponse, ScriptedTransport};
+use support::provider_fixture::{fast_retry, retry_payloads, scripted_config, success_sse};
 use support::turn_fixture::{
     CLOCK_MILLIS, DiscardingNotifier, FailOn, RecordingNotifier, StubProvider, TurnFixture,
     default_input,
@@ -1000,4 +1005,77 @@ async fn a_text_attachment_reaches_the_provider_request_inline() {
         "{text}"
     );
     assert!(saw_image, "the image block reaches the request as an image");
+}
+
+#[tokio::test]
+async fn a_retried_call_writes_one_summary_before_the_assistant_message() {
+    let transport = Arc::new(ScriptedTransport::new(vec![
+        ScriptedResponse::json(429, r#"{"error":{"message":"rate limit reached"}}"#),
+        success_sse("hi"),
+    ]));
+    let provider = OpenAiCompatibleProvider::new(
+        Arc::new(scripted_config()),
+        Arc::clone(&transport) as Arc<dyn Transport>,
+        Arc::new(NoDiagnostics),
+    )
+    .expect("the adapter builds")
+    .with_retry_override(fast_retry());
+    let fixture = TurnFixture::new(Vec::new(), "hello").with_provider(Arc::new(provider));
+
+    let outcome = fixture
+        .run(fixture.input_message_id)
+        .await
+        .expect("the turn completes");
+    assert_eq!(outcome.reason, TurnEndReason::Completed);
+
+    let events = fixture.events();
+    let summaries = retry_payloads(&events);
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].attempts, 1);
+    assert_eq!(
+        summaries[0].message,
+        "provider scheduled 1 retry; last failure: provider_unavailable (HTTP 429) from scripted/scripted-model"
+    );
+
+    let retry_seq = events
+        .iter()
+        .find(|event| {
+            matches!(
+                &event.event,
+                SessionEvent::Custom { kind, .. } if kind == PROVIDER_RETRY_KIND
+            )
+        })
+        .expect("the summary event")
+        .seq;
+    let assistant_id = assistant_messages(&events)[0].id;
+    let assistant_event_seq = events
+        .iter()
+        .find(|event| {
+            matches!(
+                &event.event,
+                SessionEvent::Message(message) if message.id == assistant_id
+            )
+        })
+        .expect("the assistant message")
+        .seq;
+    assert!(retry_seq < assistant_event_seq);
+
+    let surface = project(&events).expect("the surface projects");
+    assert!(
+        surface
+            .messages
+            .iter()
+            .all(|message| !text_of(message).contains("provider scheduled")),
+        "the summary is not model-visible"
+    );
+}
+
+#[tokio::test]
+async fn a_call_without_a_retry_writes_no_summary() {
+    let fixture = TurnFixture::new(vec![text(&["hi"])], "hello");
+    fixture
+        .run(fixture.input_message_id)
+        .await
+        .expect("the turn completes");
+    assert!(retry_payloads(&fixture.events()).is_empty());
 }

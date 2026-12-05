@@ -19,9 +19,9 @@ use rsia_daemon::{ConfigApplyRequest, Handler, RequestMeta};
 use rsia_extension::{Provider, ProviderError, ProviderFailure};
 use rsia_protocol::{
     CandidateRef, ConfigApplyStatus, ContentBlock, ErrorCode, MessageId, MessageRole,
-    MessageSource, ROUTE_ATTEMPT_KIND, ROUTE_DECISION_KIND, RouteAttemptOutcome,
-    RouteAttemptPayload, RouteFailure, RouteSkip, SessionEvent, SessionMessage, Timestamp,
-    TurnEndReason, TurnId, TurnUsage,
+    MessageSource, PROVIDER_RETRY_KIND, ProviderRetryPayload, ROUTE_ATTEMPT_KIND,
+    ROUTE_DECISION_KIND, RouteAttemptOutcome, RouteAttemptPayload, RouteFailure, RouteSkip,
+    SessionEvent, SessionMessage, Timestamp, TurnEndReason, TurnId, TurnUsage,
 };
 use rsia_provider::OpenAiCompatibleProvider;
 use rsia_provider::diagnostics::NoDiagnostics;
@@ -250,6 +250,20 @@ fn attempts(fixture: &Fixture) -> Vec<RouteAttemptPayload> {
         .filter_map(|event| match event.event {
             SessionEvent::Custom { kind, payload, .. } if kind == ROUTE_ATTEMPT_KIND => {
                 serde_json::from_value(payload).expect("a route.attempt payload")
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every `provider.retry` payload in the session log, in write order.
+fn retry_payloads(fixture: &Fixture) -> Vec<ProviderRetryPayload> {
+    fixture
+        .events()
+        .into_iter()
+        .filter_map(|event| match event.event {
+            SessionEvent::Custom { kind, payload, .. } if kind == PROVIDER_RETRY_KIND => {
+                Some(serde_json::from_value(payload).expect("a provider.retry payload"))
             }
             _ => None,
         })
@@ -1222,4 +1236,127 @@ async fn ac7_a_zero_commit_candidate_replays_before_the_route_switches() {
     assert_eq!(all[1].outcome, RouteAttemptOutcome::Committed);
     assert_eq!(decision.committed, Some(1));
     assert_eq!(turn_end(&fixture, turn_id).0, TurnEndReason::Completed);
+}
+
+#[tokio::test]
+async fn a_candidate_switch_writes_one_retry_summary() {
+    let (providers, handles) = scripted_providers(&[
+        (
+            "a",
+            vec![ScriptedTurn::Error(ProviderError::ProviderUnavailable)],
+        ),
+        ("b", vec![text("answered")]),
+    ]);
+    let mut fixture = Fixture::new_routed(ROUTED_CONFIG, providers);
+
+    let turn_id = fixture.run_turn("hello").await;
+    let summaries = retry_payloads(&fixture);
+
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].attempts, 1);
+    assert!(summaries[0].message.contains("from a/model-a"));
+    assert!(summaries[0].message.contains("provider_unavailable"));
+    assert_eq!(attempts(&fixture).len(), 2);
+    assert_eq!(turn_end(&fixture, turn_id).0, TurnEndReason::Completed);
+    handles["b"].assert_call_count(1);
+}
+
+#[tokio::test]
+async fn the_last_candidate_failure_adds_no_summary_for_itself() {
+    let (providers, _) = scripted_providers(&[
+        (
+            "a",
+            vec![ScriptedTurn::Error(ProviderError::ProviderUnavailable)],
+        ),
+        (
+            "b",
+            vec![ScriptedTurn::Error(ProviderError::ProviderUnavailable)],
+        ),
+    ]);
+    let mut fixture = Fixture::new_routed(ROUTED_CONFIG, providers);
+
+    let turn_id = fixture.run_turn("hello").await;
+    let summaries = retry_payloads(&fixture);
+
+    assert_eq!(summaries.len(), 1, "only the a -> b switch is a retry");
+    assert_eq!(summaries[0].attempts, 1);
+    assert_eq!(attempts(&fixture).len(), 2);
+    assert_eq!(turn_end(&fixture, turn_id).0, TurnEndReason::Failed);
+}
+
+#[tokio::test]
+async fn an_attempt_budget_without_a_runnable_next_candidate_writes_nothing() {
+    let config = ROUTED_CONFIG.replace("max_attempts = 3", "max_attempts = 1");
+    let (providers, handles) = scripted_providers(&[
+        (
+            "a",
+            vec![ScriptedTurn::Error(ProviderError::ProviderUnavailable)],
+        ),
+        ("b", vec![text("answered")]),
+    ]);
+    let mut fixture = Fixture::new_routed(&config, providers);
+
+    let _ = fixture.run_turn("hello").await;
+
+    assert!(retry_payloads(&fixture).is_empty());
+    handles["b"].assert_call_count(0);
+}
+
+#[tokio::test]
+async fn an_http_retry_before_a_switch_accumulates_in_one_summary() {
+    let transport = Arc::new(ScriptedTransport::new(vec![
+        ScriptedResponse::json(429, r#"{"error":{"message":"rate limit reached"}}"#),
+        ScriptedResponse::json(500, "{}"),
+    ]));
+    let config = ProviderConfig {
+        provider_id: "a".into(),
+        kind: "openai_compatible".into(),
+        base_url: "https://a.example.test/v1".into(),
+        models: vec![ModelSpec {
+            model: "model-a".into(),
+            label: None,
+            context_window: 200_000,
+            max_output_tokens: 8_192,
+            capabilities: None,
+            reasoning: None,
+        }],
+        secret_ref: None,
+        oauth: None,
+        native_compaction: None,
+        compat: Compat::default(),
+        timeouts: Timeouts::default(),
+        retry: RetryPolicy::default(),
+    };
+    let real = Arc::new(
+        OpenAiCompatibleProvider::new(
+            Arc::new(config),
+            Arc::clone(&transport) as Arc<dyn Transport>,
+            Arc::new(NoDiagnostics),
+        )
+        .expect("the adapter builds")
+        .with_retry_override(RetryPolicy {
+            max_retries: 1,
+            base_delay_ms: 0,
+            max_delay_ms: 0,
+            jitter_ratio: 0.0,
+            ..RetryPolicy::default()
+        }),
+    );
+    let (mut providers, handles) = scripted_providers(&[("b", vec![text("answered")])]);
+    providers.insert("a".into(), real as Arc<dyn Provider>);
+    let mut fixture = Fixture::new_routed(ROUTED_CONFIG, providers);
+
+    let turn_id = fixture.run_turn("hello").await;
+    let summaries = retry_payloads(&fixture);
+
+    assert_eq!(
+        transport.request_count(),
+        2,
+        "A retried once before switching"
+    );
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].attempts, 2, "HTTP retry plus candidate switch");
+    assert!(summaries[0].message.contains("from a/model-a"));
+    assert_eq!(turn_end(&fixture, turn_id).0, TurnEndReason::Completed);
+    handles["b"].assert_call_count(1);
 }
