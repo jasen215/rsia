@@ -9,6 +9,7 @@ pub mod meta;
 pub mod output;
 pub mod policy;
 pub mod registry;
+pub(crate) mod remediation;
 pub mod schema;
 pub mod shell;
 pub mod task;
