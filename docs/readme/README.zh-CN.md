@@ -18,7 +18,7 @@
 ## 状态
 
 > [!NOTE]
-> RSIA 处于 1.0 之前（v0.1.1），线上协议为 v1，1.0 前仍可能变更。
+> RSIA 处于 1.0 之前，线上协议为 v1，1.0 前仍可能变更。
 > 它面向单用户、单机：daemon 只监听 Unix socket，不提供多租户隔离。
 > 发布物覆盖 macOS 与 Linux；Windows 只有编译门禁。
 
@@ -61,15 +61,15 @@ curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.
 固定版本或安装预发布，设置 `RSIA_VERSION`：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.sh | RSIA_VERSION=v0.1.1 sh
+curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.sh | RSIA_VERSION=<version> sh
 ```
 
 也可以手动下载安装包并运行包内安装器（四个后缀为
 `macos-arm64`、`macos-amd64`、`linux-amd64`、`linux-arm64`）：
 
 ```bash
-tar xzf rsia-0.1.1-<platform>-<arch>.tar.gz
-cd rsia-0.1.1-<platform>-<arch>
+tar xzf rsia-<version>-<platform>-<arch>.tar.gz
+cd rsia-<version>-<platform>-<arch>
 ./install.sh        # 安装到 ${PREFIX:-$HOME/.local}/bin
 ```
 

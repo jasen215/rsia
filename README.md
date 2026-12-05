@@ -18,7 +18,7 @@
 ## Status
 
 > [!NOTE]
-> RSIA is pre-1.0 (v0.1.1). The wire protocol is v1 and may change before 1.0.
+> RSIA is pre-1.0. The wire protocol is v1 and may change before 1.0.
 > It is built for a single user on one machine: the daemon listens on a Unix
 > socket, and there is no multi-tenant isolation. Published builds cover macOS
 > and Linux; Windows has a compile gate but no published build.
@@ -68,15 +68,15 @@ curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.
 Pin a version, or install a prerelease, by setting `RSIA_VERSION`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.sh | RSIA_VERSION=v0.1.1 sh
+curl -fsSL https://raw.githubusercontent.com/jasen215/rsia/main/scripts/install.sh | RSIA_VERSION=<version> sh
 ```
 
 Or download a package manually and run the packaged installer (the four suffixes are
 `macos-arm64`, `macos-amd64`, `linux-amd64`, `linux-arm64`):
 
 ```bash
-tar xzf rsia-0.1.1-<platform>-<arch>.tar.gz
-cd rsia-0.1.1-<platform>-<arch>
+tar xzf rsia-<version>-<platform>-<arch>.tar.gz
+cd rsia-<version>-<platform>-<arch>
 ./install.sh        # installs rsia into ${PREFIX:-$HOME/.local}/bin
 ```
 
