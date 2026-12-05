@@ -1,0 +1,27 @@
+{
+  "hit": {
+    "code": "file_not_read",
+    "message": "file must be read before it is written",
+    "details": { "path": "src/lib.rs" },
+    "expected": {
+      "error": {
+        "code": "file_not_read",
+        "details": { "path": "src/lib.rs" },
+        "message": "file must be read before it is written",
+        "remediation": "Read the file first, then write it."
+      }
+    }
+  },
+  "miss": {
+    "code": "internal_error",
+    "message": "internal error",
+    "details": {},
+    "expected": {
+      "error": {
+        "code": "internal_error",
+        "details": {},
+        "message": "internal error"
+      }
+    }
+  }
+}

@@ -4,6 +4,7 @@ use rsia_extension::{Capability, ToolError, ToolResult};
 use rsia_protocol::{ErrorCode, PermissionRuleId, ToolCallId};
 use serde_json::json;
 
+use crate::tools::remediation::remediation_for;
 use crate::turn::AbortCause;
 
 use super::types::ApprovalDenyReason;
@@ -192,14 +193,21 @@ impl ToolFailure {
     /// Renders this failure as a tool-error result for `tool_call_id`.
     #[must_use]
     pub fn into_tool_result(self, tool_call_id: ToolCallId) -> ToolResult {
-        let error = json!({
-            "error": {
-                "code": self.code.as_str(),
-                "message": self.message,
-                "details": self.details,
-            }
+        let mut error = json!({
+            "code": self.code.as_str(),
+            "message": self.message,
+            "details": self.details,
         });
-        ToolResult::new(tool_call_id, error.to_string(), true)
+        if let Some(remediation) = remediation_for(self.code) {
+            error["remediation"] = serde_json::Value::String(remediation.to_owned());
+        }
+        let mut envelope = serde_json::Map::with_capacity(1);
+        envelope.insert("error".to_owned(), error);
+        ToolResult::new(
+            tool_call_id,
+            serde_json::Value::Object(envelope).to_string(),
+            true,
+        )
     }
 }
 
