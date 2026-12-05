@@ -61,6 +61,43 @@ fn a_repeated_session_is_refused() {
     assert!(error.to_string().contains("--session"), "{error}");
 }
 
+#[test]
+fn clear_parses_the_session() {
+    match parse_args([
+        "goal".into(),
+        "clear".into(),
+        "--session".into(),
+        SESSION.into(),
+    ])
+    .unwrap()
+    {
+        Command::Goal(GoalCommand::Clear { session, .. }) => {
+            assert_eq!(session.to_string(), SESSION);
+        }
+        other => panic!("expected goal clear, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_documented_goal_refusals_keep_their_text() {
+    let cases: &[(&[&str], &str)] = &[
+        (&[], "usage: rsia goal <show|clear> --session <id>"),
+        (&["show"], "usage: rsia goal <show|clear> --session <id>"),
+        (&["clear"], "usage: rsia goal <show|clear> --session <id>"),
+        (
+            &["show", "--session", SESSION, "--session", SESSION],
+            "--session given more than once",
+        ),
+        (&["show", "--session", "nope"], "invalid --session: nope"),
+    ];
+    for (words, expected) in cases {
+        let argv =
+            std::iter::once("goal".to_owned()).chain(words.iter().map(|word| (*word).to_owned()));
+        let error = parse_args(argv).expect_err("a refusal");
+        assert_eq!(error.to_string(), *expected, "{words:?}");
+    }
+}
+
 fn goal_view() -> Value {
     json!({
         "goal_id": GOAL,

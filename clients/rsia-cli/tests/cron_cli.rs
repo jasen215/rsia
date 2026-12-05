@@ -7,9 +7,12 @@
 
 mod support;
 
-use rsia_cli::cli::{Command, CronCommand, parse_args};
-use rsia_protocol::CronRule;
+use rsia_cli::cli::{Command, CronAddOptions, CronCommand, CronEditOptions, parse_args};
 use rsia_protocol::ErrorCode;
+use rsia_protocol::{
+    CronDelivery, CronJobId, CronPayload, CronPayloadKind, CronRule, CronShellOutputFormat,
+    SessionId,
+};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Output;
@@ -49,6 +52,132 @@ fn parsed_rule(rule: &[&str]) -> CronRule {
     match parsed_add(rule).expect("the rule parses") {
         CronCommand::Add(options) => options.rule,
         _ => unreachable!("parsed_add only returns add"),
+    }
+}
+
+/// Parse one full `cron ...` line through the real clap tree.
+fn parsed(argv: &[&str]) -> Result<CronCommand, String> {
+    match parse_args(argv.iter().map(|word| (*word).to_owned())) {
+        Ok(Command::Cron { command, .. }) => Ok(command),
+        Ok(other) => panic!("expected cron, got {other:?}"),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[test]
+fn list_accepts_the_kind_filter() {
+    assert_eq!(
+        parsed(&["cron", "list", "--kind", "shell"]),
+        Ok(CronCommand::List {
+            status: None,
+            payload_kind: Some(CronPayloadKind::Shell),
+            session_id: None,
+            limit: 50,
+            cursor: None,
+        })
+    );
+}
+
+#[test]
+fn add_accepts_every_shell_flag() {
+    let command = parsed(&[
+        "cron",
+        "add",
+        "--title",
+        "Disk",
+        "--session",
+        SESSION,
+        "--command",
+        "df -h",
+        "--every",
+        "60s",
+        "--output-format",
+        "raw",
+        "--timeout-seconds",
+        "30",
+        "--kind",
+        "shell",
+        "--none",
+    ])
+    .expect("the shell flags parse");
+    assert_eq!(
+        command,
+        CronCommand::Add(CronAddOptions {
+            title: "Disk".into(),
+            payload: CronPayload::Shell {
+                command: "df -h".into(),
+                output_format: Some(CronShellOutputFormat::Raw),
+                timeout_seconds: Some(30),
+            },
+            session_id: SessionId::parse(SESSION).expect("a session id"),
+            rule: CronRule::Every { every_seconds: 60 },
+            delivery: CronDelivery::None,
+            paused: false,
+        })
+    );
+}
+
+#[test]
+fn edit_accepts_every_shell_flag() {
+    let command = parsed(&[
+        "cron",
+        "edit",
+        JOB,
+        "--revision",
+        "1",
+        "--command",
+        "df -h",
+        "--output-format",
+        "raw",
+        "--timeout-seconds",
+        "30",
+        "--kind",
+        "shell",
+    ])
+    .expect("the shell flags parse");
+    assert_eq!(
+        command,
+        CronCommand::Edit(CronEditOptions {
+            id: CronJobId::parse(JOB).expect("a job id"),
+            revision: 1,
+            title: None,
+            payload: Some(CronPayload::Shell {
+                command: "df -h".into(),
+                output_format: Some(CronShellOutputFormat::Raw),
+                timeout_seconds: Some(30),
+            }),
+            rule: None,
+        })
+    );
+}
+
+#[test]
+fn a_command_value_may_start_with_a_hyphen() {
+    match parsed(&[
+        "cron",
+        "add",
+        "--title",
+        "Flag",
+        "--session",
+        SESSION,
+        "--command",
+        "-x",
+        "--every",
+        "60s",
+    ])
+    .expect("a hyphen value is the command")
+    {
+        CronCommand::Add(options) => {
+            assert_eq!(
+                options.payload,
+                CronPayload::Shell {
+                    command: "-x".into(),
+                    output_format: None,
+                    timeout_seconds: None,
+                }
+            );
+        }
+        other => panic!("expected add, got {other:?}"),
     }
 }
 
@@ -104,7 +233,7 @@ fn a_repeated_weekly_is_refused_once() {
         "--weekly", "mon", "09:00", "--weekly", "tue", "10:00", "--tz", "UTC",
     ])
     .expect_err("a repeated --weekly must be refused");
-    assert!(error.contains("--weekly may appear only once"), "{error}");
+    assert_eq!(error, "--weekly may appear only once");
 }
 
 fn view(revision: u32, status: &str) -> Value {
@@ -324,6 +453,38 @@ async fn show_prints_the_channel_order_and_escapes_newlines() {
         "{text}"
     );
     assert!(text.contains("prompt line one\\nline two"), "{text}");
+    daemon.stop();
+}
+
+#[tokio::test]
+async fn add_shell_job_creates_a_shell_payload() {
+    let dir = tempfile::tempdir().expect("a temp root");
+    let mut script = Script::new();
+    script.on("cron.create", |_, _| Reply::Value(view(1, "active")));
+    let daemon = script.start(dir.path());
+
+    let out = run_at(
+        &daemon.root(),
+        &[
+            "cron",
+            "add",
+            "--title",
+            "Disk",
+            "--session",
+            SESSION,
+            "--command",
+            "df -h",
+            "--every",
+            "60s",
+        ],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let creates = daemon.requests_named("cron.create");
+    assert_eq!(creates.len(), 1);
+    assert_eq!(creates[0].params["payload"]["kind"], "shell");
+    assert_eq!(creates[0].params["payload"]["command"], "df -h");
+    assert_eq!(creates[0].params["delivery"]["kind"], "none");
     daemon.stop();
 }
 

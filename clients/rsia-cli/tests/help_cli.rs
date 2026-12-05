@@ -175,6 +175,11 @@ fn cron_add_help_documents_the_rule_and_delivery_flags() {
     for flag in [
         "--title",
         "--prompt",
+        "--command",
+        "--output-format",
+        "--timeout-seconds",
+        "--kind",
+        "--none",
         "--session",
         "--at",
         "--in",
@@ -190,6 +195,21 @@ fn cron_add_help_documents_the_rule_and_delivery_flags() {
         "--paused",
     ] {
         assert!(text.contains(flag), "missing {flag} in:\n{text}");
+    }
+}
+
+#[test]
+fn cron_list_and_edit_help_document_the_restored_flags() {
+    let list = help(&["cron", "list", "--help"]);
+    assert!(list.contains("--kind"), "{list}");
+    let edit = help(&["cron", "edit", "--help"]);
+    for flag in [
+        "--command",
+        "--output-format",
+        "--timeout-seconds",
+        "--kind",
+    ] {
+        assert!(edit.contains(flag), "missing {flag} in:\n{edit}");
     }
 }
 
