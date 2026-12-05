@@ -412,6 +412,7 @@ fn ac16_second_row_bands() {
             output_tokens: None,
             cached_tokens: None,
             cost_micros: None,
+            cache: None,
             step_output_tokens: None,
             step_wall_time_ms: None,
         }),

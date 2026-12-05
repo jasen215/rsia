@@ -7,9 +7,9 @@
 pub use rsia_protocol::ui_page::*;
 
 use crate::types::{
-    CommandStatus, InteractionOption, InteractionTone, InteractionView, NoticeLevel, TodoItemView,
-    TodoStatus, TodoView, ToolStatus, UiAttachment, UiBlock, UiError, UiFacts, UiModel, UiNode,
-    UiNodeId, UiNodeKind, UiPage, UsageView,
+    CacheCountsView, CacheUsageView, CommandStatus, InteractionOption, InteractionTone,
+    InteractionView, NoticeLevel, TodoItemView, TodoStatus, TodoView, ToolStatus, UiAttachment,
+    UiBlock, UiError, UiFacts, UiModel, UiNode, UiNodeId, UiNodeKind, UiPage, UsageView,
 };
 
 /// A wire value that cannot be represented in the shared model.
@@ -285,9 +285,51 @@ impl From<UsageViewWire> for UsageView {
             output_tokens: wire.output_tokens,
             cached_tokens: wire.cached_tokens,
             cost_micros: wire.cost_micros,
+            cache: wire.cache.as_ref().and_then(CacheUsageView::from_wire),
             step_output_tokens: None,
             step_wall_time_ms: None,
         }
+    }
+}
+
+impl From<CacheCountsView> for CacheCountsWire {
+    fn from(view: CacheCountsView) -> Self {
+        Self {
+            read_tokens: view.read_tokens,
+            write_tokens: view.write_tokens,
+            prompt_tokens: view.prompt_tokens,
+        }
+    }
+}
+
+impl From<CacheUsageView> for CacheUsageWire {
+    fn from(view: CacheUsageView) -> Self {
+        Self {
+            session: view.session.map(Into::into),
+            turn: view.turn.map(Into::into),
+        }
+    }
+}
+
+impl CacheCountsView {
+    /// Decode one scope's counters, rejecting a zero prompt count as unknown
+    /// rather than a 0% hit rate.
+    pub fn from_wire(wire: &CacheCountsWire) -> Option<Self> {
+        Self::new(
+            Some(wire.read_tokens),
+            wire.write_tokens,
+            wire.prompt_tokens,
+        )
+    }
+}
+
+impl CacheUsageView {
+    /// Decode both scopes, dropping the wrapper entirely when neither scope
+    /// survives.
+    pub fn from_wire(wire: &CacheUsageWire) -> Option<Self> {
+        let session = wire.session.as_ref().and_then(CacheCountsView::from_wire);
+        let turn = wire.turn.as_ref().and_then(CacheCountsView::from_wire);
+        (session.is_some() || turn.is_some()).then_some(Self { session, turn })
     }
 }
 

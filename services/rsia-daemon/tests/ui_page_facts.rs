@@ -586,3 +586,148 @@ fn a_log_without_a_decision_reports_no_route() {
     let facts = build_facts(&[], &SessionUsage::default(), None, None, None, &[]);
     assert!(facts.route.is_none());
 }
+
+fn turn_end(seq: u64, usage: Option<rsia_protocol::TurnUsage>) -> Event {
+    event(
+        seq,
+        SessionEvent::TurnEnd {
+            turn_id: turn(),
+            reason: rsia_protocol::TurnEndReason::Completed,
+            output_message_id: None,
+            finish_reason: None,
+            usage,
+            error_code: None,
+            abort_cause: None,
+        },
+    )
+}
+
+fn turn_usage(
+    tokens_in: u64,
+    read: Option<u64>,
+    write: Option<u64>,
+    estimated: bool,
+) -> rsia_protocol::TurnUsage {
+    rsia_protocol::TurnUsage {
+        budget: Budget {
+            tokens_in,
+            ..Budget::default()
+        },
+        cache_read_tokens: read,
+        cache_write_tokens: write,
+        estimated,
+    }
+}
+
+fn session_usage(
+    tokens_in: u64,
+    read: Option<u64>,
+    completed: u32,
+    estimated: u32,
+) -> SessionUsage {
+    SessionUsage {
+        budget: Budget {
+            tokens_in,
+            ..Budget::default()
+        },
+        cache_read_tokens: read,
+        cache_write_tokens: Some(100),
+        completed_turns: completed,
+        estimated_turns: estimated,
+        degraded: false,
+    }
+}
+
+#[test]
+fn session_cache_is_the_token_weighted_fold() {
+    let facts = build_facts(
+        &[],
+        &session_usage(2_000, Some(1_500), 2, 0),
+        None,
+        None,
+        None,
+        &[],
+    );
+    let session = facts.usage.unwrap().cache.unwrap().session.unwrap();
+    assert_eq!(session.read_tokens, 1_500);
+    assert_eq!(session.write_tokens, Some(100));
+    assert_eq!(session.prompt_tokens, 2_000);
+}
+
+#[test]
+fn an_estimated_or_empty_session_reports_no_session_cache() {
+    for usage in [
+        session_usage(2_000, Some(1_500), 2, 1),
+        session_usage(2_000, Some(1_500), 0, 0),
+        session_usage(2_000, None, 2, 0),
+        session_usage(0, Some(0), 2, 0),
+    ] {
+        let facts = build_facts(&[], &usage, None, None, None, &[]);
+        assert!(facts.usage.unwrap().cache.is_none());
+    }
+}
+
+#[test]
+fn turn_cache_comes_from_the_latest_turn_end() {
+    let events = vec![
+        turn_end(1, Some(turn_usage(1_000, Some(100), None, false))),
+        turn_end(2, Some(turn_usage(1_000, Some(900), Some(50), false))),
+    ];
+    let facts = build_facts(&events, &SessionUsage::default(), None, None, None, &[]);
+    let turn = facts.usage.unwrap().cache.unwrap().turn.unwrap();
+    assert_eq!(turn.read_tokens, 900);
+    assert_eq!(turn.write_tokens, Some(50));
+    assert_eq!(turn.prompt_tokens, 1_000);
+}
+
+#[test]
+fn the_latest_turn_end_without_cache_does_not_fall_back() {
+    let events = vec![
+        turn_end(1, Some(turn_usage(1_000, Some(900), None, false))),
+        turn_end(2, Some(turn_usage(1_000, None, None, false))),
+    ];
+    let facts = build_facts(&events, &SessionUsage::default(), None, None, None, &[]);
+    assert!(facts.usage.unwrap().cache.is_none());
+}
+
+#[test]
+fn the_latest_turn_end_with_null_usage_does_not_fall_back() {
+    let events = vec![
+        turn_end(1, Some(turn_usage(1_000, Some(900), None, false))),
+        turn_end(2, None),
+    ];
+    let facts = build_facts(&events, &SessionUsage::default(), None, None, None, &[]);
+    assert!(facts.usage.unwrap().cache.is_none());
+}
+
+#[test]
+fn session_and_turn_cache_are_reported_together() {
+    let events = vec![turn_end(
+        1,
+        Some(turn_usage(1_000, Some(900), Some(50), false)),
+    )];
+    let facts = build_facts(
+        &events,
+        &session_usage(2_000, Some(1_500), 2, 0),
+        None,
+        None,
+        None,
+        &[],
+    );
+    let cache = facts.usage.unwrap().cache.unwrap();
+    assert!(cache.session.is_some());
+    assert!(cache.turn.is_some());
+}
+
+#[test]
+fn an_estimated_turn_reports_no_turn_cache() {
+    let events = vec![turn_end(1, Some(turn_usage(1_000, Some(500), None, true)))];
+    let facts = build_facts(&events, &SessionUsage::default(), None, None, None, &[]);
+    assert!(facts.usage.unwrap().cache.is_none());
+}
+
+#[test]
+fn a_log_without_a_turn_end_reports_no_turn_cache() {
+    let facts = build_facts(&[], &SessionUsage::default(), None, None, None, &[]);
+    assert!(facts.usage.unwrap().cache.is_none());
+}

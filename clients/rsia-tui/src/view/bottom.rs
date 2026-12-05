@@ -10,8 +10,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Builds the single status row for `width`.
 ///
-/// Shape: `directory(branch)` on the left, and `tok/s  ctx.xx%/window  model`
-/// right-aligned to the last column. Under width pressure the rate drops first,
+/// Shape: `directory(branch)` on the left, and
+/// `tok/s  cache <pct>%  ctx.xx%/window  model` right-aligned to the last
+/// column. Under width pressure the rate drops first, then the cache segment,
 /// then the identity degrades before the remaining right group is truncated.
 #[must_use]
 pub fn status_rows(
@@ -126,17 +127,27 @@ fn status_row(
             })
         },
     );
-    // The right group is `tok/s  ctx/window  model`, right-aligned to the editor
-    // surface's last column so the model ends flush with the input box
-    // (spec 60.11).
+    let cache = facts
+        .usage
+        .as_ref()
+        .and_then(|usage| usage.cache.as_ref())
+        .and_then(|cache| cache.turn.as_ref())
+        .and_then(rsia_ui_model::CacheCountsView::hit_percent)
+        .map(|percent| format!("cache {percent}%"));
+    // The right group is `tok/s  cache  ctx/window  model`, right-aligned to
+    // the editor surface's last column so the model ends flush with the input
+    // box (spec 60.11).
     const RIGHT_PAD: usize = 0;
     let width = usize::from(width);
     let rate = facts.usage.as_ref().and_then(step_rate);
     let context = context.unwrap_or_default();
     let model = model.unwrap_or_default();
-    let mut right = right_group(rate.as_deref(), &context, &model);
+    let mut right = right_group(rate.as_deref(), cache.as_deref(), &context, &model);
     if right.width() + RIGHT_PAD >= width && rate.is_some() {
-        right = right_group(None, &context, &model);
+        right = right_group(None, cache.as_deref(), &context, &model);
+    }
+    if right.width() + RIGHT_PAD >= width && cache.is_some() {
+        right = right_group(None, None, &context, &model);
     }
     let right_width = right.width();
     if right_width + RIGHT_PAD >= width {
@@ -171,10 +182,13 @@ fn step_rate(usage: &UsageView) -> Option<String> {
 }
 
 /// Joins the non-empty right-group segments with exactly two spaces.
-fn right_group(rate: Option<&str>, context: &str, model: &str) -> String {
-    let mut parts: Vec<&str> = Vec::with_capacity(3);
+fn right_group(rate: Option<&str>, cache: Option<&str>, context: &str, model: &str) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(4);
     if let Some(rate) = rate {
         parts.push(rate);
+    }
+    if let Some(cache) = cache {
+        parts.push(cache);
     }
     if !context.is_empty() {
         parts.push(context);

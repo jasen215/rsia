@@ -81,3 +81,42 @@ fn a_negative_before_seq_is_invalid_params() {
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidParams);
 }
+
+#[test]
+fn an_old_usage_without_cache_decodes() {
+    let wire: rsia_protocol::ui_page::UsageViewWire = serde_json::from_value(serde_json::json!({
+        "cached_tokens": 7,
+        "context_tokens": 1024
+    }))
+    .unwrap();
+    assert_eq!(wire.cached_tokens, Some(7));
+    assert!(wire.cache.is_none());
+    let json = serde_json::to_value(&wire).expect("usage serializes");
+    assert!(json.get("cache").is_none());
+}
+
+#[test]
+fn cache_scopes_round_trip_and_an_absent_turn_is_omitted() {
+    use rsia_protocol::ui_page::{CacheCountsWire, CacheUsageWire, UsageViewWire};
+
+    let wire = UsageViewWire {
+        context_tokens: None,
+        context_window: None,
+        output_tokens: None,
+        cached_tokens: Some(0),
+        cost_micros: None,
+        cache: Some(CacheUsageWire {
+            session: Some(CacheCountsWire {
+                read_tokens: 500,
+                write_tokens: Some(20),
+                prompt_tokens: 1000,
+            }),
+            turn: None,
+        }),
+    };
+    let text = serde_json::to_string(&wire).unwrap();
+    assert!(text.contains("\"session\""));
+    assert!(!text.contains("\"turn\""));
+    let back: UsageViewWire = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, wire);
+}

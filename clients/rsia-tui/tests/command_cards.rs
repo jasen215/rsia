@@ -17,6 +17,7 @@ fn status_panel_lines_keep_every_field() {
         output_tokens: Some(5),
         cached_tokens: None,
         cost_micros: Some(1_234_567),
+        cache: None,
         step_output_tokens: None,
         step_wall_time_ms: None,
     });
@@ -31,10 +32,11 @@ fn status_panel_lines_keep_every_field() {
     );
     assert_eq!(lines[3], format!("{:<10} p/m  effort high", "model"));
     assert_eq!(lines[4], format!("{:<10} 100/1000 (10%)", "context"));
-    assert_eq!(lines[5], format!("{:<10} $1.23", "cost"));
-    assert_eq!(lines[6], format!("{:<10} idle", "turn"));
-    assert_eq!(lines[7], format!("{:<10} attached", "connection"));
-    assert_eq!(lines[8], format!("{:<10} -/-  current none", "todo"));
+    assert_eq!(lines[5], format!("{:<10} -", "cache"));
+    assert_eq!(lines[6], format!("{:<10} $1.23", "cost"));
+    assert_eq!(lines[7], format!("{:<10} idle", "turn"));
+    assert_eq!(lines[8], format!("{:<10} attached", "connection"));
+    assert_eq!(lines[9], format!("{:<10} -/-  current none", "todo"));
 }
 
 #[test]
@@ -46,13 +48,14 @@ fn missing_fields_print_a_dash_and_percent_rounds() {
         output_tokens: None,
         cached_tokens: None,
         cost_micros: None,
+        cache: None,
         step_output_tokens: None,
         step_wall_time_ms: None,
     });
     let lines = status_panel_lines(&view);
     assert_eq!(lines[3], format!("{:<10} -  effort default", "model"));
     assert_eq!(lines[4], format!("{:<10} 1/3 (33%)", "context"));
-    assert_eq!(lines[5], format!("{:<10} -", "cost"));
+    assert_eq!(lines[6], format!("{:<10} -", "cost"));
 
     view.page.facts.usage = Some(rsia_ui_model::UsageView {
         context_tokens: None,
@@ -60,6 +63,7 @@ fn missing_fields_print_a_dash_and_percent_rounds() {
         output_tokens: None,
         cached_tokens: None,
         cost_micros: None,
+        cache: None,
         step_output_tokens: None,
         step_wall_time_ms: None,
     });
@@ -89,7 +93,77 @@ fn todo_counts_exclude_cancelled_items() {
         fingerprint: "f".into(),
     });
     let lines = status_panel_lines(&view);
-    assert_eq!(lines[8], format!("{:<10} 1/2  current now", "todo"));
+    assert_eq!(lines[9], format!("{:<10} 1/2  current now", "todo"));
+}
+
+fn cached_usage(
+    session: Option<rsia_ui_model::CacheCountsView>,
+    turn: Option<rsia_ui_model::CacheCountsView>,
+) -> rsia_ui_model::UsageView {
+    rsia_ui_model::UsageView {
+        cache: Some(rsia_ui_model::CacheUsageView { session, turn }),
+        ..rsia_ui_model::UsageView::default()
+    }
+}
+
+#[test]
+fn the_status_panel_shows_session_then_last() {
+    let mut view = support::view();
+    view.page.facts.usage = Some(cached_usage(
+        rsia_ui_model::CacheCountsView::new(Some(2_400), Some(300), 2_600),
+        rsia_ui_model::CacheCountsView::new(Some(1_200), None, 1_250),
+    ));
+    let lines = status_panel_lines(&view);
+    assert_eq!(
+        lines[5],
+        format!(
+            "{:<10} session 92% (2.4K/2.6K, w 300) · last 96% (1.2K/1.3K)",
+            "cache"
+        )
+    );
+}
+
+#[test]
+fn only_one_scope_is_shown_without_a_placeholder() {
+    let mut view = support::view();
+    view.page.facts.usage = Some(cached_usage(
+        rsia_ui_model::CacheCountsView::new(Some(500), None, 1_000),
+        None,
+    ));
+    let lines = status_panel_lines(&view);
+    assert_eq!(lines[5], format!("{:<10} session 50% (500/1K)", "cache"));
+}
+
+#[test]
+fn a_turn_scope_alone_renders_only_last() {
+    let mut view = support::view();
+    view.page.facts.usage = Some(cached_usage(
+        None,
+        rsia_ui_model::CacheCountsView::new(Some(1_200), None, 1_250),
+    ));
+    let lines = status_panel_lines(&view);
+    assert_eq!(lines[5], format!("{:<10} last 96% (1.2K/1.3K)", "cache"));
+}
+
+#[test]
+fn a_zero_write_and_an_unknown_scope_are_omitted() {
+    let mut view = support::view();
+    view.page.facts.usage = Some(cached_usage(
+        rsia_ui_model::CacheCountsView::new(Some(500), Some(0), 1_000),
+        None,
+    ));
+    let lines = status_panel_lines(&view);
+    assert_eq!(lines[5], format!("{:<10} session 50% (500/1K)", "cache"));
+
+    view.page.facts.usage = Some(rsia_ui_model::UsageView {
+        cache: Some(rsia_ui_model::CacheUsageView {
+            session: None,
+            turn: None,
+        }),
+        ..rsia_ui_model::UsageView::default()
+    });
+    let lines = status_panel_lines(&view);
+    assert_eq!(lines[5], format!("{:<10} -", "cache"));
 }
 
 #[test]

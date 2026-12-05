@@ -526,6 +526,7 @@ pub fn facts() -> UiFacts {
             output_tokens: Some(120),
             cached_tokens: None,
             cost_micros: Some(1_230_000),
+            cache: None,
             step_output_tokens: None,
             step_wall_time_ms: None,
         }),

@@ -12,10 +12,14 @@ use rsia_core::todo::{TodoStatus, project_todos};
 use rsia_core::tools::policy::{ApprovalSuggestion, PendingApprovalView};
 use rsia_core::turn::SessionUsage;
 use rsia_protocol::ui_page::{
-    InteractionOptionWire, InteractionToneWire, InteractionViewWire, RouteStatusWire,
-    TodoItemViewWire, TodoStatusWire, TodoViewWire, UiFactsWire, UiModelWire, UsageViewWire,
+    CacheCountsWire, CacheUsageWire, InteractionOptionWire, InteractionToneWire,
+    InteractionViewWire, RouteStatusWire, TodoItemViewWire, TodoStatusWire, TodoViewWire,
+    UiFactsWire, UiModelWire, UsageViewWire,
 };
-use rsia_protocol::{Event, ROUTE_DECISION_KIND, RouteDecisionPayload, SessionEvent, TurnId};
+use rsia_protocol::{
+    Event, ROUTE_DECISION_KIND, RouteDecisionPayload, SessionEvent, TurnId, TurnUsage,
+};
+use rsia_ui_model::CacheCountsView;
 
 /// Build the facts half of `session.ui_page` from live session state.
 ///
@@ -54,6 +58,17 @@ pub fn build_facts(
         }
     }
 
+    let session = session_cache(usage);
+    let turn = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.event {
+            SessionEvent::TurnEnd { usage, .. } => Some(usage.as_ref().and_then(turn_cache)),
+            _ => None,
+        })
+        .flatten();
+    let cache = (session.is_some() || turn.is_some()).then_some(CacheUsageWire { session, turn });
+
     UiFactsWire {
         model,
         active_turn,
@@ -71,10 +86,41 @@ pub fn build_facts(
             cached_tokens: usage.cache_read_tokens,
             // v1 has no cost producer, so a stored zero means "not priced".
             cost_micros: (usage.budget.cost_micros != 0).then_some(usage.budget.cost_micros),
+            cache,
         }),
         pending_interaction: pending.first().map(interaction_view),
         route: route_status(events),
     }
+}
+
+/// The session-scoped cache counters, or `None` when the fold is unknown.
+///
+/// An empty session has no prompt to weigh, and an estimate anywhere in the
+/// fold means the total is not a real observation. Both cases stay absent
+/// rather than becoming a zero ratio (spec 2026-12-04 p207 §3.4).
+fn session_cache(usage: &SessionUsage) -> Option<CacheCountsWire> {
+    if usage.completed_turns == 0 || usage.estimated_turns != 0 {
+        return None;
+    }
+    CacheCountsView::new(
+        usage.cache_read_tokens,
+        usage.cache_write_tokens,
+        usage.budget.tokens_in,
+    )
+    .map(Into::into)
+}
+
+/// The latest turn's cache counters, or `None` when that turn is estimated.
+fn turn_cache(usage: &TurnUsage) -> Option<CacheCountsWire> {
+    if usage.estimated {
+        return None;
+    }
+    CacheCountsView::new(
+        usage.cache_read_tokens,
+        usage.cache_write_tokens,
+        usage.budget.tokens_in,
+    )
+    .map(Into::into)
 }
 
 /// The last routed turn's status, or `None` when no turn froze a route.

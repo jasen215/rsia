@@ -172,6 +172,27 @@ pub struct UsageViewWire {
     pub cached_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_micros: Option<u64>,
+    /// Scoped prompt-cache counters, appended after the frozen counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<CacheUsageWire>,
+}
+
+/// Prompt-cache counters for one scope (spec 2026-12-04 p207 §3.3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CacheCountsWire {
+    pub read_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_tokens: Option<u64>,
+    pub prompt_tokens: u64,
+}
+
+/// Session- and turn-scoped prompt-cache counters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CacheUsageWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<CacheCountsWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<CacheCountsWire>,
 }
 
 /// A pending approval or other interaction.

@@ -269,6 +269,60 @@ impl TodoStatus {
     }
 }
 
+/// One scope's cache counters. Only present when read and prompt are both known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheCountsView {
+    /// The provider-reported cache read tokens.
+    pub read_tokens: u64,
+    /// The provider-reported cache write tokens; None = unreported, 0 = reported zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_tokens: Option<u64>,
+    /// The cache-inclusive prompt total, from TurnUsage.budget.tokens_in.
+    pub prompt_tokens: u64,
+}
+
+impl CacheCountsView {
+    /// None when read is unknown or prompt is 0, so "unknown" never becomes 0%.
+    #[must_use]
+    pub fn new(
+        read_tokens: Option<u64>,
+        write_tokens: Option<u64>,
+        prompt_tokens: u64,
+    ) -> Option<Self> {
+        let read_tokens = read_tokens?;
+        (prompt_tokens > 0).then_some(Self {
+            read_tokens,
+            write_tokens,
+            prompt_tokens,
+        })
+    }
+
+    /// An integer percentage from 0 to 100. Read above prompt clamps to 100%;
+    /// a zero prompt returns None.
+    #[must_use]
+    pub fn hit_percent(&self) -> Option<u8> {
+        if self.prompt_tokens == 0 {
+            return None;
+        }
+        let read = self.read_tokens.min(self.prompt_tokens);
+        let percent = u128::from(read) * 100 / u128::from(self.prompt_tokens);
+        u8::try_from(percent.min(100)).ok()
+    }
+}
+
+/// The two scopes of a cache hit rate. They are independent and never fall back
+/// to each other.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheUsageView {
+    /// The session.ui_page SessionUsage snapshot; None when unknown or when a
+    /// turn in the session is estimated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<CacheCountsView>,
+    /// The most recently completed turn; None when that turn reported no cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<CacheCountsView>,
+}
+
 /// Token and cost counters shown in the status bar.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageView {
@@ -277,6 +331,8 @@ pub struct UsageView {
     pub output_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
     pub cost_micros: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<CacheUsageView>,
     /// Output tokens of the most recent model call; live-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_output_tokens: Option<u64>,
