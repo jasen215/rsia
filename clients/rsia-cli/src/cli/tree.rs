@@ -139,7 +139,7 @@ pub(crate) enum CronTree {
 ///
 /// Exactly one source is required; the converter enforces it with the CLI's
 /// own wording.
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Default, PartialEq, clap::Args)]
 pub(crate) struct CronRuleArgs {
     /// one absolute RFC 3339 instant
     #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "rfc3339")]
@@ -164,12 +164,34 @@ pub(crate) struct CronRuleArgs {
     pub(crate) tz: Vec<String>,
 }
 
-/// `cron list [--status <status>] [--session <id>] [--limit <n>] [--cursor <c>]`.
+impl CronRuleArgs {
+    /// Whether no rule flag was given.
+    ///
+    /// `--tz` alone counts as non-empty so `cron edit --tz ...` still reaches
+    /// the rule error instead of being read as "no rule".
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Whether a calendar rule can use a configured default time zone.
+    #[must_use]
+    pub(crate) fn needs_default_time_zone(&self) -> bool {
+        self.tz.is_empty()
+            && (!self.daily.is_empty() || !self.weekly.is_empty() || !self.cron.is_empty())
+    }
+}
+
+/// `cron list [--status <status>] [--kind <agent|shell>] [--session <id>]
+/// [--limit <n>] [--cursor <c>]`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct CronListArgs {
     /// only return jobs in this state
     #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "status")]
     pub(crate) status: Vec<String>,
+    /// only return jobs with this payload kind
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "agent|shell")]
+    pub(crate) kind: Vec<String>,
     /// only return jobs owned by this session
     #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "id")]
     pub(crate) session: Vec<String>,
@@ -181,8 +203,10 @@ pub(crate) struct CronListArgs {
     pub(crate) cursor: Vec<String>,
 }
 
-/// `cron add --title <t> --prompt <p> --session <id> <rule> [delivery] [--paused]`.
-#[derive(Debug, clap::Args)]
+/// `cron add --title <t> <--prompt <p>|--command <c>> --session <id> <rule>
+/// [--output-format <wrapped|raw>] [--timeout-seconds <n>] [--kind <agent|shell>]
+/// [delivery] [--none] [--paused]`.
+#[derive(Debug, Default, clap::Args)]
 pub(crate) struct CronAddArgs {
     /// short label for the job
     #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "title")]
@@ -190,6 +214,18 @@ pub(crate) struct CronAddArgs {
     /// the reminder text sent when the job fires
     #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "prompt")]
     pub(crate) prompt: Vec<String>,
+    /// the shell command sent when the job fires
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "command")]
+    pub(crate) command: Vec<String>,
+    /// how a shell job's output is wrapped: wrapped or raw
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "wrapped|raw")]
+    pub(crate) output_format: Vec<String>,
+    /// a shell job's timeout in seconds, 30..=3600
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "n")]
+    pub(crate) timeout_seconds: Vec<String>,
+    /// the payload kind, which must match --prompt or --command
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "agent|shell")]
+    pub(crate) kind: Vec<String>,
     /// the session that owns the job
     #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "id")]
     pub(crate) session: Vec<String>,
@@ -207,12 +243,16 @@ pub(crate) struct CronAddArgs {
     /// the configured bot that sends the message
     #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "id")]
     pub(crate) bot: Vec<String>,
+    /// deliver nowhere; shell jobs only
+    #[arg(long, action = ArgAction::Count)]
+    pub(crate) none: u8,
     /// create the job and then pause it with a second request
     #[arg(long, action = ArgAction::Count)]
     pub(crate) paused: u8,
 }
 
-/// `cron edit <job_id> --revision <n> [--title <t>] [--prompt <p>] [rule]`.
+/// `cron edit <job_id> --revision <n> [--title <t>] [--prompt <p>|--command <c>]
+/// [--output-format <wrapped|raw>] [--timeout-seconds <n>] [--kind <agent|shell>] [rule]`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct CronEditArgs {
     /// the job to change
@@ -227,6 +267,18 @@ pub(crate) struct CronEditArgs {
     /// new reminder text
     #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "prompt")]
     pub(crate) prompt: Vec<String>,
+    /// the new shell command
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "command")]
+    pub(crate) command: Vec<String>,
+    /// how a shell job's output is wrapped: wrapped or raw
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "wrapped|raw")]
+    pub(crate) output_format: Vec<String>,
+    /// a shell job's timeout in seconds, 30..=3600
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "n")]
+    pub(crate) timeout_seconds: Vec<String>,
+    /// the payload kind, which must match --prompt or --command
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "agent|shell")]
+    pub(crate) kind: Vec<String>,
     #[command(flatten)]
     pub(crate) rule: CronRuleArgs,
 }

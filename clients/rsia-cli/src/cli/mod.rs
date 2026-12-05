@@ -38,13 +38,10 @@ pub use command::{
     ServiceCommand, SessionCommand, SkillsCommand,
 };
 pub use connection::{environment_workspace, parse_mode};
-pub use cron::{
-    CronAddOptions, CronCommand, CronEditOptions, parse_cron, parse_cron_with_default, parse_rule,
-    parse_rule_with_default,
-};
+pub use cron::{CronAddOptions, CronCommand, CronEditOptions};
 pub use entry::parse_args;
 pub use global::{ApprovalPolicy, GlobalArgs, OutputFlags, OutputMode, default_for_tty};
-pub use goal::{GoalCommand, parse_goal};
+pub use goal::GoalCommand;
 pub use workspace::WorkspaceCommand;
 
 /// A command line the CLI cannot parse.

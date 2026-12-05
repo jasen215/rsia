@@ -1,12 +1,12 @@
 //! Parsing for `rsia goal show|clear` (spec 144 §3.8).
 //!
-//! The parser sees only goal words: [`super::entry`] routes every shared flag
-//! to the connection first. Both verbs require exactly one `--session`, and a
-//! missing one is a usage error naming the flag.
+//! [`super::tree`] owns flag recognition and help. Both verbs require exactly
+//! one `--session`; a missing one is a usage error naming the flag.
 
 use rsia_protocol::SessionId;
 
-use super::{GlobalArgs, UsageError};
+use super::tree::{GoalArgs, GoalSessionArgs, GoalTree};
+use super::{GlobalArgs, UsageError, global};
 
 /// One `goal` subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,63 +43,27 @@ pub(crate) fn usage() -> UsageError {
 }
 
 /// Resolve a declared `goal` subtree into its semantic command.
-pub(crate) fn resolve(
-    args: super::tree::GoalArgs,
-    connection: GlobalArgs,
-) -> Result<GoalCommand, UsageError> {
+pub(crate) fn resolve(args: GoalArgs, connection: GlobalArgs) -> Result<GoalCommand, UsageError> {
     super::entry::reject_ndjson(&connection)?;
     let Some(subcommand) = args.command else {
         return Err(usage());
     };
-    let (verb, sessions) = match subcommand {
-        super::tree::GoalTree::Show(args) => ("show", args.session),
-        super::tree::GoalTree::Clear(args) => ("clear", args.session),
-    };
-    let mut words = vec![verb.to_string()];
-    for session in sessions {
-        words.push("--session".to_string());
-        words.push(session);
+    match subcommand {
+        GoalTree::Show(GoalSessionArgs { session }) => Ok(GoalCommand::Show {
+            session: parse_session(&session)?,
+            connection,
+        }),
+        GoalTree::Clear(GoalSessionArgs { session }) => Ok(GoalCommand::Clear {
+            session: parse_session(&session)?,
+            connection,
+        }),
     }
-    parse_goal(&words, connection)
 }
 
-/// Parse the words after `goal`.
-///
-/// # Errors
-///
-/// Returns [`UsageError`] for a missing or unknown subcommand, a missing,
-/// repeated, or invalid `--session`, and any other argument.
-pub fn parse_goal(words: &[String], connection: GlobalArgs) -> Result<GoalCommand, UsageError> {
-    let mut words = words.iter();
-    let Some(subcommand) = words.next() else {
+/// Read the one required `--session`, keeping the goal refusal wording.
+fn parse_session(sessions: &[String]) -> Result<SessionId, UsageError> {
+    let Some(text) = global::one(sessions, "--session")? else {
         return Err(usage());
     };
-    let mut sessions = Vec::new();
-    while let Some(word) = words.next() {
-        match word.as_str() {
-            "--session" => match words.next() {
-                Some(value) => sessions.push(value.clone()),
-                None => return Err(UsageError::new("missing value for --session")),
-            },
-            _ => return Err(UsageError::new(format!("unknown argument: {word}"))),
-        }
-    }
-    let session = match sessions.as_slice() {
-        [only] => SessionId::parse(only)
-            .map_err(|_| UsageError::new(format!("invalid --session: {only}")))?,
-        [] => return Err(usage()),
-        _ => return Err(UsageError::new("--session given more than once")),
-    };
-    match subcommand.as_str() {
-        "show" => Ok(GoalCommand::Show {
-            session,
-            connection,
-        }),
-        "clear" => Ok(GoalCommand::Clear {
-            session,
-            connection,
-        }),
-        // Never echo an arbitrary token: it may be a pasted credential.
-        _ => Err(usage()),
-    }
+    SessionId::parse(&text).map_err(|_| UsageError::new(format!("invalid --session: {text}")))
 }

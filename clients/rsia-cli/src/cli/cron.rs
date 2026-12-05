@@ -1,16 +1,10 @@
 //! Parsing for `rsia cron ...` (spec 130 §2, §3.1).
 //!
-//! The parser sees only cron words: [`super::entry`] routes every shared flag
-//! to the connection first. [`resolve`] reads it only for the `--ndjson` guard
-//! and the `cron add` default time zone; the word parser never needs it.
-//!
-//! The rule flags are sugar over the three kernel forms the protocol stores.
-//! `--at` and `--cron` pass their text through, while `--in`, `--daily`, and
-//! `--weekly` are lowered to those forms here. The CLI sits outside the core
-//! boundary (it may not depend on `rsia-core`), so these helpers mirror
-//! `rsia_core::cron`; the kernel validates the lowered rule again on the
-//! daemon. [`parse_cron`] never reads the clock: the caller passes `now`, so
-//! the tests are deterministic.
+//! [`super::tree`] owns flag recognition and help; [`resolve`] lowers the
+//! declared fields to [`CronCommand`]. The rule flags are sugar over the three
+//! kernel forms: `--at` and `--cron` pass through, while `--in`, `--daily`,
+//! and `--weekly` are lowered here. [`rule_from_tree`] never reads the clock:
+//! the caller passes `now`, so every test is deterministic.
 
 use jiff::Timestamp as JiffTimestamp;
 use rsia_protocol::{
@@ -20,6 +14,10 @@ use rsia_protocol::{
 
 use super::GlobalArgs;
 use super::UsageError;
+use super::tree::{
+    CronAddArgs, CronArgs, CronEditArgs, CronIdArgs, CronListArgs, CronRuleArgs, CronRunsArgs,
+    CronStatusArgs, CronTree,
+};
 
 /// The smallest `--every` interval the kernel accepts.
 const MIN_EVERY_SECONDS: u64 = 60;
@@ -84,14 +82,17 @@ pub enum CronCommand {
         /// Resume after one job.
         cursor: Option<String>,
     },
-    /// `cron add --title <t> --prompt <p> --session <id> <rule> [delivery] [--paused]`.
+    /// `cron add --title <t> <--prompt <p>|--command <c>> --session <id> <rule>
+    /// [--output-format <f>] [--timeout-seconds <n>] [--kind <k>] [delivery]
+    /// [--none] [--paused]`.
     Add(CronAddOptions),
     /// `cron show <id>`.
     Show {
         /// The job to read.
         id: CronJobId,
     },
-    /// `cron edit <id> --revision <n> [--title] [--prompt] [rule]`.
+    /// `cron edit <id> --revision <n> [--title] [--prompt|--command]
+    /// [--output-format] [--timeout-seconds] [--kind] [rule]`.
     Edit(CronEditOptions),
     /// `cron pause <id>`.
     Pause {
@@ -126,125 +127,64 @@ pub enum CronCommand {
     Status,
 }
 
-/// Parse the words after `cron`.
+/// Take the only value of a repeatable flag, rejecting a repeat.
 ///
-/// # Errors
-///
-/// Returns [`UsageError`] for a missing or unknown subcommand, a missing
-/// positional or flag value, an invalid id or number, and every rule-flag
-/// combination the surface refuses.
-pub fn parse_cron(words: &[&str], now: Timestamp) -> Result<CronCommand, UsageError> {
-    parse_cron_with_default(words, now, None)
-}
-
-/// Parse the words after `cron`, injecting `create_default_time_zone` on `add`.
-///
-/// The default only fills a *missing* `--tz` for `cron add`; an explicit zone
-/// (including an empty one) still owns the outcome, and `edit` never receives
-/// it.
-///
-/// # Errors
-///
-/// Returns every [`parse_cron`] error, plus `--tz` refusals when neither an
-/// explicit zone nor a usable default is available.
-pub fn parse_cron_with_default(
-    words: &[&str],
-    now: Timestamp,
-    create_default_time_zone: Option<&str>,
-) -> Result<CronCommand, UsageError> {
-    let Some((subcommand, rest)) = words.split_first() else {
-        return Err(usage());
-    };
-    match *subcommand {
-        "list" => parse_list(rest),
-        "add" => parse_add(rest, now, create_default_time_zone),
-        "show" => parse_id_only(rest, "show").map(|id| CronCommand::Show { id }),
-        "edit" => parse_edit(rest, now),
-        "pause" => parse_id_only(rest, "pause").map(|id| CronCommand::Pause { id }),
-        "resume" => parse_id_only(rest, "resume").map(|id| CronCommand::Resume { id }),
-        "remove" => parse_id_only(rest, "remove").map(|id| CronCommand::Remove { id }),
-        "run" => parse_id_only(rest, "run").map(|id| CronCommand::Run { id }),
-        "runs" => parse_runs(rest),
-        "status" => match rest.first() {
-            Some(_) => Err(usage()),
-            None => Ok(CronCommand::Status),
-        },
-        // Never echo an arbitrary token: it may be a pasted credential.
-        _ => Err(usage()),
+/// The cron surface keeps its own `may appear only once` wording (D3), so this
+/// deliberately does not reuse `global::one`.
+fn one<T: Clone>(values: impl AsRef<[T]>, flag: &str) -> Result<Option<T>, UsageError> {
+    let values = values.as_ref();
+    if values.len() > 1 {
+        return Err(UsageError::new(format!("{flag} may appear only once")));
     }
+    Ok(values.first().cloned())
 }
 
-/// Lower the rule flags to one kernel [`CronRule`].
+/// Take the required value of a repeatable flag.
+fn required<T: Clone>(values: impl AsRef<[T]>, flag: &str, message: &str) -> Result<T, UsageError> {
+    one(values, flag)?.ok_or_else(|| UsageError::new(message))
+}
+
+/// Lower the declared rule fields to one kernel [`CronRule`].
 ///
 /// Exactly one of `--at`, `--in`, `--every`, `--daily`, `--weekly`, and
 /// `--cron` is required. `--daily`, `--weekly`, and `--cron` also require
-/// `--tz`.
+/// `--tz`, unless the caller supplies a default.
 ///
 /// # Errors
 ///
 /// Returns [`UsageError`] for a zero or multiple sources, a bad duration or
 /// wall-clock time, an unknown day name, and a missing time zone.
-pub fn parse_rule(words: &[&str], now: Timestamp) -> Result<CronRule, UsageError> {
-    parse_rule_with_default(words, now, None)
-}
-
-/// Lower the rule flags to one kernel [`CronRule`], with a fallback zone.
-///
-/// Behaves like [`parse_rule`], except that `default_time_zone` fills a
-/// missing `--tz`. An explicit `--tz` always wins, including an empty one,
-/// which is still refused.
-///
-/// # Errors
-///
-/// Returns every [`parse_rule`] error, plus a missing-time-zone error when
-/// neither `--tz` nor a default is present.
-pub fn parse_rule_with_default(
-    words: &[&str],
+fn rule_from_tree(
+    args: CronRuleArgs,
     now: Timestamp,
     default_time_zone: Option<&str>,
 ) -> Result<CronRule, UsageError> {
-    let mut at = None;
-    let mut after = None;
-    let mut every = None;
-    let mut daily = None;
-    let mut weekly = None;
-    let mut expression = None;
-    let mut time_zone = None;
-    let mut index = 0;
-    while index < words.len() {
-        match words[index] {
-            "--at" => {
-                let value = value(words, &mut index, "--at")?;
-                set_once(&mut at, value.trim().to_owned(), "--at")?;
-            }
-            "--in" => {
-                let value = value(words, &mut index, "--in")?;
-                set_once(&mut after, parse_duration(value, "--in")?, "--in")?;
-            }
-            "--every" => {
-                let value = value(words, &mut index, "--every")?;
-                set_once(&mut every, parse_duration(value, "--every")?, "--every")?;
-            }
-            "--daily" => {
-                let value = value(words, &mut index, "--daily")?;
-                set_once(&mut daily, value.to_owned(), "--daily")?;
-            }
-            "--weekly" => {
-                let days = value(words, &mut index, "--weekly")?;
-                let time = current(words, &mut index, "--weekly")?;
-                set_once(&mut weekly, (days.to_owned(), time.to_owned()), "--weekly")?;
-            }
-            "--cron" => {
-                let value = value(words, &mut index, "--cron")?;
-                set_once(&mut expression, value.trim().to_owned(), "--cron")?;
-            }
-            "--tz" => {
-                let value = value(words, &mut index, "--tz")?;
-                set_once(&mut time_zone, value.trim().to_owned(), "--tz")?;
-            }
-            _ => return Err(rule_usage()),
-        }
-    }
+    let CronRuleArgs {
+        at,
+        after,
+        every,
+        daily,
+        weekly,
+        cron,
+        tz,
+    } = args;
+    let at = one(&at, "--at")?.map(|text| text.trim().to_owned());
+    let after = match one(&after, "--in")? {
+        Some(text) => Some(parse_duration(&text, "--in")?),
+        None => None,
+    };
+    let every = match one(&every, "--every")? {
+        Some(text) => Some(parse_duration(&text, "--every")?),
+        None => None,
+    };
+    let daily = one(&daily, "--daily")?;
+    let weekly = match weekly.as_slice() {
+        [] => None,
+        [days, time] => Some((days.as_str(), time.as_str())),
+        _ => return Err(UsageError::new("--weekly may appear only once")),
+    };
+    let expression = one(&cron, "--cron")?.map(|text| text.trim().to_owned());
+    let time_zone = one(&tz, "--tz")?.map(|text| text.trim().to_owned());
 
     let sources = usize::from(at.is_some())
         + usize::from(after.is_some())
@@ -312,7 +252,7 @@ pub fn parse_rule_with_default(
             }
         }
         let expression =
-            weekly_expression(&days, &time).map_err(|error| UsageError::new(error.to_string()))?;
+            weekly_expression(days, time).map_err(|error| UsageError::new(error.to_string()))?;
         return Ok(CronRule::Cron {
             expression,
             time_zone,
@@ -330,162 +270,100 @@ pub fn parse_rule_with_default(
     })
 }
 
-/// Parse `list [--status <s>] [--session <id>] [--limit <n>] [--cursor <c>]`.
-fn parse_list(words: &[&str]) -> Result<CronCommand, UsageError> {
-    let mut status = None;
-    let mut payload_kind = None;
-    let mut session_id = None;
-    let mut limit = None;
-    let mut cursor = None;
-    let mut index = 0;
-    while index < words.len() {
-        match words[index] {
-            "--status" => {
-                let text = value(words, &mut index, "--status")?;
-                let parsed = CronJobStatus::parse(text).ok_or_else(|| {
-                    UsageError::new("--status is active, paused, completed, or cancelled")
-                })?;
-                set_once(&mut status, parsed, "--status")?;
-            }
-            "--session" => {
-                let text = value(words, &mut index, "--session")?;
-                set_once(&mut session_id, parse_session(text)?, "--session")?;
-            }
-            "--kind" => {
-                let text = value(words, &mut index, "--kind")?;
-                let parsed = CronPayloadKind::parse(text)
-                    .ok_or_else(|| UsageError::new("--kind is agent or shell"))?;
-                set_once(&mut payload_kind, parsed, "--kind")?;
-            }
-            "--limit" => {
-                let text = value(words, &mut index, "--limit")?;
-                set_once(&mut limit, parse_limit(text)?, "--limit")?;
-            }
-            "--cursor" => {
-                let text = value(words, &mut index, "--cursor")?;
-                set_once(&mut cursor, text.to_owned(), "--cursor")?;
-            }
-            _ => return Err(usage()),
-        }
-    }
+/// Lower the declared `cron list` fields to the semantic command.
+fn list_from_tree(args: CronListArgs) -> Result<CronCommand, UsageError> {
+    let CronListArgs {
+        status,
+        kind,
+        session,
+        limit,
+        cursor,
+    } = args;
+    let status = match one(&status, "--status")? {
+        Some(text) => Some(CronJobStatus::parse(&text).ok_or_else(|| {
+            UsageError::new("--status is active, paused, completed, or cancelled")
+        })?),
+        None => None,
+    };
+    let payload_kind = match one(&kind, "--kind")? {
+        Some(text) => Some(
+            CronPayloadKind::parse(&text)
+                .ok_or_else(|| UsageError::new("--kind is agent or shell"))?,
+        ),
+        None => None,
+    };
+    let session_id = match one(&session, "--session")? {
+        Some(text) => Some(parse_session(&text)?),
+        None => None,
+    };
+    let limit = match one(&limit, "--limit")? {
+        Some(text) => parse_limit(&text)?,
+        None => DEFAULT_PAGE_LIMIT,
+    };
+    let cursor = one(&cursor, "--cursor")?;
     Ok(CronCommand::List {
         status,
         payload_kind,
         session_id,
-        limit: limit.unwrap_or(DEFAULT_PAGE_LIMIT),
+        limit,
         cursor,
     })
 }
 
-/// Parse `add --title <t> --prompt|--command <v> --session <id> <rule> [delivery]`.
-fn parse_add(
-    words: &[&str],
+/// Lower the declared `cron add` fields to the semantic command.
+fn add_from_tree(
+    args: CronAddArgs,
     now: Timestamp,
     default_time_zone: Option<&str>,
 ) -> Result<CronCommand, UsageError> {
-    let mut title = None;
-    let mut prompt = None;
-    let mut command = None;
-    let mut output_format = None;
-    let mut timeout_seconds = None;
-    let mut kind = None;
-    let mut session_id = None;
-    let mut paused = false;
-    let mut isolated = false;
-    let mut none = false;
-    let mut channel = None;
-    let mut chat = None;
-    let mut bot = None;
-    let mut rule_words: Vec<&str> = Vec::new();
-    let mut index = 0;
-    while index < words.len() {
-        if is_rule_flag(words[index]) {
-            copy_rule_flag(words, &mut index, &mut rule_words)?;
-            continue;
-        }
-        match words[index] {
-            "--title" => {
-                let text = value(words, &mut index, "--title")?;
-                set_once(&mut title, text.to_owned(), "--title")?;
-            }
-            "--prompt" => {
-                let text = value(words, &mut index, "--prompt")?;
-                set_once(&mut prompt, text.to_owned(), "--prompt")?;
-            }
-            "--command" => {
-                let text = value(words, &mut index, "--command")?;
-                set_once(&mut command, text.to_owned(), "--command")?;
-            }
-            "--output-format" => {
-                let text = value(words, &mut index, "--output-format")?;
-                set_once(
-                    &mut output_format,
-                    parse_output_format(text)?,
-                    "--output-format",
-                )?;
-            }
-            "--timeout-seconds" => {
-                let text = value(words, &mut index, "--timeout-seconds")?;
-                set_once(
-                    &mut timeout_seconds,
-                    parse_timeout(text)?,
-                    "--timeout-seconds",
-                )?;
-            }
-            "--kind" => {
-                let text = value(words, &mut index, "--kind")?;
-                let parsed = CronPayloadKind::parse(text)
-                    .ok_or_else(|| UsageError::new("--kind is agent or shell"))?;
-                set_once(&mut kind, parsed, "--kind")?;
-            }
-            "--session" => {
-                let text = value(words, &mut index, "--session")?;
-                set_once(&mut session_id, parse_session(text)?, "--session")?;
-            }
-            "--paused" => {
-                index += 1;
-                paused = true;
-            }
-            "--isolated" => {
-                index += 1;
-                isolated = true;
-            }
-            "--none" => {
-                index += 1;
-                none = true;
-            }
-            "--channel" => {
-                let text = value(words, &mut index, "--channel")?;
-                let parsed = ChannelId::parse(text)
-                    .map_err(|_| UsageError::new("--channel is not a valid channel id"))?;
-                set_once(&mut channel, parsed, "--channel")?;
-            }
-            "--chat" => {
-                let text = value(words, &mut index, "--chat")?;
-                set_once(&mut chat, text.to_owned(), "--chat")?;
-            }
-            "--bot" => {
-                let text = value(words, &mut index, "--bot")?;
-                let parsed = BotId::parse(text)
-                    .map_err(|_| UsageError::new("--bot is not a valid bot id"))?;
-                set_once(&mut bot, parsed, "--bot")?;
-            }
-            _ => return Err(add_usage()),
-        }
-    }
-    let title = title.ok_or_else(|| UsageError::new("cron add requires --title"))?;
-    let session_id = session_id.ok_or_else(|| UsageError::new("cron add requires --session"))?;
-    let payload = parse_payload(prompt, command, output_format, timeout_seconds)?
-        .ok_or_else(|| UsageError::new("cron add requires --prompt or --command"))?;
-    check_kind(kind, &payload)?;
-    let rule = parse_rule_with_default(&rule_words, now, default_time_zone)?;
-    let delivery = parse_delivery(
-        session_id,
+    let CronAddArgs {
+        title,
+        prompt,
+        command,
+        output_format,
+        timeout_seconds,
+        kind,
+        session,
+        rule,
         isolated,
         channel,
         chat,
         bot,
         none,
+        paused,
+    } = args;
+    let title = required(&title, "--title", "cron add requires --title")?;
+    let session_id = required(&session, "--session", "cron add requires --session")?;
+    let session_id = parse_session(&session_id)?;
+    let prompt = one(&prompt, "--prompt")?;
+    let command = one(&command, "--command")?;
+    let (output_format, timeout_seconds, kind) =
+        parse_payload_flags(output_format, timeout_seconds, kind)?;
+    let channel = match one(&channel, "--channel")? {
+        Some(text) => Some(
+            ChannelId::parse(&text)
+                .map_err(|_| UsageError::new("--channel is not a valid channel id"))?,
+        ),
+        None => None,
+    };
+    let chat = one(&chat, "--chat")?;
+    let bot = match one(&bot, "--bot")? {
+        Some(text) => {
+            Some(BotId::parse(&text).map_err(|_| UsageError::new("--bot is not a valid bot id"))?)
+        }
+        None => None,
+    };
+    let payload = parse_payload(prompt, command, output_format, timeout_seconds)?
+        .ok_or_else(|| UsageError::new("cron add requires --prompt or --command"))?;
+    check_kind(kind, &payload)?;
+    let rule = rule_from_tree(rule, now, default_time_zone)?;
+    let delivery = parse_delivery(
+        session_id,
+        isolated > 0,
+        channel,
+        chat,
+        bot,
+        none > 0,
         payload.kind(),
     )?;
     Ok(CronCommand::Add(CronAddOptions {
@@ -494,88 +372,47 @@ fn parse_add(
         session_id,
         rule,
         delivery,
-        paused,
+        paused: paused > 0,
     }))
 }
 
-/// Parse `edit <id> --revision <n> [--title] [--prompt|--command] <rule>`.
-fn parse_edit(words: &[&str], now: Timestamp) -> Result<CronCommand, UsageError> {
-    let mut id = None;
-    let mut revision = None;
-    let mut title = None;
-    let mut prompt = None;
-    let mut command = None;
-    let mut output_format = None;
-    let mut timeout_seconds = None;
-    let mut kind = None;
-    let mut rule_words: Vec<&str> = Vec::new();
-    let mut index = 0;
-    while index < words.len() {
-        if is_rule_flag(words[index]) {
-            copy_rule_flag(words, &mut index, &mut rule_words)?;
-            continue;
-        }
-        match words[index] {
-            "--revision" => {
-                let text = value(words, &mut index, "--revision")?;
-                let parsed = text
-                    .parse::<u32>()
-                    .map_err(|_| UsageError::new("--revision is not a number"))?;
-                set_once(&mut revision, parsed, "--revision")?;
-            }
-            "--title" => {
-                let text = value(words, &mut index, "--title")?;
-                set_once(&mut title, text.to_owned(), "--title")?;
-            }
-            "--prompt" => {
-                let text = value(words, &mut index, "--prompt")?;
-                set_once(&mut prompt, text.to_owned(), "--prompt")?;
-            }
-            "--command" => {
-                let text = value(words, &mut index, "--command")?;
-                set_once(&mut command, text.to_owned(), "--command")?;
-            }
-            "--output-format" => {
-                let text = value(words, &mut index, "--output-format")?;
-                set_once(
-                    &mut output_format,
-                    parse_output_format(text)?,
-                    "--output-format",
-                )?;
-            }
-            "--timeout-seconds" => {
-                let text = value(words, &mut index, "--timeout-seconds")?;
-                set_once(
-                    &mut timeout_seconds,
-                    parse_timeout(text)?,
-                    "--timeout-seconds",
-                )?;
-            }
-            "--kind" => {
-                let text = value(words, &mut index, "--kind")?;
-                let parsed = CronPayloadKind::parse(text)
-                    .ok_or_else(|| UsageError::new("--kind is agent or shell"))?;
-                set_once(&mut kind, parsed, "--kind")?;
-            }
-            word if id.is_none() && !word.starts_with("--") => {
-                id = Some(parse_job_id(word, "cron edit")?);
-                index += 1;
-            }
-            _ => return Err(edit_usage()),
-        }
-    }
-    let id = id.ok_or_else(|| UsageError::new("cron edit requires a job id"))?;
-    let revision = revision.ok_or_else(|| UsageError::new("cron edit requires --revision"))?;
+/// Lower the declared `cron edit` fields to the semantic command.
+fn edit_from_tree(args: CronEditArgs, now: Timestamp) -> Result<CronCommand, UsageError> {
+    let CronEditArgs {
+        words,
+        revision,
+        title,
+        prompt,
+        command,
+        output_format,
+        timeout_seconds,
+        kind,
+        rule,
+    } = args;
+    let id = match words.as_slice() {
+        [id] => parse_job_id(id, "cron edit")?,
+        [] => return Err(UsageError::new("cron edit requires a job id")),
+        _ => return Err(edit_usage()),
+    };
+    let revision = required(&revision, "--revision", "cron edit requires --revision")?;
+    let revision = revision
+        .parse::<u32>()
+        .map_err(|_| UsageError::new("--revision is not a number"))?;
+    let title = one(&title, "--title")?;
+    let prompt = one(&prompt, "--prompt")?;
+    let command = one(&command, "--command")?;
+    let (output_format, timeout_seconds, kind) =
+        parse_payload_flags(output_format, timeout_seconds, kind)?;
     let payload = parse_payload(prompt, command, output_format, timeout_seconds)?;
     if let Some(payload) = payload.as_ref() {
         check_kind(kind, payload)?;
     } else if kind.is_some() {
         return Err(UsageError::new("--kind requires --prompt or --command"));
     }
-    let rule = if rule_words.is_empty() {
+    let rule = if rule.is_empty() {
         None
     } else {
-        Some(parse_rule(&rule_words, now)?)
+        Some(rule_from_tree(rule, now, None)?)
     };
     Ok(CronCommand::Edit(CronEditOptions {
         id,
@@ -584,6 +421,37 @@ fn parse_edit(words: &[&str], now: Timestamp) -> Result<CronCommand, UsageError>
         payload,
         rule,
     }))
+}
+
+/// The parsed flags that shape a payload.
+type PayloadFlags = (
+    Option<CronShellOutputFormat>,
+    Option<u32>,
+    Option<CronPayloadKind>,
+);
+
+/// Lower the flags that shape a payload.
+fn parse_payload_flags(
+    output_format: Vec<String>,
+    timeout_seconds: Vec<String>,
+    kind: Vec<String>,
+) -> Result<PayloadFlags, UsageError> {
+    let output_format = match one(&output_format, "--output-format")? {
+        Some(text) => Some(parse_output_format(&text)?),
+        None => None,
+    };
+    let timeout_seconds = match one(&timeout_seconds, "--timeout-seconds")? {
+        Some(text) => Some(parse_timeout(&text)?),
+        None => None,
+    };
+    let kind = match one(&kind, "--kind")? {
+        Some(text) => Some(
+            CronPayloadKind::parse(&text)
+                .ok_or_else(|| UsageError::new("--kind is agent or shell"))?,
+        ),
+        None => None,
+    };
+    Ok((output_format, timeout_seconds, kind))
 }
 
 /// Build one payload from the prompt/command flags.
@@ -646,9 +514,10 @@ fn check_kind(kind: Option<CronPayloadKind>, payload: &CronPayload) -> Result<()
     Ok(())
 }
 
-/// Parse `<id>` with no other words.
-fn parse_id_only(words: &[&str], subcommand: &str) -> Result<CronJobId, UsageError> {
-    match words {
+/// Lower the declared id-only verb to its job id.
+fn id_from_tree(args: CronIdArgs, subcommand: &str) -> Result<CronJobId, UsageError> {
+    let CronIdArgs { words } = args;
+    match words.as_slice() {
         [id] => parse_job_id(id, &format!("cron {subcommand}")),
         _ => Err(UsageError::new(format!(
             "usage: rsia cron {subcommand} <job_id>"
@@ -656,34 +525,27 @@ fn parse_id_only(words: &[&str], subcommand: &str) -> Result<CronJobId, UsageErr
     }
 }
 
-/// Parse `runs <id> [--limit <n>] [--cursor <c>]`.
-fn parse_runs(words: &[&str]) -> Result<CronCommand, UsageError> {
-    let mut id = None;
-    let mut limit = None;
-    let mut cursor = None;
-    let mut index = 0;
-    while index < words.len() {
-        match words[index] {
-            "--limit" => {
-                let text = value(words, &mut index, "--limit")?;
-                set_once(&mut limit, parse_limit(text)?, "--limit")?;
-            }
-            "--cursor" => {
-                let text = value(words, &mut index, "--cursor")?;
-                set_once(&mut cursor, text.to_owned(), "--cursor")?;
-            }
-            word if id.is_none() && !word.starts_with("--") => {
-                id = Some(parse_job_id(word, "cron runs")?);
-                index += 1;
-            }
-            _ => {
-                return Err(UsageError::new(
-                    "usage: rsia cron runs <job_id> [--limit] [--cursor]",
-                ));
-            }
+/// Lower the declared `cron runs` fields to the semantic command.
+fn runs_from_tree(args: CronRunsArgs) -> Result<CronCommand, UsageError> {
+    let CronRunsArgs {
+        words,
+        limit,
+        cursor,
+    } = args;
+    let id = match words.as_slice() {
+        [id] => parse_job_id(id, "cron runs")?,
+        [] => return Err(UsageError::new("usage: rsia cron runs <job_id>")),
+        _ => {
+            return Err(UsageError::new(
+                "usage: rsia cron runs <job_id> [--limit] [--cursor]",
+            ));
         }
-    }
-    let id = id.ok_or_else(|| UsageError::new("usage: rsia cron runs <job_id>"))?;
+    };
+    let limit = match one(&limit, "--limit")? {
+        Some(text) => Some(parse_limit(&text)?),
+        None => None,
+    };
+    let cursor = one(&cursor, "--cursor")?;
     Ok(CronCommand::Runs { id, limit, cursor })
 }
 
@@ -735,61 +597,6 @@ fn parse_delivery(
             "--isolated cannot be combined with --channel",
         )),
     }
-}
-
-/// Copy one rule flag and its value(s) into `rule_words`.
-fn copy_rule_flag<'a>(
-    words: &[&'a str],
-    index: &mut usize,
-    rule_words: &mut Vec<&'a str>,
-) -> Result<(), UsageError> {
-    let flag = words[*index];
-    rule_words.push(flag);
-    *index += 1;
-    let first = current(words, index, flag)?;
-    rule_words.push(first);
-    if flag == "--weekly" {
-        let time = current(words, index, flag)?;
-        rule_words.push(time);
-    }
-    Ok(())
-}
-
-/// Whether `word` is one of the rule flags [`parse_rule`] consumes.
-fn is_rule_flag(word: &str) -> bool {
-    matches!(
-        word,
-        "--at" | "--in" | "--every" | "--daily" | "--weekly" | "--cron" | "--tz"
-    )
-}
-
-/// Take the next word as the value of `flag`.
-fn value<'a>(words: &[&'a str], index: &mut usize, flag: &str) -> Result<&'a str, UsageError> {
-    let value = words
-        .get(*index + 1)
-        .copied()
-        .ok_or_else(|| UsageError::new(format!("{flag} requires a value")))?;
-    *index += 2;
-    Ok(value)
-}
-
-/// Take the word at `index` as a value and advance past it.
-fn current<'a>(words: &[&'a str], index: &mut usize, flag: &str) -> Result<&'a str, UsageError> {
-    let value = words
-        .get(*index)
-        .copied()
-        .ok_or_else(|| UsageError::new(format!("{flag} requires a value")))?;
-    *index += 1;
-    Ok(value)
-}
-
-/// Set a flag's value once, rejecting a repeat.
-fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), UsageError> {
-    if slot.is_some() {
-        return Err(UsageError::new(format!("{flag} may appear only once")));
-    }
-    *slot = Some(value);
-    Ok(())
 }
 
 /// Parse a job id, naming the positional a script can look up.
@@ -851,121 +658,37 @@ fn usage() -> UsageError {
 }
 
 /// Resolve a declared `cron` subtree into its semantic command.
-pub(crate) fn resolve(
-    args: super::tree::CronArgs,
-    connection: &GlobalArgs,
-) -> Result<CronCommand, UsageError> {
+pub(crate) fn resolve(args: CronArgs, connection: &GlobalArgs) -> Result<CronCommand, UsageError> {
     super::entry::reject_ndjson(connection)?;
     let Some(subcommand) = args.command else {
         return Err(usage());
     };
-    let words = cron_words(subcommand);
-    let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let default = if words.first() == Some(&"add") {
-        match (&connection.socket, &connection.root) {
-            // An explicit socket may point at a different deployment than the
-            // default data root; do not inject a value from the wrong config.
-            (Some(_), None) => None,
-            _ => connection
-                .data_root()
-                .ok()
-                .and_then(|root| crate::commands::config::cron_default_time_zone(&root)),
+    match subcommand {
+        CronTree::List(args) => list_from_tree(args),
+        CronTree::Add(args) => {
+            let default = if args.rule.needs_default_time_zone() {
+                match (&connection.socket, &connection.root) {
+                    // An explicit --socket may point at a different deployment.
+                    (Some(_), None) => None,
+                    _ => connection
+                        .data_root()
+                        .ok()
+                        .and_then(|root| crate::commands::config::cron_default_time_zone(&root)),
+                }
+            } else {
+                None
+            };
+            add_from_tree(args, process_now(), default.as_deref())
         }
-    } else {
-        // Only `cron add` defaults a zone; every other subcommand leaves
-        // `config.toml` unread.
-        None
-    };
-    parse_cron_with_default(&words, process_now(), default.as_deref())
-}
-
-/// Replay a parsed `cron` subtree into the pure parser's word list.
-///
-/// The tree owns the surface and `clap` owns flag recognition; the pure parser
-/// keeps the semantic refusals (sugar lowering, exclusive delivery, id and
-/// limit checks) and their wording.
-fn cron_words(tree: super::tree::CronTree) -> Vec<String> {
-    fn push(words: &mut Vec<String>, flag: &str, values: &[String]) {
-        for value in values {
-            words.push(flag.to_string());
-            words.push(value.clone());
-        }
+        CronTree::Show(args) => id_from_tree(args, "show").map(|id| CronCommand::Show { id }),
+        CronTree::Edit(args) => edit_from_tree(args, process_now()),
+        CronTree::Pause(args) => id_from_tree(args, "pause").map(|id| CronCommand::Pause { id }),
+        CronTree::Resume(args) => id_from_tree(args, "resume").map(|id| CronCommand::Resume { id }),
+        CronTree::Remove(args) => id_from_tree(args, "remove").map(|id| CronCommand::Remove { id }),
+        CronTree::Run(args) => id_from_tree(args, "run").map(|id| CronCommand::Run { id }),
+        CronTree::Runs(args) => runs_from_tree(args),
+        CronTree::Status(CronStatusArgs {}) => Ok(CronCommand::Status),
     }
-    fn push_rule(words: &mut Vec<String>, rule: super::tree::CronRuleArgs) {
-        push(words, "--at", &rule.at);
-        push(words, "--in", &rule.after);
-        push(words, "--every", &rule.every);
-        push(words, "--daily", &rule.daily);
-        for pair in rule.weekly.chunks(2) {
-            words.push("--weekly".to_string());
-            words.extend(pair.iter().cloned());
-        }
-        push(words, "--cron", &rule.cron);
-        push(words, "--tz", &rule.tz);
-    }
-
-    let mut words = Vec::new();
-    match tree {
-        super::tree::CronTree::List(args) => {
-            words.push("list".to_string());
-            push(&mut words, "--status", &args.status);
-            push(&mut words, "--session", &args.session);
-            push(&mut words, "--limit", &args.limit);
-            push(&mut words, "--cursor", &args.cursor);
-        }
-        super::tree::CronTree::Add(args) => {
-            words.push("add".to_string());
-            push(&mut words, "--title", &args.title);
-            push(&mut words, "--prompt", &args.prompt);
-            push(&mut words, "--session", &args.session);
-            push_rule(&mut words, args.rule);
-            if args.isolated > 0 {
-                words.push("--isolated".to_string());
-            }
-            push(&mut words, "--channel", &args.channel);
-            push(&mut words, "--chat", &args.chat);
-            push(&mut words, "--bot", &args.bot);
-            if args.paused > 0 {
-                words.push("--paused".to_string());
-            }
-        }
-        super::tree::CronTree::Edit(args) => {
-            words.push("edit".to_string());
-            words.extend(args.words);
-            push(&mut words, "--revision", &args.revision);
-            push(&mut words, "--title", &args.title);
-            push(&mut words, "--prompt", &args.prompt);
-            push_rule(&mut words, args.rule);
-        }
-        super::tree::CronTree::Show(args) => {
-            words.push("show".to_string());
-            words.extend(args.words);
-        }
-        super::tree::CronTree::Pause(args) => {
-            words.push("pause".to_string());
-            words.extend(args.words);
-        }
-        super::tree::CronTree::Resume(args) => {
-            words.push("resume".to_string());
-            words.extend(args.words);
-        }
-        super::tree::CronTree::Remove(args) => {
-            words.push("remove".to_string());
-            words.extend(args.words);
-        }
-        super::tree::CronTree::Run(args) => {
-            words.push("run".to_string());
-            words.extend(args.words);
-        }
-        super::tree::CronTree::Runs(args) => {
-            words.push("runs".to_string());
-            words.extend(args.words);
-            push(&mut words, "--limit", &args.limit);
-            push(&mut words, "--cursor", &args.cursor);
-        }
-        super::tree::CronTree::Status(_) => words.push("status".to_string()),
-    }
-    words
 }
 
 /// The process clock as protocol milliseconds.
@@ -981,14 +704,6 @@ fn process_now() -> Timestamp {
 /// The usage line for a malformed rule source.
 fn rule_usage() -> UsageError {
     UsageError::new("exactly one of --at, --in, --every, --daily, --weekly, or --cron is required")
-}
-
-/// The usage line for `cron add`.
-fn add_usage() -> UsageError {
-    UsageError::new(
-        "usage: rsia cron add --title <t> --prompt <p> --session <id> \
-         <--at|--in|--every|--daily|--weekly|--cron> [--isolated|--channel <c> --chat <id>] [--paused]",
-    )
 }
 
 /// The usage line for `cron edit`.
@@ -1101,8 +816,10 @@ fn parse_wall_clock(time: &str) -> Result<(u8, u8), UsageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::{Command, parse_args};
 
     const SESSION: &str = "01JCE7Y8Z6QK4M2N8V3T5B9X1B";
+    const JOB: &str = "01JCE7Y8Z6QK4M2N8V3T5B9X1B";
 
     fn now() -> Timestamp {
         Timestamp::from_millis(1_793_232_000_000)
@@ -1112,8 +829,56 @@ mod tests {
         SessionId::parse(SESSION).unwrap()
     }
 
+    fn parsed(words: &[&str]) -> Result<CronCommand, UsageError> {
+        let argv =
+            std::iter::once("cron".to_owned()).chain(words.iter().map(|word| (*word).to_owned()));
+        match parse_args(argv) {
+            Ok(Command::Cron { command, .. }) => Ok(command),
+            Ok(other) => panic!("expected a cron command, got {other:?}"),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn message(words: &[&str]) -> String {
+        match parsed(words) {
+            Ok(other) => panic!("expected a refusal for {words:?}, got {other:?}"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    fn rule_tree(words: &[&str]) -> CronRuleArgs {
+        let mut args = CronRuleArgs::default();
+        let mut index = 0;
+        while index < words.len() {
+            let flag = words[index];
+            index += 1;
+            let slot = match flag {
+                "--at" => &mut args.at,
+                "--in" => &mut args.after,
+                "--every" => &mut args.every,
+                "--daily" => &mut args.daily,
+                "--weekly" => &mut args.weekly,
+                "--cron" => &mut args.cron,
+                "--tz" => &mut args.tz,
+                other => panic!("unknown rule flag {other}"),
+            };
+            slot.push(words[index].to_owned());
+            index += 1;
+            if flag == "--weekly" {
+                slot.push(words[index].to_owned());
+                index += 1;
+            }
+        }
+        args
+    }
+
+    fn rule(words: &[&str]) -> Result<CronRule, UsageError> {
+        rule_from_tree(rule_tree(words), now(), None)
+    }
+
     fn add(extra: &[&str]) -> Result<CronCommand, UsageError> {
         let mut words = vec![
+            "add",
             "--title",
             "Reminder",
             "--prompt",
@@ -1122,21 +887,360 @@ mod tests {
             SESSION,
         ];
         words.extend_from_slice(extra);
-        let words: Vec<&str> = words;
-        parse_cron(
-            &{
-                let mut full = vec!["add"];
-                full.extend_from_slice(&words);
-                full
-            },
-            now(),
-        )
+        parsed(&words)
     }
 
     fn add_words(words: &[&str]) -> Result<CronCommand, UsageError> {
         let mut full = vec!["add"];
         full.extend_from_slice(words);
-        parse_cron(&full, now())
+        parsed(&full)
+    }
+
+    #[test]
+    fn the_documented_cron_refusals_keep_their_text() {
+        let base = ["add", "--title", "t", "--prompt", "p", "--session", SESSION];
+        let with = |extra: &[&str]| {
+            let mut words = base.to_vec();
+            words.extend_from_slice(extra);
+            message(&words)
+        };
+        let shell = |extra: &[&str]| {
+            let mut words = vec![
+                "add",
+                "--title",
+                "t",
+                "--session",
+                SESSION,
+                "--command",
+                "df -h",
+                "--every",
+                "60s",
+            ];
+            words.extend_from_slice(extra);
+            message(&words)
+        };
+
+        assert_eq!(
+            message(&[]),
+            "usage: rsia cron <list|add|show|edit|pause|resume|remove|run|runs|status> ..."
+        );
+        assert_eq!(
+            with(&[]),
+            "exactly one of --at, --in, --every, --daily, --weekly, or --cron is required"
+        );
+        assert_eq!(
+            with(&["--at", "2026-10-29T00:00:00Z", "--in", "1h"]),
+            "exactly one of --at, --in, --every, --daily, --weekly, or --cron is required"
+        );
+        assert_eq!(
+            message(&["add", "--every", "60s"]),
+            "cron add requires --title"
+        );
+        assert_eq!(
+            message(&["add", "--title", "t", "--prompt", "p", "--every", "60s"]),
+            "cron add requires --session"
+        );
+        assert_eq!(
+            message(&[
+                "add",
+                "--title",
+                "t",
+                "--session",
+                SESSION,
+                "--every",
+                "60s",
+            ]),
+            "cron add requires --prompt or --command"
+        );
+        assert_eq!(
+            message(&[
+                "add",
+                "--title",
+                "t",
+                "--prompt",
+                "p",
+                "--command",
+                "df -h",
+                "--session",
+                SESSION,
+                "--every",
+                "60s",
+            ]),
+            "--prompt and --command are exclusive"
+        );
+        assert_eq!(
+            with(&["--every", "60s", "--timeout-seconds", "30"]),
+            "--output-format and --timeout-seconds require --command"
+        );
+        assert_eq!(
+            shell(&["--output-format", "json"]),
+            "--output-format is wrapped or raw"
+        );
+        assert_eq!(
+            shell(&["--timeout-seconds", "abc"]),
+            "--timeout-seconds is not a number"
+        );
+        assert_eq!(
+            shell(&["--timeout-seconds", "5"]),
+            "--timeout-seconds must be between 30 and 3600"
+        );
+        assert_eq!(shell(&["--kind", "robot"]), "--kind is agent or shell");
+        assert_eq!(
+            message(&["list", "--kind", "robot"]),
+            "--kind is agent or shell"
+        );
+        assert_eq!(
+            shell(&["--kind", "agent"]),
+            "--kind does not match the payload flags"
+        );
+        assert_eq!(
+            message(&["edit", JOB, "--revision", "1", "--kind", "shell"]),
+            "--kind requires --prompt or --command"
+        );
+        assert_eq!(
+            message(&[
+                "add",
+                "--title",
+                "t",
+                "--prompt",
+                "p",
+                "--session",
+                "nope",
+                "--every",
+                "60s",
+            ]),
+            "--session is not a valid session id"
+        );
+        assert_eq!(
+            message(&["edit", "--revision", "1"]),
+            "cron edit requires a job id"
+        );
+        assert_eq!(message(&["edit", JOB]), "cron edit requires --revision");
+        assert_eq!(
+            message(&["edit", JOB, "--revision", "x"]),
+            "--revision is not a number"
+        );
+        for verb in ["show", "pause", "resume", "remove", "run"] {
+            assert_eq!(
+                message(&[verb]),
+                format!("usage: rsia cron {verb} <job_id>")
+            );
+            assert_eq!(
+                message(&[verb, JOB, JOB]),
+                format!("usage: rsia cron {verb} <job_id>")
+            );
+            assert_eq!(
+                message(&[verb, "nope"]),
+                format!("cron {verb}: nope is not a job id")
+            );
+        }
+        assert_eq!(
+            message(&["edit", JOB, JOB, "--revision", "1"]),
+            "usage: rsia cron edit <job_id> --revision <n> [--title <t>] [--prompt <p>] [<--at|--in|--every|--daily|--weekly|--cron>]"
+        );
+        assert_eq!(message(&["runs"]), "usage: rsia cron runs <job_id>");
+        assert_eq!(
+            message(&["runs", JOB, JOB]),
+            "usage: rsia cron runs <job_id> [--limit] [--cursor]"
+        );
+        assert_eq!(
+            message(&["runs", "nope"]),
+            "cron runs: nope is not a job id"
+        );
+        assert_eq!(
+            message(&["list", "--status", "robot"]),
+            "--status is active, paused, completed, or cancelled"
+        );
+        assert_eq!(
+            message(&["list", "--limit", "abc"]),
+            "--limit must be a number"
+        );
+        assert_eq!(
+            message(&["list", "--limit", "101"]),
+            "--limit must be between 1 and 100"
+        );
+        assert_eq!(
+            message(&["list", "--limit", "1", "--limit", "2"]),
+            "--limit may appear only once"
+        );
+        assert_eq!(
+            message(&[
+                "add",
+                "--title",
+                "t",
+                "--title",
+                "t2",
+                "--prompt",
+                "p",
+                "--session",
+                SESSION,
+                "--every",
+                "60s",
+            ]),
+            "--title may appear only once"
+        );
+        assert_eq!(
+            message(&[
+                "add",
+                "--title",
+                "t",
+                "--session",
+                SESSION,
+                "--command",
+                "df -h",
+                "--command",
+                "ls",
+                "--every",
+                "60s",
+            ]),
+            "--command may appear only once"
+        );
+        assert_eq!(
+            message(&[
+                "edit",
+                JOB,
+                "--revision",
+                "1",
+                "--at",
+                "2026-10-29T00:00:00Z",
+                "--tz",
+                "UTC",
+            ]),
+            "--tz belongs to --daily, --weekly, or --cron"
+        );
+        assert_eq!(
+            message(&["edit", JOB, "--revision", "1", "--daily", "09:00"]),
+            "--daily, --weekly, and --cron require --tz <zone>"
+        );
+        assert_eq!(
+            message(&[
+                "edit",
+                JOB,
+                "--revision",
+                "1",
+                "--daily",
+                "09:00",
+                "--tz",
+                ""
+            ]),
+            "--tz must not be empty"
+        );
+        assert_eq!(with(&["--every", "59s"]), "--every must be at least 60s");
+        assert_eq!(
+            with(&["--every", "1h30m"]),
+            "--every takes one unit: 30s, 15m, 2h, 1d, or a bare number of seconds"
+        );
+        assert_eq!(
+            with(&["--every", "18446744073709551615d"]),
+            "--every is too large"
+        );
+        assert_eq!(
+            with(&["--in", "31536001"]),
+            "--in after_seconds: must be between 1 and 31536000"
+        );
+        assert_eq!(
+            with(&["--daily", "25:00:00", "--tz", "UTC"]),
+            "time: `25:00:00` is not an `HH:mm` or `HH:mm:ss` wall-clock time"
+        );
+        assert_eq!(
+            with(&["--weekly", "mon", "25:00", "--tz", "UTC"]),
+            "time: `25:00` is not an `HH:mm` or `HH:mm:ss` wall-clock time"
+        );
+        assert_eq!(
+            with(&["--weekly", "funday", "09:00", "--tz", "UTC"]),
+            "--weekly days are comma-separated `mon`..`sun` names"
+        );
+        assert_eq!(
+            with(&["--every", "60s", "--channel", "!!", "--chat", "42"]),
+            "--channel is not a valid channel id"
+        );
+        assert_eq!(
+            with(&["--every", "60s", "--bot", "!!"]),
+            "--bot is not a valid bot id"
+        );
+        assert_eq!(
+            with(&["--every", "60s", "--none"]),
+            "--none is only for a shell job"
+        );
+        assert_eq!(
+            shell(&["--none", "--isolated"]),
+            "--none cannot be combined with another delivery flag"
+        );
+        assert_eq!(
+            shell(&["--isolated"]),
+            "--isolated is only for an agent job"
+        );
+        assert_eq!(
+            with(&["--every", "60s", "--channel", "telegram"]),
+            "--channel requires --chat"
+        );
+        assert_eq!(
+            with(&["--every", "60s", "--chat", "42"]),
+            "--chat requires --channel"
+        );
+        assert_eq!(
+            with(&["--every", "60s", "--bot", "pa"]),
+            "--bot requires --channel"
+        );
+        assert_eq!(
+            with(&["--every", "60s", "--isolated", "--bot", "pa"]),
+            "--bot requires --channel and cannot be combined with --isolated"
+        );
+        assert_eq!(
+            with(&[
+                "--every",
+                "60s",
+                "--isolated",
+                "--channel",
+                "telegram",
+                "--chat",
+                "42",
+            ]),
+            "--isolated cannot be combined with --channel"
+        );
+    }
+
+    #[test]
+    fn mixed_refusals_follow_the_declared_field_order() {
+        // The old word parser validated while scanning argv; the declared-field
+        // converter checks in struct order. The texts are unchanged; these pin
+        // which one wins when an invocation is wrong twice over.
+        assert_eq!(
+            message(&["add", "--kind", "robot"]),
+            "cron add requires --title"
+        );
+        assert_eq!(
+            message(&["edit", "--revision", "x"]),
+            "cron edit requires a job id"
+        );
+        assert_eq!(
+            message(&["list", "--status", "robot", "--status", "active"]),
+            "--status may appear only once"
+        );
+    }
+
+    #[test]
+    fn the_in_edge_messages_are_distinct() {
+        assert_eq!(
+            rule_from_tree(
+                rule_tree(&["--in", "31536000"]),
+                Timestamp::from_millis(i64::MAX),
+                None,
+            )
+            .expect_err("the sum overflows")
+            .to_string(),
+            "--in after_seconds: is too far in the future"
+        );
+        assert_eq!(
+            rule_from_tree(
+                rule_tree(&["--in", "1"]),
+                Timestamp::from_millis(i64::MAX - 2_000),
+                None,
+            )
+            .expect_err("jiff cannot represent it")
+            .to_string(),
+            "--in after_seconds: is not a representable instant"
+        );
     }
 
     #[test]
@@ -1229,7 +1333,7 @@ mod tests {
     #[test]
     fn the_kind_filter_is_parsed() {
         assert_eq!(
-            parse_cron(&["list", "--kind", "shell"], now()),
+            parsed(&["list", "--kind", "shell"]),
             Ok(CronCommand::List {
                 status: None,
                 payload_kind: Some(CronPayloadKind::Shell),
@@ -1238,42 +1342,38 @@ mod tests {
                 cursor: None,
             })
         );
-        assert!(parse_cron(&["list", "--kind", "robot"], now()).is_err());
+        assert!(parsed(&["list", "--kind", "robot"]).is_err());
     }
 
     #[test]
     fn rule_flags_degrade_to_kernel_forms() {
-        let now = now();
         assert_eq!(
-            parse_rule(&["--in", "2h"], now),
+            rule(&["--in", "2h"]),
             Ok(CronRule::At {
                 at: "2026-10-29T02:00:00Z".into()
             })
         );
         assert_eq!(
-            parse_rule(&["--every", "90s"], now),
+            rule(&["--every", "90s"]),
             Ok(CronRule::Every { every_seconds: 90 })
         );
         assert_eq!(
-            parse_rule(&["--daily", "09:00:00", "--tz", "Asia/Shanghai"], now),
+            rule(&["--daily", "09:00:00", "--tz", "Asia/Shanghai"]),
             Ok(CronRule::Cron {
                 expression: "0 9 * * *".into(),
                 time_zone: "Asia/Shanghai".into()
             })
         );
         assert_eq!(
-            parse_rule(
-                &["--weekly", "mon,wed", "09:00:00", "--tz", "Asia/Shanghai"],
-                now
-            ),
+            rule(&["--weekly", "mon,wed", "09:00:00", "--tz", "Asia/Shanghai"]),
             Ok(CronRule::Cron {
                 expression: "0 9 * * 1,3".into(),
                 time_zone: "Asia/Shanghai".into()
             })
         );
-        assert!(parse_rule(&["--cron", "0 9 * * *"], now).is_err());
+        assert!(rule(&["--cron", "0 9 * * *"]).is_err());
         assert_eq!(
-            parse_rule(&["--cron", " 0 9 * * * ", "--tz", "UTC"], now),
+            rule(&["--cron", " 0 9 * * * ", "--tz", "UTC"]),
             Ok(CronRule::Cron {
                 expression: "0 9 * * *".into(),
                 time_zone: "UTC".into()
@@ -1283,18 +1383,17 @@ mod tests {
 
     #[test]
     fn exactly_one_rule_source_is_required() {
-        let now = now();
-        assert!(parse_rule(&[], now).is_err());
-        assert!(parse_rule(&["--in", "1h", "--every", "60s"], now).is_err());
-        assert!(parse_rule(&["--every", "59s"], now).is_err());
-        assert!(parse_rule(&["--in", "1h30m"], now).is_err());
-        assert!(parse_rule(&["--daily", "25:00:00", "--tz", "UTC"], now).is_err());
-        assert!(parse_rule(&["--daily", "09:00:00"], now).is_err());
-        assert!(parse_rule(&["--weekly", "funday", "09:00:00", "--tz", "UTC"], now).is_err());
-        assert!(parse_rule(&["--in", "0"], now).is_err());
-        assert!(parse_rule(&["--every", "1h30m"], now).is_err());
-        assert!(parse_rule(&["--in", "1.5h"], now).is_err());
-        assert!(parse_rule(&["--at", "  "], now).is_err());
+        assert!(rule(&[]).is_err());
+        assert!(rule(&["--in", "1h", "--every", "60s"]).is_err());
+        assert!(rule(&["--every", "59s"]).is_err());
+        assert!(rule(&["--in", "1h30m"]).is_err());
+        assert!(rule(&["--daily", "25:00:00", "--tz", "UTC"]).is_err());
+        assert!(rule(&["--daily", "09:00:00"]).is_err());
+        assert!(rule(&["--weekly", "funday", "09:00:00", "--tz", "UTC"]).is_err());
+        assert!(rule(&["--in", "0"]).is_err());
+        assert!(rule(&["--every", "1h30m"]).is_err());
+        assert!(rule(&["--in", "1.5h"]).is_err());
+        assert!(rule(&["--at", "  "]).is_err());
     }
 
     #[test]
@@ -1355,94 +1454,76 @@ mod tests {
 
     #[test]
     fn add_requires_title_prompt_and_session() {
-        let now = now();
         let base = ["add", "--every", "60s"];
-        assert!(parse_cron(&base, now).is_err());
+        assert!(parsed(&base).is_err());
         assert!(
-            parse_cron(
-                &[
-                    "add",
-                    "--prompt",
-                    "p",
-                    "--session",
-                    SESSION,
-                    "--every",
-                    "60s"
-                ],
-                now
-            )
+            parsed(&[
+                "add",
+                "--prompt",
+                "p",
+                "--session",
+                SESSION,
+                "--every",
+                "60s"
+            ])
             .is_err()
         );
         assert!(
-            parse_cron(
-                &[
-                    "add",
-                    "--title",
-                    "t",
-                    "--session",
-                    SESSION,
-                    "--every",
-                    "60s"
-                ],
-                now
-            )
+            parsed(&[
+                "add",
+                "--title",
+                "t",
+                "--session",
+                SESSION,
+                "--every",
+                "60s"
+            ])
             .is_err()
         );
+        assert!(parsed(&["add", "--title", "t", "--prompt", "p", "--every", "60s"]).is_err());
         assert!(
-            parse_cron(
-                &["add", "--title", "t", "--prompt", "p", "--every", "60s"],
-                now
-            )
-            .is_err()
-        );
-        assert!(
-            parse_cron(
-                &[
-                    "add",
-                    "--title",
-                    "t",
-                    "--prompt",
-                    "p",
-                    "--session",
-                    "not-a-session",
-                    "--every",
-                    "60s"
-                ],
-                now
-            )
+            parsed(&[
+                "add",
+                "--title",
+                "t",
+                "--prompt",
+                "p",
+                "--session",
+                "not-a-session",
+                "--every",
+                "60s"
+            ])
             .is_err()
         );
     }
 
     #[test]
     fn weekly_days_are_normalised() {
-        let now = now();
         assert_eq!(
-            parse_rule(&["--weekly", "wed,mon,wed", "09:00:00", "--tz", "UTC"], now),
+            rule(&["--weekly", "wed,mon,wed", "09:00:00", "--tz", "UTC"]),
             Ok(CronRule::Cron {
                 expression: "0 9 * * 1,3".into(),
                 time_zone: "UTC".into()
             })
         );
         assert_eq!(
-            parse_rule(&["--weekly", "sun", "09:00:00", "--tz", "UTC"], now),
+            rule(&["--weekly", "sun", "09:00:00", "--tz", "UTC"]),
             Ok(CronRule::Cron {
                 expression: "0 9 * * 0".into(),
                 time_zone: "UTC".into()
             })
         );
-        assert!(parse_rule(&["--weekly", "7", "09:00:00", "--tz", "UTC"], now).is_err());
+        assert!(rule(&["--weekly", "7", "09:00:00", "--tz", "UTC"]).is_err());
     }
 
     #[test]
     fn every_and_in_accept_bare_seconds() {
-        let now = now();
         assert_eq!(
-            parse_rule(&["--every", "60"], now),
+            rule(&["--every", "60"]),
             Ok(CronRule::Every { every_seconds: 60 })
         );
         assert_eq!(
-            parse_rule(&["--in", "600"], now),
+            rule(&["--in", "600"]),
             Ok(CronRule::At {
                 at: "2026-10-29T00:10:00Z".into()
             })
@@ -1451,22 +1532,21 @@ mod tests {
 
     #[test]
     fn edit_requires_a_revision() {
-        let now = now();
         let id = "01JCE7Y8Z6QK4M2N8V3T5B9X1B";
-        assert!(parse_cron(&["edit", id, "--title", "t"], now).is_err());
+        assert!(parsed(&["edit", id, "--title", "t"]).is_err());
         assert!(matches!(
-            parse_cron(&["edit", id, "--revision", "3", "--title", "t"], now),
+            parsed(&["edit", id, "--revision", "3", "--title", "t"]),
             Ok(CronCommand::Edit(CronEditOptions { revision: 3, .. }))
         ));
-        assert!(parse_cron(&["edit", "--revision", "3"], now).is_err());
-        assert!(parse_cron(&["edit", id, "--revision", "x"], now).is_err());
-        assert!(parse_cron(&["edit", id, "--revision", "1", "--every", "30s"], now).is_err());
+        assert!(parsed(&["edit", "--revision", "3"]).is_err());
+        assert!(parsed(&["edit", id, "--revision", "x"]).is_err());
+        assert!(parsed(&["edit", id, "--revision", "1", "--every", "30s"]).is_err());
     }
 
     #[test]
     fn at_accepts_an_offset_instant() {
         assert_eq!(
-            parse_rule(&["--at", "2026-10-29T09:00:00+08:00"], now()),
+            rule(&["--at", "2026-10-29T09:00:00+08:00"]),
             Ok(CronRule::At {
                 at: "2026-10-29T09:00:00+08:00".into()
             })
@@ -1475,52 +1555,44 @@ mod tests {
 
     #[test]
     fn duplicate_and_misplaced_flags_are_usage_errors() {
-        let now = now();
         assert!(
-            parse_cron(&["list", "--limit", "1", "--limit", "2"], now).is_err(),
+            parsed(&["list", "--limit", "1", "--limit", "2"]).is_err(),
             "a repeated --limit is refused"
         );
         assert!(
-            parse_cron(
-                &[
-                    "runs",
-                    "01JCE7Y8Z6QK4M2N8V3T5B9X1B",
-                    "--limit",
-                    "1",
-                    "--limit",
-                    "2"
-                ],
-                now
-            )
+            parsed(&[
+                "runs",
+                "01JCE7Y8Z6QK4M2N8V3T5B9X1B",
+                "--limit",
+                "1",
+                "--limit",
+                "2"
+            ])
             .is_err()
         );
         assert!(
-            parse_rule(&["--at", "2026-10-29T00:00:00Z", "--tz", "UTC"], now).is_err(),
+            rule(&["--at", "2026-10-29T00:00:00Z", "--tz", "UTC"]).is_err(),
             "--tz belongs to the cron forms"
         );
-        let error = parse_rule(&["--in", "31536001"], now).unwrap_err();
+        let error = rule(&["--in", "31536001"]).unwrap_err();
         assert!(error.to_string().starts_with("--in "), "{error}");
-        let error = parse_cron(&["edit", "not-an-id", "--revision", "1"], now).unwrap_err();
+        let error = parsed(&["edit", "not-an-id", "--revision", "1"]).unwrap_err();
         assert!(error.to_string().starts_with("cron edit:"), "{error}");
-        let error = parse_cron(&["show", "not-an-id"], now).unwrap_err();
+        let error = parsed(&["show", "not-an-id"]).unwrap_err();
         assert!(error.to_string().starts_with("cron show:"), "{error}");
     }
 
     #[test]
     fn the_create_entry_injects_the_default_but_edit_does_not() {
         let default = Some("Asia/Shanghai");
-        let added = parse_cron_with_default(
-            &[
-                "add",
-                "--title",
-                "daily",
-                "--prompt",
-                "ping",
-                "--session",
-                SESSION,
-                "--daily",
-                "09:00",
-            ],
+        let added = add_from_tree(
+            CronAddArgs {
+                title: vec!["daily".into()],
+                prompt: vec!["ping".into()],
+                session: vec![SESSION.into()],
+                rule: rule_tree(&["--daily", "09:00"]),
+                ..CronAddArgs::default()
+            },
             now(),
             default,
         )
@@ -1536,20 +1608,14 @@ mod tests {
             other => panic!("expected add, got {other:?}"),
         }
 
-        let explicit = parse_cron_with_default(
-            &[
-                "add",
-                "--title",
-                "daily",
-                "--prompt",
-                "ping",
-                "--session",
-                SESSION,
-                "--daily",
-                "09:00",
-                "--tz",
-                "America/New_York",
-            ],
+        let explicit = add_from_tree(
+            CronAddArgs {
+                title: vec!["daily".into()],
+                prompt: vec!["ping".into()],
+                session: vec![SESSION.into()],
+                rule: rule_tree(&["--daily", "09:00", "--tz", "America/New_York"]),
+                ..CronAddArgs::default()
+            },
             now(),
             default,
         )
@@ -1565,31 +1631,15 @@ mod tests {
             other => panic!("expected add, got {other:?}"),
         }
 
-        let edit = parse_cron_with_default(
-            &["edit", SESSION, "--revision", "1", "--daily", "09:00"],
-            now(),
-            default,
-        );
+        let edit = parsed(&["edit", SESSION, "--revision", "1", "--daily", "09:00"]);
         assert!(edit.is_err(), "edit must never inject the default");
         assert!(edit.unwrap_err().to_string().contains("--tz"));
     }
 
     #[test]
     fn an_explicit_empty_zone_is_not_treated_as_missing() {
-        let error = parse_cron_with_default(
-            &[
-                "add",
-                "--title",
-                "daily",
-                "--prompt",
-                "ping",
-                "--session",
-                SESSION,
-                "--daily",
-                "09:00",
-                "--tz",
-                "",
-            ],
+        let error = rule_from_tree(
+            rule_tree(&["--daily", "09:00", "--tz", ""]),
             now(),
             Some("Asia/Shanghai"),
         )
