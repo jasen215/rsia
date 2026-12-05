@@ -3,6 +3,10 @@
 //! The root is registered on `turn.start`, mounted for every call in that one
 //! turn, and never written to a rule file. The next turn without the flag asks
 //! again, and an invalid path is rejected before the turn is accepted.
+//!
+//! The last four tests also pin spec 45.10's explicit read grant: a
+//! workspace-covered root is dropped, an outside root reads for one turn, and
+//! a queued steer does not inherit it.
 
 #![cfg(unix)]
 
@@ -14,6 +18,7 @@ use std::time::Duration;
 use rsia_daemon::{ConnectionContext, Handler, RequestMeta};
 use rsia_extension::{ToolCall, ToolId};
 use rsia_protocol::{ApprovalId, ErrorCode, SessionEvent, ToolCallId};
+use rsia_storage::registry::Registry;
 use rsia_testkit::ScriptedTurn;
 use serde_json::{Value, json};
 use support::method_fixture::{Fixture, user_message};
@@ -282,4 +287,285 @@ async fn a_read_only_add_dir_reads_but_refuses_a_write_without_approval() {
         std::fs::read_to_string(&note).expect("the file is unchanged"),
         "read me\n"
     );
+}
+
+#[tokio::test]
+async fn a_workspace_covered_read_root_does_not_downgrade_a_write() {
+    let mut fixture = Fixture::new(vec![
+        ScriptedTurn::ToolCalls(vec![
+            // Relative paths resolve against the session cwd; the fixture has
+            // no explicit cwd, so the primary workspace root is the base.
+            tool_call("fs_read", json!({ "path": "sub/inside.md" })),
+            tool_call(
+                "fs_write",
+                json!({ "path": "sub/inside.md", "content": "after\n" }),
+            ),
+        ]),
+        ScriptedTurn::Text {
+            chunks: vec!["done".into()],
+            delay: None,
+        },
+    ]);
+    let workspace = fixture
+        .registry
+        .get_workspace(fixture.workspace.clone())
+        .expect("the fixture workspace");
+    let sub = workspace.primary_root.join("sub");
+    std::fs::create_dir_all(&sub).expect("the workspace subdirectory");
+    let inside = sub.join("inside.md");
+    std::fs::write(&inside, "before\n").expect("the workspace file");
+    let conn = accepting_conn(&fixture).await;
+    let notices = run_turn(
+        &mut fixture,
+        &conn,
+        "work inside",
+        json!([add_dir(&inside, false)]),
+    )
+    .await;
+
+    assert!(
+        !notices.iter().any(|method| method == "approval.requested"),
+        "a workspace-covered read root never asks: {notices:?}"
+    );
+    let tools = tool_messages(&fixture);
+    assert_eq!(tools.len(), 2, "one read and one write");
+    assert!(!tools[0].is_error, "the read succeeds");
+    assert!(
+        !tools[1].is_error,
+        "the write stays allowed: no nested Ro root downgrades the workspace"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&inside).expect("the written file"),
+        "after\n"
+    );
+
+    fixture.runtime.log.flush();
+    let log = std::fs::read_to_string(fixture.runtime.log.path()).expect("read the daemon log");
+    assert!(
+        !log.contains("explicit path read grant:"),
+        "a dropped root is not a grant: {log}"
+    );
+}
+
+#[tokio::test]
+async fn an_explicit_read_only_root_reads_without_approval_and_records_the_read() {
+    let outside = tempfile::Builder::new()
+        .prefix("rsia-explicit-read-")
+        .tempdir_in("/tmp")
+        .expect("an external directory");
+    let note = outside.path().join("note.md");
+    std::fs::write(&note, "read me\n").expect("the external file");
+
+    let turns = vec![
+        ScriptedTurn::ToolCalls(vec![tool_call(
+            "fs_read",
+            json!({ "path": note.display().to_string() }),
+        )]),
+        ScriptedTurn::Text {
+            chunks: vec!["done".into()],
+            delay: None,
+        },
+    ];
+    let mut fixture = Fixture::new(turns);
+    let conn = accepting_conn(&fixture).await;
+    let notices = run_turn(
+        &mut fixture,
+        &conn,
+        "read it",
+        json!([add_dir(&note, false)]),
+    )
+    .await;
+
+    assert!(
+        !notices.iter().any(|method| method == "approval.requested"),
+        "the explicit read root authorizes the read: {notices:?}"
+    );
+    let tools = tool_messages(&fixture);
+    assert_eq!(tools.len(), 1);
+    assert!(!tools[0].is_error, "the read runs under the one-shot root");
+
+    use rsia_core::tools::fs::ReadRecordStore;
+    use rsia_storage::SqliteReadRecordStore;
+    let canonical = std::fs::canonicalize(&note)
+        .expect("canonical path")
+        .to_string_lossy()
+        .into_owned();
+    let store = SqliteReadRecordStore::new(std::sync::Arc::clone(&fixture.index));
+    assert!(
+        store
+            .get(fixture.session, &canonical)
+            .expect("the read record store answers")
+            .is_some(),
+        "fs.read writes a file_reads row for {canonical}"
+    );
+
+    fixture.runtime.log.flush();
+    let log = std::fs::read_to_string(fixture.runtime.log.path()).expect("read the daemon log");
+    assert!(
+        log.contains("explicit path read grant:"),
+        "the turn records the explicit read grant: {log}"
+    );
+    assert!(
+        !project_permissions(&fixture).exists(),
+        "the explicit read root writes no rule file"
+    );
+}
+
+#[tokio::test]
+async fn an_explicit_read_only_root_expires_after_the_turn() {
+    let outside = tempfile::Builder::new()
+        .prefix("rsia-explicit-ro-")
+        .tempdir_in("/tmp")
+        .expect("an external directory");
+    let note = outside.path().join("note.txt");
+    std::fs::write(&note, "read me\n").expect("the external file");
+
+    let read = tool_call("fs_read", json!({ "path": note.display().to_string() }));
+    let write = tool_call(
+        "fs_write",
+        json!({ "path": note.display().to_string(), "content": "nope\n" }),
+    );
+    let turns = vec![
+        ScriptedTurn::ToolCalls(vec![read.clone(), write]),
+        ScriptedTurn::Text {
+            chunks: vec!["done".into()],
+            delay: None,
+        },
+        ScriptedTurn::ToolCalls(vec![read]),
+        ScriptedTurn::Text {
+            chunks: vec!["done".into()],
+            delay: None,
+        },
+    ];
+    let mut fixture = Fixture::new(turns);
+    let conn = accepting_conn(&fixture).await;
+    let notices = run_turn(
+        &mut fixture,
+        &conn,
+        "read outside",
+        json!([add_dir(&note, false)]),
+    )
+    .await;
+
+    assert!(
+        !notices.iter().any(|method| method == "approval.requested"),
+        "the read-only root never asks: {notices:?}"
+    );
+    let tools = tool_messages(&fixture);
+    assert_eq!(tools.len(), 2);
+    assert!(!tools[0].is_error, "the read runs");
+    assert!(tools[1].is_error, "the write is refused by the Ro root");
+    assert_eq!(
+        std::fs::read_to_string(&note).expect("the file is unchanged"),
+        "read me\n"
+    );
+
+    // The next message without an explicit attachment reads the same path and
+    // asks for external-read approval again.
+    let (params, _) = user_message("read it again");
+    fixture
+        .handler()
+        .handle(params, &RequestMeta::default(), &conn)
+        .await
+        .expect("the second turn starts");
+    let requested = next_method(&mut fixture, "approval.requested").await;
+    let approval_id: ApprovalId =
+        serde_json::from_value(requested.params["payload"]["approval_id"].clone())
+            .expect("an approval id");
+    fixture
+        .approval_respond_handler()
+        .handle(
+            json!({ "approval_id": approval_id, "decision": "deny" }),
+            &RequestMeta::default(),
+            &conn,
+        )
+        .await
+        .expect("the request is denied");
+    let _ = next_method(&mut fixture, "turn.finished").await;
+}
+
+#[tokio::test]
+async fn a_queued_steer_does_not_carry_its_read_root() {
+    let outside = tempfile::Builder::new()
+        .prefix("rsia-steer-read-")
+        .tempdir_in("/tmp")
+        .expect("an external directory");
+    let note = outside.path().join("note.txt");
+    std::fs::write(&note, "read me\n").expect("the external file");
+    let read = tool_call("fs_read", json!({ "path": note.display().to_string() }));
+
+    let turns = vec![
+        ScriptedTurn::TextThenHang {
+            chunks: vec!["parked".into()],
+        },
+        ScriptedTurn::ToolCalls(vec![read]),
+        ScriptedTurn::Text {
+            chunks: vec!["done".into()],
+            delay: None,
+        },
+    ];
+    let mut fixture = Fixture::new(turns);
+    let conn = accepting_conn(&fixture).await;
+
+    let (first, _) = user_message("one");
+    let started = fixture
+        .handler()
+        .handle(first, &RequestMeta::default(), &conn)
+        .await
+        .expect("the first turn starts");
+    let turn_id: rsia_protocol::TurnId =
+        serde_json::from_value(started["turn_id"].clone()).expect("a turn id");
+    fixture.notification("message.delta").await;
+
+    let (mut steer, _) = user_message("steer");
+    steer["steer_when_busy"] = json!(true);
+    steer["add_dirs"] = json!([add_dir(&note, false)]);
+    let queued = fixture
+        .handler()
+        .handle(steer, &RequestMeta::default(), &conn)
+        .await
+        .expect("the steer joins the open turn");
+    assert_eq!(queued["disposition"], json!("queued"));
+
+    fixture.runtime.log.flush();
+    let log = std::fs::read_to_string(fixture.runtime.log.path()).expect("read the daemon log");
+    assert!(
+        !log.contains("explicit path read grant:"),
+        "a queued steer logs no grant: {log}"
+    );
+
+    fixture
+        .cancel_handler()
+        .handle(
+            json!({ "turn_id": turn_id }),
+            &RequestMeta::default(),
+            &conn,
+        )
+        .await
+        .expect("turn.cancel is acknowledged");
+    let finished = fixture.notification("turn.finished").await;
+    assert_eq!(finished.params["payload"]["reason"], json!("cancelled"));
+
+    // The next turn folds the queued message but does not inherit the steer's
+    // read root: the same path asks again.
+    let (trigger, _) = user_message("trigger");
+    fixture
+        .handler()
+        .handle(trigger, &RequestMeta::default(), &conn)
+        .await
+        .expect("the next turn folds the parked input");
+    let requested = next_method(&mut fixture, "approval.requested").await;
+    let approval_id: ApprovalId =
+        serde_json::from_value(requested.params["payload"]["approval_id"].clone())
+            .expect("an approval id");
+    fixture
+        .approval_respond_handler()
+        .handle(
+            json!({ "approval_id": approval_id, "decision": "deny" }),
+            &RequestMeta::default(),
+            &conn,
+        )
+        .await
+        .expect("the request is denied");
+    let _ = next_method(&mut fixture, "turn.finished").await;
 }

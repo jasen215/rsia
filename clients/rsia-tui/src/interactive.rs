@@ -21,7 +21,9 @@
 //! [`SLOW_RECONNECT_AFTER`], the reconnect draws one `StatusOnly` heartbeat
 //! every [`redraw::SLOW_RECONNECT_FRAME`] and nothing else.
 
+use std::collections::BTreeSet;
 use std::io::Stdout;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,7 +33,7 @@ use crossterm::event::{
 use ratatui::backend::CrosstermBackend;
 use rsia_client::{ReplayWindow, ResumeStatus};
 use rsia_protocol::{
-    ApprovalDecision, ApprovalGrantScope, ApprovalId, ClientId, ConfigApplyParams,
+    AddDirParams, ApprovalDecision, ApprovalGrantScope, ApprovalId, ClientId, ConfigApplyParams,
     ConfigModelsParams, ContentBlock, Cursor, Disposition, EffortSourceView, EventKind, MessageId,
     MessageRole, MessageSource, ModelCatalogView, ModelSourceView, NotificationEnvelope, Page,
     SessionEffortParams, SessionEffortView, SessionId, SessionMessage, SessionModelParams,
@@ -882,6 +884,9 @@ const NOTICE_BATCH_MAX: usize = 64;
 /// text survives in the draft (spec 70.3 §3 rule 2).
 struct StagedAttachment {
     marker: Option<String>,
+    /// Whether this attachment came from an explicit `@path` or Finder file
+    /// list and therefore contributes a turn-scoped read root.
+    read_root: bool,
     prepared: rsia_client::attachment::PreparedAttachment,
 }
 
@@ -3305,6 +3310,7 @@ fn send_prompt(running: &mut Running, prompt: String, recall: String) -> InputEf
                 .iter()
                 .map(|staged| staged.prepared.blob.clone())
                 .collect();
+            let add_dirs = read_dir_params(&running.pending_attachments);
             let message = match SessionMessage::new(
                 MessageId::new(),
                 MessageRole::User,
@@ -3343,7 +3349,7 @@ fn send_prompt(running: &mut Running, prompt: String, recall: String) -> InputEf
             // A submitted prompt is user history, so Up can recall it after
             // the editor clears on the daemon's receipt.
             running.history.push(recall);
-            running.sender.submit(message, attachments, key);
+            running.sender.submit(message, attachments, add_dirs, key);
             InputEffect::Unchanged
         }
     }
@@ -3388,7 +3394,7 @@ async fn run_owned_command(running: &mut Running, command: OwnedCommand) -> Inpu
     );
     match effect {
         CommandEffect::Attach { prepared } => {
-            stage_prepared(running, prepared, None);
+            stage_prepared(running, prepared, None, false);
         }
         CommandEffect::OpenHelp => {
             running.state.show_help();
@@ -3995,7 +4001,7 @@ fn apply_paste_result(running: &mut Running, explicit: bool, result: PasteResult
                 changed |= match item {
                     Ok(prepared) => {
                         let marker = next_marker(running, &prepared);
-                        stage_prepared(running, prepared, Some(marker))
+                        stage_prepared(running, prepared, Some(marker), true)
                     }
                     Err(message) => running
                         .state
@@ -4010,7 +4016,7 @@ fn apply_paste_result(running: &mut Running, explicit: bool, result: PasteResult
         }
         PasteResult::Image(Ok(prepared)) => {
             let marker = next_marker(running, &prepared);
-            changed = stage_prepared(running, prepared, Some(marker));
+            changed = stage_prepared(running, prepared, Some(marker), false);
         }
         PasteResult::Image(Err(message)) => {
             changed = running
@@ -4082,7 +4088,7 @@ fn resolve_mentions(running: &mut Running, prompt: &str) -> bool {
             dropped_images += 1;
             continue;
         }
-        stage_prepared(running, prepared, None);
+        stage_prepared(running, prepared, None, true);
         staged_any = true;
     }
     if dropped_images > 0 {
@@ -4122,6 +4128,7 @@ fn stage_prepared(
     running: &mut Running,
     prepared: rsia_client::attachment::PreparedAttachment,
     marker: Option<String>,
+    read_root: bool,
 ) -> bool {
     running.attachments_uploading += 1;
     running
@@ -4129,10 +4136,27 @@ fn stage_prepared(
         .show_note(NoteKind::Submit, format!("uploading {}", prepared.name));
     running.pending_attachments.push(StagedAttachment {
         marker,
+        read_root,
         prepared: prepared.clone(),
     });
     running.sender.upload_attachment(prepared);
     true
+}
+
+/// The distinct read roots the staged explicit attachments contribute.
+fn read_dir_params(pending: &[StagedAttachment]) -> Vec<AddDirParams> {
+    let roots: BTreeSet<&PathBuf> = pending
+        .iter()
+        .filter(|staged| staged.read_root)
+        .filter_map(|staged| staged.prepared.source.as_ref())
+        .collect();
+    roots
+        .into_iter()
+        .map(|path| AddDirParams {
+            path: path.to_string_lossy().into_owned(),
+            write: false,
+        })
+        .collect()
 }
 
 /// The next editor marker for one prepared attachment: `[image:N]` for
@@ -4267,18 +4291,26 @@ fn apply_notice(running: &mut Running, notice: SessionNotice) {
                     running.clear_selection_if_any();
                 }
             } else {
+                // The staged entry is gone (its marker was deleted before the
+                // upload finished), so this recovery path does not grant a
+                // read root: the explicit reference that justified it is no
+                // longer in the prompt.
                 running.pending_attachments.push(StagedAttachment {
                     marker: None,
+                    read_root: false,
                     prepared: (*prepared).clone(),
                 });
             }
         }
         SessionNotice::AttachmentFailed { name, reason } => {
             running.attachments_uploading = running.attachments_uploading.saturating_sub(1);
-            submit_pending_mentions(running);
+            // Remove the failed entry before an auto-submit: a failed upload
+            // must not enter the turn or contribute its read root (spec 70.3
+            // AC-9).
             running
                 .pending_attachments
                 .retain(|staged| staged.prepared.name != name);
+            submit_pending_mentions(running);
             running
                 .state
                 .show_note(NoteKind::Error, format!("attach failed: {reason}"));
@@ -4296,6 +4328,9 @@ fn apply_notice(running: &mut Running, notice: SessionNotice) {
             running
                 .state
                 .show_note(NoteKind::Submit, format!("{UNCONFIRMED_NOTE} ({reason})"));
+        }
+        SessionNotice::SubmitAdjusted(note) => {
+            running.state.show_note(NoteKind::Info, note);
         }
         SessionNotice::Cancelled => {
             running.state.show_note(NoteKind::Action, "cancelled");

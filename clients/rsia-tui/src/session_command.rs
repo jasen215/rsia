@@ -19,10 +19,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rsia_client::attachment::PreparedAttachment;
 use rsia_client::{ClientError, ResumeClient, ResumeStatus};
 use rsia_protocol::{
-    AgentId, ApprovalDecision, ApprovalGrantScope, ApprovalId, ApprovalRespondParams, Disposition,
-    ErrorCode, IdempotencyKey, MessageId, ModelCatalogView, SecurityStatusView, SessionId,
-    SessionIdParams, SessionMessage, ShellUserExecView, SkillsList, Timestamp, TurnInput,
-    TurnReceipt, UserShellRunId,
+    AddDirParams, AgentId, ApprovalDecision, ApprovalGrantScope, ApprovalId, ApprovalRespondParams,
+    Disposition, ErrorCode, IdempotencyKey, MessageId, ModelCatalogView, SecurityStatusView,
+    SessionId, SessionIdParams, SessionMessage, ShellUserExecView, SkillsList, Timestamp,
+    TurnInput, TurnReceipt, UserShellRunId,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -78,6 +78,8 @@ pub enum SessionNotice {
     /// The request was written but its outcome is unknown; wait for the replay
     /// to confirm or deny it (spec 60.8 §3.9 rule 6).
     SubmitUnconfirmed(String),
+    /// `turn.start` was retried without the rejected explicit read roots.
+    SubmitAdjusted(String),
     /// `session.cancel` succeeded.
     Cancelled,
     /// `session.cancel` failed.
@@ -151,6 +153,7 @@ enum SessionCommand {
     Submit {
         message: SessionMessage,
         attachments: Vec<rsia_protocol::BlobRef>,
+        add_dirs: Vec<AddDirParams>,
         key: IdempotencyKey,
     },
     UploadAttachment {
@@ -199,11 +202,13 @@ impl SessionCommandSender {
         &self,
         message: SessionMessage,
         attachments: Vec<rsia_protocol::BlobRef>,
+        add_dirs: Vec<AddDirParams>,
         key: IdempotencyKey,
     ) {
         let _ = self.commands.send(SessionCommand::Submit {
             message,
             attachments,
+            add_dirs,
             key,
         });
     }
@@ -350,16 +355,28 @@ async fn run(
             SessionCommand::Submit {
                 message,
                 attachments,
+                add_dirs,
                 key,
             } => {
-                let notice = match submit_turn(&mut client, &message, attachments, key).await {
-                    Ok(receipt) => SessionNotice::Submitted(Submitted {
-                        disposition: receipt.disposition,
-                        message_id: receipt.message_id.unwrap_or(message.id),
-                        queue_depth: receipt.queue_depth,
-                    }),
-                    Err(error) => submit_failure(error),
-                };
+                let notice =
+                    match submit_turn(&mut client, &message, attachments, add_dirs, key).await {
+                        Ok((receipt, note)) => {
+                            if let Some(note) = note
+                                && notices
+                                    .send(SessionNotice::SubmitAdjusted(note))
+                                    .await
+                                    .is_err()
+                            {
+                                break;
+                            }
+                            SessionNotice::Submitted(Submitted {
+                                disposition: receipt.disposition,
+                                message_id: receipt.message_id.unwrap_or(message.id),
+                                queue_depth: receipt.queue_depth,
+                            })
+                        }
+                        Err(error) => submit_failure(error),
+                    };
                 if notices.send(notice).await.is_err() {
                     break;
                 }
@@ -617,27 +634,69 @@ async fn mcp_notice(client: &mut ResumeClient) -> Option<SessionNotice> {
     }
 }
 
+/// The note shown when the read roots were dropped and the turn retried.
+const RETRY_NOTE: &str = "explicit path read grant refused; retried without it";
+
 /// Sends one `turn.start` and waits for the receipt.
+///
+/// A `Forbidden` or `InvalidParams` failure that names `params.add_dirs` is
+/// retried once with an empty `add_dirs`; the note tells the user the read
+/// roots were dropped.
 async fn submit_turn(
     client: &mut ResumeClient,
     message: &SessionMessage,
     attachments: Vec<rsia_protocol::BlobRef>,
+    add_dirs: Vec<AddDirParams>,
     key: IdempotencyKey,
-) -> Result<TurnReceipt, ClientError> {
-    let params = serde_json::to_value(TurnInput {
+) -> Result<(TurnReceipt, Option<String>), ClientError> {
+    let retryable = !add_dirs.is_empty();
+    let first = turn_params(message, &attachments, add_dirs)?;
+    match client.request("turn.start", first, Some(key.clone())).await {
+        Ok(value) => decode_receipt(value).map(|receipt| (receipt, None)),
+        Err(error) if retryable && add_dir_rejection(&error) => {
+            let retry = turn_params(message, &attachments, Vec::new())?;
+            let value = client.request("turn.start", retry, Some(key)).await?;
+            decode_receipt(value).map(|receipt| (receipt, Some(RETRY_NOTE.to_owned())))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn turn_params(
+    message: &SessionMessage,
+    attachments: &[rsia_protocol::BlobRef],
+    add_dirs: Vec<AddDirParams>,
+) -> Result<Value, ClientError> {
+    serde_json::to_value(TurnInput {
         request_id: Ulid::new().to_string(),
         message: message.clone(),
-        attachments,
-        add_dirs: Vec::new(),
+        attachments: attachments.to_vec(),
+        add_dirs,
         steer_when_busy: true,
     })
     .map_err(|error| ClientError::HandshakeFailed {
         reason: format!("turn.start params: {error}"),
-    })?;
-    let value = client.request("turn.start", params, Some(key)).await?;
+    })
+}
+
+fn decode_receipt(value: Value) -> Result<TurnReceipt, ClientError> {
     serde_json::from_value(value).map_err(|error| ClientError::HandshakeFailed {
         reason: format!("turn.start result: {error}"),
     })
+}
+
+/// Whether one `turn.start` failure names `params.add_dirs`.
+fn add_dir_rejection(error: &ClientError) -> bool {
+    let ClientError::Server { code, data, .. } = error else {
+        return false;
+    };
+    matches!(*code, ErrorCode::Forbidden | ErrorCode::InvalidParams)
+        && detail_str(data, "path").is_some_and(is_add_dirs_path)
+}
+
+/// Whether a `details.path` names the `add_dirs` parameter or one of its items.
+fn is_add_dirs_path(path: &str) -> bool {
+    path == "params.add_dirs" || path.starts_with("params.add_dirs[")
 }
 
 /// Classify one failed send: a written request may still have committed.
@@ -684,7 +743,12 @@ fn failure_note(error: &ClientError) -> String {
 
 /// The dotted field the server's `details` carries, when it carries one.
 fn field_of(data: &Option<Value>) -> Option<&str> {
-    data.as_ref()?.get("details")?.get("field")?.as_str()
+    detail_str(data, "field")
+}
+
+/// One string member of the server's `details` object.
+fn detail_str<'a>(data: &'a Option<Value>, key: &str) -> Option<&'a str> {
+    data.as_ref()?.get("details")?.get(key)?.as_str()
 }
 
 /// Cut `text` to [`NOTE_CHARS`] characters, marking the cut.
@@ -860,6 +924,43 @@ mod tests {
             message: message.to_owned(),
             data,
         }
+    }
+
+    fn server_code(code: ErrorCode, data: Option<Value>) -> ClientError {
+        ClientError::Server {
+            code,
+            class: code.class(),
+            retryable: false,
+            message: "failed".into(),
+            data,
+        }
+    }
+
+    #[test]
+    fn only_an_add_dirs_rejection_is_retried() {
+        let add_dir = server_code(
+            ErrorCode::Forbidden,
+            Some(json!({ "details": { "path": "params.add_dirs[0].path" } })),
+        );
+        assert!(add_dir_rejection(&add_dir));
+
+        let other = server_code(
+            ErrorCode::Forbidden,
+            Some(json!({ "details": { "path": "params.message.source.producer" } })),
+        );
+        assert!(!add_dir_rejection(&other));
+
+        let lookalike = server_code(
+            ErrorCode::Forbidden,
+            Some(json!({ "details": { "path": "params.add_dirs_extra" } })),
+        );
+        assert!(!add_dir_rejection(&lookalike));
+
+        let internal = server_code(
+            ErrorCode::InternalError,
+            Some(json!({ "details": { "path": "params.add_dirs[0].path" } })),
+        );
+        assert!(!add_dir_rejection(&internal));
     }
 
     #[test]

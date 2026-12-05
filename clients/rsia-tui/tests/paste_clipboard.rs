@@ -193,6 +193,13 @@ async fn ctrl_v_stages_clipboard_files_and_the_next_turn_carries_them() {
     assert_eq!(content[1]["name"], "notes.txt");
     assert_eq!(content[2]["type"], "file");
     assert_eq!(content[2]["name"], "spec.md");
+    let add_dirs = params["add_dirs"]
+        .as_array()
+        .expect("file paste sends read roots");
+    assert_eq!(add_dirs.len(), 2);
+    for dir in add_dirs {
+        assert_eq!(dir["write"], serde_json::json!(false));
+    }
     harness.close_input();
 }
 
@@ -257,6 +264,10 @@ async fn a_clipboard_image_stages_as_a_png_attachment() {
         .await;
     let params = &harness.daemon.turn_params()[0];
     assert_eq!(params["attachments"].as_array().map(Vec::len), Some(1));
+    assert!(
+        params.get("add_dirs").is_none(),
+        "a clipboard image has no local path"
+    );
     let content = params["message"]["content"].as_array().expect("content");
     // Spec 70.3 AC-3: the marker text rides the message with the image.
     assert!(content[0]["text"].as_str().unwrap().contains("[image:1]"));
@@ -305,6 +316,10 @@ async fn a_deleted_marker_drops_the_attachment() {
         .await;
     let params = &harness.daemon.turn_params()[0];
     assert_eq!(params["attachments"].as_array().map(Vec::len), Some(0));
+    assert!(
+        params.get("add_dirs").is_none(),
+        "a dropped attachment must not leave a read root"
+    );
     let content = params["message"]["content"].as_array().expect("content");
     assert_eq!(content[0]["text"], "hello");
     harness.close_input();
@@ -326,6 +341,35 @@ async fn text_falls_back_to_the_draft_without_submitting() {
         })
         .await;
     assert!(harness.daemon.turn_params().is_empty());
+    harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
+async fn text_paste_sends_no_read_root() {
+    let reader = FakeReader::holding(FakeClip::Text("pasted text".into()));
+    let (factory, daemon) = fake_daemon::fake_with_page(0);
+    let mut harness = Harness::with_paste_reader((factory, daemon), 80, 24, reader);
+    harness.run_until_quiet().await;
+
+    harness.push_key(KeyCode::Char('v'), KeyModifiers::CONTROL);
+    harness
+        .wait_until("the draft", |frames, _| {
+            frames
+                .last()
+                .is_some_and(|frame| frame.draft == "pasted text")
+        })
+        .await;
+
+    harness.type_text(" hello").await;
+    harness.enter().await;
+    harness
+        .wait_until("the turn", |_, daemon| !daemon.turn_params().is_empty())
+        .await;
+    let params = &harness.daemon.turn_params()[0];
+    assert!(
+        params.get("add_dirs").is_none(),
+        "plain text paste sends no read root"
+    );
     harness.close_input();
 }
 
@@ -727,6 +771,119 @@ async fn a_mention_attaches_the_file() {
     let content = params["message"]["content"].as_array().expect("content");
     let text = content[0]["text"].as_str().unwrap();
     assert!(text.contains("@") && text.contains("notes.txt"), "{text}");
+    let canonical = std::fs::canonicalize(&file).unwrap();
+    let add_dirs = params["add_dirs"]
+        .as_array()
+        .expect("the mention sends a read root");
+    assert_eq!(add_dirs.len(), 1);
+    assert_eq!(
+        add_dirs[0]["path"],
+        serde_json::json!(canonical.to_string_lossy())
+    );
+    assert_eq!(add_dirs[0]["write"], serde_json::json!(false));
+    harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repeated_mention_sends_one_read_root() {
+    let file = temp_file("dedupe", "notes.txt", "attachment body");
+    let (factory, daemon) = fake_daemon::fake_with_page(0);
+    let mut harness = Harness::with_paste_reader(
+        (factory, daemon),
+        80,
+        24,
+        FakeReader::holding(FakeClip::Empty),
+    );
+    harness.run_until_quiet().await;
+
+    harness
+        .type_text(&format!("look @{file} @{file}", file = file.display()))
+        .await;
+    harness.enter().await;
+    harness
+        .wait_until("the turn", |_, daemon| !daemon.turn_params().is_empty())
+        .await;
+
+    let params = &harness.daemon.turn_params()[0];
+    assert_eq!(params["add_dirs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(params["attachments"].as_array().map(Vec::len), Some(2));
+    harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_upload_sends_no_read_root() {
+    let file = temp_file("failed-upload", "notes.txt", "attachment body");
+    let (factory, daemon) = fake_daemon::fake_with_blob_put(true);
+    let mut harness = Harness::with_paste_reader(
+        (factory, daemon),
+        80,
+        24,
+        FakeReader::holding(FakeClip::Empty),
+    );
+    harness.run_until_quiet().await;
+
+    harness
+        .type_text(&format!("look @{file}", file = file.display()))
+        .await;
+    harness.enter().await;
+    harness
+        .wait_until("the turn", |_, daemon| !daemon.turn_params().is_empty())
+        .await;
+
+    let params = &harness.daemon.turn_params()[0];
+    assert_eq!(params["attachments"].as_array().map(Vec::len), Some(0));
+    assert!(params.get("add_dirs").is_none());
+    harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rejected_read_root_is_retried_once_without_it() {
+    let file = temp_file("retry", "notes.txt", "attachment body");
+    let (factory, daemon) = fake_daemon::fake_with_blob_put(false);
+    let daemon = daemon.with_reject_add_dirs_once();
+    let mut harness = Harness::with_paste_reader(
+        (factory, daemon),
+        80,
+        24,
+        FakeReader::holding(FakeClip::Empty),
+    );
+    harness.run_until_quiet().await;
+
+    harness
+        .type_text(&format!("look @{}", file.display()))
+        .await;
+    harness.enter().await;
+    harness
+        .wait_until("the retry", |_, daemon| daemon.turn_params().len() == 2)
+        .await;
+
+    let params = harness.daemon.turn_params();
+    assert!(
+        params[0]["add_dirs"]
+            .as_array()
+            .is_some_and(|dirs| !dirs.is_empty()),
+        "the first attempt carries the read root"
+    );
+    assert!(
+        params[1].get("add_dirs").is_none(),
+        "the retry drops the read root"
+    );
+    assert_eq!(
+        params[1]["attachments"].as_array().map(Vec::len),
+        Some(1),
+        "the retry still carries the attachment"
+    );
+    assert_eq!(
+        params[0]["message"]["id"], params[1]["message"]["id"],
+        "the retry keeps the same message"
+    );
+    harness
+        .wait_until("the adjustment note", |frames, _| {
+            frames
+                .iter()
+                .any(|frame| frame.text.contains("read grant refused"))
+        })
+        .await;
     harness.close_input();
 }
 

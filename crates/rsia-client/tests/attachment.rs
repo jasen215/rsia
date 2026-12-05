@@ -71,6 +71,37 @@ fn a_non_utf8_text_file_is_rejected() {
 }
 
 #[test]
+fn prepare_path_records_the_canonical_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.md");
+    std::fs::write(&path, "body").unwrap();
+    let prepared = prepare_path(&path).unwrap();
+    assert_eq!(prepared.source, Some(std::fs::canonicalize(&path).unwrap()));
+}
+
+#[test]
+fn prepare_bytes_has_no_source() {
+    let prepared = prepare_bytes("note.txt", "text/plain", b"body".to_vec()).unwrap();
+    assert_eq!(prepared.source, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_records_the_target_as_source_but_keeps_the_link_name() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real.md");
+    std::fs::write(&real, "body").unwrap();
+    let link = dir.path().join("alias.md");
+    symlink(&real, &link).unwrap();
+
+    let prepared = prepare_path(&link).unwrap();
+    assert_eq!(prepared.source, Some(std::fs::canonicalize(&real).unwrap()));
+    assert_eq!(prepared.name, "alias.md");
+}
+
+#[test]
 fn a_url_is_not_a_path() {
     assert!(matches!(
         prepare_path(Path::new("https://example.com/a.png")),

@@ -151,6 +151,10 @@ struct State {
     replay_messages: Vec<(MessageId, String)>,
     /// Whether the one-shot turn.start drop was used.
     turn_drop_used: AtomicBool,
+    /// Whether the first non-empty `add_dirs` turn.start is rejected once.
+    reject_add_dirs_once: AtomicBool,
+    /// Whether that one-shot rejection was used.
+    add_dirs_reject_used: AtomicBool,
     /// The last `turn.finished` reason this daemon sent.
     last_turn_end_reason: Mutex<Option<String>>,
     page_requests: AtomicU32,
@@ -264,6 +268,15 @@ impl FakeDaemon {
     /// How many `session.ui_page` requests the daemon received.
     pub fn ui_page_requests(&self) -> u32 {
         self.state.page_requests.load(Ordering::SeqCst)
+    }
+
+    /// Make the first non-empty `add_dirs` `turn.start` fail once.
+    #[must_use]
+    pub fn with_reject_add_dirs_once(self) -> Self {
+        self.state
+            .reject_add_dirs_once
+            .store(true, Ordering::SeqCst);
+        self
     }
 
     /// How many `session.detach` requests the daemon received.
@@ -1151,6 +1164,8 @@ fn spawn(options: Options) -> (SessionFactory, FakeDaemon) {
         turn_requests: Mutex::new(Vec::new()),
         turn_params: Mutex::new(Vec::new()),
         turn_drop_used: AtomicBool::new(false),
+        reject_add_dirs_once: AtomicBool::new(false),
+        add_dirs_reject_used: AtomicBool::new(false),
         models: Mutex::new(None),
         models_error: Mutex::new(None),
         models_error_once: Mutex::new(None),
@@ -1996,6 +2011,29 @@ async fn serve(stream: DuplexStream, state: Arc<State>) {
                         message_id: message_id.clone(),
                         idempotency_key,
                     });
+                let has_add_dirs = params
+                    .get("add_dirs")
+                    .and_then(Value::as_array)
+                    .is_some_and(|dirs| !dirs.is_empty());
+                if has_add_dirs
+                    && state.reject_add_dirs_once.load(Ordering::SeqCst)
+                    && !state.add_dirs_reject_used.swap(true, Ordering::SeqCst)
+                {
+                    let error = ErrorObject::from_code(
+                        ErrorCode::Forbidden,
+                        "the --add-dir path is forbidden",
+                    )
+                    .with_details(json!({
+                        "path": "params.add_dirs[0].path",
+                        "detail": "the fixture rejects this read root"
+                    }));
+                    write_frame(
+                        &mut write,
+                        &Outgoing::Response(Response::error(Some(id), error)),
+                    )
+                    .await;
+                    continue;
+                }
                 if state.options.drop_after_turn_start
                     && !state.turn_drop_used.swap(true, Ordering::SeqCst)
                 {
@@ -2010,6 +2048,7 @@ async fn serve(stream: DuplexStream, state: Arc<State>) {
                 }
                 // Once the simulated delay elapses, append and announce the
                 // user message before the receipt returns.
+                let receipt_message_id = message_id.clone();
                 if let Some(message_id) = message_id.filter(|_| !state.options.turn_fails) {
                     let seq = state.seq.fetch_add(1, Ordering::SeqCst) + 1;
                     let created = NotificationEnvelope::session(
@@ -2040,7 +2079,17 @@ async fn serve(stream: DuplexStream, state: Arc<State>) {
                     )
                     .await;
                 } else {
-                    respond(&mut write, id, json!({ "turn_id": TurnId::new() })).await;
+                    respond(
+                        &mut write,
+                        id,
+                        json!({
+                            "turn_id": TurnId::new(),
+                            "disposition": "started",
+                            "message_id": receipt_message_id,
+                            "queue_depth": 0
+                        }),
+                    )
+                    .await;
                 }
             }
             "session.detach" => {

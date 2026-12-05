@@ -17,6 +17,7 @@ use rsia_core::domain::{SessionBinding, SessionStatus};
 use rsia_core::goal::GOAL_ROUND_PRODUCER;
 use rsia_core::permissions::{OneShotRoot, RuleValidationError};
 use rsia_core::todo::is_kernel_producer;
+use rsia_core::tools::fs::FsRoots;
 use rsia_core::tools::goal::GoalToolFacts;
 use rsia_core::turn::AbortCell;
 use rsia_extension::{BacklogEntry, CredentialHandle, ToolId, ToolSpec};
@@ -218,10 +219,6 @@ impl TurnStartHandler {
                 "path": "params.message.source.producer"
             })));
         }
-        // `--add-dir` is Turn scope: validate every path before anything is
-        // accepted, and write no rule file.
-        let add_dirs = self.resolve_add_dirs(&input.add_dirs)?;
-
         // A malformed key is a parameter error regardless of the estop or
         // session state that would otherwise reject the call.
         let key = meta
@@ -271,6 +268,23 @@ impl TurnStartHandler {
         {
             return self.enqueue_steer(session, &binding, running, &input, key.as_ref(), &params);
         }
+
+        // `--add-dir` is Turn scope: validate every path before anything is
+        // accepted, and write no rule file. A steer never carries a read root,
+        // so this runs after the steer branch: a queued input must not validate
+        // or log a grant it will not use. Empty `add_dirs` keeps the old
+        // clients on the exact same path; only read roots need workspace roots
+        // for the redundant-root filter.
+        let add_dirs = if input.add_dirs.is_empty() {
+            Vec::new()
+        } else {
+            let roots = if input.add_dirs.iter().any(|dir| !dir.write) {
+                Some(self.workspace_roots(&binding, &scrubber)?)
+            } else {
+                None
+            };
+            self.resolve_add_dirs(&input.add_dirs, roots.as_ref(), &scrubber)?
+        };
 
         // One read-only prefetch before the idempotency branch: a replay may
         // pay for it, but it must never write a second turn row.
@@ -762,43 +776,103 @@ impl TurnStartHandler {
         Ok(())
     }
 
+    /// The canonical workspace roots the accepted turn's binding pinned.
+    ///
+    /// The caller already fetched `binding` for the session gates, so this
+    /// resolves only the generation and reuses that lookup.
+    fn workspace_roots(
+        &self,
+        binding: &SessionBinding,
+        scrubber: &SecretScrubber,
+    ) -> Result<FsRoots, ErrorObject> {
+        self.runtime
+            .registry
+            .resolve_workspace_generation(
+                binding.workspace_id.clone(),
+                binding.workspace_generation,
+            )
+            .map(|generation| FsRoots::new(generation.roots))
+            .map_err(|error| {
+                self.runtime.log.line_scrubbed(
+                    scrubber,
+                    &format!("turn.start workspace generation failed: {error}"),
+                );
+                TurnContextError::Registry(error).to_error_object()
+            })
+    }
+
     /// Validate every `--add-dir` root against the creation-time path rules.
     ///
     /// A relative or missing path is `InvalidParams`; a protected target
     /// (system root, data root, home, credential directory, or protected
     /// workspace file) is `Forbidden`. No rule file is touched either way.
+    ///
+    /// A read-only root already covered by a workspace root is dropped before
+    /// validation: mounting a narrower `Ro` subtree would win the most-specific
+    /// root rule and make that workspace subtree read-only for this turn.
+    /// `workspace_roots` is `None` when every root writes, so a write-only
+    /// request pays no generation or root canonicalization.
     fn resolve_add_dirs(
         &self,
         add_dirs: &[rsia_protocol::AddDirParams],
+        workspace_roots: Option<&FsRoots>,
+        scrubber: &SecretScrubber,
     ) -> Result<Vec<OneShotRoot>, ErrorObject> {
-        add_dirs
-            .iter()
-            .enumerate()
-            .map(|(index, dir)| {
-                self.runtime
-                    .permissions
-                    .add_dir_root(std::path::Path::new(&dir.path), dir.write)
-                    .map_err(|error| {
-                        let detail = error.to_string();
-                        let code = match error {
-                            RuleValidationError::Forbidden { .. } => ErrorCode::Forbidden,
-                            RuleValidationError::Invalid { .. } => ErrorCode::InvalidParams,
-                        };
-                        ErrorObject::from_code(
-                            code,
-                            if code == ErrorCode::Forbidden {
-                                "the --add-dir path is forbidden"
-                            } else {
-                                "invalid params"
-                            },
-                        )
-                        .with_details(serde_json::json!({
-                            "path": format!("params.add_dirs[{index}].path"),
-                            "detail": detail,
-                        }))
-                    })
-            })
-            .collect()
+        let mut resolved = Vec::with_capacity(add_dirs.len());
+        for (index, dir) in add_dirs.iter().enumerate() {
+            // Drop before validation: an absolute read-only root covered by a
+            // workspace root is redundant, and dropping it keeps the workspace
+            // mode authoritative.
+            let covered = !dir.write
+                && workspace_roots
+                    .is_some_and(|roots| Self::covered_by_workspace(&dir.path, roots));
+            if covered {
+                continue;
+            }
+            let root = self
+                .runtime
+                .permissions
+                .add_dir_root(std::path::Path::new(&dir.path), dir.write)
+                .map_err(|error| Self::add_dir_error(index, error))?;
+            if !dir.write {
+                // The wire carries no client entry point, so this line covers
+                // every read-only add_dir (TUI `@path`/Finder and CLI
+                // `--add-dir` alike); all of them are explicit user paths.
+                self.runtime.log.line_scrubbed(
+                    scrubber,
+                    &format!(
+                        "explicit path read grant: {} -> {} (turn)",
+                        dir.path,
+                        root.path.display()
+                    ),
+                );
+            }
+            resolved.push(root);
+        }
+        Ok(resolved)
+    }
+
+    /// Whether one absolute read root is inside any workspace root.
+    fn covered_by_workspace(path: &str, roots: &FsRoots) -> bool {
+        std::path::Path::new(path).is_absolute()
+            && std::fs::canonicalize(path)
+                .ok()
+                .is_some_and(|path| roots.contains(&path))
+    }
+
+    /// The one error shape `turn.start` returns for an invalid add dir.
+    fn add_dir_error(index: usize, error: RuleValidationError) -> ErrorObject {
+        let detail = error.to_string();
+        let (code, message) = match error {
+            RuleValidationError::Forbidden { .. } => {
+                (ErrorCode::Forbidden, "the --add-dir path is forbidden")
+            }
+            RuleValidationError::Invalid { .. } => (ErrorCode::InvalidParams, "invalid params"),
+        };
+        ErrorObject::from_code(code, message).with_details(serde_json::json!({
+            "path": format!("params.add_dirs[{index}].path"),
+            "detail": detail,
+        }))
     }
 
     /// Reject an archived or missing Session.
