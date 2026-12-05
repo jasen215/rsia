@@ -4,7 +4,8 @@
 //! before reading 20 MiB over a socket, and so both clients build the same
 //! `ContentBlock` from one path.
 
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use rsia_protocol::attachment::{
     MAX_ATTACHMENT_BYTES, is_allowed_mime, is_image_mime, is_text_mime,
@@ -23,6 +24,9 @@ pub struct PreparedAttachment {
     pub bytes: Vec<u8>,
     /// The SHA-256 of `bytes`.
     pub blob: BlobRef,
+    /// The canonical local path this file was opened from; `None` when the
+    /// bytes did not come from a path.
+    pub source: Option<PathBuf>,
 }
 
 /// Why a local file cannot become an attachment.
@@ -85,6 +89,9 @@ pub fn mime_for_path(path: &Path) -> Option<&'static str> {
 
 /// Validate one local file and prepare it for upload.
 ///
+/// The returned attachment records the canonical `source` path it was opened
+/// from, so a client can grant the same directory for one turn.
+///
 /// # Errors
 ///
 /// Returns [`AttachmentError::Read`] for a missing or unreadable path,
@@ -92,7 +99,15 @@ pub fn mime_for_path(path: &Path) -> Option<&'static str> {
 /// [`AttachmentError::TooLarge`] above [`MAX_ATTACHMENT_BYTES`], and
 /// [`AttachmentError::NotUtf8`] for a `text/*` file that is not UTF-8.
 pub fn prepare_path(path: &Path) -> Result<PreparedAttachment, AttachmentError> {
-    let metadata = std::fs::metadata(path).map_err(|error| AttachmentError::Read {
+    let source = std::fs::canonicalize(path).map_err(|error| AttachmentError::Read {
+        path: path.display().to_string(),
+        detail: error.to_string(),
+    })?;
+    let mut file = std::fs::File::open(&source).map_err(|error| AttachmentError::Read {
+        path: path.display().to_string(),
+        detail: error.to_string(),
+    })?;
+    let metadata = file.metadata().map_err(|error| AttachmentError::Read {
         path: path.display().to_string(),
         detail: error.to_string(),
     })?;
@@ -117,11 +132,13 @@ pub fn prepare_path(path: &Path) -> Result<PreparedAttachment, AttachmentError> 
         .to_owned();
     let mime = mime_for_path(path)
         .ok_or_else(|| AttachmentError::UnsupportedType { name: name.clone() })?;
-    let bytes = std::fs::read(path).map_err(|error| AttachmentError::Read {
-        path: path.display().to_string(),
-        detail: error.to_string(),
-    })?;
-    prepare_bytes(name, mime, bytes)
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.read_to_end(&mut bytes)
+        .map_err(|error| AttachmentError::Read {
+            path: path.display().to_string(),
+            detail: error.to_string(),
+        })?;
+    prepare_with_source(name, mime, bytes, Some(source))
 }
 
 /// Validate bytes that did not come from a path, such as a TUI clipboard read.
@@ -133,6 +150,16 @@ pub fn prepare_bytes(
     name: impl Into<String>,
     mime: impl Into<String>,
     bytes: Vec<u8>,
+) -> Result<PreparedAttachment, AttachmentError> {
+    prepare_with_source(name, mime, bytes, None)
+}
+
+/// The one constructor for a prepared attachment, with or without a path.
+fn prepare_with_source(
+    name: impl Into<String>,
+    mime: impl Into<String>,
+    bytes: Vec<u8>,
+    source: Option<PathBuf>,
 ) -> Result<PreparedAttachment, AttachmentError> {
     let name = name.into();
     let mime = mime.into();
@@ -160,6 +187,7 @@ pub fn prepare_bytes(
         mime,
         bytes,
         blob,
+        source,
     })
 }
 
