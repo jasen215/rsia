@@ -40,7 +40,7 @@ pub use context::{
     BacklogEntry, ContextContributor, ContextRequest, GroupPathDisplay, Segment, SegmentChannel,
     SegmentKind, SnapshotInput, dispatch_contributor,
 };
-pub use ctx::{CallCtx, Limits};
+pub use ctx::{CallCtx, Limits, RetryFailure, RetryRecorder};
 pub use enums::{BudgetClass, Capability, RegistrationKind};
 pub use error::{
     ContextError, DisposeError, ProviderError, ProviderFailure, RegistrationError, SandboxError,

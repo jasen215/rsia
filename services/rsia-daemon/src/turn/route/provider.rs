@@ -18,10 +18,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use rsia_core::turn::{Clock, Meter, exceeded_dimension};
 use rsia_extension::{
     CallCtx, Completion, CompletionRequest, CredentialHandle, DeltaSink, Provider, ProviderError,
-    ProviderFailure, ProviderId, SeamFuture, SinkClosed, ToolCallDelta,
+    ProviderFailure, ProviderId, RetryFailure, SeamFuture, SinkClosed, ToolCallDelta,
 };
 use rsia_protocol::{
-    Budget, CandidateRef, ROUTE_ATTEMPT_KIND, ROUTE_DECISION_KIND, RouteAttemptOutcome,
+    Budget, CandidateRef, ErrorCode, ROUTE_ATTEMPT_KIND, ROUTE_DECISION_KIND, RouteAttemptOutcome,
     RouteAttemptPayload, RouteDecisionPayload, RouteEntry, RouteFailure, RoutePlan, RouteSkip,
     SessionEvent, Timestamp, TurnId, TurnUsage,
 };
@@ -442,6 +442,9 @@ impl RoutingProvider<'_> {
         let mut attempts = 0usize;
         let mut attempted: BTreeSet<(String, String)> = BTreeSet::new();
         let mut last_error: Option<ProviderError> = None;
+        // A retry is recorded only once the next candidate is about to run, so
+        // the last failure and a spent attempt budget never report one.
+        let mut pending_retry: Option<(CandidateRef, ErrorCode)> = None;
 
         for (index, entry) in entries.iter().enumerate() {
             let candidate = &entry.candidate;
@@ -476,6 +479,17 @@ impl RoutingProvider<'_> {
                 break;
             }
 
+            if let Some((failed, code)) = pending_retry.take()
+                && let Some(recorder) = call.ctx.retries
+            {
+                recorder.scheduled(&RetryFailure {
+                    provider_id: &failed.provider_id,
+                    model: &failed.model,
+                    code,
+                    status: None,
+                });
+            }
+
             attempts += 1;
             match self.run_attempt(index, provider, slot, &call).await {
                 Ok(completion) => return Ok(completion),
@@ -494,6 +508,9 @@ impl RoutingProvider<'_> {
                             // switches without cooling (p175 R3).
                             if failure != RouteFailure::ContextOverflow {
                                 self.cooldowns.cool(candidate, now_ms, retry_after_ms);
+                            }
+                            if let Some(code) = attempted.error.error_code() {
+                                pending_retry = Some((candidate.clone(), code));
                             }
                             last_error = Some(attempted.error);
                         }
@@ -582,12 +599,13 @@ mod tests {
     use rsia_core::turn::{Clock, Meter, TurnMeter};
     use rsia_extension::{
         CallCtx, CancelToken, Completion, CompletionRequest, CredentialHandle, FinishReason,
-        Limits, Provider, ProviderError, ProviderFailure, ToolCall, ToolId,
+        Limits, Provider, ProviderError, ProviderFailure, RetryFailure, RetryRecorder, ToolCall,
+        ToolId,
     };
     use rsia_protocol::{
-        Budget, CandidateRef, EventId, MessageId, ROUTE_ATTEMPT_KIND, RouteAttemptOutcome,
-        RouteAttemptPayload, RouteEntry, RouteFailure, RoutePlan, RouteSkip, SessionEvent,
-        SessionId, Timestamp, ToolCallId, TurnContextId, TurnId, TurnUsage,
+        Budget, CandidateRef, ErrorCode, EventId, MessageId, ROUTE_ATTEMPT_KIND,
+        RouteAttemptOutcome, RouteAttemptPayload, RouteEntry, RouteFailure, RoutePlan, RouteSkip,
+        SessionEvent, SessionId, Timestamp, ToolCallId, TurnContextId, TurnId, TurnUsage,
     };
     use rsia_runtime::{AppendedEvent, TurnEventSink, TurnLog, TurnSink};
     use rsia_testkit::{ScriptedProvider, ScriptedTurn};
@@ -723,6 +741,39 @@ mod tests {
         let cancel = CancelToken::new();
         let sink = TurnSink::new(cancel.clone());
         let ctx = CallCtx::new(None, None, &limits, &cancel);
+        provider.complete(request(), &sink, &ctx).await
+    }
+
+    type RecordedRetry = (String, String, ErrorCode, Option<u16>);
+
+    #[derive(Default)]
+    struct RecordedRetries(Mutex<Vec<RecordedRetry>>);
+
+    impl RecordedRetries {
+        fn events(&self) -> Vec<RecordedRetry> {
+            self.0.lock().expect("retry lock").clone()
+        }
+    }
+
+    impl RetryRecorder for RecordedRetries {
+        fn scheduled(&self, failure: &RetryFailure<'_>) {
+            self.0.lock().expect("retry lock").push((
+                failure.provider_id.to_owned(),
+                failure.model.to_owned(),
+                failure.code,
+                failure.status,
+            ));
+        }
+    }
+
+    async fn call_with_recorder(
+        provider: &RoutingProvider<'_>,
+        retries: &dyn RetryRecorder,
+    ) -> Result<Completion, ProviderError> {
+        let limits = Limits::new(60_000, 1 << 20);
+        let cancel = CancelToken::new();
+        let sink = TurnSink::new(cancel.clone());
+        let ctx = CallCtx::new(None, None, &limits, &cancel).with_retry_recorder(retries);
         provider.complete(request(), &sink, &ctx).await
     }
 
@@ -1361,5 +1412,104 @@ mod tests {
         assert_eq!(usage.budget.tokens_in, 40);
         assert_eq!(usage.budget.wall_time_ms, 250);
         assert!(usage.estimated);
+    }
+
+    #[tokio::test]
+    async fn a_candidate_switch_records_one_scheduled_retry() {
+        let events = SinkEvents::default();
+        let meter = TurnMeter::new();
+        let clock = FixedClock(0);
+        let cooldowns = RouteCooldowns::new();
+        let (a, _) = scripted(
+            "a",
+            "m",
+            vec![ScriptedTurn::Error(ProviderError::ProviderUnavailable)],
+        );
+        let (b, _) = scripted("b", "m", vec![text()]);
+        let slots = vec![a, b];
+        let state = Arc::new(RouteState::from_plan(&plan_for(&slots)));
+        let provider = router(
+            slots,
+            &events,
+            &meter,
+            &clock,
+            &cooldowns,
+            Arc::clone(&state),
+        );
+        let retries = RecordedRetries::default();
+        call_with_recorder(&provider, &retries)
+            .await
+            .expect("the second candidate completes");
+        assert_eq!(
+            retries.events(),
+            vec![("a".into(), "m".into(), ErrorCode::ProviderUnavailable, None)]
+        );
+        assert_eq!(events.attempts().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_last_candidate_failure_is_not_recorded() {
+        let events = SinkEvents::default();
+        let meter = TurnMeter::new();
+        let clock = FixedClock(0);
+        let cooldowns = RouteCooldowns::new();
+        let (a, _) = scripted(
+            "a",
+            "m",
+            vec![ScriptedTurn::Error(ProviderError::ProviderUnavailable)],
+        );
+        let (b, _) = scripted(
+            "b",
+            "m",
+            vec![ScriptedTurn::Error(ProviderError::ProviderUnavailable)],
+        );
+        let slots = vec![a, b];
+        let state = Arc::new(RouteState::from_plan(&plan_for(&slots)));
+        let provider = router(
+            slots,
+            &events,
+            &meter,
+            &clock,
+            &cooldowns,
+            Arc::clone(&state),
+        );
+        let retries = RecordedRetries::default();
+        call_with_recorder(&provider, &retries)
+            .await
+            .expect_err("both candidates fail");
+        assert_eq!(retries.events().len(), 1, "only the a -> b switch");
+        assert_eq!(events.attempts().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_attempt_budget_without_a_runnable_next_candidate_records_nothing() {
+        let events = SinkEvents::default();
+        let meter = TurnMeter::new();
+        let clock = FixedClock(0);
+        let cooldowns = RouteCooldowns::new();
+        let (a, _) = scripted(
+            "a",
+            "m",
+            vec![ScriptedTurn::Error(ProviderError::ProviderUnavailable)],
+        );
+        let (b, b_provider) = scripted("b", "m", vec![text()]);
+        let slots = vec![a, b];
+        let mut plan = plan_for(&slots);
+        plan.max_attempts = 1;
+        let state = Arc::new(RouteState::from_plan(&plan));
+        let provider = router(
+            slots,
+            &events,
+            &meter,
+            &clock,
+            &cooldowns,
+            Arc::clone(&state),
+        );
+        let retries = RecordedRetries::default();
+        call_with_recorder(&provider, &retries)
+            .await
+            .expect_err("the attempt budget is spent");
+        assert!(retries.events().is_empty());
+        b_provider.assert_call_count(0);
     }
 }

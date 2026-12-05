@@ -7,7 +7,7 @@ use rsia_core::config::ProviderConfig;
 use rsia_core::context::model_limits::{
     MAX_WINDOW, MIN_HEADER_WINDOW, ModelLimitsObserver, ModelRoute, ObservedHeaders,
 };
-use rsia_extension::{CancelToken, ProviderError, ProviderFailure};
+use rsia_extension::{CancelToken, ProviderError, ProviderFailure, RetryFailure, RetryRecorder};
 use rsia_protocol::TurnId;
 use tokio::time::Instant;
 
@@ -66,6 +66,7 @@ pub async fn open_stream(
     retry_override: Option<&rsia_core::config::RetryPolicy>,
     observer: Option<&dyn ModelLimitsObserver>,
     shape: Option<&RequestShape>,
+    retries: Option<&dyn RetryRecorder>,
 ) -> Result<(HttpResponse, u32), ProviderError> {
     let policy = retry_override.unwrap_or(&config.retry);
     let total = Instant::now() + Duration::from_millis(config.timeouts.total_ms);
@@ -102,7 +103,11 @@ pub async fn open_stream(
                 if Instant::now() >= total || attempt >= policy.max_retries {
                     return Err(failure);
                 }
-                match sleep_before_retry(policy, attempt, total, cancel, None).await? {
+                match sleep_before_retry(policy, attempt, total, cancel, None, || {
+                    record_scheduled(retries, provider_id, model, &failure, None);
+                })
+                .await?
+                {
                     true => attempt += 1,
                     false => return Err(ProviderError::ProviderTimeout),
                 }
@@ -127,7 +132,11 @@ pub async fn open_stream(
                 if Instant::now() >= total || attempt >= policy.max_retries {
                     return Err(failure);
                 }
-                match sleep_before_retry(policy, attempt, total, cancel, None).await? {
+                match sleep_before_retry(policy, attempt, total, cancel, None, || {
+                    record_scheduled(retries, provider_id, model, &failure, None);
+                })
+                .await?
+                {
                     true => attempt += 1,
                     false => return Err(ProviderError::ProviderTimeout),
                 }
@@ -227,7 +236,11 @@ pub async fn open_stream(
                 {
                     return Err(exhaustion_error(status, retry_after_hint));
                 }
-                match sleep_before_retry(policy, attempt, total, cancel, retry_after).await? {
+                match sleep_before_retry(policy, attempt, total, cancel, retry_after, || {
+                    record_scheduled(retries, provider_id, model, &failure, Some(status));
+                })
+                .await?
+                {
                     true => attempt += 1,
                     false => return Err(ProviderError::ProviderTimeout),
                 }
@@ -302,18 +315,39 @@ fn parse_header_count(value: &str) -> Option<u32> {
         .filter(|tokens| (MIN_HEADER_WINDOW..=MAX_WINDOW).contains(tokens))
 }
 
+/// Records one retry that is about to wait or switch.
+fn record_scheduled(
+    retries: Option<&dyn RetryRecorder>,
+    provider_id: &str,
+    model: &str,
+    failure: &ProviderError,
+    status: Option<u16>,
+) {
+    let (Some(recorder), Some(code)) = (retries, failure.error_code()) else {
+        return;
+    };
+    recorder.scheduled(&RetryFailure {
+        provider_id,
+        model,
+        code,
+        status,
+    });
+}
+
 async fn sleep_before_retry(
     policy: &rsia_core::config::RetryPolicy,
     attempt: u32,
     total: Instant,
     cancel: &CancelToken,
     retry_after: Option<Duration>,
+    on_wait: impl FnOnce(),
 ) -> Result<bool, ProviderError> {
     let delay = retry_after.unwrap_or_else(|| backoff_delay(policy, attempt, jitter_unit()));
     let wake = Instant::now() + delay;
     if wake >= total {
         return Ok(false);
     }
+    on_wait();
     tokio::select! {
         _ = cancel.cancelled() => Err(ProviderError::Aborted),
         _ = tokio::time::sleep_until(wake) => Ok(true),

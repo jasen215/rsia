@@ -1,7 +1,7 @@
 use rsia_protocol::{
     AbortCauseView, AgentId, CUSTOM_KIND_WHITELIST, ErrorCode, Event, EventId, EventKind,
-    ParsedEvent, PresetId, SandboxMode, SessionEvent, SessionHeader, SessionId, Timestamp,
-    TurnContextId, WorkspaceId,
+    PROVIDER_RETRY_KIND, ParsedEvent, PresetId, SandboxMode, SessionEvent, SessionHeader,
+    SessionId, Timestamp, TurnContextId, WorkspaceId,
 };
 
 const CASES: &[(&str, &str)] = &[
@@ -173,12 +173,17 @@ fn the_added_custom_kinds_round_trip_and_are_whitelisted() {
             "session.effort",
             include_str!("contract/events/custom.session.effort.reset.json"),
         ),
+        (
+            "provider.retry",
+            include_str!("contract/events/custom.provider.retry.json"),
+        ),
     ];
     // Seven pre-route kinds plus `route.attempt`, `route.decision`,
-    // `session.model` (p60.19), `session.effort` (p60.20), and
-    // `goal.updated` (p144).
-    assert_eq!(CUSTOM_KIND_WHITELIST.len(), 12);
+    // `session.model` (p60.19), `session.effort` (p60.20), `goal.updated`
+    // (p144), and `provider.retry` (p220).
+    assert_eq!(CUSTOM_KIND_WHITELIST.len(), 13);
     assert!(CUSTOM_KIND_WHITELIST.contains(&"approval_rule"));
+    assert!(CUSTOM_KIND_WHITELIST.contains(&PROVIDER_RETRY_KIND));
     for (kind, golden) in cases {
         let line = golden.trim_end_matches('\n');
         let ParsedEvent::Known(event) = Event::parse(line).unwrap() else {

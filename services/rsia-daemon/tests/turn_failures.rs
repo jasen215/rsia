@@ -16,13 +16,17 @@ use rsia_daemon::DaemonDiagnostics;
 use rsia_daemon::turn::TurnError;
 use rsia_extension::{FinishReason, ProviderError, ToolCall, Usage};
 use rsia_protocol::{
-    Budget, ContentBlock, ContextForm, ErrorCode, Event, EventKind, MessageRole, SessionEvent,
-    SessionMessage, ToolCallId, TurnEndReason, TurnUsage,
+    Budget, ContentBlock, ContextForm, ErrorCode, Event, EventKind, MessageRole,
+    PROVIDER_RETRY_KIND, SessionEvent, SessionMessage, ToolCallId, TurnEndReason, TurnUsage,
 };
 use rsia_provider::OpenAiCompatibleProvider;
+use rsia_provider::diagnostics::{
+    DiagnosticEvent, DiagnosticOutcome, NoDiagnostics, ProviderDiagnostics,
+};
 use rsia_provider::transport::Transport;
 use rsia_testkit::ScriptedTurn;
 use rsia_testkit::sse::{ScriptedChunk, ScriptedResponse, ScriptedTransport};
+use support::provider_fixture::{fast_retry, retry_payloads, scripted_config, success_sse};
 use support::turn_fixture::{
     AdvancingClock, AppendObserver, CLOCK_MILLIS, CountingStore, FailOn, RecordingNotifier,
     StubProvider, TurnFixture, default_input,
@@ -1056,4 +1060,131 @@ async fn a_real_adapter_stream_failure_reaches_turn_end_and_log() {
         )),
         "{log}"
     );
+}
+
+#[tokio::test]
+async fn a_failed_call_writes_the_retry_summary_before_turn_end() {
+    let transport = Arc::new(ScriptedTransport::new(
+        (0..4).map(|_| ScriptedResponse::json(500, "{}")).collect(),
+    ));
+    let provider = OpenAiCompatibleProvider::new(
+        Arc::new(scripted_config()),
+        Arc::clone(&transport) as Arc<dyn Transport>,
+        Arc::new(NoDiagnostics),
+    )
+    .expect("the adapter builds")
+    .with_retry_override(fast_retry());
+    let fixture = TurnFixture::new(Vec::new(), "hello").with_provider(Arc::new(provider));
+
+    let outcome = fixture
+        .run(fixture.input_message_id)
+        .await
+        .expect("the turn closes");
+    assert_eq!(outcome.reason, TurnEndReason::Failed);
+
+    let events = fixture.events();
+    let summaries = retry_payloads(&events);
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].attempts, 3);
+    let retry_seq = events
+        .iter()
+        .find(|event| {
+            matches!(
+                &event.event,
+                SessionEvent::Custom { kind, .. } if kind == PROVIDER_RETRY_KIND
+            )
+        })
+        .expect("the summary event")
+        .seq;
+    assert!(retry_seq < turn_end(&events).seq);
+}
+
+#[derive(Default)]
+struct Probe {
+    events: std::sync::Mutex<Vec<DiagnosticEvent>>,
+}
+
+impl ProviderDiagnostics for Probe {
+    fn record(&self, event: DiagnosticEvent) {
+        self.events.lock().expect("probe lock").push(event);
+    }
+}
+
+impl Probe {
+    fn failed(&self) -> usize {
+        self.events
+            .lock()
+            .expect("probe lock")
+            .iter()
+            .filter(|event| matches!(event.outcome, DiagnosticOutcome::Failed { .. }))
+            .count()
+    }
+}
+
+#[tokio::test]
+async fn cancelling_during_backoff_still_writes_the_summary() {
+    let probe = Arc::new(Probe::default());
+    let transport = Arc::new(ScriptedTransport::new(vec![ScriptedResponse::json(
+        500, "{}",
+    )]));
+    let provider = OpenAiCompatibleProvider::new(
+        Arc::new(scripted_config()),
+        Arc::clone(&transport) as Arc<dyn Transport>,
+        Arc::clone(&probe) as Arc<dyn ProviderDiagnostics>,
+    )
+    .expect("the adapter builds")
+    .with_retry_override(RetryPolicy {
+        base_delay_ms: 60_000,
+        max_delay_ms: 60_000,
+        jitter_ratio: 0.0,
+        ..RetryPolicy::default()
+    });
+    let fixture = TurnFixture::new(Vec::new(), "hello").with_provider(Arc::new(provider));
+
+    let cancel = fixture.cancel.clone();
+    let watched = Arc::clone(&probe);
+    tokio::spawn(async move {
+        while watched.failed() == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        cancel.cancel();
+    });
+
+    let outcome = fixture
+        .run(fixture.input_message_id)
+        .await
+        .expect("the turn closes");
+    assert_eq!(outcome.reason, TurnEndReason::Cancelled);
+    let summaries = retry_payloads(&fixture.events());
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].attempts, 1);
+}
+
+#[tokio::test]
+async fn a_retry_summary_append_failure_does_not_fail_the_turn() {
+    let transport = Arc::new(ScriptedTransport::new(vec![
+        ScriptedResponse::json(429, r#"{"error":{"message":"rate limit reached"}}"#),
+        success_sse("hi"),
+    ]));
+    let provider = OpenAiCompatibleProvider::new(
+        Arc::new(scripted_config()),
+        Arc::clone(&transport) as Arc<dyn Transport>,
+        Arc::new(NoDiagnostics),
+    )
+    .expect("the adapter builds")
+    .with_retry_override(fast_retry());
+    let fixture = TurnFixture::new(Vec::new(), "hello").with_provider(Arc::new(provider));
+    let store = fixture.failing(FailOn::ProviderRetry);
+    let fixture = fixture.with_store(store);
+
+    let outcome = fixture
+        .run(fixture.input_message_id)
+        .await
+        .expect("the turn completes");
+    assert_eq!(outcome.reason, TurnEndReason::Completed);
+    assert!(retry_payloads(&fixture.events()).is_empty());
+
+    fixture.log.flush();
+    let log = std::fs::read_to_string(fixture.log.path()).expect("the daemon log reads");
+    assert!(log.contains("provider.retry append failed"));
 }

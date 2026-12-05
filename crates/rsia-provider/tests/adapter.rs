@@ -20,6 +20,11 @@ use rsia_provider::request::RequestField;
 use rsia_provider::transport::Transport;
 use rsia_testkit::sse::{ScriptedChunk, ScriptedResponse, ScriptedTransport};
 
+#[path = "support/retry_log.rs"]
+mod retry_log;
+
+use retry_log::{RetryLog, RetryRecord};
+
 fn spec() -> ModelSpec {
     ModelSpec {
         model: "m".into(),
@@ -375,6 +380,18 @@ async fn call_with_limit(
     let limits = Limits::new(timeout_ms, max_output_bytes);
     let cancel = CancelToken::new();
     let ctx = CallCtx::new(turn_id, None, &limits, &cancel);
+    provider.complete(request, sink, &ctx).await
+}
+
+async fn call_with_retries(
+    provider: &dyn Provider,
+    request: CompletionRequest,
+    sink: &Sink,
+    retries: &RetryLog,
+) -> Result<Completion, ProviderError> {
+    let limits = Limits::new(5_000, 64 * 1024);
+    let cancel = CancelToken::new();
+    let ctx = CallCtx::new(None, None, &limits, &cancel).with_retry_recorder(retries);
     provider.complete(request, sink, &ctx).await
 }
 
@@ -1509,4 +1526,47 @@ async fn a_failure_before_the_body_has_no_shape() {
         Err(ProviderError::InternalError)
     );
     assert_eq!(recorder.events()[0].request_shape, None);
+}
+
+#[tokio::test]
+async fn a_replayed_stream_failure_records_one_retry() {
+    let log = RetryLog::default();
+    let (provider, transport) = provider(
+        config(),
+        vec![
+            ScriptedResponse::sse(200, vec![ScriptedChunk::Error("reset".into())]),
+            success_response("ok"),
+        ],
+    );
+    call_with_retries(provider.as_ref(), request(), &Sink::default(), &log)
+        .await
+        .expect("the replay succeeds");
+    assert_eq!(transport.request_count(), 2);
+    assert_eq!(
+        log.events(),
+        vec![RetryRecord {
+            provider_id: "p".into(),
+            model: "m".into(),
+            code: ErrorCode::ProviderStreamInterrupted,
+            status: Some(200),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_committed_stream_failure_records_no_retry() {
+    let log = RetryLog::default();
+    let response = ScriptedResponse::sse(
+        200,
+        vec![
+            ScriptedChunk::Bytes(frame(r#"{"choices":[{"delta":{"content":"hi"}}]}"#)),
+            ScriptedChunk::Error("reset".into()),
+        ],
+    );
+    let (provider, transport) = provider(config(), vec![response]);
+    call_with_retries(provider.as_ref(), request(), &Sink::default(), &log)
+        .await
+        .expect_err("a committed stream failure is terminal");
+    assert_eq!(transport.request_count(), 1);
+    assert!(log.events().is_empty());
 }

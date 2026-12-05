@@ -7,11 +7,11 @@ use rsia_protocol::{
 };
 use rsia_tui::{DetailLevel, ToolStatus, node_lines, status_glyph, tool_lines};
 use rsia_ui_model::project::{MessageView, NodeStamp, project_assistant};
-use rsia_ui_model::{UiBlock, UiError, UiNode, UiNodeId, UiNodeKind};
+use rsia_ui_model::{NoticeLevel, UiBlock, UiError, UiNode, UiNodeId, UiNodeKind};
 use support::{
     assistant_with_reasoning_and_tool_result, bash_card, bash_title, card, child_call,
-    failed_call_with_receipt, headless_text, notice, rendered, rendered_at, rendered_bash,
-    result_rows, result_rows_at, tool_card, unsupported, view_with_nodes,
+    failed_call_with_receipt, headless_text, notice, notice_with_level, rendered, rendered_at,
+    rendered_bash, result_rows, result_rows_at, tool_card, unsupported, view_with_nodes,
 };
 
 fn text_of(lines: &[ratatui::text::Line<'static>]) -> String {
@@ -927,4 +927,20 @@ fn a_tool_card_is_capped_at_eighty_percent_of_the_frame_width() {
             );
         }
     }
+}
+
+#[test]
+fn a_provider_retry_warning_renders_the_bang_glyph() {
+    let node = notice_with_level(
+        NoticeLevel::Warning,
+        "provider scheduled 1 retry; last failure: provider_unavailable (HTTP 429) from p/m",
+    );
+    // `rendered`/`tool_lines` only draw tool cards, so this test uses the
+    // general node renderer the transcript itself uses.
+    let lines = rsia_tui::node_lines(&node, DetailLevel::Overview, 80, false, None);
+    let text = text_of(&lines);
+    assert!(
+        text.starts_with("! provider scheduled 1 retry"),
+        "warning glyph missing: {text}"
+    );
 }

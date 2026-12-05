@@ -319,6 +319,8 @@ pub enum FailOn {
     Compaction,
     /// Reject every `Custom` event append.
     Custom,
+    /// Reject the `provider.retry` append.
+    ProviderRetry,
     /// Reject every `Approval` event append.
     Approval,
 }
@@ -357,6 +359,9 @@ impl FailingStore {
             (FailOn::AssistantMessageAndEnd, SessionEvent::TurnEnd { .. }) => true,
             (FailOn::Compaction, SessionEvent::Compaction { .. }) => true,
             (FailOn::Custom, SessionEvent::Custom { .. }) => true,
+            (FailOn::ProviderRetry, SessionEvent::Custom { kind, .. }) => {
+                kind == rsia_protocol::PROVIDER_RETRY_KIND
+            }
             (FailOn::Approval, SessionEvent::Approval { .. }) => true,
             _ => false,
         }

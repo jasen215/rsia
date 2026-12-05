@@ -258,9 +258,17 @@ impl Mapper {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
+                let kind = payload
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 upsert_node(
                     page,
-                    project::notice_node(payload_stamp(envelope, self.current_turn, page), text),
+                    project::notice_node_with(
+                        payload_stamp(envelope, self.current_turn, page),
+                        project::notice_level(kind),
+                        text,
+                    ),
                 );
                 ApplyReport::Applied
             }

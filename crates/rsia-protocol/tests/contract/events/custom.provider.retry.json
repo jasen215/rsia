@@ -1,0 +1,1 @@
+{"id":"01JCE7Y8Z6QK4M2N8V3T5B9X1C","session_id":"01JCE7Y8Z6QK4M2N8V3T5B9X1B","seq":1,"event":{"custom":{"kind":"provider.retry","payload":{"attempts":2,"message":"provider scheduled 2 retries; last failure: provider_unavailable (HTTP 429) from openai/gpt-4o"},"display":true}},"created_at":1793232000000}

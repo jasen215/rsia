@@ -1,9 +1,10 @@
 mod support;
 
 use rsia_core::surface::{ProjectionError, project};
-use rsia_protocol::MessageRole;
+use rsia_protocol::{MessageRole, PROVIDER_RETRY_KIND, SessionEvent};
 use support::{
-    approval, assistant, custom, header, memory, message, permission, plan, system, text, user,
+    approval, assistant, custom, event, header, memory, message, permission, plan, system, text,
+    user,
 };
 
 #[test]
@@ -30,6 +31,27 @@ fn custom_and_non_message_events_do_not_enter_the_surface() {
         approval(6),
         plan(7),
         user(8, "hi"),
+    ];
+    let surface = project(&events).unwrap();
+    assert_eq!(surface.messages.len(), 1);
+    assert_eq!(surface.messages[0].role, MessageRole::User);
+}
+
+#[test]
+fn a_provider_retry_notice_stays_out_of_the_surface() {
+    let events = vec![
+        user(1, "hi"),
+        event(
+            2,
+            SessionEvent::Custom {
+                kind: PROVIDER_RETRY_KIND.into(),
+                payload: serde_json::json!({
+                    "attempts": 1,
+                    "message": "provider scheduled 1 retry"
+                }),
+                display: true,
+            },
+        ),
     ];
     let surface = project(&events).unwrap();
     assert_eq!(surface.messages.len(), 1);

@@ -11,8 +11,8 @@ use rsia_daemon::{
 use rsia_protocol::{
     AgentMessageId, AgentMessageKind, ApprovalId, ApprovalStatus, ContentBlock, Event, EventId,
     EventKind, FileChangeId, HookEvent, HookId, MemoryId, MessageId, MessageRole, MessageSource,
-    PlanId, PlanStatus, ProtocolVersion, SessionEvent, SessionHeader, SessionId, SessionMessage,
-    Timestamp, ToolCallId, TurnEndReason, TurnId,
+    PROVIDER_RETRY_KIND, PlanId, PlanStatus, ProtocolVersion, SessionEvent, SessionHeader,
+    SessionId, SessionMessage, Timestamp, ToolCallId, TurnEndReason, TurnId,
 };
 use rsia_storage::JsonlEventStore;
 use rsia_testkit::TempDataDir;
@@ -432,4 +432,28 @@ fn compaction_and_notice_texts_are_capped() {
         envelope.payload["text"].as_str().unwrap().len(),
         rsia_ui_model::project::NOTICE_TEXT_MAX_BYTES
     );
+}
+
+#[test]
+fn a_provider_retry_event_becomes_a_rebuildable_notice() {
+    let event = event(
+        7,
+        SessionEvent::Custom {
+            kind: PROVIDER_RETRY_KIND.into(),
+            payload: json!({
+                "attempts": 1,
+                "message": "provider scheduled 1 retry; last failure: provider_unavailable (HTTP 429) from p/m"
+            }),
+            display: true,
+        },
+    );
+    let live = live_notifications(&event, version());
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].method, "notice.appended");
+    assert_eq!(live[0].payload["kind"], PROVIDER_RETRY_KIND);
+    assert_eq!(
+        live[0].payload["text"],
+        "provider scheduled 1 retry; last failure: provider_unavailable (HTTP 429) from p/m"
+    );
+    assert_eq!(replay_notification(&event, version()).unwrap(), live[0]);
 }

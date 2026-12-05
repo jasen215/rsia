@@ -79,8 +79,9 @@ fn production_line_budgets_hold() {
     // the `turn.end.abort_cause` projection at the single close site (measured
     // 4266); p173 turns the interrupted-turn reasoning block into a struct
     // literal carrying `signature` (measured 4272); p205 adds the task-local
-    // log scope and the `run_turn` wrapper (measured 4330).
-    assert!(total <= 4_330, "runtime production lines = {total}");
+    // log scope and the `run_turn` wrapper (measured 4330); p220 adds the
+    // per-call retry summary recorder, renderer, and writer (measured 4472).
+    assert!(total <= 4_472, "runtime production lines = {total}");
 
     let run = production_lines(&root.join("services/rsia-daemon/src/turn/run.rs"));
     assert!(run <= 400, "turn/run.rs = {run}");

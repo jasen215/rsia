@@ -272,6 +272,14 @@ pub fn notice(text: &str) -> UiNode {
     })
 }
 
+/// A notice node at `level`.
+pub fn notice_with_level(level: NoticeLevel, text: &str) -> UiNode {
+    node(UiNodeKind::Notice {
+        level,
+        text: text.to_string(),
+    })
+}
+
 /// An informational notice with the fixed id `notice:fixture`.
 pub fn notice_node(text: &str) -> UiNode {
     let mut node = node(UiNodeKind::Notice {

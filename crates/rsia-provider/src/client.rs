@@ -9,7 +9,7 @@ use rsia_core::context::model_limits::ModelLimitsObserver;
 use rsia_core::sse::{MAX_EVENT_BYTES, SseDecoder, SseError};
 use rsia_extension::{
     CallCtx, Completion, CompletionRequest, DeltaSink, Provider, ProviderError, ProviderId,
-    SeamFuture, SinkClosed,
+    RetryFailure, SeamFuture, SinkClosed,
 };
 use rsia_protocol::MessageId;
 use tokio::time::Instant;
@@ -153,6 +153,7 @@ impl OpenAiCompatibleProvider {
                 self.retry_override.as_ref(),
                 self.limits_observer.as_deref(),
                 Some(&shape),
+                ctx.retries,
             )
             .await?;
             let status = response.status;
@@ -209,6 +210,16 @@ impl OpenAiCompatibleProvider {
                         // index is zero-based, so add one past it.
                         attempt_base = attempt_base.saturating_add(local_attempt).saturating_add(1);
                         replay += 1;
+                        if let Some(recorder) = ctx.retries
+                            && let Some(code) = failure.error.error_code()
+                        {
+                            recorder.scheduled(&RetryFailure {
+                                provider_id: &config.provider_id,
+                                model: &request.model,
+                                code,
+                                status: Some(status),
+                            });
+                        }
                         continue;
                     }
                     return Err(failure.error);

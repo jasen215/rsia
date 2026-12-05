@@ -1,6 +1,8 @@
 //! `CallCtx` and `Limits`, the per-call context shared by the four traits.
 
-use rsia_protocol::{ToolCallId, TurnId};
+use std::fmt;
+
+use rsia_protocol::{ErrorCode, ToolCallId, TurnId};
 
 use crate::cancel::CancelToken;
 
@@ -60,12 +62,35 @@ impl Limits {
     }
 }
 
+/// One failure that caused a retry to be scheduled.
+#[derive(Debug, Clone, Copy)]
+pub struct RetryFailure<'a> {
+    /// The configured provider id.
+    pub provider_id: &'a str,
+    /// The requested model.
+    pub model: &'a str,
+    /// The catalog code of the failed attempt.
+    pub code: ErrorCode,
+    /// The HTTP status, when a response was received.
+    pub status: Option<u16>,
+}
+
+/// Receives one event per scheduled retry.
+///
+/// The call is synchronous, non-blocking, and must not panic. It runs before
+/// the wait or candidate switch starts, so the implementation only counts and
+/// keeps the last failure's owned copy.
+pub trait RetryRecorder: Send + Sync {
+    /// Record one scheduled retry.
+    fn scheduled(&self, failure: &RetryFailure<'_>);
+}
+
 /// The per-call context handed to a provider, tool, contributor, or sandbox.
 ///
 /// It borrows the effective limits and the cancellation token, so a call
 /// cannot outlive the call site that owns them.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct CallCtx<'a> {
     /// The turn this call belongs to, when it is inside one.
     pub turn_id: Option<TurnId>,
@@ -75,6 +100,8 @@ pub struct CallCtx<'a> {
     pub limits: &'a Limits,
     /// Token that aborts the call when cancelled.
     pub cancel: &'a CancelToken,
+    /// The per-call retry recorder, when one is attached.
+    pub retries: Option<&'a dyn RetryRecorder>,
 }
 
 impl<'a> CallCtx<'a> {
@@ -91,6 +118,31 @@ impl<'a> CallCtx<'a> {
             tool_call_id,
             limits,
             cancel,
+            retries: None,
         }
+    }
+
+    /// Attach the per-call retry recorder.
+    #[must_use]
+    pub fn with_retry_recorder(mut self, retries: &'a dyn RetryRecorder) -> Self {
+        self.retries = Some(retries);
+        self
+    }
+}
+
+impl fmt::Debug for CallCtx<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let retries = if self.retries.is_some() {
+            "Some(..)"
+        } else {
+            "None"
+        };
+        f.debug_struct("CallCtx")
+            .field("turn_id", &self.turn_id)
+            .field("tool_call_id", &self.tool_call_id)
+            .field("limits", &self.limits)
+            .field("cancel", &self.cancel)
+            .field("retries", &retries)
+            .finish()
     }
 }
