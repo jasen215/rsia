@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use crate::config::DaemonRunConfig;
 use crate::error::StartupError;
+use crate::log::install;
 use crate::router::Router;
 use crate::server::serve;
 use crate::signals;
@@ -27,6 +28,7 @@ pub async fn run(config: DaemonRunConfig) -> u8 {
         Ok(prepared) => prepared,
         Err(error) => return report(&error),
     };
+    install(Arc::clone(&prepared.log));
 
     // The MCP servers start in the background: a slow handshake must never
     // delay the ready line or the first accepted connection.

@@ -68,36 +68,36 @@ impl LogStore {
             return;
         }
 
-        let redacted = match redact(&record.message, &self.policy) {
-            Ok(redacted) => redacted,
-            Err(_) => {
-                self.failed_redaction();
-                return;
-            }
-        };
-        let mut marker = redacted.hits.first().map(|hit| hit.kind);
-        record.message = redacted.text;
-        if redact_value(&mut record.fields, &self.policy, &mut marker).is_err() {
+        if self.redact_and_bound(&mut record).is_err() {
             self.failed_redaction();
             return;
         }
-        if record.redaction.is_none() {
-            record.redaction = marker;
-        }
 
-        truncate(&mut record.category, MAX_LOG_CATEGORY_BYTES);
-        truncate(&mut record.message, MAX_LOG_MESSAGE_BYTES);
-        bound_fields(&mut record.fields);
+        self.enqueue(&record);
+    }
 
-        match serde_json::to_string(&record) {
-            Ok(line) => self.writer.record(line, record.level, record.ts),
-            Err(_) => {
-                self.counters
-                    .serialize_failed
-                    .fetch_add(1, Ordering::Relaxed);
-                eprintln!("log record dropped reason=serialize_failed");
-            }
+    /// Redact and bound one record, then enqueue it unless the floor rejects it.
+    ///
+    /// The record is returned even when the structured floor rejects it, because
+    /// the text sink may still accept the same event. Only a redaction failure
+    /// returns `None`: no sink may see an unredacted record.
+    pub fn record_for_bridge(&self, mut record: LogRecord) -> Option<LogRecord> {
+        if self.redact_and_bound(&mut record).is_err() {
+            self.failed_redaction();
+            return None;
         }
+        if !self.filter.allows(&record) {
+            self.counters.filtered.fetch_add(1, Ordering::Relaxed);
+            return Some(record);
+        }
+        self.enqueue(&record);
+        Some(record)
+    }
+
+    /// The structured floor for one source and category, without a record.
+    #[must_use]
+    pub fn allows_level(&self, level: Level, source: LogSource, category: &str) -> bool {
+        self.filter.allows_level(level, source, category)
     }
 
     /// Build and enqueue a record with no extra fields.
@@ -138,6 +138,35 @@ impl LogStore {
             .redaction_failed
             .fetch_add(1, Ordering::Relaxed);
         eprintln!("log record dropped reason=redaction_failed");
+    }
+
+    /// Serialize and hand one record to the writer, counting a failure.
+    fn enqueue(&self, record: &LogRecord) {
+        match serde_json::to_string(record) {
+            Ok(line) => self.writer.record(line, record.level, record.ts),
+            Err(_) => {
+                self.counters
+                    .serialize_failed
+                    .fetch_add(1, Ordering::Relaxed);
+                eprintln!("log record dropped reason=serialize_failed");
+            }
+        }
+    }
+
+    /// Redact every string field and bound the record's text fields.
+    fn redact_and_bound(&self, record: &mut LogRecord) -> Result<(), ()> {
+        let redacted = redact(&record.message, &self.policy).map_err(|_| ())?;
+        let mut marker = redacted.hits.first().map(|hit| hit.kind);
+        record.message = redacted.text;
+        redact_value(&mut record.fields, &self.policy, &mut marker)?;
+        if record.redaction.is_none() {
+            record.redaction = marker;
+        }
+
+        truncate(&mut record.category, MAX_LOG_CATEGORY_BYTES);
+        truncate(&mut record.message, MAX_LOG_MESSAGE_BYTES);
+        bound_fields(&mut record.fields);
+        Ok(())
     }
 }
 

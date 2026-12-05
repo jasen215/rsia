@@ -1,0 +1,13 @@
+{
+  "category": "rsia_storage::registry::session_create",
+  "fields": {
+    "error": "sqlite error: disk I/O error"
+  },
+  "id": "<ulid>",
+  "level": "warn",
+  "message": "session row write failed; the header event is authoritative",
+  "session_id": "01M6JXYJ79Q433G8HEEV90TBJM",
+  "source": "kernel",
+  "ts": 0,
+  "turn_id": "01M6JY17QEVRWJPAD5KY7MB068"
+}

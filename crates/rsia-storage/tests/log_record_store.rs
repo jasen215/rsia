@@ -176,3 +176,75 @@ fn a_redaction_failure_drops_the_record_and_keeps_no_original() {
     assert!(!read_all(dir.path()).contains(SECRET));
     assert_eq!(store.counts().redaction_failed, 1);
 }
+
+#[test]
+fn allows_level_matches_allows_for_the_same_record() {
+    let filter = LevelFilter::new(Level::Info).with_category("client.ui", Level::Error);
+    let record = LogRecord::at(ts(), Level::Warn, LogSource::Client, "client.ui", "x");
+    assert!(!filter.allows_level(record.level, record.source, &record.category));
+    assert_eq!(
+        filter.allows_level(record.level, record.source, &record.category),
+        filter.allows(&record)
+    );
+    assert!(filter.allows_level(Level::Error, LogSource::Client, "client.ui"));
+}
+
+#[test]
+fn record_for_bridge_returns_a_redacted_record_when_the_filter_rejects_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let filter = LevelFilter::new(Level::Info).with_category("client.ui", Level::Error);
+    let store = LogStore::open(dir.path(), filter).unwrap();
+    let record = LogRecord::at(
+        ts(),
+        Level::Warn,
+        LogSource::Client,
+        "client.ui",
+        format!("token {SECRET}"),
+    );
+    let returned = store.record_for_bridge(record).expect("a redacted record");
+    store.flush();
+    assert_eq!(returned.level, Level::Warn);
+    assert!(!returned.message.contains(SECRET), "{}", returned.message);
+    assert_eq!(jsonl_files(dir.path()), 0);
+    assert_eq!(store.counts().filtered, 1);
+}
+
+#[test]
+fn record_for_bridge_returns_none_when_redaction_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = RedactionPolicy {
+        ruleset: "bad".to_owned(),
+        version: "1".to_owned(),
+        mode: RedactionMode::Sentinel,
+        source: SourceKind::Structured,
+        allowlist: Vec::new(),
+    };
+    let store =
+        LogStore::open_with_policy(dir.path(), LevelFilter::new(Level::Trace), policy).unwrap();
+    let record = LogRecord::at(
+        ts(),
+        Level::Info,
+        LogSource::Client,
+        "client.ui",
+        format!("token {SECRET}"),
+    );
+    assert!(store.record_for_bridge(record).is_none());
+    assert_eq!(store.counts().redaction_failed, 1);
+}
+
+#[test]
+fn record_still_filters_before_it_redacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LogStore::open(dir.path(), LevelFilter::new(Level::Info)).unwrap();
+    store.record(LogRecord::at(
+        ts(),
+        Level::Trace,
+        LogSource::Client,
+        "client.ui",
+        format!("token {SECRET}"),
+    ));
+    store.flush();
+    assert_eq!(jsonl_files(dir.path()), 0);
+    assert_eq!(store.counts().filtered, 1);
+    assert_eq!(store.counts().redaction_failed, 0);
+}

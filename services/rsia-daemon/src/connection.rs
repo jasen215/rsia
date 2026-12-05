@@ -366,9 +366,14 @@ async fn run_request(
         log.scoped(scope)
             .debug(&format!("request method={}", request.method));
     }
-    let response = match router
-        .dispatch(&request.method, request.params, &context)
-        .await
+    let response = match rsia_runtime::log_scope::scoped(
+        rsia_runtime::log_scope::LogScope {
+            conn: scope.conn,
+            ..rsia_runtime::log_scope::LogScope::default()
+        },
+        router.dispatch(&request.method, request.params, &context),
+    )
+    .await
     {
         Ok(result) => Response::success(id, result),
         Err(error) => Response::error(Some(id), error),

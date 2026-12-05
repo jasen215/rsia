@@ -37,10 +37,12 @@ pub struct LogScope {
     pub turn: Option<TurnId>,
 }
 
+mod bridge;
 mod drop;
 mod format;
 mod writer;
 
+pub use bridge::{TracingBridge, install};
 pub(crate) use drop::{DropCounter, DropKey};
 
 /// The severity written as the first field after the timestamp.
@@ -132,6 +134,30 @@ impl DaemonLog {
     #[must_use]
     pub fn debug_enabled(&self) -> bool {
         LogLevel::Debug >= self.min_level
+    }
+
+    /// Whether either text sink or the structured sink accepts an event.
+    ///
+    /// The text minimum level only controls `daemon.log`; `errors.log` always
+    /// takes warn and above, and the structured filter is independent.
+    #[must_use]
+    pub fn accepts(&self, level: LogLevel, source: LogSource, category: &str) -> bool {
+        let targets = self.targets(level);
+        targets.daemon || targets.errors || self.structured.allows_level(level, source, category)
+    }
+
+    /// Append one bridged event: one redaction, then one text line.
+    ///
+    /// The structured record is enqueued by `record_for_bridge`; the text line
+    /// uses the redacted and bounded record that call returns.
+    pub(crate) fn bridge(&self, scope: LogScope, record: LogRecord) {
+        let Some(record) = self.structured.record_for_bridge(record) else {
+            return;
+        };
+        let targets = self.targets(record.level);
+        if targets.daemon || targets.errors {
+            self.write(record.level, scope, &format::bridge_text(&record));
+        }
     }
 
     /// Append one `info` line, prefixed with Unix milliseconds.
@@ -236,12 +262,17 @@ impl DaemonLog {
         lock(&self.drops).push(Arc::downgrade(counter));
     }
 
-    /// Append one line at `level` to each sink that accepts it.
-    fn write(&self, level: LogLevel, scope: LogScope, text: &str) {
-        let targets = Targets {
+    /// Which text sinks accept one level.
+    fn targets(&self, level: LogLevel) -> Targets {
+        Targets {
             daemon: level >= self.min_level,
             errors: level >= LogLevel::Warn,
-        };
+        }
+    }
+
+    /// Append one line at `level` to each sink that accepts it.
+    fn write(&self, level: LogLevel, scope: LogScope, text: &str) {
+        let targets = self.targets(level);
         if !targets.daemon && !targets.errors {
             return;
         }
@@ -307,6 +338,7 @@ mod tests {
     use rsia_extension::SecretValue;
     use rsia_protocol::{LogSource, TurnId};
     use rsia_provider::secret::SecretScrubber;
+    use rsia_storage::log_record::{LevelFilter, LogRecord};
 
     use super::{DaemonLog, LogLevel, LogScope, level_from_env, resolve_level};
 
@@ -528,5 +560,70 @@ mod tests {
                 assert!(errors.contains("[REDACTED:secret]"), "{level:?}: {errors}");
             }
         }
+    }
+
+    #[test]
+    fn accepts_answers_for_both_text_sinks_and_the_structured_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DaemonLog::open(dir.path()).unwrap();
+        assert!(log.accepts(LogLevel::Info, LogSource::Kernel, "a"));
+        assert!(!log.accepts(LogLevel::Debug, LogSource::Kernel, "a"));
+        assert!(log.accepts(LogLevel::Warn, LogSource::Kernel, "a"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = DaemonLog::open_with_level(dir.path(), LogLevel::Error).unwrap();
+        assert!(!log.accepts(LogLevel::Info, LogSource::Kernel, "a"));
+        assert!(log.accepts(LogLevel::Warn, LogSource::Kernel, "a"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let filter = LevelFilter::new(LogLevel::Info).with_category("a", LogLevel::Debug);
+        let log = DaemonLog::open_with_filter(dir.path(), LogLevel::Error, filter).unwrap();
+        assert!(log.accepts(LogLevel::Debug, LogSource::Kernel, "a"));
+        assert!(!log.accepts(LogLevel::Debug, LogSource::Kernel, "b"));
+    }
+
+    #[test]
+    fn bridge_writes_the_text_line_and_the_structured_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DaemonLog::open(dir.path()).unwrap();
+        let mut record =
+            LogRecord::new(LogLevel::Warn, LogSource::Kernel, "test::bridge", "message");
+        record.fields = serde_json::json!({"count": 3});
+        log.bridge(
+            LogScope {
+                conn: Some(4),
+                session: None,
+                turn: None,
+            },
+            record,
+        );
+        log.flush();
+        let daemon = std::fs::read_to_string(log.path()).unwrap();
+        let errors = std::fs::read_to_string(log.errors_path()).unwrap();
+        for text in [&daemon, &errors] {
+            assert!(
+                text.contains(" warn conn=4 message target=test::bridge count=3"),
+                "{text}"
+            );
+        }
+        let record: serde_json::Value = serde_json::from_str(
+            std::fs::read_to_string(
+                std::fs::read_dir(log.records_dir())
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path(),
+            )
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["level"], "warn");
+        assert_eq!(record["source"], "kernel");
+        assert_eq!(record["category"], "test::bridge");
+        assert_eq!(record["fields"]["count"], 3);
     }
 }
