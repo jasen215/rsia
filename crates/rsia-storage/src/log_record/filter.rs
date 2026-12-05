@@ -106,10 +106,15 @@ impl LevelFilter {
             .unwrap_or(self.default)
     }
 
+    /// Whether one event passes the floor for its source and category.
+    #[must_use]
+    pub fn allows_level(&self, level: Level, source: LogSource, category: &str) -> bool {
+        level == Level::Error || level >= self.effective(source, category)
+    }
+
     /// Whether a record passes the floor.
     #[must_use]
     pub fn allows(&self, record: &LogRecord) -> bool {
-        record.level == Level::Error
-            || record.level >= self.effective(record.source, &record.category)
+        self.allows_level(record.level, record.source, &record.category)
     }
 }

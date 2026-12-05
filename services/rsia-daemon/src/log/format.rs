@@ -7,6 +7,7 @@
 //! with ` ...truncated`, so the marker can extend past the cap.
 
 use crate::log::{LOG_TEXT_MAX_BYTES, LogLevel, LogScope};
+use rsia_storage::log_record::LogRecord;
 use std::fmt::Write;
 
 /// The suffix appended when a text field exceeds the byte cap.
@@ -60,6 +61,26 @@ pub(crate) fn scope_token(scope: LogScope) -> String {
     }
 }
 
+/// The text body of a bridged event: message, target, then sorted fields.
+pub(crate) fn bridge_text(record: &LogRecord) -> String {
+    let mut text = format!("{} target={}", record.message, record.category);
+    let Some(fields) = record.fields.as_object() else {
+        return text;
+    };
+    let mut entries: Vec<_> = fields.iter().collect();
+    entries.sort_by(|left, right| left.0.cmp(right.0));
+    for (key, value) in entries {
+        text.push(' ');
+        text.push_str(key);
+        text.push('=');
+        match value {
+            serde_json::Value::String(value) => text.push_str(value),
+            other => text.push_str(&other.to_string()),
+        }
+    }
+    text
+}
+
 /// One complete line, including the trailing newline.
 pub(crate) fn format_line(stamp: u128, level: LogLevel, scope: LogScope, text: &str) -> String {
     format!("{stamp} {} {} {text}\n", level.as_str(), scope_token(scope))
@@ -67,9 +88,10 @@ pub(crate) fn format_line(stamp: u128, level: LogLevel, scope: LogScope, text: &
 
 #[cfg(test)]
 mod tests {
-    use rsia_protocol::{SessionId, TurnId};
+    use rsia_protocol::{LogSource, SessionId, TurnId};
+    use rsia_storage::log_record::LogRecord;
 
-    use super::{format_line, sanitize, scope_token};
+    use super::{bridge_text, format_line, sanitize, scope_token};
     use crate::log::{LOG_TEXT_MAX_BYTES, LogLevel, LogScope};
 
     #[test]
@@ -138,5 +160,24 @@ mod tests {
         );
         assert!(line.matches(' ').count() >= 3);
         assert!(line.ends_with('\n'));
+    }
+
+    #[test]
+    fn bridge_text_sorts_fields_and_renders_strings_raw() {
+        let record = LogRecord::new(LogLevel::Info, LogSource::Kernel, "a::b", "hello")
+            .field("z", "raw")
+            .field("n", 3)
+            .field("arr", serde_json::json!([1, 2]))
+            .field("flag", true);
+        assert_eq!(
+            bridge_text(&record),
+            "hello target=a::b arr=[1,2] flag=true n=3 z=raw"
+        );
+    }
+
+    #[test]
+    fn bridge_text_without_fields_is_message_and_target_only() {
+        let record = LogRecord::new(LogLevel::Info, LogSource::Kernel, "a::b", "hello");
+        assert_eq!(bridge_text(&record), "hello target=a::b");
     }
 }

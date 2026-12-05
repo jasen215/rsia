@@ -78,8 +78,9 @@ fn production_line_budgets_hold() {
     // the combined growth (measured 3855 before 38.1, 4210 with it); p58 adds
     // the `turn.end.abort_cause` projection at the single close site (measured
     // 4266); p173 turns the interrupted-turn reasoning block into a struct
-    // literal carrying `signature` (measured 4272).
-    assert!(total <= 4_272, "runtime production lines = {total}");
+    // literal carrying `signature` (measured 4272); p205 adds the task-local
+    // log scope and the `run_turn` wrapper (measured 4330).
+    assert!(total <= 4_330, "runtime production lines = {total}");
 
     let run = production_lines(&root.join("services/rsia-daemon/src/turn/run.rs"));
     assert!(run <= 400, "turn/run.rs = {run}");

@@ -28,6 +28,7 @@ use rsia_protocol::{
     ApprovalPolicy, BlobRef, Budget, Event, EventId, MessageId, SessionEvent, SessionHeader,
     SessionId, SessionMessage, Timestamp, ToolCallId, TurnContextId, TurnEndReason, TurnId,
 };
+use rsia_runtime::log_scope::LogScope;
 use rsia_runtime::{
     AppendedEvent, CompactionOutcome, CompactionRequest, MAX_INPUT_INJECTIONS_PER_TURN,
     TurnCompaction, TurnEventSink, TurnInput, TurnInputs, TurnLog, TurnNoticeSink, TurnPorts,
@@ -193,6 +194,38 @@ impl TurnSessionStore for InMemorySessionStore {
     ) -> Result<(), StorageError> {
         *self.row.lock().expect("the store mutex is usable") = Some((session, seq));
         Ok(())
+    }
+}
+
+/// Reads through an `InMemorySessionStore` and captures the first log scope.
+struct ScopeProbeStore<'a> {
+    inner: &'a InMemorySessionStore,
+    probe: Arc<Mutex<Option<LogScope>>>,
+}
+
+impl TurnSessionStore for ScopeProbeStore<'_> {
+    fn read_from(
+        &self,
+        session: SessionId,
+        from: u64,
+        limit: usize,
+    ) -> Result<Vec<Event>, StorageError> {
+        let mut slot = self.probe.lock().expect("the scope probe mutex is usable");
+        if slot.is_none() {
+            *slot = Some(rsia_runtime::log_scope::current());
+        }
+        drop(slot);
+        self.inner.read_from(session, from, limit)
+    }
+
+    fn record_turn_end(
+        &self,
+        session: SessionId,
+        turn: TurnId,
+        seq: u64,
+        created_at: Timestamp,
+    ) -> Result<(), StorageError> {
+        self.inner.record_turn_end(session, turn, seq, created_at)
     }
 }
 
@@ -480,6 +513,7 @@ pub struct HarnessTurn {
     tool: ToolSpec,
     steered: Vec<SessionMessage>,
     max_tool_rounds: u32,
+    scope_probe: Option<Arc<Mutex<Option<LogScope>>>>,
 }
 
 impl HarnessTurn {
@@ -540,6 +574,13 @@ impl HarnessTurn {
         self
     }
 
+    /// Capture the log scope seen by the first session-store read.
+    #[must_use]
+    pub fn with_scope_probe(mut self, probe: Arc<Mutex<Option<LogScope>>>) -> Self {
+        self.scope_probe = Some(probe);
+        self
+    }
+
     fn new(turns: Vec<ScriptedTurn>) -> Self {
         Self {
             turns,
@@ -547,6 +588,7 @@ impl HarnessTurn {
             cancelled: false,
             steered: Vec::new(),
             max_tool_rounds: 0,
+            scope_probe: None,
             tool: ToolSpec::new(
                 ToolId::new("echo").expect("the echo id is valid"),
                 "echo",
@@ -590,6 +632,14 @@ impl HarnessTurn {
         let store = InMemorySessionStore {
             events: sink.events(),
             row: Mutex::new(None),
+        };
+        let probe_store = self.scope_probe.as_ref().map(|probe| ScopeProbeStore {
+            inner: &store,
+            probe: Arc::clone(probe),
+        });
+        let session: &dyn TurnSessionStore = match probe_store.as_ref() {
+            Some(probe) => probe,
+            None => &store,
         };
         let log = TestLog::default();
         let notices = RecordingNotices::default();
@@ -658,7 +708,7 @@ impl HarnessTurn {
             tooling: Some(&tooling),
             events: sink.as_ref(),
             notices: &notices,
-            session: &store,
+            session,
             meter: &meter,
             session_meter: &session_meter,
             clock: &clock,

@@ -30,7 +30,7 @@ url = { workspace = true }
 rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
-rsia-testkit = { path = "../../crates/rsia-testkit" }
+rsia-testkit = { path = "../../crates/rsia-testkit", features = ["harness"] }
 jiff = "0.2"
 rusqlite = { version = "0.40", features = ["bundled"] }
 tempfile = "3"

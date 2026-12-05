@@ -6,6 +6,7 @@
 
 #![doc = include_str!("../README.md")]
 
+pub mod log_scope;
 pub mod ports;
 
 mod journal;
@@ -98,5 +99,7 @@ pub async fn run_turn(
     input: TurnInput<'_>,
     ports: &TurnPorts<'_>,
 ) -> Result<TurnOutcome, TurnError> {
-    turn::run_turn(input, ports).await
+    let session = input.build.context.session_id();
+    let turn_id = input.build.context.turn_id();
+    log_scope::scoped_turn(Some(session), Some(turn_id), turn::run_turn(input, ports)).await
 }

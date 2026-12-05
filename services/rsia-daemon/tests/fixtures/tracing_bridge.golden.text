@@ -1,0 +1,1 @@
+<ts> warn conn=4,session=01M6JXYJ79Q433G8HEEV90TBJM,turn=01M6JY17QEVRWJPAD5KY7MB068 session row write failed; the header event is authoritative target=rsia_storage::registry::session_create error=sqlite error: disk I/O error
