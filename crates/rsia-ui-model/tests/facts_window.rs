@@ -112,12 +112,14 @@ fn context_percent_needs_both_values_and_a_nonzero_window() {
     let usage = UsageView {
         context_tokens: Some(50),
         context_window: Some(200),
+        cache: None,
         ..UsageView::default()
     };
     assert_eq!(context_percent(&usage), Some(25));
 
     let no_tokens = UsageView {
         context_window: Some(200),
+        cache: None,
         ..UsageView::default()
     };
     assert_eq!(context_percent(&no_tokens), None);
@@ -125,6 +127,7 @@ fn context_percent_needs_both_values_and_a_nonzero_window() {
     let zero_window = UsageView {
         context_tokens: Some(50),
         context_window: Some(0),
+        cache: None,
         ..UsageView::default()
     };
     assert_eq!(context_percent(&zero_window), None);

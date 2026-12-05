@@ -223,7 +223,7 @@ fn format_elapsed(elapsed: Duration) -> String {
 }
 
 /// Abbreviates a token count with an uppercase `K` or `M`.
-fn format_tokens(value: u64) -> String {
+pub(crate) fn format_tokens(value: u64) -> String {
     if value < 1_000 {
         return value.to_string();
     }

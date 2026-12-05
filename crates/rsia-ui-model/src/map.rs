@@ -12,9 +12,9 @@ use serde_json::Value;
 
 use crate::project::{self, MessageView, NodeStamp, ToolResultView};
 use crate::{
-    InteractionOption, InteractionTone, InteractionView, NoticeLevel, TodoItemView, TodoView,
-    ToolStatus, UiBlock, UiFactsPatch, UiNode, UiNodeId, UiNodeKind, UiPage, UiPatch, UsageView,
-    apply_facts, sort_nodes,
+    CacheCountsView, CacheUsageView, InteractionOption, InteractionTone, InteractionView,
+    NoticeLevel, TodoItemView, TodoView, ToolStatus, UiBlock, UiFactsPatch, UiNode, UiNodeId,
+    UiNodeKind, UiPage, UiPatch, UsageView, apply_facts, sort_nodes,
 };
 
 /// What one notification produced.
@@ -965,7 +965,19 @@ fn tool_status(text: &str) -> ToolStatus {
 /// cache_read_tokens, cache_write_tokens, estimated}` or `null`. The context
 /// window is not part of that payload, so an existing value is preserved.
 fn usage_from(value: Option<&Value>, previous: Option<&UsageView>) -> Option<UsageView> {
-    let value = value.filter(|value| !value.is_null())?;
+    // A null or absent usage means the turn reported no counters at all. Keep
+    // the last known counters and the session cache scope, but drop the turn
+    // scope so a cancelled or failed turn cannot keep the previous turn's
+    // percentage on screen (spec 4.2.3).
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        let mut usage = previous.cloned()?;
+        let session = usage.cache.as_ref().and_then(|cache| cache.session);
+        usage.cache = session.map(|session| CacheUsageView {
+            session: Some(session),
+            turn: None,
+        });
+        return Some(usage);
+    };
     let budget = value.get("budget");
     let mut usage = previous.cloned().unwrap_or_default();
     if let Some(tokens_out) = budget
@@ -974,9 +986,33 @@ fn usage_from(value: Option<&Value>, previous: Option<&UsageView>) -> Option<Usa
     {
         usage.output_tokens = Some(tokens_out);
     }
+    let cache_read_tokens = value.get("cache_read_tokens").and_then(Value::as_u64);
     // An omitted cache field means the provider did not report it for this
     // turn, so the previous turn's value must not survive.
-    usage.cached_tokens = value.get("cache_read_tokens").and_then(Value::as_u64);
+    usage.cached_tokens = cache_read_tokens;
+    // The turn scope comes from this payload only; an estimated turn has no
+    // trustworthy counters, so it reports no turn cache instead of zeros.
+    let estimated = value
+        .get("estimated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let prompt_tokens = budget
+        .and_then(|budget| budget.get("tokens_in"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let turn = if estimated {
+        None
+    } else {
+        CacheCountsView::new(
+            cache_read_tokens,
+            value.get("cache_write_tokens").and_then(Value::as_u64),
+            prompt_tokens,
+        )
+    };
+    // The session scope is a `session.ui_page` snapshot; a live turn must
+    // carry it through unchanged rather than accumulate it.
+    let session = usage.cache.as_ref().and_then(|cache| cache.session);
+    usage.cache = (session.is_some() || turn.is_some()).then_some(CacheUsageView { session, turn });
     // A zero cost means "not priced", not "free"; surface it as unknown.
     usage.cost_micros = budget
         .and_then(|budget| budget.get("cost_micros"))

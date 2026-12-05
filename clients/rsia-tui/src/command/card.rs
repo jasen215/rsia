@@ -10,8 +10,9 @@
 
 use rsia_client::{ClientError, ResumeStatus};
 use rsia_protocol::ConfigStatusView;
-use rsia_ui_model::{TodoView, UsageView, current_todo, todo_counts};
+use rsia_ui_model::{CacheCountsView, TodoView, UsageView, current_todo, todo_counts};
 
+use crate::composer::format_tokens;
 use crate::state::TuiState;
 use crate::view::LocalCard;
 
@@ -53,6 +54,7 @@ pub fn status_panel_lines(state: &TuiState) -> Vec<String> {
         row("session", &session),
         row("model", &model),
         row("context", &context),
+        row("cache", &cache_field(facts.usage.as_ref())),
         row("cost", &cost),
         row("turn", turn),
         row("connection", connection_word(&state.connection)),
@@ -153,6 +155,42 @@ fn context_field(usage: Option<&UsageView>) -> String {
 /// `$1.23`, two decimals, from micro-dollars.
 fn cost_text(micros: u64) -> String {
     format!("${:.2}", micros as f64 / 1_000_000.0)
+}
+
+/// `session ... · last ...`, each scope present, or `-` when neither is.
+fn cache_field(usage: Option<&UsageView>) -> String {
+    let Some(cache) = usage.and_then(|usage| usage.cache.as_ref()) else {
+        return "-".to_string();
+    };
+    let mut parts = Vec::new();
+    if let Some(session) = cache.session.as_ref() {
+        parts.push(cache_scope("session", session));
+    }
+    if let Some(turn) = cache.turn.as_ref() {
+        parts.push(cache_scope("last", turn));
+    }
+    if parts.is_empty() {
+        "-".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// `label percent (read/prompt, w write)`, omitting an unknown or zero write.
+fn cache_scope(label: &str, counts: &CacheCountsView) -> String {
+    let percent = counts
+        .hit_percent()
+        .map_or_else(|| "-".to_string(), |value| format!("{value}%"));
+    let write = counts
+        .write_tokens
+        .filter(|tokens| *tokens > 0)
+        .map(|tokens| format!(", w {}", format_tokens(tokens)))
+        .unwrap_or_default();
+    format!(
+        "{label} {percent} ({}/{}{write})",
+        format_tokens(counts.read_tokens),
+        format_tokens(counts.prompt_tokens)
+    )
 }
 
 /// `done/total  current value`, excluding cancelled items from `total`.

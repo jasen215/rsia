@@ -291,6 +291,7 @@ fn facts_decode_with_every_section() {
             output_tokens: Some(3),
             cached_tokens: Some(1),
             cost_micros: Some(7),
+            cache: None,
         }),
         pending_interaction: Some(InteractionViewWire {
             id: "approval-1".into(),
@@ -347,6 +348,7 @@ fn facts_decode_with_every_section() {
             output_tokens: Some(3),
             cached_tokens: Some(1),
             cost_micros: Some(7),
+            cache: None,
             step_output_tokens: None,
             step_wall_time_ms: None,
         })
@@ -482,4 +484,34 @@ fn compaction_fields_decode_in_order() {
             custom_instructions: Some("keep decisions".into()),
         }
     );
+}
+
+#[test]
+fn cache_scopes_convert_and_an_empty_cache_is_dropped() {
+    use rsia_ui_model::CacheCountsView;
+
+    let wire: UsageViewWire = serde_json::from_value(serde_json::json!({
+        "cache": {
+            "session": {"read_tokens": 900, "prompt_tokens": 1000},
+            "turn": {"read_tokens": 0, "prompt_tokens": 1000}
+        }
+    }))
+    .unwrap();
+    let view: UsageView = wire.into();
+    let cache = view.cache.expect("both scopes are present");
+    assert_eq!(cache.session.unwrap().hit_percent(), Some(90));
+    assert_eq!(cache.turn.unwrap().hit_percent(), Some(0));
+
+    let empty: UsageViewWire = serde_json::from_value(serde_json::json!({
+        "cache": {"session": {"read_tokens": 1, "prompt_tokens": 0}}
+    }))
+    .unwrap();
+    assert!(UsageView::from(empty).cache.is_none());
+
+    let view = CacheCountsView::new(Some(1_200), Some(300), 1_000).unwrap();
+    let wire: rsia_ui_model::wire::CacheCountsWire = view.into();
+    assert_eq!(wire.read_tokens, 1_200);
+    assert_eq!(wire.write_tokens, Some(300));
+    assert_eq!(wire.prompt_tokens, 1_000);
+    assert_eq!(CacheCountsView::from_wire(&wire), Some(view));
 }

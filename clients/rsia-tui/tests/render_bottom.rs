@@ -725,6 +725,7 @@ fn second_row_drops_cost_then_ctx_but_never_the_model() {
             output_tokens: None,
             cached_tokens: None,
             cost_micros: Some(9_990_000),
+            cache: None,
             step_output_tokens: None,
             step_wall_time_ms: None,
         }),
@@ -904,6 +905,7 @@ fn the_status_row_right_aligns_the_model_and_uses_uppercase_units() {
             output_tokens: None,
             cached_tokens: None,
             cost_micros: None,
+            cache: None,
             step_output_tokens: None,
             step_wall_time_ms: None,
         }),
@@ -942,6 +944,7 @@ fn context_without_a_token_count_is_unknown_not_zero() {
             output_tokens: None,
             cached_tokens: None,
             cost_micros: None,
+            cache: None,
             step_output_tokens: None,
             step_wall_time_ms: None,
         }),
@@ -961,6 +964,7 @@ fn context_usage_is_capped_at_one_hundred_percent() {
             output_tokens: None,
             cached_tokens: None,
             cost_micros: None,
+            cache: None,
             step_output_tokens: None,
             step_wall_time_ms: None,
         }),
@@ -1030,4 +1034,71 @@ fn hints_follow_the_effective_chords() {
     assert!(wide.contains("ctrl-h help"), "{wide}");
     assert!(!wide.contains("ctrl-o detail"), "{wide}");
     assert!(!wide.contains("F1 help"), "{wide}");
+}
+
+fn with_turn_cache(facts: &mut UiFacts, read: Option<u64>, prompt: u64) {
+    let usage = facts.usage.as_mut().expect("usage");
+    usage.cache = Some(rsia_ui_model::CacheUsageView {
+        session: None,
+        turn: rsia_ui_model::CacheCountsView::new(read, None, prompt),
+    });
+}
+
+#[test]
+fn the_status_row_shows_the_turn_cache_percent() {
+    let mut facts = facts();
+    with_turn_cache(&mut facts, Some(940), 1_000);
+    let row = status_rows(&facts, "a", "w", "s", 100)[0].to_string();
+    assert!(row.contains("cache 94%"), "row: {row}");
+    assert!(row.find("cache 94%").unwrap() < row.find("50.00%/10K").unwrap());
+}
+
+#[test]
+fn the_status_row_omits_the_cache_segment_without_turn_data() {
+    let facts = facts();
+    let row = status_rows(&facts, "a", "w", "s", 100)[0].to_string();
+    assert!(!row.contains("cache"), "row: {row}");
+}
+
+#[test]
+fn the_status_row_never_falls_back_to_the_session_cache() {
+    let mut facts = facts();
+    facts.usage.as_mut().unwrap().cache = Some(rsia_ui_model::CacheUsageView {
+        session: rsia_ui_model::CacheCountsView::new(Some(900), None, 1_000),
+        turn: None,
+    });
+    let row = status_rows(&facts, "a", "w", "s", 100)[0].to_string();
+    assert!(!row.contains("cache"), "row: {row}");
+}
+
+#[test]
+fn the_cache_segment_is_dropped_before_context() {
+    let mut facts = facts();
+    with_turn_cache(&mut facts, Some(940), 1_000);
+    with_rate(&mut facts, Some(1_234), Some(100_000));
+
+    let with_rate = status_rows(&facts, "a", "w", "s", 60)[0].to_string();
+    assert!(with_rate.contains("12.3 tok/s"), "row: {with_rate}");
+    assert!(with_rate.contains("cache 94%"), "row: {with_rate}");
+
+    let no_rate = status_rows(&facts, "a", "w", "s", 40)[0].to_string();
+    assert!(!no_rate.contains("tok/s"), "row: {no_rate}");
+    assert!(no_rate.contains("cache 94%"), "row: {no_rate}");
+
+    let no_cache = status_rows(&facts, "a", "w", "s", 34)[0].to_string();
+    assert!(!no_cache.contains("cache"), "row: {no_cache}");
+    assert!(no_cache.contains("50.00%/10K"), "row: {no_cache}");
+    assert!(no_cache.contains("model[high]"), "row: {no_cache}");
+}
+
+#[test]
+fn a_cache_row_never_exceeds_the_width_bands() {
+    let mut facts = facts();
+    with_turn_cache(&mut facts, Some(940), 1_000);
+    with_rate(&mut facts, Some(1_234), Some(100_000));
+    for width in [39, 40, 60, 80] {
+        let row = status_rows(&facts, "a", "w", "s", width)[0].to_string();
+        assert!(row.width() <= usize::from(width), "width {width}: {row}");
+        assert!(row.contains("model[high]"), "width {width}: {row}");
+    }
 }

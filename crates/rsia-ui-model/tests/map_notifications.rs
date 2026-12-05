@@ -733,6 +733,12 @@ fn turn_finished_clears_the_turn_and_patches_usage() {
     assert_eq!(usage.output_tokens, Some(5));
     assert_eq!(usage.cached_tokens, Some(2));
     assert_eq!(usage.cost_micros, Some(7));
+    let cache = usage.cache.expect("the turn cache is recorded");
+    assert!(cache.session.is_none());
+    let turn = cache.turn.expect("this turn reported cache usage");
+    assert_eq!(turn.read_tokens, 2);
+    assert_eq!(turn.write_tokens, Some(1));
+    assert_eq!(turn.prompt_tokens, 10);
     assert!(page.nodes.is_empty());
 }
 
@@ -782,6 +788,35 @@ fn a_zero_cost_and_null_usage_leave_the_cost_unknown() {
         ),
     );
     assert_eq!(page.facts.usage, Some(usage));
+}
+
+#[test]
+fn a_turn_finished_without_usage_clears_only_the_turn_cache() {
+    let mut page = empty_page();
+    let mut mapper = Mapper::new();
+    let session =
+        rsia_ui_model::CacheCountsView::new(Some(2_400), Some(300), 2_600).expect("valid session");
+    let turn = rsia_ui_model::CacheCountsView::new(Some(1_200), None, 1_250).expect("valid turn");
+    page.facts.usage = Some(rsia_ui_model::UsageView {
+        output_tokens: Some(5),
+        cache: Some(rsia_ui_model::CacheUsageView {
+            session: Some(session),
+            turn: Some(turn),
+        }),
+        ..rsia_ui_model::UsageView::default()
+    });
+    let finished = session_envelope(
+        "turn.finished",
+        2,
+        2,
+        json!({"turn_id": TURN, "reason": "cancelled", "usage": null}),
+    );
+    assert_eq!(mapper.apply(&mut page, &finished), ApplyReport::Applied);
+    let usage = page.facts.usage.expect("usage is preserved");
+    assert_eq!(usage.output_tokens, Some(5));
+    let cache = usage.cache.expect("the session scope is preserved");
+    assert_eq!(cache.session.expect("session scope").read_tokens, 2_400);
+    assert!(cache.turn.is_none());
 }
 
 #[test]
@@ -2305,6 +2340,7 @@ fn an_unreported_cache_count_clears_the_previous_value() {
         ),
     );
     assert_eq!(page.facts.usage.as_ref().unwrap().cached_tokens, Some(2));
+    assert!(page.facts.usage.as_ref().unwrap().cache.is_some());
 
     mapper.apply(
         &mut page,
@@ -2332,6 +2368,7 @@ fn an_unreported_cache_count_clears_the_previous_value() {
         ),
     );
     assert_eq!(page.facts.usage.as_ref().unwrap().cached_tokens, None);
+    assert!(page.facts.usage.as_ref().unwrap().cache.is_none());
 }
 
 #[test]
@@ -2481,4 +2518,87 @@ fn a_cancelled_turn_finished_adds_no_notice() {
         ),
     );
     assert!(page.nodes.is_empty());
+}
+
+#[test]
+fn a_turn_finished_keeps_the_session_cache_snapshot() {
+    use rsia_ui_model::{CacheCountsView, CacheUsageView, UsageView};
+
+    let mut page = empty_page();
+    page.facts.usage = Some(UsageView {
+        cache: Some(CacheUsageView {
+            session: CacheCountsView::new(Some(9), None, 10),
+            turn: None,
+        }),
+        ..UsageView::default()
+    });
+    let mut mapper = Mapper::new();
+    mapper.apply(
+        &mut page,
+        &session_envelope(
+            "turn.finished",
+            2,
+            2,
+            json!({
+                "turn_id": TURN,
+                "reason": "completed",
+                "usage": {
+                    "budget": {"tokens_in": 10, "tokens_out": 5, "cost_micros": 0},
+                    "cache_read_tokens": 2,
+                    "estimated": false
+                }
+            }),
+        ),
+    );
+    let cache = page.facts.usage.unwrap().cache.expect("cache");
+    assert_eq!(cache.session.unwrap().read_tokens, 9);
+    assert_eq!(cache.turn.unwrap().read_tokens, 2);
+}
+
+#[test]
+fn an_estimated_turn_reports_no_cache() {
+    let mut page = empty_page();
+    let mut mapper = Mapper::new();
+    mapper.apply(
+        &mut page,
+        &session_envelope(
+            "turn.finished",
+            1,
+            1,
+            json!({
+                "turn_id": TURN,
+                "reason": "completed",
+                "usage": {
+                    "budget": {"tokens_in": 10, "tokens_out": 5, "cost_micros": 0},
+                    "cache_read_tokens": 5,
+                    "estimated": true
+                }
+            }),
+        ),
+    );
+    assert!(page.facts.usage.unwrap().cache.is_none());
+}
+
+#[test]
+fn a_duplicate_turn_finished_is_idempotent() {
+    let mut page = empty_page();
+    let mut mapper = Mapper::new();
+    let envelope = session_envelope(
+        "turn.finished",
+        1,
+        1,
+        json!({
+            "turn_id": TURN,
+            "reason": "completed",
+            "usage": {
+                "budget": {"tokens_in": 1000, "tokens_out": 5, "cost_micros": 0},
+                "cache_read_tokens": 900,
+                "estimated": false
+            }
+        }),
+    );
+    mapper.apply(&mut page, &envelope);
+    let first = page.facts.usage.clone();
+    mapper.apply(&mut page, &envelope);
+    assert_eq!(page.facts.usage, first);
 }
