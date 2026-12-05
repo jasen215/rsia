@@ -1,0 +1,1 @@
+<ts> info - provider id=p model=m turn=- attempt=0 elapsed_ms=7 outcome=ok status=200 saw_done=true finish_reason=stop parse_failures=0 dropped=0 dialect=openrouter effort=medium request_fields=reasoning.effort,max_tokens,stream_options.include_usage request_bytes=1843

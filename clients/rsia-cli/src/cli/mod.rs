@@ -28,6 +28,7 @@ use std::fmt;
 
 use rsia_client::ClientError;
 use rsia_protocol::{ErrorCode, ProviderTestView};
+use rsia_provider::request::write_shape_tokens;
 
 pub use agent::{AgentCommand, AgentCreateOptions};
 pub use channel::{
@@ -144,6 +145,15 @@ pub fn render(view: &ProviderTestView) -> String {
     }
     if let Some(secret_ref) = &view.secret_ref {
         line.push_str(&format!(" secret_ref={secret_ref}"));
+    }
+    if let Some(shape) = &view.request_shape {
+        write_shape_tokens(
+            &mut line,
+            &shape.dialect,
+            shape.effort.as_deref(),
+            &shape.fields,
+            shape.body_bytes,
+        );
     }
     line
 }

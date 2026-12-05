@@ -9,7 +9,9 @@ use std::process::Output;
 
 use rsia_cli::cli;
 use rsia_client::ClientError;
-use rsia_protocol::{ErrorCode, FinishReasonView, ProviderTestView, SecretStateView};
+use rsia_protocol::{
+    ErrorCode, FinishReasonView, ProviderRequestShapeView, ProviderTestView, SecretStateView,
+};
 use serde_json::{Value, json};
 use support::fake_daemon::{FakeDaemon, Reply, Script};
 
@@ -143,6 +145,7 @@ fn renders_none_for_absent_reasoning_effort() {
         reasoning_effort: None,
         secret_state: None,
         secret_ref: None,
+        request_shape: None,
     };
     let line = cli::render(&view);
     assert!(line.contains("reasoning=none"), "{line}");
@@ -165,6 +168,7 @@ fn render_names_the_reference_state_without_a_value() {
         reasoning_effort: None,
         secret_state: Some(SecretStateView::Present),
         secret_ref: Some("keychain:p".into()),
+        request_shape: None,
     };
     let line = rsia_cli::cli::render(&view);
     assert!(line.contains("secret_state=present"), "{line}");
@@ -270,6 +274,7 @@ fn renders_off_as_a_regular_reasoning_level() {
         reasoning_effort: Some("off".into()),
         secret_state: None,
         secret_ref: None,
+        request_shape: None,
     };
     let line = cli::render(&view);
     assert!(line.contains("reasoning=off"), "{line}");
@@ -309,4 +314,51 @@ async fn provider_test_sends_an_alias_token_literally() {
     let requests = daemon.daemon.requests_named("provider.test");
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].params["model"], serde_json::json!("fast"));
+}
+
+#[test]
+fn renders_the_request_shape_tokens_when_present() {
+    let view = ProviderTestView {
+        provider_id: "p".into(),
+        model: "m".into(),
+        latency_ms: 12,
+        input_tokens: 3,
+        output_tokens: 1,
+        finish_reason: FinishReasonView::Stop,
+        reasoning_effort: Some("medium".into()),
+        secret_state: None,
+        secret_ref: None,
+        request_shape: Some(ProviderRequestShapeView {
+            dialect: "openrouter".into(),
+            effort: Some("medium".into()),
+            fields: vec!["reasoning.effort".into(), "max_tokens".into()],
+            body_bytes: 1843,
+        }),
+    };
+    let line = cli::render(&view);
+    assert!(
+        line.ends_with(
+            "dialect=openrouter effort=medium request_fields=reasoning.effort,max_tokens request_bytes=1843"
+        ),
+        "{line}"
+    );
+}
+
+#[test]
+fn renders_no_shape_tokens_for_an_old_daemon() {
+    let view = ProviderTestView {
+        provider_id: "p".into(),
+        model: "m".into(),
+        latency_ms: 12,
+        input_tokens: 3,
+        output_tokens: 1,
+        finish_reason: FinishReasonView::Stop,
+        reasoning_effort: None,
+        secret_state: None,
+        secret_ref: None,
+        request_shape: None,
+    };
+    let line = cli::render(&view);
+    assert!(!line.contains("dialect="), "{line}");
+    assert!(!line.contains("request_bytes="), "{line}");
 }

@@ -501,6 +501,20 @@ pub enum FinishReasonView {
     Cancelled,
 }
 
+/// `provider.test`: the compat-sensitive shape of the request it sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderRequestShapeView {
+    /// The reasoning dialect that decided the fields.
+    pub dialect: String,
+    /// The effort the body carried, when it sent a reasoning field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// The compat field paths present in the body.
+    pub fields: Vec<String>,
+    /// The serialized request-body byte count.
+    pub body_bytes: u64,
+}
+
 /// `provider.test`: one short, session-less request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderTestView {
@@ -525,6 +539,9 @@ pub struct ProviderTestView {
     /// The reference that was described; it never contains the value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_ref: Option<String>,
+    /// The shape of the request the probe actually sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_shape: Option<ProviderRequestShapeView>,
 }
 
 #[cfg(test)]
