@@ -36,6 +36,7 @@ TESTS=(
     test_install_dir_with_space
     test_install_dir_not_bin
     test_release_matrix_assets
+    test_download_flags_non_tty
     test_wget_fallback
     test_piped_script
 )
@@ -102,6 +103,12 @@ assert_no_esc() {
     fi
 }
 
+assert_no_cr() {
+    if LC_ALL=C grep -q "$(printf '\r')" "$ERR"; then
+        t_fail "stderr contains CR bytes"
+    fi
+}
+
 assert_installed() {
     local bin="$RSIA_INSTALL_DIR/rsia" got
     if [ ! -x "$bin" ]; then
@@ -141,8 +148,9 @@ new_case() {
 }
 
 reset_env() {
-    unset FAKE_LATEST FAKE_API FAKE_ASSETS FAKE_404 FAKE_LOG FAKE_OS FAKE_ARCH \
-        FAKE_ARM64 RSIA_VERSION RSIA_INSTALL_DIR PREFIX NO_COLOR CASE_PATH 2>/dev/null || true
+    unset FAKE_LATEST FAKE_API FAKE_ASSETS FAKE_404 FAKE_LOG FAKE_ARGV_LOG \
+        FAKE_OS FAKE_ARCH FAKE_ARM64 RSIA_VERSION RSIA_INSTALL_DIR PREFIX \
+        NO_COLOR RSIA_NO_PROGRESS CASE_PATH 2>/dev/null || true
 }
 
 case_begin() {
@@ -184,6 +192,7 @@ EOF
 #!/bin/sh
 # FAKE_LATEST=tag|fail  FAKE_API=tag|fail  FAKE_ASSETS=<dir>  FAKE_404=<basename>
 # FAKE_LOG=<file, optional>  writes every requested URL, one per line.
+# FAKE_ARGV_LOG=<file, optional>  writes the full argv of each call, one per line.
 url= out= mode=
 prev=
 for a in "$@"; do
@@ -195,6 +204,7 @@ for a in "$@"; do
     [ "$prev" = "-o" ] && out=$a
     prev=$a
 done
+[ -n "${FAKE_ARGV_LOG:-}" ] && printf '%s\n' "$*" >>"$FAKE_ARGV_LOG"
 [ -n "${FAKE_LOG:-}" ] && [ -n "$url" ] && printf '%s\n' "$url" >>"$FAKE_LOG"
 case "${mode:-download}" in
     latest)
@@ -645,6 +655,43 @@ test_release_matrix_assets() {
     got=$(sed -n 's/^ *asset: //p' "$ROOT/.github/workflows/release.yml" | sort | tr '\n' ' ')
     [ "$got" = "linux-amd64 linux-arm64 macos-amd64 macos-arm64 " ] \
         || t_fail "release matrix assets changed: $got"
+}
+
+test_download_flags_non_tty() {
+    case_begin test_download_flags_non_tty
+    make_package "$CASE/assets" 0.1.0 linux-amd64 0.1.0
+    write_fakes
+    export FAKE_OS=Linux FAKE_ARCH=x86_64
+    export RSIA_VERSION=0.1.0
+    export FAKE_ASSETS="$CASE/assets"
+    export FAKE_ARGV_LOG="$CASE/argv"
+    export RSIA_INSTALL_DIR="$CASE/home/.local/bin"
+    run_case
+    assert_rc 0
+    assert_empty_stdout
+    assert_installed 0.1.0
+    local line
+    line=$(grep -F "/v0.1.0/rsia-0.1.0-linux-amd64.tar.gz" "$FAKE_ARGV_LOG")
+    case "$line" in
+        *-fsSL*) ;;
+        *) t_fail "archive download is not silent: ${line:-missing}" ;;
+    esac
+    case "$line" in
+        *--progress-bar*) t_fail "archive download requested a progress bar: $line" ;;
+    esac
+    case "$line" in
+        *" -w "*) t_fail "archive download captured a status code: $line" ;;
+    esac
+    line=$(grep -F "/v0.1.0/SHA256SUMS" "$FAKE_ARGV_LOG")
+    case "$line" in
+        *-fsSL*) ;;
+        *) t_fail "manifest download is not silent: ${line:-missing}" ;;
+    esac
+    case "$line" in
+        *--progress-bar*) t_fail "manifest download requested a progress bar: $line" ;;
+    esac
+    assert_no_cr
+    assert_no_esc
 }
 
 test_wget_fallback() {

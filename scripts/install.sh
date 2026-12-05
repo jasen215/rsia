@@ -15,6 +15,11 @@ if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
     color=1
 fi
 
+progress=
+if [ -t 2 ] && [ -z "${RSIA_NO_PROGRESS:-}" ]; then
+    progress=1
+fi
+
 log() {
     printf '%s\n' "$*" >&2
 }
@@ -141,9 +146,20 @@ resolve_tag() {
     printf '%s\n' "$tag"
 }
 
-download() {  # download <url> <out> <errfile>
+download() {  # download <url> <out> <diag> [bar]
     if have curl; then
-        curl -fsSL --retry 2 -o "$2" "$1" 2>"$3" </dev/null
+        # The bar must reach stderr, so this branch does not redirect it; the
+        # HTTP code goes to stdout and is captured for the diagnostic file.
+        if [ "${4:-}" = bar ] && [ -n "$progress" ]; then
+            http=$(curl -fL --progress-bar --retry 2 -w '%{http_code}' \
+                -o "$2" "$1" </dev/null) || {
+                rc=$?
+                printf '%s\n' "${http:-000}" >"$3"
+                return "$rc"
+            }
+        else
+            curl -fsSL --retry 2 -o "$2" "$1" 2>"$3" </dev/null
+        fi
     else
         wget -nv -O "$2" "$1" 2>"$3" </dev/null
     fi
@@ -200,7 +216,7 @@ main() {
     trap 'exit 130' HUP INT TERM
     err=$tmp/download.err
 
-    if ! download "$url" "$tmp/$archive" "$err"; then
+    if ! download "$url" "$tmp/$archive" "$err" bar; then
         printf 'download failed: %s\n' "$url" >&2
         if grep -q '404' "$err" 2>/dev/null; then
             printf 'no asset for %s in %s; check %s\n' "$asset" "$tag" "$LATEST" >&2
