@@ -276,7 +276,7 @@ fn ok_response() -> ScriptedResponse {
 
 #[tokio::test]
 async fn provider_test_returns_the_view() {
-    let (shared, _) = shared(deployment(), vec![ok_response()]);
+    let (shared, transport) = shared(deployment(), vec![ok_response()]);
     let router = Router::from_catalog(shared);
     let view = router
         .dispatch(
@@ -292,6 +292,17 @@ async fn provider_test_returns_the_view() {
     assert_eq!(view["output_tokens"], 1);
     assert_eq!(view["finish_reason"], "stop");
     assert!(view.get("reasoning_effort").is_none());
+    let shape = &view["request_shape"];
+    assert_eq!(shape["dialect"], "openrouter");
+    assert!(shape.get("effort").is_none(), "{shape}");
+    assert_eq!(
+        shape["fields"],
+        json!(["max_tokens", "stream_options.include_usage"])
+    );
+    assert_eq!(
+        shape["body_bytes"].as_u64().expect("a byte count"),
+        u64::try_from(transport.requests()[0].body.len()).expect("fits")
+    );
 }
 
 /// A deployment whose default provider is `p`; `q` is only reachable through
@@ -447,7 +458,7 @@ async fn a_present_reference_is_reported_in_the_view() {
         SecretSource::Keychain {
             provider_id: "p".into(),
         },
-        "token",
+        "SENTINEL-KEY",
     );
     let (shared, transport) =
         shared_with_secret_store("keychain:p", vec![ok_response()], Arc::new(store));
@@ -463,6 +474,8 @@ async fn a_present_reference_is_reported_in_the_view() {
     assert_eq!(view["secret_state"], "present");
     assert_eq!(view["secret_ref"], "keychain:p");
     assert_eq!(transport.request_count(), 1);
+    let text = serde_json::to_string(&view).unwrap();
+    assert!(!text.contains("SENTINEL-KEY"), "{text}");
 }
 
 /// A deployment with one provider whose `keychain:p` reference can hold an

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use rsia_protocol::LogSource;
 use rsia_provider::diagnostics::{DiagnosticEvent, DiagnosticOutcome, ProviderDiagnostics};
+use rsia_provider::request::write_shape_tokens;
 use rsia_provider::secret::SecretScrubber;
 use rsia_storage::LogRecord;
 
@@ -41,6 +42,7 @@ impl ProviderDiagnostics for DaemonDiagnostics {
             turn_id,
             outcome,
             saw_done,
+            request_shape,
         } = event;
         let turn = turn_id.map_or_else(|| "-".to_owned(), |id| id.to_string());
         let (outcome_text, code) = match outcome {
@@ -62,6 +64,24 @@ impl ProviderDiagnostics for DaemonDiagnostics {
             " saw_done={saw_done} finish_reason={} parse_failures={parse_failures} dropped={dropped_tool_calls}",
             finish_reason.as_deref().unwrap_or("-")
         ));
+        let shape_fields = request_shape.as_ref().map(|shape| {
+            shape
+                .fields
+                .iter()
+                .map(|field| field.as_str().to_string())
+                .collect::<Vec<_>>()
+        });
+        if let Some(shape) = &request_shape {
+            write_shape_tokens(
+                &mut raw,
+                shape.dialect.as_str(),
+                shape.effort.map(|effort| effort.as_str()),
+                shape_fields.as_deref().unwrap_or_default(),
+                shape.body_bytes,
+            );
+        } else {
+            raw.push_str(" dialect=- effort=- request_fields=- request_bytes=-");
+        }
         if let Some(body) = &body {
             raw.push_str(&format!(" body={body}"));
         }
@@ -83,6 +103,18 @@ impl ProviderDiagnostics for DaemonDiagnostics {
             .field("saw_done", saw_done)
             .field("parse_failures", parse_failures)
             .field("dropped_tool_calls", dropped_tool_calls);
+        if let Some(shape) = &request_shape {
+            record = record.field("dialect", shape.dialect.as_str());
+            if let Some(effort) = shape.effort {
+                record = record.field("effort", effort.as_str());
+            }
+            if let Some(fields) = shape_fields
+                && !fields.is_empty()
+            {
+                record = record.field("request_fields", fields);
+            }
+            record = record.field("request_bytes", shape.body_bytes);
+        }
         if let Some(code) = code {
             record = record.field("code", code.as_str());
         }
@@ -104,8 +136,10 @@ mod tests {
     use super::DaemonDiagnostics;
     use crate::log::DaemonLog;
     use crate::log_record::last_record;
+    use rsia_core::config::{ReasoningEffort, ReasoningFormat};
     use rsia_protocol::{ErrorCode, TurnId};
     use rsia_provider::diagnostics::{DiagnosticEvent, DiagnosticOutcome, ProviderDiagnostics};
+    use rsia_provider::request::{RequestField, RequestShape};
     use std::sync::Arc;
 
     /// A temp log directory kept alive for the test, plus its log.
@@ -130,6 +164,7 @@ mod tests {
             turn_id: None,
             outcome,
             saw_done: false,
+            request_shape: None,
         }
     }
 
@@ -274,5 +309,79 @@ mod tests {
         assert!(!text.contains("line one\nline two"), "{text}");
         let record = last_record(log.records_dir());
         assert_eq!(record["fields"]["body"], "line one line two");
+    }
+
+    #[test]
+    fn a_shape_renders_four_tokens_before_the_optional_body() {
+        let (_dir, log) = temp_log();
+        let mut event = event(DiagnosticOutcome::Ok);
+        event.status = Some(200);
+        event.elapsed_ms = 7;
+        event.finish_reason = Some("stop".into());
+        event.saw_done = true;
+        event.body_excerpt = Some("boom".into());
+        event.request_shape = Some(RequestShape {
+            dialect: ReasoningFormat::OpenRouter,
+            effort: Some(ReasoningEffort::Medium),
+            fields: vec![
+                RequestField::ReasoningEffort,
+                RequestField::MaxTokens,
+                RequestField::StreamOptionsIncludeUsage,
+            ],
+            body_bytes: 1843,
+        });
+        let text = recorded(&log, event);
+        assert!(
+            text.contains(
+                "dropped=0 dialect=openrouter effort=medium request_fields=reasoning.effort,max_tokens,stream_options.include_usage request_bytes=1843 body=boom"
+            ),
+            "{text}"
+        );
+        let record = last_record(log.records_dir());
+        assert_eq!(record["fields"]["dialect"], "openrouter");
+        assert_eq!(record["fields"]["effort"], "medium");
+        assert_eq!(
+            record["fields"]["request_fields"],
+            serde_json::json!([
+                "reasoning.effort",
+                "max_tokens",
+                "stream_options.include_usage"
+            ])
+        );
+        assert_eq!(record["fields"]["request_bytes"], 1843);
+    }
+
+    #[test]
+    fn a_missing_shape_renders_dashes_and_omits_the_record_keys() {
+        let (_dir, log) = temp_log();
+        let text = recorded(&log, event(DiagnosticOutcome::Ok));
+        assert!(
+            text.contains("dropped=0 dialect=- effort=- request_fields=- request_bytes=-"),
+            "{text}"
+        );
+        let record = last_record(log.records_dir());
+        for key in ["dialect", "effort", "request_fields", "request_bytes"] {
+            assert!(record["fields"].get(key).is_none(), "{record}");
+        }
+    }
+
+    #[test]
+    fn an_empty_field_list_and_absent_effort_render_none() {
+        let (_dir, log) = temp_log();
+        let mut event = event(DiagnosticOutcome::Ok);
+        event.request_shape = Some(RequestShape {
+            dialect: ReasoningFormat::DeepSeek,
+            effort: None,
+            fields: vec![],
+            body_bytes: 10,
+        });
+        let text = recorded(&log, event);
+        assert!(
+            text.contains("dialect=deepseek effort=none request_fields=none request_bytes=10"),
+            "{text}"
+        );
+        let record = last_record(log.records_dir());
+        assert!(record["fields"].get("effort").is_none(), "{record}");
+        assert!(record["fields"].get("request_fields").is_none(), "{record}");
     }
 }

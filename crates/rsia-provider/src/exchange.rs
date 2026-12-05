@@ -12,6 +12,7 @@ use rsia_protocol::TurnId;
 use tokio::time::Instant;
 
 use crate::diagnostics::{DiagnosticEvent, DiagnosticOutcome, ProviderDiagnostics};
+use crate::request::RequestShape;
 use crate::retry::{
     backoff_delay, is_retryable_status, jitter_unit, parse_retry_after, provider_error_for_status,
 };
@@ -64,6 +65,7 @@ pub async fn open_stream(
     secret_for_redaction: Option<&str>,
     retry_override: Option<&rsia_core::config::RetryPolicy>,
     observer: Option<&dyn ModelLimitsObserver>,
+    shape: Option<&RequestShape>,
 ) -> Result<(HttpResponse, u32), ProviderError> {
     let policy = retry_override.unwrap_or(&config.retry);
     let total = Instant::now() + Duration::from_millis(config.timeouts.total_ms);
@@ -75,7 +77,7 @@ pub async fn open_stream(
             _ = cancel.cancelled() => {
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 record_cancelled(
-                    diagnostics, provider_id, model, turn_id, attempt, elapsed_ms,
+                    diagnostics, provider_id, model, turn_id, attempt, elapsed_ms, shape,
                 );
                 return Err(ProviderError::Aborted);
             }
@@ -95,6 +97,7 @@ pub async fn open_stream(
                     elapsed_ms,
                     &failure,
                     None,
+                    shape,
                 );
                 if Instant::now() >= total || attempt >= policy.max_retries {
                     return Err(failure);
@@ -119,6 +122,7 @@ pub async fn open_stream(
                     elapsed_ms,
                     &failure,
                     None,
+                    shape,
                 );
                 if Instant::now() >= total || attempt >= policy.max_retries {
                     return Err(failure);
@@ -146,6 +150,7 @@ pub async fn open_stream(
                         elapsed_ms,
                         &failure,
                         Some(excerpt),
+                        shape,
                     );
                     return Err(failure);
                 }
@@ -163,6 +168,7 @@ pub async fn open_stream(
                         elapsed_ms,
                         &failure,
                         Some(excerpt),
+                        shape,
                     );
                     return Err(failure);
                 }
@@ -185,6 +191,7 @@ pub async fn open_stream(
                         elapsed_ms,
                         &failure,
                         Some(excerpt),
+                        shape,
                     );
                     return Err(failure);
                 }
@@ -203,6 +210,7 @@ pub async fn open_stream(
                     elapsed_ms,
                     &failure,
                     Some(excerpt),
+                    shape,
                 );
                 if !is_retryable_status(status) {
                     return Err(failure);
@@ -382,6 +390,7 @@ fn record_failure(
     elapsed_ms: u64,
     failure: &ProviderError,
     body_excerpt: Option<String>,
+    shape: Option<&RequestShape>,
 ) {
     diagnostics.record(DiagnosticEvent {
         provider_id: provider_id.to_string(),
@@ -400,6 +409,7 @@ fn record_failure(
                 .expect("only Aborted has no code, and a cancellation is recorded separately"),
         },
         saw_done: false,
+        request_shape: shape.cloned(),
     });
 }
 
@@ -410,6 +420,7 @@ fn record_cancelled(
     turn_id: Option<TurnId>,
     attempt: u32,
     elapsed_ms: u64,
+    shape: Option<&RequestShape>,
 ) {
     diagnostics.record(DiagnosticEvent {
         provider_id: provider_id.to_string(),
@@ -424,6 +435,7 @@ fn record_cancelled(
         turn_id,
         outcome: DiagnosticOutcome::Cancelled,
         saw_done: false,
+        request_shape: shape.cloned(),
     });
 }
 

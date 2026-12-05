@@ -16,7 +16,7 @@ use tokio::time::Instant;
 
 use crate::diagnostics::{DiagnosticEvent, DiagnosticOutcome, ProviderDiagnostics};
 use crate::exchange::{open_stream, redact};
-use crate::request::{build_headers, build_request_body, endpoint_url};
+use crate::request::{RequestShape, build_headers, build_request_body, endpoint_url};
 use crate::retry::replayable_stream_failure;
 use crate::stream::{Delta, Ingest, StreamAssembler};
 use crate::transport::{HttpRequest, Transport};
@@ -116,14 +116,19 @@ impl OpenAiCompatibleProvider {
         }
         let body = build_request_body(config, spec, &request)
             .map_err(|error| self.fail(ctx, &request.model, started, error))?;
-        let body = serde_json::to_vec(&body)
+        let bytes = serde_json::to_vec(&body)
             .map_err(|_| self.fail(ctx, &request.model, started, ProviderError::InternalError))?;
+        let shape = RequestShape::from_body(
+            &body,
+            config.compat.reasoning_format,
+            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        );
         let headers = build_headers(request.credential.as_ref(), &config.base_url);
         let http_request = HttpRequest {
             method: "POST",
             url: endpoint_url(&config.base_url),
             headers,
-            body,
+            body: bytes,
         };
         let secret = request
             .credential
@@ -147,6 +152,7 @@ impl OpenAiCompatibleProvider {
                 secret,
                 self.retry_override.as_ref(),
                 self.limits_observer.as_deref(),
+                Some(&shape),
             )
             .await?;
             let status = response.status;
@@ -168,6 +174,7 @@ impl OpenAiCompatibleProvider {
                         streamed.parse_failures,
                         streamed.dropped,
                         None,
+                        Some(&shape),
                     );
                     return Ok(streamed.completion);
                 }
@@ -190,6 +197,7 @@ impl OpenAiCompatibleProvider {
                         failure.parse_failures,
                         failure.dropped,
                         failure.excerpt.map(|excerpt| redact(&excerpt, secret)),
+                        Some(&shape),
                     );
                     if replayable_stream_failure(&failure.error)
                         && !failure.committed
@@ -511,6 +519,7 @@ impl OpenAiCompatibleProvider {
             0,
             0,
             None,
+            None,
         );
         error
     }
@@ -529,6 +538,7 @@ impl OpenAiCompatibleProvider {
         parse_failures: u32,
         dropped: u32,
         body_excerpt: Option<String>,
+        request_shape: Option<&RequestShape>,
     ) {
         self.diagnostics.record(DiagnosticEvent {
             provider_id: self.config.provider_id.clone(),
@@ -543,6 +553,7 @@ impl OpenAiCompatibleProvider {
             turn_id: ctx.turn_id,
             outcome,
             saw_done,
+            request_shape: request_shape.cloned(),
         });
     }
 }

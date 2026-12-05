@@ -1573,6 +1573,17 @@ pub enum ReasoningFormat {
     DeepSeek,
 }
 
+impl ReasoningFormat {
+    /// The display and log spelling, and the only name mapping for this enum.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "openrouter",
+            Self::DeepSeek => "deepseek",
+        }
+    }
+}
+
 /// The four call budgets, all in milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

@@ -2,11 +2,13 @@
 
 use std::sync::Arc;
 
+use rsia_core::config::ReasoningFormat;
 use rsia_core::sse::MAX_EVENT_BYTES;
 use rsia_extension::{CancelToken, CredentialHandle, FinishReason, ProviderError};
 use rsia_protocol::ErrorCode;
 use rsia_provider::diagnostics::DiagnosticOutcome;
 use rsia_provider::exchange::open_stream;
+use rsia_provider::request::{RequestField, RequestShape};
 use rsia_provider::transport::HttpRequest;
 use rsia_testkit::sse::{ScriptedChunk, ScriptedResponse, ScriptedTransport};
 
@@ -42,6 +44,7 @@ async fn credentials_are_redacted_from_body_excerpt() {
         Some(secret),
         None,
         None,
+        None,
     )
     .await;
     let events = recorder.events();
@@ -71,6 +74,7 @@ async fn diagnostics_never_include_headers_or_the_request_body() {
         "m",
         None,
         Some("sentinel-secret"),
+        None,
         None,
         None,
     )
@@ -130,6 +134,68 @@ async fn ac5_a_dropped_tool_round_succeeds_without_an_excerpt() {
         .expect("the dropped round completes");
     assert_eq!(completion.finish_reason, FinishReason::Length);
     assert_eq!(recorder.events()[0].body_excerpt, None);
+}
+
+fn test_shape() -> RequestShape {
+    RequestShape {
+        dialect: ReasoningFormat::OpenRouter,
+        effort: None,
+        fields: vec![
+            RequestField::MaxTokens,
+            RequestField::StreamOptionsIncludeUsage,
+        ],
+        body_bytes: 42,
+    }
+}
+
+#[tokio::test]
+async fn open_stream_attaches_the_shape_to_failure() {
+    let shape = test_shape();
+    let transport = ScriptedTransport::new(vec![ScriptedResponse::json(500, "boom")]);
+    let recorder = provider_harness::Recorder::default();
+    let _ = open_stream(
+        &transport,
+        &request(),
+        &provider_harness::config(),
+        &CancelToken::new(),
+        &recorder,
+        "p",
+        "m",
+        None,
+        None,
+        None,
+        None,
+        Some(&shape),
+    )
+    .await;
+    assert_eq!(recorder.events()[0].request_shape, Some(shape));
+}
+
+#[tokio::test]
+async fn open_stream_attaches_the_shape_to_cancellation() {
+    let shape = test_shape();
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let recorder = provider_harness::Recorder::default();
+    assert!(matches!(
+        open_stream(
+            &ScriptedTransport::new(Vec::new()),
+            &request(),
+            &provider_harness::config(),
+            &cancel,
+            &recorder,
+            "p",
+            "m",
+            None,
+            None,
+            None,
+            None,
+            Some(&shape),
+        )
+        .await,
+        Err(ProviderError::Aborted)
+    ));
+    assert_eq!(recorder.events()[0].request_shape, Some(shape));
 }
 
 #[tokio::test]

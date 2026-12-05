@@ -2,6 +2,8 @@
 
 use rsia_protocol::{ErrorCode, TurnId};
 
+use crate::request::RequestShape;
+
 /// How one provider call ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticOutcome {
@@ -40,6 +42,8 @@ pub struct DiagnosticEvent {
     pub outcome: DiagnosticOutcome,
     /// Whether a `[DONE]` frame was seen.
     pub saw_done: bool,
+    /// The shape of the request body, once one was built and serialized.
+    pub request_shape: Option<RequestShape>,
 }
 
 /// Where the adapter reports diagnostics.

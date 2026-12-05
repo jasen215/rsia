@@ -16,6 +16,8 @@ use rsia_provider::OpenAiCompatibleProvider;
 use rsia_provider::diagnostics::{
     DiagnosticEvent, DiagnosticOutcome, NoDiagnostics, ProviderDiagnostics,
 };
+use rsia_provider::request::RequestField;
+use rsia_provider::transport::Transport;
 use rsia_testkit::sse::{ScriptedChunk, ScriptedResponse, ScriptedTransport};
 
 fn spec() -> ModelSpec {
@@ -1462,4 +1464,49 @@ async fn a_closed_sink_still_reports_the_calls_it_dropped() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].dropped_tool_calls, 1);
     assert_eq!(events[0].outcome, DiagnosticOutcome::Ok);
+}
+
+#[tokio::test]
+async fn success_diagnostics_carry_the_request_shape() {
+    let recorder = Arc::new(Recorder::default());
+    let transport = Arc::new(ScriptedTransport::new(vec![success_response("hi")]));
+    let provider = OpenAiCompatibleProvider::new(
+        Arc::new(config()),
+        Arc::clone(&transport) as Arc<dyn Transport>,
+        Arc::<Recorder>::clone(&recorder) as Arc<dyn ProviderDiagnostics>,
+    )
+    .expect("known kind");
+    call(&provider, request(), &Sink::default(), 1_000)
+        .await
+        .expect("the stream completes");
+    let event = &recorder.events()[0];
+    let shape = event.request_shape.as_ref().expect("shape");
+    assert_eq!(
+        shape.dialect,
+        rsia_core::config::ReasoningFormat::OpenRouter
+    );
+    assert_eq!(shape.effort, None);
+    assert_eq!(
+        shape.fields,
+        vec![
+            RequestField::MaxTokens,
+            RequestField::StreamOptionsIncludeUsage,
+        ]
+    );
+    assert_eq!(
+        shape.body_bytes,
+        u64::try_from(transport.requests()[0].body.len()).expect("fits")
+    );
+}
+
+#[tokio::test]
+async fn a_failure_before_the_body_has_no_shape() {
+    let recorder = Arc::new(Recorder::default());
+    let provider = recording_provider(Vec::new(), &recorder);
+    let request = CompletionRequest::new("m", vec![], vec![], 64);
+    assert_eq!(
+        call(&provider, request, &Sink::default(), 1_000).await,
+        Err(ProviderError::InternalError)
+    );
+    assert_eq!(recorder.events()[0].request_shape, None);
 }

@@ -191,6 +191,7 @@ async fn five_hundred_is_attempted_max_retries_plus_one_times() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap_err();
@@ -219,6 +220,7 @@ async fn retry_after_120_fails_without_waiting_or_retrying() {
         &NoDiagnostics,
         "p",
         "m",
+        None,
         None,
         None,
         None,
@@ -253,6 +255,7 @@ async fn a_transport_error_is_retried_then_unavailable() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap_err();
@@ -278,6 +281,7 @@ async fn a_408_exhausted_is_a_timeout() {
         &NoDiagnostics,
         "p",
         "m",
+        None,
         None,
         None,
         None,
@@ -310,6 +314,7 @@ async fn cancellation_during_backoff_returns_aborted() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap_err();
@@ -329,6 +334,7 @@ async fn a_non_sse_success_is_a_decode_error() {
         &NoDiagnostics,
         "p",
         "m",
+        None,
         None,
         None,
         None,
@@ -354,6 +360,7 @@ async fn an_sse_success_returns_the_response() {
         &NoDiagnostics,
         "p",
         "m",
+        None,
         None,
         None,
         None,

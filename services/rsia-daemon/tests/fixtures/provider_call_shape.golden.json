@@ -1,0 +1,29 @@
+{
+  "category": "provider.call",
+  "fields": {
+    "attempt": 0,
+    "dialect": "openrouter",
+    "dropped_tool_calls": 0,
+    "effort": "medium",
+    "elapsed_ms": 7,
+    "finish_reason": "stop",
+    "model": "m",
+    "outcome": "ok",
+    "parse_failures": 0,
+    "provider_id": "p",
+    "request_bytes": 1843,
+    "request_fields": [
+      "reasoning.effort",
+      "max_tokens",
+      "stream_options.include_usage"
+    ],
+    "saw_done": true,
+    "status": 200,
+    "turn": "-"
+  },
+  "id": "<ulid>",
+  "level": "info",
+  "message": "provider id=p model=m turn=- attempt=0 elapsed_ms=7 outcome=ok status=200 saw_done=true finish_reason=stop parse_failures=0 dropped=0 dialect=openrouter effort=medium request_fields=reasoning.effort,max_tokens,stream_options.include_usage request_bytes=1843",
+  "source": "provider",
+  "ts": 0
+}

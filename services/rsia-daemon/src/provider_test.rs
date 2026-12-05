@@ -7,8 +7,9 @@ use std::time::Instant;
 use rsia_extension::{FinishReason, ProviderError, ProviderFailure};
 use rsia_protocol::{
     DomainError, ErrorCode, ErrorObject, FinishReasonView, IDEMPOTENCY_WINDOW_MS, IdempotencyKey,
-    ProviderTestParams, ProviderTestView, SecretStateView,
+    ProviderRequestShapeView, ProviderTestParams, ProviderTestView, SecretStateView,
 };
+use rsia_provider::request::RequestShape;
 use rsia_provider::test::{
     ProviderSelection, ProviderTestError, ProviderTestOutcome, ProviderTestRequest,
     run_provider_test, select_provider,
@@ -16,6 +17,19 @@ use rsia_provider::test::{
 use serde_json::{Value, json};
 
 use crate::router::{ConnectionContext, DaemonShared, Handler, HandlerFuture, RequestMeta};
+
+fn request_shape_view(shape: RequestShape) -> ProviderRequestShapeView {
+    ProviderRequestShapeView {
+        dialect: shape.dialect.as_str().to_string(),
+        effort: shape.effort.map(|effort| effort.as_str().to_string()),
+        fields: shape
+            .fields
+            .iter()
+            .map(|field| field.as_str().to_string())
+            .collect(),
+        body_bytes: shape.body_bytes,
+    }
+}
 
 /// Successful probe results, keyed by idempotency key.
 #[derive(Default)]
@@ -121,6 +135,7 @@ impl Handler for ProviderTestHandler {
                 reasoning_effort,
                 secret_state,
                 secret_ref,
+                request_shape,
             } = outcome;
             let view = ProviderTestView {
                 provider_id,
@@ -132,6 +147,7 @@ impl Handler for ProviderTestHandler {
                 reasoning_effort: reasoning_effort.map(|effort| effort.as_str().to_string()),
                 secret_state: secret_state.map(SecretStateView::from),
                 secret_ref,
+                request_shape: request_shape.map(request_shape_view),
             };
             let value = serde_json::to_value(&view)
                 .map_err(|error| internal(&self.shared, "provider.test encode", error))?;

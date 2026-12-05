@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use rsia_core::config::{
     Compat, DeploymentConfig, ModelDefault, ModelSpec, ProviderConfig, ReasoningConfig,
-    ReasoningEffort, RetryPolicy, Timeouts,
+    ReasoningEffort, ReasoningFormat, RetryPolicy, Timeouts,
 };
 use rsia_extension::{FinishReason, ProviderError, ProviderFailure};
 use rsia_provider::diagnostics::NoDiagnostics;
 use rsia_provider::registry::{ProviderBuilder, ProviderRegistry, ProviderSet, ProviderSnapshot};
+use rsia_provider::request::RequestShape;
 use rsia_provider::secret::{InMemorySecretStore, SecretSource, SecretState};
 use rsia_provider::test::{
     ProviderSelection, ProviderTestError, ProviderTestRequest, run_provider_test, select_provider,
@@ -503,4 +504,28 @@ async fn a_selected_provider_uses_its_own_first_model() {
     .unwrap();
     assert_eq!(outcome.provider_id, "q");
     assert_eq!(outcome.model, "b-model");
+}
+
+#[tokio::test]
+async fn the_outcome_carries_the_shape_of_the_sent_request() {
+    let deployment = make_deployment(vec![spec("m")], None);
+    let (snapshot, transport, builder) = make_registry(&deployment, vec![ok_response("ok")]);
+    let outcome = run_provider_test(
+        &snapshot,
+        &builder,
+        &deployment,
+        Arc::new(InMemorySecretStore::new()),
+        None,
+        ProviderTestRequest::default(),
+    )
+    .await
+    .expect("the probe succeeds");
+    let body: serde_json::Value =
+        serde_json::from_slice(&transport.requests()[0].body).expect("a JSON body");
+    let expected = RequestShape::from_body(
+        &body,
+        ReasoningFormat::OpenRouter,
+        u64::try_from(transport.requests()[0].body.len()).expect("fits"),
+    );
+    assert_eq!(outcome.request_shape, Some(expected));
 }
