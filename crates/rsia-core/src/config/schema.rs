@@ -178,6 +178,9 @@ pub struct ModelCandidate {
     #[serde(default)]
     pub required_capabilities: Vec<RouteCapability>,
     /// The smallest context window the candidate may have.
+    ///
+    /// A candidate whose model window is unset is never rejected by this
+    /// check (spec 225 §3.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_context_window: Option<u32>,
 }
@@ -1639,7 +1642,15 @@ pub struct ModelSpec {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// 0 means unset; omission deserializes to 0 and an explicit 0 is
+    /// serialized as omission. Resolution falls back to the provider catalog,
+    /// then a model-family default (spec 225 §3.2).
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub context_window: u32,
+    /// 0 means unset; omission deserializes to 0 and an explicit 0 is
+    /// serialized as omission. Resolution falls back to the provider catalog,
+    /// then the static output formula (spec 225 §3.2).
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub max_output_tokens: u32,
     /// The capabilities to enable on top of the defaults (`tools` is on by
     /// default; the list cannot disable it). Unmentioned capabilities keep
@@ -1649,6 +1660,35 @@ pub struct ModelSpec {
     pub capabilities: Option<Vec<ModelCapability>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningConfig>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+impl ModelSpec {
+    /// The configured context window, or `None` when the field is unset.
+    ///
+    /// Callers use this instead of re-testing the 0 sentinel; every consumer
+    /// that resolves or displays a limit goes through it (spec 225 §3.2).
+    #[must_use]
+    pub const fn declared_window(&self) -> Option<u32> {
+        if self.context_window == 0 {
+            None
+        } else {
+            Some(self.context_window)
+        }
+    }
+
+    /// The configured output ceiling, or `None` when the field is unset.
+    #[must_use]
+    pub const fn declared_output(&self) -> Option<u32> {
+        if self.max_output_tokens == 0 {
+            None
+        } else {
+            Some(self.max_output_tokens)
+        }
+    }
 }
 
 /// What a model can do. `None` on `ModelSpec` means undeclared: the catalog

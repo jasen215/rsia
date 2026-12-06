@@ -414,3 +414,26 @@ fn a_retry_policy_defaults_stream_replays_to_one_and_accepts_zero() {
         0
     );
 }
+
+#[test]
+fn model_limits_may_be_omitted_and_are_skipped_when_zero() {
+    let text = r#"
+schema = "rsia.deployment/v1"
+
+[[providers]]
+provider_id = "p"
+kind = "openai_compatible"
+base_url = "https://example.test/v1"
+
+[[providers.models]]
+model = "m"
+"#;
+    let config: DeploymentConfig = toml::from_str(text).expect("omitted limits parse");
+    let spec = &config.providers[0].models[0];
+    assert_eq!(spec.context_window, 0);
+    assert_eq!(spec.max_output_tokens, 0);
+
+    let yaml = serde_yaml_ng::to_string(spec).expect("serialize");
+    assert!(!yaml.contains("context_window"), "{yaml}");
+    assert!(!yaml.contains("max_output_tokens"), "{yaml}");
+}

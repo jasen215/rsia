@@ -304,3 +304,43 @@ max_output_tokens = 4096
     assert_eq!(plan.entries[0].skip, Some(RouteSkip::OutsideGrant));
     assert_eq!(plan.entries[1].skip, None);
 }
+
+#[test]
+fn an_unset_window_is_attempted_even_below_the_minimum() {
+    let agent = yaml(
+        r#"
+route:
+  candidates:
+    - { provider_id: a, model: omitted, min_context_window: 200000 }
+    - { provider_id: a, model: small, min_context_window: 200000 }
+"#,
+    );
+    let deployment = deployment(
+        r#"
+schema = "rsia.deployment/v1"
+
+[[providers]]
+provider_id = "a"
+kind = "openai_compatible"
+base_url = "https://a.test/v1"
+
+[[providers.models]]
+# context_window omitted: unset
+model = "omitted"
+max_output_tokens = 4096
+
+[[providers.models]]
+model = "small"
+context_window = 128000
+max_output_tokens = 4096
+"#,
+    );
+    let plan = plan_route(
+        &agent,
+        &deployment.providers,
+        &CapabilitySnapshot::default(),
+    )
+    .expect("routed");
+    assert_eq!(plan.entries[0].skip, None);
+    assert_eq!(plan.entries[1].skip, Some(RouteSkip::Capability));
+}

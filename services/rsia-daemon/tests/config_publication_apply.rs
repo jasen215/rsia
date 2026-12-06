@@ -618,6 +618,76 @@ fn config_apply_warns_when_a_reasoning_model_has_a_small_output_budget() {
     );
 }
 
+fn reasoning_config_with_limits(model: &str, base_url: &str, limits: &str) -> String {
+    format!(
+        r#"
+[model]
+default_provider = "test"
+default_model = "{model}"
+
+[[providers]]
+provider_id = "test"
+kind = "openai_compatible"
+base_url = "{base_url}"
+
+[[providers.models]]
+model = "{model}"
+{limits}reasoning = {{ effort = "high" }}
+"#
+    )
+}
+
+#[test]
+fn reasoning_warning_uses_the_effective_output() {
+    let harness = Harness::new();
+    let service = harness.reconciled();
+
+    service
+        .apply(content(&reasoning_config_with_limits(
+            "deepseek/deepseek-flash",
+            "https://example.test/v1",
+            "",
+        )))
+        .expect("the 1M family document applies");
+    harness.log.flush();
+    let text = std::fs::read_to_string(harness.log.path()).expect("the daemon log is readable");
+    assert!(
+        !text.contains("config.reasoning_output_budget"),
+        "32,768 is not small: {text}"
+    );
+
+    service
+        .apply(content(&reasoning_config_with_limits(
+            "llama3",
+            "http://localhost:11434/v1",
+            "",
+        )))
+        .expect("the Ollama document applies");
+    harness.log.flush();
+    let text = std::fs::read_to_string(harness.log.path()).expect("the daemon log is readable");
+    assert_eq!(
+        text.matches("config.reasoning_output_budget").count(),
+        1,
+        "the 2,048 default warns once: {text}"
+    );
+    assert!(text.contains("max_output_tokens=2048"), "{text}");
+
+    service
+        .apply(content(&reasoning_config_with_limits(
+            "llama3",
+            "http://localhost:11434/v1",
+            "max_output_tokens = 32768\n",
+        )))
+        .expect("the explicit budget document applies");
+    harness.log.flush();
+    let text = std::fs::read_to_string(harness.log.path()).expect("the daemon log is readable");
+    assert_eq!(
+        text.matches("config.reasoning_output_budget").count(),
+        1,
+        "the explicit 32,768 does not warn: {text}"
+    );
+}
+
 fn plain() -> ConfigApplyRequest {
     ConfigApplyRequest {
         generation: None,

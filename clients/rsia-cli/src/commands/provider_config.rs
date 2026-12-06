@@ -14,7 +14,6 @@ use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
 use crate::commands::envelope::CliError;
 
 use super::deployment::parse_document;
-use super::init_content::{DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS};
 
 /// Rewrite `model.default_provider` and `model.default_model` in `text`,
 /// preserving every other byte, comment, and table shape.
@@ -62,9 +61,10 @@ pub(crate) struct ProviderRow<'a> {
 /// Append one `[[providers]]` table (with its single `[[providers.models]]`
 /// row) to `text`, preserving every existing byte.
 ///
-/// The row carries the fixed `openai_compatible` kind and the shared default
-/// window pair, because the daemon's schema requires `kind`, `context_window`,
-/// and `max_output_tokens`; a hand-edited row may tighten them later.
+/// The row carries the fixed `openai_compatible` kind. The daemon schema
+/// accepts an omitted `context_window` / `max_output_tokens`, so the generated
+/// model row writes only `model`; resolution falls back to the provider
+/// catalog, then a model-family default.
 pub(crate) fn with_provider_table(text: &str, row: &ProviderRow<'_>) -> Result<String, CliError> {
     let mut document: DocumentMut = parse_document(text)?;
     let mut table = Table::new();
@@ -77,14 +77,6 @@ pub(crate) fn with_provider_table(text: &str, row: &ProviderRow<'_>) -> Result<S
     let mut models = ArrayOfTables::new();
     let mut spec = Table::new();
     spec.insert("model", toml_edit::value(row.model));
-    spec.insert(
-        "context_window",
-        toml_edit::value(i64::from(DEFAULT_CONTEXT_WINDOW)),
-    );
-    spec.insert(
-        "max_output_tokens",
-        toml_edit::value(i64::from(DEFAULT_MAX_OUTPUT_TOKENS)),
-    );
     models.push(spec);
     table.insert("models", Item::ArrayOfTables(models));
     match document.get_mut("providers") {
@@ -376,11 +368,11 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.contains(
-                "[[providers.models]]\nmodel = \"beta-1\"\ncontext_window = 131072\nmax_output_tokens = 32768"
-            ),
+            out.contains("[[providers.models]]\nmodel = \"beta-1\"\n"),
             "{out}"
         );
+        assert!(!out.contains("context_window = 131072"), "{out}");
+        assert!(!out.contains("max_output_tokens = 32768"), "{out}");
         let view = view(&out);
         assert_eq!(view.provider("beta").expect("beta").models, vec!["beta-1"]);
         assert_eq!(

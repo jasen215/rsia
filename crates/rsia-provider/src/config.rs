@@ -162,12 +162,6 @@ fn validate_provider(index: usize, provider: &ProviderConfig) -> Result<(), Conf
         if !seen.insert(model.model.as_str()) {
             return Err(ConfigError::invalid(model_at, "model is not unique"));
         }
-        if model.max_output_tokens == 0 {
-            return Err(ConfigError::invalid(
-                at(&format!("models.{model_index}.max_output_tokens")),
-                "max_output_tokens must be greater than zero",
-            ));
-        }
         if let Some(reasoning) = &model.reasoning
             && let Some(supported) = &reasoning.supported
         {

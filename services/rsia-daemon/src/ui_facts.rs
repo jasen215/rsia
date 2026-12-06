@@ -7,6 +7,7 @@
 //! no version is compared on the daemon side.
 
 use rsia_core::config::{PublicationSnapshot, effective_reasoning};
+use rsia_core::context::model_limits::classify_endpoint;
 use rsia_core::permissions::{PathAccess, PermissionMatcher, PermissionScope};
 use rsia_core::todo::{TodoStatus, project_todos};
 use rsia_core::tools::policy::{ApprovalSuggestion, PendingApprovalView};
@@ -20,6 +21,8 @@ use rsia_protocol::{
     Event, ROUTE_DECISION_KIND, RouteDecisionPayload, SessionEvent, TurnId, TurnUsage,
 };
 use rsia_ui_model::CacheCountsView;
+
+use crate::model_display::display_limits;
 
 /// Build the facts half of `session.ui_page` from live session state.
 ///
@@ -150,9 +153,10 @@ fn route_status(events: &[Event]) -> Option<RouteStatusWire> {
 
 /// Map the deployment's selected model pair onto the fact view.
 ///
-/// The second value is the selected [`ModelSpec`]'s context window, which the
-/// usage view reports. Both values are `None` when the deployment has no model
-/// pair or the pair is absent from the provider table.
+/// The second value is the context window shown for the selected [`ModelSpec`]:
+/// its configured window, or the static family default when unset (spec 225
+/// §3.5). Both values are `None` when the deployment has no model pair or the
+/// pair is absent from the provider table.
 ///
 /// [`ModelSpec`]: rsia_core::config::ModelSpec
 #[must_use]
@@ -162,20 +166,23 @@ pub fn model_view_from_snapshot(
     let Some(selected) = snapshot.deployment.model.as_ref() else {
         return (None, None);
     };
-    let Some(spec) = snapshot
+    let Some(provider) = snapshot
         .deployment
         .providers
         .iter()
         .find(|provider| provider.provider_id == selected.default_provider)
-        .and_then(|provider| {
-            provider
-                .models
-                .iter()
-                .find(|model| model.model == selected.default_model)
-        })
     else {
         return (None, None);
     };
+    let Some(spec) = provider
+        .models
+        .iter()
+        .find(|model| model.model == selected.default_model)
+    else {
+        return (None, None);
+    };
+
+    let window = display_limits(spec, classify_endpoint(&provider.base_url)).context_window;
 
     (
         Some(UiModelWire {
@@ -184,7 +191,7 @@ pub fn model_view_from_snapshot(
             effort: effective_reasoning(spec)
                 .map(|effective| effective.effort.as_str().to_string()),
         }),
-        Some(u64::from(spec.context_window)),
+        Some(u64::from(window)),
     )
 }
 

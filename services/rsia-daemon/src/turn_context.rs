@@ -1488,6 +1488,7 @@ impl TurnContextService {
     > {
         let Some(service) = self.model_limits.as_deref() else {
             let outcome = resolve_model_limits(LimitsInput {
+                model: &model.model,
                 config_window: model.context_window,
                 config_max_output_tokens: model.max_output_tokens,
                 catalog: None,

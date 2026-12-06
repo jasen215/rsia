@@ -2,7 +2,8 @@ use rsia_core::config::CatalogTrust;
 use rsia_core::context::budget::ContextBudgetError;
 use rsia_core::context::model_limits::{
     CatalogDiagnostic, CatalogModelLimits, EndpointFamily, LimitsInput, ModelCalibration,
-    ModelLimitSource, ModelLimits, ObservedHeaders, resolve_model_limits,
+    ModelLimitSource, ModelLimits, ObservedHeaders, default_context_window, default_output_tokens,
+    resolve_model_limits,
 };
 
 fn limits(window: u32, output: u32, cap: Option<u32>, output_counts: bool) -> ModelLimits {
@@ -83,6 +84,7 @@ fn catalog(window: u32, input: Option<u32>, output: Option<u32>) -> CatalogModel
 #[test]
 fn authoritative_catalog_overrides_a_larger_config() {
     let resolved = resolve_model_limits(LimitsInput {
+        model: "unknown-model",
         config_window: 1_000_000,
         config_max_output_tokens: 8192,
         catalog: Some(&catalog(131_072, Some(131_072), Some(8192))),
@@ -106,6 +108,7 @@ fn authoritative_catalog_overrides_a_larger_config() {
 #[test]
 fn an_authoritative_catalog_lowers_a_larger_configured_output_cap() {
     let resolved = resolve_model_limits(LimitsInput {
+        model: "unknown-model",
         config_window: 1_000_000,
         config_max_output_tokens: 65_536,
         catalog: Some(&catalog(1_000_000, Some(1_000_000), Some(32_768))),
@@ -122,6 +125,7 @@ fn an_authoritative_catalog_lowers_a_larger_configured_output_cap() {
 #[test]
 fn advisory_catalog_never_overrides_an_explicit_config() {
     let resolved = resolve_model_limits(LimitsInput {
+        model: "unknown-model",
         config_window: 1_000_000,
         config_max_output_tokens: 8192,
         catalog: Some(&catalog(131_072, Some(131_072), Some(8192))),
@@ -149,6 +153,7 @@ fn zero_config_without_any_source_uses_the_family_default() {
         (EndpointFamily::Ollama, 4_096),
     ] {
         let resolved = resolve_model_limits(LimitsInput {
+            model: "unknown-model",
             config_window: 0,
             config_max_output_tokens: 2_048,
             catalog: None,
@@ -167,6 +172,7 @@ fn zero_config_without_any_source_uses_the_family_default() {
 #[test]
 fn static_fallback_without_input_room_is_a_budget_error() {
     let resolved = resolve_model_limits(LimitsInput {
+        model: "unknown-model",
         config_window: 0,
         config_max_output_tokens: 8192,
         catalog: None,
@@ -184,6 +190,7 @@ fn static_fallback_without_input_room_is_a_budget_error() {
 #[test]
 fn a_header_only_raises_the_window() {
     let raised = resolve_model_limits(LimitsInput {
+        model: "unknown-model",
         config_window: 128_000,
         config_max_output_tokens: 8192,
         catalog: None,
@@ -202,6 +209,7 @@ fn a_header_only_raises_the_window() {
     assert_eq!(raised.limits.window_source, ModelLimitSource::Header);
 
     let ignored = resolve_model_limits(LimitsInput {
+        model: "unknown-model",
         config_window: 1_000_000,
         config_max_output_tokens: 8192,
         catalog: None,
@@ -227,6 +235,7 @@ fn a_header_only_raises_the_window() {
 #[test]
 fn a_catalog_input_cap_sets_the_turn_input_limit() {
     let resolved = resolve_model_limits(LimitsInput {
+        model: "unknown-model",
         config_window: 1_000_000,
         config_max_output_tokens: 8192,
         catalog: Some(&catalog(1_000_000, Some(200_000), Some(8192))),
@@ -242,8 +251,9 @@ fn a_catalog_input_cap_sets_the_turn_input_limit() {
 }
 
 #[test]
-fn impossible_output_or_input_is_a_budget_error() {
-    let output = resolve_model_limits(LimitsInput {
+fn a_missing_output_ceiling_uses_the_static_formula() {
+    let resolved = resolve_model_limits(LimitsInput {
+        model: "unknown-model",
         config_window: 1_000_000,
         config_max_output_tokens: 0,
         catalog: None,
@@ -251,17 +261,169 @@ fn impossible_output_or_input_is_a_budget_error() {
         output_counts_in_window: true,
         header: None,
         endpoint_family: EndpointFamily::Remote,
-    });
-    assert!(output.is_err());
+    })
+    .expect("limits resolve");
+    assert_eq!(resolved.limits.model_max_output_tokens, 32_768);
+    assert_eq!(resolved.limits.turn_output_reservation, 32_768);
+}
 
+#[test]
+fn a_window_without_input_room_is_a_budget_error() {
     let input = resolve_model_limits(LimitsInput {
-        config_window: 4096,
-        config_max_output_tokens: 4096,
+        model: "unknown-model",
+        config_window: 4_096,
+        config_max_output_tokens: 4_096,
         catalog: None,
         catalog_trust: CatalogTrust::Authoritative,
         output_counts_in_window: true,
         header: None,
         endpoint_family: EndpointFamily::Remote,
     });
-    assert!(input.is_err());
+    assert!(matches!(
+        input,
+        Err(ContextBudgetError::ContextBudgetTooSmall(_))
+    ));
+}
+
+#[test]
+fn a_model_family_window_precedes_the_endpoint_default() {
+    let resolved = resolve_model_limits(LimitsInput {
+        model: "deepseek/deepseek-flash",
+        config_window: 0,
+        config_max_output_tokens: 0,
+        catalog: None,
+        catalog_trust: CatalogTrust::Authoritative,
+        output_counts_in_window: true,
+        header: None,
+        endpoint_family: EndpointFamily::Ollama,
+    })
+    .expect("limits resolve");
+    assert_eq!(resolved.limits.context_window, 1_000_000);
+    assert_eq!(resolved.limits.model_max_output_tokens, 32_768);
+    assert_eq!(resolved.limits.window_source, ModelLimitSource::Static);
+    assert!(resolved.limits.fallback);
+}
+
+#[test]
+fn an_explicit_output_ceiling_caps_a_larger_catalog_ceiling() {
+    let resolved = resolve_model_limits(LimitsInput {
+        model: "unknown-model",
+        config_window: 0,
+        config_max_output_tokens: 32_768,
+        catalog: Some(&catalog(1_000_000, None, Some(65_536))),
+        catalog_trust: CatalogTrust::Authoritative,
+        output_counts_in_window: true,
+        header: None,
+        endpoint_family: EndpointFamily::Remote,
+    })
+    .expect("limits resolve");
+    assert_eq!(resolved.limits.context_window, 1_000_000);
+    assert_eq!(resolved.limits.model_max_output_tokens, 32_768);
+}
+
+#[test]
+fn a_catalog_output_ceiling_applies_when_config_is_unset() {
+    let resolved = resolve_model_limits(LimitsInput {
+        model: "unknown-model",
+        config_window: 0,
+        config_max_output_tokens: 0,
+        catalog: Some(&catalog(1_000_000, None, Some(65_536))),
+        catalog_trust: CatalogTrust::Authoritative,
+        output_counts_in_window: true,
+        header: None,
+        endpoint_family: EndpointFamily::Remote,
+    })
+    .expect("limits resolve");
+    assert_eq!(resolved.limits.model_max_output_tokens, 65_536);
+}
+
+#[test]
+fn a_small_window_halves_the_static_output() {
+    let resolved = resolve_model_limits(LimitsInput {
+        model: "unknown-model",
+        config_window: 8_192,
+        config_max_output_tokens: 0,
+        catalog: None,
+        catalog_trust: CatalogTrust::Authoritative,
+        output_counts_in_window: true,
+        header: None,
+        endpoint_family: EndpointFamily::Remote,
+    })
+    .expect("limits resolve");
+    assert_eq!(resolved.limits.model_max_output_tokens, 4_096);
+}
+
+#[test]
+fn a_header_output_ceiling_participates_in_the_minimum() {
+    let resolved = resolve_model_limits(LimitsInput {
+        model: "unknown-model",
+        config_window: 128_000,
+        config_max_output_tokens: 0,
+        catalog: None,
+        catalog_trust: CatalogTrust::Authoritative,
+        output_counts_in_window: true,
+        header: Some(&ObservedHeaders {
+            context_window: None,
+            max_completion_tokens: Some(2_048),
+            models_etag: None,
+            invalid: Vec::new(),
+        }),
+        endpoint_family: EndpointFamily::Remote,
+    })
+    .expect("limits resolve");
+    assert_eq!(resolved.limits.model_max_output_tokens, 2_048);
+}
+
+#[test]
+fn family_defaults_cover_the_v1_table() {
+    for (model, expected) in [
+        ("deepseek/deepseek-flash", 1_000_000),
+        ("deepseek-v4", 1_000_000),
+        ("gemini-2.5-pro", 1_000_000),
+        ("gemini-3-flash", 1_000_000),
+        ("gpt-5.4", 1_000_000),
+        ("gpt-6", 1_000_000),
+        ("gpt-5.3-codex-spark", 128_000),
+        ("gpt-5-chat", 128_000),
+        ("gpt-5", 272_000),
+        ("claude-sonnet-4", 200_000),
+        ("qwen3-coder", 262_144),
+        ("glm-5.2", 1_000_000),
+        ("glm-5", 200_000),
+        ("kimi-k3", 1_048_576),
+        ("kimi-k2", 262_144),
+        ("minimax-text-01", 204_800),
+        ("mimo-v2.6", 1_048_576),
+        ("mimo-v1", 262_144),
+        ("unknown-remote", 128_000),
+        ("deepseek-v3", 128_000),
+    ] {
+        assert_eq!(
+            default_context_window(model, EndpointFamily::Remote),
+            expected,
+            "{model}"
+        );
+    }
+    assert_eq!(
+        default_context_window("KIMI-K3", EndpointFamily::Ollama),
+        1_048_576
+    );
+    assert_eq!(
+        default_context_window("unknown-ollama", EndpointFamily::Ollama),
+        4_096
+    );
+}
+
+#[test]
+fn output_default_is_half_the_window_capped_at_32k() {
+    for (window, expected) in [
+        (4_096, 2_048),
+        (8_192, 4_096),
+        (32_768, 16_384),
+        (131_072, 32_768),
+        (1_000_000, 32_768),
+        (1, 1),
+    ] {
+        assert_eq!(default_output_tokens(window), expected, "window {window}");
+    }
 }

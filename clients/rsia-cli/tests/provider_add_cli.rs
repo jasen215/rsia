@@ -453,8 +453,19 @@ async fn adds_a_template_provider_with_a_store_credential() {
         content.contains("kind = \"openai_compatible\""),
         "{content}"
     );
-    assert!(content.contains("context_window = 131072"), "{content}");
-    assert!(content.contains("max_output_tokens = 32768"), "{content}");
+    let parse_root = tempfile::tempdir().expect("parse root");
+    std::fs::write(parse_root.path().join("config.toml"), &content).expect("write config");
+    let parsed: rsia_provider::config::DeploymentConfig =
+        rsia_provider::config::load_deployment(parse_root.path())
+            .expect("the applied document parses");
+    let added_spec = parsed
+        .providers
+        .iter()
+        .find(|provider| provider.provider_id == "openai")
+        .and_then(|provider| provider.models.first())
+        .expect("the added model");
+    assert_eq!(added_spec.context_window, 0);
+    assert_eq!(added_spec.max_output_tokens, 0);
     assert_eq!(
         std::fs::read_to_string(running.root().join("config.toml")).unwrap(),
         BASE_CONFIG

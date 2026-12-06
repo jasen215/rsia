@@ -20,8 +20,15 @@ const THINKING_DISABLED: &str = "disabled";
 const THINKING_ENABLED: &str = "enabled";
 
 /// The smaller of the caller's ceiling and the model's ceiling.
+///
+/// A zero model ceiling means the field was unset; the frozen request value is
+/// then the only ceiling. A zero request is still an internal error.
 pub fn effective_max_tokens(requested: u64, model_max: u32) -> Result<u64, ProviderError> {
-    let value = requested.min(u64::from(model_max));
+    let value = if model_max == 0 {
+        requested
+    } else {
+        requested.min(u64::from(model_max))
+    };
     if value == 0 {
         return Err(ProviderError::InternalError);
     }

@@ -155,6 +155,28 @@ context_window = 300000
 max_output_tokens = 16384
 "#;
 
+/// The same deployment with both model limits omitted.
+const CONFIG_OMITTED_LIMITS: &str = r#"
+[model]
+default_provider = "test"
+default_model = "test-model"
+
+[context]
+agent_instructions = 4000
+
+[agents.agent-a]
+name = "Scout"
+workspace_mode = "follow"
+
+[[providers]]
+provider_id = "test"
+kind = "openai_compatible"
+base_url = "https://example.test/v1"
+
+[[providers.models]]
+model = "test-model"
+"#;
+
 /// A data root with one agent, one workspace, and one session.
 struct Fixture {
     _root: TempDir,
@@ -634,6 +656,19 @@ fn model_window_fields_follow_the_next_turn() {
         .expect("second start");
     assert_eq!(next.build.context.model_context_window(), 100_000);
     assert_eq!(next.build.context.model_max_output_tokens(), 2_048);
+}
+
+#[test]
+fn omitted_model_limits_are_frozen_from_the_static_default() {
+    let fixture = Fixture::new();
+    fixture.rewrite_config(CONFIG_OMITTED_LIMITS);
+    let started = fixture
+        .service
+        .start(fixture.session, TurnId::new())
+        .expect("start");
+    let context = &started.build.context;
+    assert_eq!(context.model_context_window(), 128_000);
+    assert_eq!(context.model_max_output_tokens(), 32_768);
 }
 
 #[test]
