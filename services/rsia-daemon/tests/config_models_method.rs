@@ -306,3 +306,35 @@ fn configured_effort_beats_the_profile() {
         .unwrap();
     assert_eq!(configured.effort.as_deref(), Some("off"));
 }
+
+const DEPLOYMENT_OMITTED_LIMITS: &str = r#"
+schema = "rsia.deployment/v1"
+
+[model]
+default_provider = "p"
+default_model = "m1"
+
+[[providers]]
+provider_id = "p"
+kind = "openai_compatible"
+base_url = "https://example.test/v1"
+
+[[providers.models]]
+model = "m1"
+"#;
+
+#[test]
+fn an_omitted_limit_pair_displays_the_static_default() {
+    let mut deployment: DeploymentConfig = toml::from_str(DEPLOYMENT_OMITTED_LIMITS).unwrap();
+    deployment
+        .agents
+        .insert(AgentId::parse("agent-a").unwrap(), agent(None));
+    let snapshot = PublicationSnapshot {
+        deployment,
+        overridden_paths: Vec::new(),
+    };
+    let catalog = catalog(&snapshot, AgentId::parse("agent-a").unwrap()).unwrap();
+    let current = catalog.current.expect("the default pair is current");
+    assert_eq!(current.context_window, 128_000);
+    assert_eq!(current.max_output_tokens, 32_768);
+}

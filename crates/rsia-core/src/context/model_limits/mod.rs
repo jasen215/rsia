@@ -6,6 +6,7 @@
 //! Provider and persistence wiring lives elsewhere.
 
 mod cache;
+mod family;
 mod observe;
 mod resolve;
 mod types;
@@ -14,6 +15,7 @@ pub use cache::{
     CacheEntry, CatalogFailureKind, MODEL_LIMITS_CACHE_VERSION, ModelLimitsCache, ModelRoute,
     account_fingerprint, normalize_base_url,
 };
+pub use family::{default_context_window, default_output_tokens};
 pub use observe::{ModelCalibrationCell, ModelCalibrationSink, ModelLimitsObserver};
 pub use resolve::{
     CatalogDiagnostic, CatalogModelLimits, EndpointFamily, LimitsInput, LimitsOutcome, MAX_WINDOW,

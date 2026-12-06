@@ -23,6 +23,7 @@ use rsia_core::config::publication::{PublicationStatus, byte_digest};
 use rsia_core::config::{
     ConfigError, deployment_layer_from_toml, load_publication, realpath_within,
 };
+use rsia_core::context::model_limits::classify_endpoint;
 use rsia_core::sandbox::SandboxConfig;
 use rsia_protocol::ConfigApplyStatus;
 use rsia_storage::ConfigPublicationRow;
@@ -31,10 +32,11 @@ use super::{
     ConfigService, ConfigServiceError, PublishedState, lock, redacted, redacted_failure,
     validate_publication,
 };
+use crate::model_display::display_limits;
 
 /// The output budget below which a reasoning model risks spending its whole
-/// answer on hidden reasoning (spec 38.1 §8.1). The `rsia init` template uses
-/// 32,768.
+/// answer on hidden reasoning (spec 38.1 §8.1). The static output formula caps
+/// at the same 32,768 the request ceiling allows.
 const MIN_REASONING_OUTPUT_TOKENS: u32 = 16_384;
 
 /// A save request from the wire, after parameter decoding.
@@ -179,13 +181,16 @@ impl ConfigService {
         );
         validate_publication(&candidate).map_err(ConfigServiceError::Invalid)?;
         for provider in &candidate.deployment.providers {
+            let endpoint_family = classify_endpoint(&provider.base_url);
             for model in &provider.models {
-                if model.reasoning.is_some()
-                    && model.max_output_tokens < MIN_REASONING_OUTPUT_TOKENS
-                {
+                if model.reasoning.is_none() {
+                    continue;
+                }
+                let effective_output = display_limits(model, endpoint_family).max_output_tokens;
+                if effective_output < MIN_REASONING_OUTPUT_TOKENS {
                     self.deps.log.warn(&format!(
                         "config.reasoning_output_budget provider={} model={} max_output_tokens={}",
-                        provider.provider_id, model.model, model.max_output_tokens
+                        provider.provider_id, model.model, effective_output
                     ));
                 }
             }

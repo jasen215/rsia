@@ -34,6 +34,7 @@ pub mod log;
 pub mod log_record;
 pub mod mcp;
 pub mod memory;
+mod model_display;
 pub mod model_limits;
 pub mod permissions;
 pub mod power;

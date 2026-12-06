@@ -298,7 +298,11 @@ pub struct ModelChoiceView {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// The window to show: the declared one, otherwise the model-family or
+    /// endpoint-family default (p225 §3.5).
     pub context_window: u32,
+    /// The output ceiling to show: the declared one, otherwise the static
+    /// formula over the displayed window.
     pub max_output_tokens: u32,
     /// The effective default level: the configured block when present, otherwise
     /// the built-in product profile. `None` when neither supplies one.

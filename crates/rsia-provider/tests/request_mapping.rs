@@ -483,14 +483,25 @@ fn request_tools_use_the_shared_function_shape() {
 }
 
 #[test]
-fn the_effective_limit_takes_the_minimum_and_rejects_zero() {
+fn the_effective_limit_takes_the_minimum_and_treats_zero_as_unset() {
     assert_eq!(effective_max_tokens(64, 8_192).unwrap(), 64);
     assert_eq!(effective_max_tokens(9_999, 8_192).unwrap(), 8_192);
     assert_eq!(effective_max_tokens(65_536, 32_768).unwrap(), 32_768);
+    assert_eq!(effective_max_tokens(8_192, 0).unwrap(), 8_192);
     assert!(matches!(
         effective_max_tokens(0, 8_192),
         Err(ProviderError::InternalError)
     ));
+    assert!(matches!(
+        effective_max_tokens(0, 0),
+        Err(ProviderError::InternalError)
+    ));
+}
+
+#[test]
+fn a_zero_model_output_ceiling_uses_the_frozen_request_value() {
+    let body = body_with(|_, spec| spec.max_output_tokens = 0);
+    assert_eq!(body["max_tokens"], 64);
 }
 
 #[test]

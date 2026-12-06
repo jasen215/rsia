@@ -53,6 +53,8 @@ pub fn plan_route(
 /// `capabilities` supplies the catalog facts resolved at turn start; a flag
 /// that is neither declared in configuration nor named by the catalog is
 /// unknown, not unsupported, so it never skips the candidate.
+/// A candidate whose window is unset is attempted: `min_context_window` only
+/// rejects a window the deployment actually declared.
 #[must_use]
 pub fn candidate_skip(
     spec: &ModelSpec,
@@ -80,7 +82,7 @@ pub fn candidate_skip(
     }
     if candidate
         .min_context_window
-        .is_some_and(|min| spec.context_window < min)
+        .is_some_and(|min| spec.declared_window().is_some_and(|window| window < min))
     {
         return Some(RouteSkip::Capability);
     }

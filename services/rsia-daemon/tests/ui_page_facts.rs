@@ -731,3 +731,20 @@ fn a_log_without_a_turn_end_reports_no_turn_cache() {
     let facts = build_facts(&[], &SessionUsage::default(), None, None, None, &[]);
     assert!(facts.usage.unwrap().cache.is_none());
 }
+
+#[test]
+fn an_omitted_window_shows_the_static_default() {
+    let mut spec = model_spec(None);
+    spec.model = "unknown-model".into();
+    spec.context_window = 0;
+    spec.max_output_tokens = 0;
+    let publication = snapshot(
+        Some(ModelDefault {
+            default_provider: "openai".into(),
+            default_model: "unknown-model".into(),
+        }),
+        vec![provider(vec![spec])],
+    );
+    let (_, context_window) = model_view_from_snapshot(&publication);
+    assert_eq!(context_window, Some(128_000));
+}

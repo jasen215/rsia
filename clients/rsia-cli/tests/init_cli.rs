@@ -597,6 +597,8 @@ async fn init_writes_an_agent_table_and_applies_the_config() {
         "{content}"
     );
     assert!(content.contains("[agents.scout]"), "{content}");
+    assert!(!content.contains("context_window ="), "{content}");
+    assert!(!content.contains("max_output_tokens ="), "{content}");
 }
 
 #[tokio::test]

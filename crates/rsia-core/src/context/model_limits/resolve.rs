@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::CatalogTrust;
 use crate::context::budget::{BudgetShortfall, ContextBudgetError};
 
+use super::family::{default_context_window, default_output_tokens};
 use super::types::{ModelLimitSource, ModelLimits, ObservedHeaders};
 
 /// The smallest context window a response header may report.
@@ -132,6 +133,8 @@ pub fn host_of(base_url: &str) -> &str {
 /// Everything the resolver needs to freeze one turn's limits.
 #[derive(Debug, Clone, Copy)]
 pub struct LimitsInput<'a> {
+    /// The model identifier; only the static family table reads it.
+    pub model: &'a str,
     /// The configured context window; `0` means unset.
     pub config_window: u32,
     /// The configured output ceiling; `0` means unset.
@@ -194,14 +197,15 @@ pub struct LimitsOutcome {
 ///
 /// The order is spec 32.1 §3.2: the configured window, the catalog window
 /// according to [`CatalogTrust`], then an upward-only header correction, then
-/// the conservative family default as a last resort. The output ceiling is the
-/// minimum positive candidate across configuration, catalog, and headers.
+/// the model-family or endpoint-family default as a last resort. The output
+/// ceiling is the minimum positive candidate across configuration, catalog, and
+/// headers; when every candidate is absent it comes from the static formula
+/// over the resolved window.
 ///
 /// # Errors
 ///
-/// Returns [`ContextBudgetError::ConfigInvalid`] when no positive output
-/// ceiling exists, and [`ContextBudgetError::ContextBudgetTooSmall`] when the
-/// window leaves no room for input.
+/// Returns [`ContextBudgetError::ContextBudgetTooSmall`] when the window
+/// leaves no room for input.
 pub fn resolve_model_limits(input: LimitsInput<'_>) -> Result<LimitsOutcome, ContextBudgetError> {
     let mut diagnostics = Vec::new();
 
@@ -244,7 +248,7 @@ pub fn resolve_model_limits(input: LimitsInput<'_>) -> Result<LimitsOutcome, Con
         (CatalogTrust::Authoritative, None, None) | (CatalogTrust::Advisory, None, None) => {
             fallback = true;
             (
-                input.endpoint_family.default_context_window(),
+                default_context_window(input.model, input.endpoint_family),
                 ModelLimitSource::Static,
             )
         }
@@ -292,13 +296,7 @@ pub fn resolve_model_limits(input: LimitsInput<'_>) -> Result<LimitsOutcome, Con
     .into_iter()
     .flatten()
     .min()
-    .unwrap_or(0);
-    if model_max_output_tokens == 0 {
-        return Err(ContextBudgetError::ConfigInvalid {
-            field: "max_output_tokens",
-            value: 0,
-        });
-    }
+    .unwrap_or_else(|| default_output_tokens(window));
     let turn_output_reservation = model_max_output_tokens;
 
     let (input_limit, input_source) = if let Some(cap) = catalog_input_cap {

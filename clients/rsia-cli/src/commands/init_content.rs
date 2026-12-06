@@ -6,16 +6,6 @@
 
 use rsia_protocol::{AgentId, PresetId, WorkspaceId};
 
-/// The context window written for the default model.
-pub(crate) const DEFAULT_CONTEXT_WINDOW: u32 = 131_072;
-/// The output ceiling written for the default model.
-///
-/// 32768 is the `max_output_tokens` value `rsia init` writes for the default
-/// model. Since 224 removed the code constant, changing this value changes the
-/// request; the default must leave room for a reasoning model that spends a
-/// large share of one request on reasoning before the visible answer
-/// (38.1 §8.1).
-pub(crate) const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 32_768;
 /// The `[cron]` comment block appended before the generated `time_zone` line.
 const CRON_COMMENT_BLOCK: &str = "
 [cron]
@@ -59,9 +49,8 @@ pub fn config_toml(content: &ConfigContent<'_>) -> String {
          base_url = \"{base_url}\"\n\
          {secret}\n\
          [[providers.models]]\n\
+         # context_window / max_output_tokens are optional; omitted means resolved from the provider catalog, then a model-family default.\n\
          model = \"{model}\"\n\
-         context_window = {context_window}\n\
-         max_output_tokens = {max_output_tokens}\n\
          \n\
          [agent]\n\
          default_agent = \"{agent_id}\"\n\
@@ -76,8 +65,6 @@ pub fn config_toml(content: &ConfigContent<'_>) -> String {
         model = content.model,
         base_url = content.base_url,
         secret = secret,
-        context_window = DEFAULT_CONTEXT_WINDOW,
-        max_output_tokens = DEFAULT_MAX_OUTPUT_TOKENS,
         agent_id = content.agent_id,
         name = name,
         workspace_id = content.workspace_id,
@@ -142,9 +129,8 @@ base_url = \"https://api.moonshot.cn/v1\"
 secret_ref = \"keychain:moonshot\"
 
 [[providers.models]]
+# context_window / max_output_tokens are optional; omitted means resolved from the provider catalog, then a model-family default.
 model = \"kimi-k2.7-code-highspeed\"
-context_window = 131072
-max_output_tokens = 32768
 
 [agent]
 default_agent = \"agent-a\"

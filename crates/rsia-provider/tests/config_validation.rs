@@ -129,13 +129,10 @@ fn zero_context_window_is_unspecified() {
 }
 
 #[test]
-fn zero_output_tokens_is_still_rejected() {
+fn zero_output_tokens_is_unspecified() {
     let mut p = provider("a");
     p.models[0].max_output_tokens = 0;
-    assert_eq!(
-        validate_provider_configs(&[p]).unwrap_err().field(),
-        Some("providers.0.models.0.max_output_tokens")
-    );
+    assert!(validate_provider_configs(&[p]).is_ok());
 }
 
 #[test]

@@ -9,15 +9,17 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rsia_core::config::{
-    AgentConfig, ConfigError, ModelSpec, PublicationSnapshot, ReasoningConfig, ReasoningEffort,
-    effective_reasoning,
+    AgentConfig, ConfigError, ModelSpec, ProviderConfig, PublicationSnapshot, ReasoningConfig,
+    ReasoningEffort, effective_reasoning,
 };
+use rsia_core::context::model_limits::classify_endpoint;
 use rsia_protocol::{
     AgentId, ConfigModelsParams, DomainError, ErrorCode, ErrorObject, ModelCatalogView,
     ModelChoiceView, ModelSourceView,
 };
 use serde_json::Value;
 
+use crate::model_display::display_limits;
 use crate::publication::ConfigService;
 use crate::router::{ConnectionContext, Handler, HandlerFuture, RequestMeta};
 
@@ -54,7 +56,7 @@ pub fn catalog(
                     "duplicate provider/model pair",
                 ));
             }
-            choices.push(choice_view(&provider.provider_id, spec));
+            choices.push(choice_view(provider, spec));
         }
     }
 
@@ -135,15 +137,16 @@ pub fn deployment_source(snapshot: &PublicationSnapshot) -> ModelSourceView {
     }
 }
 
-/// One catalogue row. Only label, sizes, and effort cross the wire; secrets
-/// and other provider fields stay in the snapshot.
-fn choice_view(provider_id: &str, spec: &ModelSpec) -> ModelChoiceView {
+/// One catalogue row. Only label, resolved sizes, and effort cross the wire;
+/// secrets and other provider fields stay in the snapshot.
+fn choice_view(provider: &ProviderConfig, spec: &ModelSpec) -> ModelChoiceView {
+    let limits = display_limits(spec, classify_endpoint(&provider.base_url));
     ModelChoiceView {
-        provider_id: provider_id.to_string(),
+        provider_id: provider.provider_id.clone(),
         model: spec.model.clone(),
         label: spec.label.clone(),
-        context_window: spec.context_window,
-        max_output_tokens: spec.max_output_tokens,
+        context_window: limits.context_window,
+        max_output_tokens: limits.max_output_tokens,
         effort: effective_reasoning(spec).map(|effective| effective.effort.as_str().to_string()),
         supported: supported_levels(spec),
         capabilities: spec

@@ -14,12 +14,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rsia_core::config::{CatalogCapabilities, CatalogTrust, ProviderConfig, ProviderKind};
+use rsia_core::config::{
+    CatalogCapabilities, CatalogTrust, ModelSpec, ProviderConfig, ProviderKind,
+};
 use rsia_core::context::model_limits::{
     CacheEntry, CatalogDiagnostic, CatalogFailureKind, CatalogModelLimits, CatalogStatus,
     LimitsInput, ModelCalibration, ModelCalibrationCell, ModelCalibrationSink, ModelLimitSource,
     ModelLimits, ModelLimitsCache, ModelLimitsObserver, ModelRoute, ObservedHeaders,
-    classify_endpoint, resolve_model_limits,
+    classify_endpoint, default_context_window, default_output_tokens, resolve_model_limits,
 };
 use rsia_extension::CredentialHandle;
 use rsia_provider::catalog::{CatalogOutcome, ModelCatalog};
@@ -327,10 +329,8 @@ struct ConfigValues {
 fn config_values(provider: &ProviderConfig, model: &str) -> ConfigValues {
     let spec = provider.models.iter().find(|spec| spec.model == model);
     ConfigValues {
-        window: spec
-            .map(|spec| spec.context_window)
-            .filter(|window| *window > 0),
-        max_output_tokens: spec.map_or(0, |spec| spec.max_output_tokens),
+        window: spec.and_then(ModelSpec::declared_window),
+        max_output_tokens: spec.and_then(ModelSpec::declared_output).unwrap_or(0),
         catalog_trust: provider.compat.catalog_trust,
         output_counts_in_window: provider.compat.output_counts_in_window,
     }
@@ -360,6 +360,7 @@ fn merge_entry(
     let header = entry_header(entry);
     let endpoint_family = classify_endpoint(&provider.base_url);
     let input = LimitsInput {
+        model,
         config_window: config.window.unwrap_or(0),
         config_max_output_tokens: config.max_output_tokens,
         catalog: catalog.as_ref(),
@@ -381,7 +382,7 @@ fn merge_entry(
                 fallback_limits(
                     config
                         .window
-                        .unwrap_or(endpoint_family.default_context_window()),
+                        .unwrap_or_else(|| default_context_window(model, endpoint_family)),
                     config.max_output_tokens,
                 ),
                 Vec::new(),
@@ -441,11 +442,21 @@ fn entry_header(entry: &CacheEntry) -> Option<ObservedHeaders> {
 
 /// A conservative fallback used only when the resolver rejects the inputs.
 ///
+/// The caller resolves an unset window with the same static helpers the
+/// resolver uses, so the fallback agrees with the success path on which
+/// static window applies to a model.
+///
 /// Invariant: `window` is made positive before subtraction and `output` is
 /// clamped to at most the window, so the final subtraction cannot underflow.
-fn fallback_limits(window: u32, output: u32) -> ModelLimits {
+/// A zero `configured_output` means "unset", so the static formula supplies
+/// the ceiling instead of collapsing to a single token.
+fn fallback_limits(window: u32, configured_output: u32) -> ModelLimits {
     let window = window.max(1);
-    let output = output.clamp(1, window);
+    let output = if configured_output > 0 {
+        configured_output.clamp(1, window)
+    } else {
+        default_output_tokens(window).clamp(1, window)
+    };
     ModelLimits {
         context_window: window,
         model_max_output_tokens: output,
@@ -682,4 +693,21 @@ fn now_millis() -> u64 {
         .map_or(0, |elapsed| {
             elapsed.as_millis().min(u128::from(u64::MAX)) as u64
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_output_uses_the_static_formula_when_config_is_unset() {
+        let unset = fallback_limits(8_192, 0);
+        assert_eq!(unset.model_max_output_tokens, 4_096);
+        assert_eq!(unset.turn_output_reservation, 4_096);
+        assert_eq!(unset.input_limit, 4_096);
+
+        let explicit = fallback_limits(8_192, 2_048);
+        assert_eq!(explicit.model_max_output_tokens, 2_048);
+        assert_eq!(explicit.input_limit, 6_144);
+    }
 }
