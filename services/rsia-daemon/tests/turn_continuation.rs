@@ -432,9 +432,13 @@ async fn cancelling_after_the_first_truncation_keeps_the_partial_message() {
 
 #[tokio::test]
 async fn a_budget_hit_after_the_first_truncation_closes_budget_exceeded() {
-    let (fixture, provider) =
-        sequence_fixture(vec![length_text("partial", Some(provider_usage(0, 10)))]);
-    let fixture = fixture.with_turn_budget(10);
+    let (fixture, provider) = sequence_fixture(vec![length_text(
+        "partial",
+        Some(provider_usage(0, 20_000)),
+    )]);
+    let fixture = fixture
+        .with_model_output_cap(65_536)
+        .with_turn_budget(20_000);
 
     let _ = fixture
         .run(fixture.input_message_id)
@@ -442,6 +446,11 @@ async fn a_budget_hit_after_the_first_truncation_closes_budget_exceeded() {
         .expect("a budget hit still closes the turn");
 
     assert_eq!(provider.calls(), 1);
+    assert_eq!(
+        provider.requests()[0].max_output_tokens,
+        20_000,
+        "the wire cap is the remaining turn budget, not the model cap"
+    );
     assert_eq!(turn_end_status(&fixture).0, TurnEndReason::BudgetExceeded);
     assert_eq!(assistant_messages(&fixture).len(), 1);
 }

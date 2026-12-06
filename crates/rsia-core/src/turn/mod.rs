@@ -23,9 +23,8 @@ pub use continuation::{
 pub use meter::{Clock, IdSource, Meter, SystemClock, TurnMeter, UlidIdSource};
 pub use outcome::{
     BudgetDimension, DELTA_FLUSH_BYTES, DELTA_FLUSH_MS, DELTA_PENDING_MAX_BYTES,
-    MAX_STREAM_OUTPUT_BYTES, REQUEST_MAX_OUTPUT_TOKENS, SNAPSHOT_CLEAR_TEXT, TurnOutcome,
-    exceeded_dimension, finish_reason_mapping, output_cap, provider_error_mapping,
-    remaining_wall_ms, turn_usage,
+    MAX_STREAM_OUTPUT_BYTES, SNAPSHOT_CLEAR_TEXT, TurnOutcome, exceeded_dimension,
+    finish_reason_mapping, output_cap, provider_error_mapping, remaining_wall_ms, turn_usage,
 };
 pub use session_usage::{
     BUDGET_THRESHOLD_CODE, BudgetWarning, SessionBudgetDimension, SessionMeter, SessionUsage,

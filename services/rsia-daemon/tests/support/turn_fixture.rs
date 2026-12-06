@@ -803,14 +803,28 @@ impl TurnFixture {
         self
     }
 
+    /// Rebuild the frozen context from the current input.
+    fn rebuild_context(mut self) -> Self {
+        self.build = build_turn_context(self.input.clone()).expect("the rebuilt context is valid");
+        self
+    }
+
     /// Rebuild the frozen context with a different turn-level output budget.
     /// A zero value disables the turn-level cap; the model's own cap still
     /// applies.
     #[must_use]
     pub fn with_turn_budget(mut self, tokens_out: u64) -> Self {
         self.input.budget_limits.tokens_out = tokens_out;
-        self.build = build_turn_context(self.input.clone()).expect("the rebuilt context is valid");
-        self
+        self.rebuild_context()
+    }
+
+    /// Rebuild the frozen context with a different model output cap while
+    /// keeping the fixture's context window.
+    #[must_use]
+    pub fn with_model_output_cap(mut self, max_output_tokens: u32) -> Self {
+        self.input.model_limits =
+            ModelLimits::from_config(self.input.model_limits.context_window, max_output_tokens);
+        self.rebuild_context()
     }
 
     /// Compact with the deterministic rule summarizer and a low trigger.
