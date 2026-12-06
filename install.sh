@@ -15,14 +15,16 @@ if [ ! -f "$script_dir/rsia" ]; then
 fi
 
 mkdir -p "$DEST"
-cp "$script_dir/rsia" "$DEST/rsia"
-chmod +x "$DEST/rsia"
+# Stage in DEST so mv renames a new inode over a possibly running binary.
+tmp="$DEST/.rsia.tmp.$$"
+trap 'rm -f "$tmp"' EXIT
+cp "$script_dir/rsia" "$tmp"
+chmod +x "$tmp"
 
-version=$("$DEST/rsia" --version) || {
+version=$("$tmp" --version) || {
     printf 'rsia --version failed after install\n' >&2
     exit 1
 }
-printf '%s\n' "$version"
 case "$version" in
     rsia\ *) ;;
     *)
@@ -30,6 +32,9 @@ case "$version" in
         exit 1
         ;;
 esac
+
+mv -f "$tmp" "$DEST/rsia"
+printf '%s\n' "$version"
 
 case ":$PATH:" in
     *":$DEST:"*) ;;

@@ -33,6 +33,9 @@ TESTS=(
     test_package_failure
     test_reinstalling
     test_upgrade
+    test_atomic_replace_changes_inode
+    test_atomic_replace_while_running
+    test_atomic_replace_keeps_old_when_staged_fails
     test_install_dir_with_space
     test_install_dir_not_bin
     test_release_matrix_assets
@@ -122,12 +125,32 @@ assert_installed() {
     [ "$got" = "rsia $1" ] || t_fail "expected 'rsia $1', got '$got'"
 }
 
+assert_no_temp_files() {
+    local stray
+    [ -d "$RSIA_INSTALL_DIR" ] || {
+        t_fail "missing install directory: $RSIA_INSTALL_DIR"
+        return
+    }
+    stray=$(find "$RSIA_INSTALL_DIR" -maxdepth 1 -name '.rsia.tmp.*' -print) || {
+        t_fail "cannot inspect $RSIA_INSTALL_DIR"
+        return
+    }
+    [ -z "$stray" ] || t_fail "temporary files left behind: $stray"
+}
+
 hash_file() {
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$1" | cut -d' ' -f1
     else
         shasum -a 256 "$1" | cut -d' ' -f1
     fi
+}
+
+file_inode() {
+    case "$(uname -s)" in
+        Darwin) stat -f %i "$1" ;;
+        *) stat -c %i "$1" ;;
+    esac
 }
 
 make_package() {  # make_package <assets-dir> <version> <asset> <fixture-bin-version>
@@ -620,6 +643,88 @@ test_upgrade() {
     assert_stderr_has "rsia 0.0.9 -> rsia 0.1.0"
 }
 
+test_atomic_replace_changes_inode() {
+    case_begin test_atomic_replace_changes_inode
+    make_package "$CASE/assets" 0.1.0 linux-amd64 0.1.0
+    write_fakes
+    mkdir -p "$CASE/home/.local/bin"
+    printf '#!/bin/sh\nprintf "rsia 0.0.9\\n"\n' >"$CASE/home/.local/bin/rsia"
+    chmod +x "$CASE/home/.local/bin/rsia"
+    export FAKE_OS=Linux FAKE_ARCH=x86_64 FAKE_LATEST=v0.1.0
+    export FAKE_ASSETS="$CASE/assets" FAKE_LOG="$CASE/urls"
+    export RSIA_INSTALL_DIR="$CASE/home/.local/bin"
+    local before after
+    before=$(file_inode "$RSIA_INSTALL_DIR/rsia")
+    run_case
+    after=$(file_inode "$RSIA_INSTALL_DIR/rsia")
+    assert_rc 0
+    assert_empty_stdout
+    assert_installed 0.1.0
+    [ -n "$before" ] && [ -n "$after" ] || t_fail "cannot read inode before/after"
+    [ "$before" != "$after" ] || t_fail "inode did not change: $before"
+    assert_stderr_has "rsia 0.0.9 -> rsia 0.1.0"
+    assert_no_temp_files
+}
+
+test_atomic_replace_while_running() {
+    case_begin test_atomic_replace_while_running
+    if [ "$(uname -s)" != Linux ]; then
+        printf 'skip %s: the running-binary fixture is Linux-only\n' "$CASE_NAME"
+        return 0
+    fi
+    make_package "$CASE/assets" 0.1.0 linux-amd64 0.1.0
+    write_fakes
+    mkdir -p "$CASE/home/.local/bin"
+    cp "$(command -v bash)" "$CASE/home/.local/bin/rsia"
+    chmod +x "$CASE/home/.local/bin/rsia"
+    export FAKE_OS=Linux FAKE_ARCH=x86_64 FAKE_LATEST=v0.1.0
+    export FAKE_ASSETS="$CASE/assets" FAKE_LOG="$CASE/urls"
+    export RSIA_INSTALL_DIR="$CASE/home/.local/bin"
+    "$RSIA_INSTALL_DIR/rsia" -c 'sleep 10' &
+    local pid=$! before after state
+    before=$(file_inode "$RSIA_INSTALL_DIR/rsia")
+    run_case
+    after=$(file_inode "$RSIA_INSTALL_DIR/rsia")
+    assert_rc 0
+    assert_empty_stdout
+    assert_installed 0.1.0
+    [ -n "$before" ] && [ -n "$after" ] || t_fail "cannot read inode before/after"
+    [ "$before" != "$after" ] || t_fail "inode did not change: $before"
+    state=$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)
+    case "$state" in
+        ""|Z*) t_fail "old process is not running: ${state:-missing}" ;;
+    esac
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    assert_no_temp_files
+}
+
+test_atomic_replace_keeps_old_when_staged_fails() {
+    case_begin test_atomic_replace_keeps_old_when_staged_fails
+    local stage="$WORK/pkgstaged/rsia-0.1.0-linux-amd64"
+    mkdir -p "$stage" "$CASE/assets"
+    printf '#!/bin/sh\nexit 1\n' >"$stage/rsia"
+    chmod +x "$stage/rsia"
+    cp "$ROOT/install.sh" "$stage/install.sh"
+    tar czf "$CASE/assets/rsia-0.1.0-linux-amd64.tar.gz" \
+        -C "$WORK/pkgstaged" rsia-0.1.0-linux-amd64
+    printf '%s  %s\n' "$(hash_file "$CASE/assets/rsia-0.1.0-linux-amd64.tar.gz")" \
+        "rsia-0.1.0-linux-amd64.tar.gz" >"$CASE/assets/SHA256SUMS"
+    write_fakes
+    mkdir -p "$CASE/home/.local/bin"
+    printf '#!/bin/sh\nprintf "rsia 0.0.9\\n"\n' >"$CASE/home/.local/bin/rsia"
+    chmod +x "$CASE/home/.local/bin/rsia"
+    export FAKE_OS=Linux FAKE_ARCH=x86_64 FAKE_LATEST=v0.1.0
+    export FAKE_ASSETS="$CASE/assets" FAKE_LOG="$CASE/urls"
+    export RSIA_INSTALL_DIR="$CASE/home/.local/bin"
+    run_case
+    assert_rc 5
+    assert_empty_stdout
+    assert_stderr_has "rsia --version failed after install"
+    assert_installed 0.0.9
+    assert_no_temp_files
+}
+
 test_install_dir_with_space() {
     case_begin test_install_dir_with_space
     make_package "$CASE/assets" 0.1.0 linux-amd64 0.1.0
@@ -702,7 +807,7 @@ test_wget_fallback() {
     mkdir -p "$CASE/sysbin"
     local c p
     for c in sh tar mktemp grep sed awk cut tr sha256sum shasum openssl \
-             rm dirname mkdir cp chmod gzip; do
+             rm dirname mkdir cp chmod mv gzip; do
         p=$(type -P "$c" 2>/dev/null) || continue
         ln -sf "$p" "$CASE/sysbin/$c"
     done
