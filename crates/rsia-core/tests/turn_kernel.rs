@@ -10,10 +10,10 @@ use rsia_extension::{FinishReason, ProviderError, ProviderFailure, Usage};
 use rsia_protocol::{Budget, ErrorCode, TurnEndReason, TurnUsage};
 
 #[test]
-fn output_cap_uses_the_smallest_of_three_caps() {
+fn output_cap_uses_the_smallest_of_two_caps() {
     assert_eq!(output_cap(3_000, 0, 8_192), 3_000);
     assert_eq!(output_cap(9_000, 0, 8_192), 8_192);
-    assert_eq!(output_cap(100_000, 0, 65_536), 32_768);
+    assert_eq!(output_cap(100_000, 0, 65_536), 65_536);
     assert_eq!(output_cap(3_000, 5_000, 8_192), 0, "saturating subtraction");
     assert_eq!(remaining_wall_ms(1_000, 1_000), 0);
     assert_eq!(remaining_wall_ms(1_000, 2_500), 0);

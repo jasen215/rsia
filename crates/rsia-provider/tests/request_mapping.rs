@@ -486,6 +486,7 @@ fn request_tools_use_the_shared_function_shape() {
 fn the_effective_limit_takes_the_minimum_and_rejects_zero() {
     assert_eq!(effective_max_tokens(64, 8_192).unwrap(), 64);
     assert_eq!(effective_max_tokens(9_999, 8_192).unwrap(), 8_192);
+    assert_eq!(effective_max_tokens(65_536, 32_768).unwrap(), 32_768);
     assert!(matches!(
         effective_max_tokens(0, 8_192),
         Err(ProviderError::InternalError)

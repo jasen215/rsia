@@ -11,12 +11,6 @@ use rsia_protocol::{
 
 use super::continuation::ContinuationCounter;
 
-/// The deployment-level ceiling for one model call's output.
-///
-/// v1 is a code constant, not configuration: model limits and turn budgets can
-/// both be far larger than one exchange needs.
-pub const REQUEST_MAX_OUTPUT_TOKENS: u64 = 32_768;
-
 /// The delta flush interval in milliseconds.
 pub const DELTA_FLUSH_MS: u64 = 50;
 
@@ -97,9 +91,8 @@ pub struct TurnOutcome {
 
 /// The output budget one model call may reserve (spec 38 rule 13).
 ///
-/// The smallest of the remaining turn budget, the model's own limit, and
-/// [`REQUEST_MAX_OUTPUT_TOKENS`]. A zero result ends the turn as
-/// `BudgetExceeded` without calling the provider.
+/// The smaller of the remaining turn budget and the model's own limit. A zero
+/// result ends the turn as `BudgetExceeded` without calling the provider.
 #[must_use]
 pub fn output_cap(
     limit_tokens_out: u64,
@@ -109,7 +102,6 @@ pub fn output_cap(
     limit_tokens_out
         .saturating_sub(used_tokens_out)
         .min(u64::from(model_max_output_tokens))
-        .min(REQUEST_MAX_OUTPUT_TOKENS)
 }
 
 /// The remaining wall-clock budget in milliseconds, saturating at zero.

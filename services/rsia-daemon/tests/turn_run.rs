@@ -719,9 +719,9 @@ async fn an_exhausted_budget_closes_before_the_provider() {
 #[tokio::test]
 async fn a_default_zero_budget_means_no_limit_and_calls_the_provider() {
     // An all-zero `Budget` means "no turn-level limit", so the call rides on
-    // the model and deployment caps. (Daemon config resolution separately
-    // supplies a 2h default wall clock; this test drives the kernel directly.)
-    for (model_max, expected) in [(4_096_u32, 4_096_u64), (65_536, 32_768)] {
+    // the model's own output cap. (Daemon config resolution separately supplies
+    // a 2h default wall clock; this test drives the kernel directly.)
+    for (model_max, expected) in [(4_096_u32, 4_096_u64), (65_536, 65_536)] {
         let mut input = default_input();
         input.budget_limits = Budget::default();
         let window = input.model_limits.context_window;
@@ -739,7 +739,7 @@ async fn a_default_zero_budget_means_no_limit_and_calls_the_provider() {
         assert_eq!(calls.len(), 1, "the provider is called");
         assert_eq!(
             calls[0].max_output_tokens, expected,
-            "the cap is min(model_max, 32768)"
+            "the cap is the model's own limit"
         );
     }
 }
@@ -774,9 +774,35 @@ async fn a_zero_output_limit_with_a_seeded_meter_still_uses_the_model_cap() {
     let calls = fixture.provider.calls();
     assert_eq!(calls.len(), 1);
     assert_eq!(
-        calls[0].max_output_tokens, 32_768,
+        calls[0].max_output_tokens, 65_536,
         "consumed tokens never shrink a limit that does not exist"
     );
+}
+
+#[tokio::test]
+async fn context_built_reports_the_frozen_model_output_cap() {
+    // No turn-level output limit, so the model cap is the one effective value
+    // on the wire and in the diagnostic.
+    let fixture = TurnFixture::new(vec![text(&["hi"])], "hello")
+        .with_model_output_cap(65_536)
+        .with_turn_budget(0);
+
+    fixture
+        .run(fixture.input_message_id)
+        .await
+        .expect("the turn completes");
+
+    let events = fixture.events();
+    let reservation = events.iter().find_map(|event| match &event.event {
+        SessionEvent::ContextBuilt {
+            model_call_index,
+            model_output_reservation,
+            ..
+        } if *model_call_index == 0 => *model_output_reservation,
+        _ => None,
+    });
+    assert_eq!(reservation, Some(65_536));
+    assert_eq!(fixture.provider.calls()[0].max_output_tokens, 65_536);
 }
 
 #[tokio::test]

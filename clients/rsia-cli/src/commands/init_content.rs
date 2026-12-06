@@ -10,9 +10,11 @@ use rsia_protocol::{AgentId, PresetId, WorkspaceId};
 pub(crate) const DEFAULT_CONTEXT_WINDOW: u32 = 131_072;
 /// The output ceiling written for the default model.
 ///
-/// 32768 matches `REQUEST_MAX_OUTPUT_TOKENS` (rsia-core `turn::outcome`): the
-/// default must leave room for a reasoning model that spends a large share of
-/// one request on reasoning before the visible answer (38.1 §8.1).
+/// 32768 is the `max_output_tokens` value `rsia init` writes for the default
+/// model. Since 224 removed the code constant, changing this value changes the
+/// request; the default must leave room for a reasoning model that spends a
+/// large share of one request on reasoning before the visible answer
+/// (38.1 §8.1).
 pub(crate) const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 32_768;
 /// The `[cron]` comment block appended before the generated `time_zone` line.
 const CRON_COMMENT_BLOCK: &str = "

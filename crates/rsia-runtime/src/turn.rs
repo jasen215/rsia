@@ -50,10 +50,10 @@ use rsia_core::tools::policy::{ApprovalNotice, ToolGateOutcome, ToolInvocation};
 use rsia_core::turn::{
     AbortCause, AbortCell, BudgetDimension, Clock, CompletionClass, ContinuationCounter,
     ContinuationPrompt, DELTA_FLUSH_BYTES, DELTA_FLUSH_MS, DeltaFrame, IdSource,
-    MAX_STREAM_OUTPUT_BYTES, Meter, REQUEST_MAX_OUTPUT_TOKENS, SNAPSHOT_CLEAR_TEXT,
-    SessionBudgetDimension, SessionMeter, SessionUsage, SnapshotDecision, SnapshotPlan,
-    TurnOutcome, classify_completion, exceeded_dimension, output_cap, plan_snapshot,
-    provider_error_mapping, remaining_wall_ms, turn_usage,
+    MAX_STREAM_OUTPUT_BYTES, Meter, SNAPSHOT_CLEAR_TEXT, SessionBudgetDimension, SessionMeter,
+    SessionUsage, SnapshotDecision, SnapshotPlan, TurnOutcome, classify_completion,
+    exceeded_dimension, output_cap, plan_snapshot, provider_error_mapping, remaining_wall_ms,
+    turn_usage,
 };
 use rsia_extension::{
     CallCtx, CancelToken, Completion, CompletionRequest, FinishReason, Limits, Provider,
@@ -806,9 +806,9 @@ pub(crate) async fn run_turn(
             );
             let budget_hit = exceeded_dimension(&limits, &consumed.budget);
             if budget_hit.is_some() || call_cap == 0 || remaining_wall == 0 {
-                // `cap == 0` is not always a tokens_out budget hit: the cap is also
-                // clamped by the model's own limit and `REQUEST_MAX_OUTPUT_TOKENS`,
-                // so it is logged as `cap` rather than mislabelled `tokens_out`.
+                // A nonzero `tokens_out` at or below the meter reports
+                // `tokens_out` above; a zero cap here is only the defensive
+                // fallback, so it is logged as `cap` rather than mislabelled.
                 let dimension = budget_hit
                     .map(BudgetDimension::as_str)
                     .unwrap_or(if call_cap == 0 { "cap" } else { "wall" });
@@ -2702,11 +2702,11 @@ async fn stream_completion(
 ///
 /// An absent `BudgetOverride` freezes [`Budget::default`], and the metering
 /// layer reads its zeros as "no limit". The call is still bounded by the
-/// model's own limit and [`REQUEST_MAX_OUTPUT_TOKENS`]; only an explicit
-/// non-zero limit can exhaust the turn budget before the provider runs.
+/// model's own limit; only an explicit non-zero limit can exhaust the turn
+/// budget before the provider runs.
 fn turn_output_cap(limits: &Budget, used_tokens_out: u64, model_max_output_tokens: u32) -> u64 {
     if limits.tokens_out == 0 {
-        u64::from(model_max_output_tokens).min(REQUEST_MAX_OUTPUT_TOKENS)
+        u64::from(model_max_output_tokens)
     } else {
         output_cap(limits.tokens_out, used_tokens_out, model_max_output_tokens)
     }
@@ -3336,6 +3336,22 @@ mod tests {
         assert!(!tool_rounds_exhausted(2, 3));
         assert!(tool_rounds_exhausted(3, 3));
         assert!(tool_rounds_exhausted(4, 3));
+    }
+
+    #[test]
+    fn a_zero_turn_budget_uses_the_model_cap() {
+        assert_eq!(turn_output_cap(&Budget::default(), 10_000, 65_536), 65_536);
+        assert_eq!(turn_output_cap(&Budget::default(), 10_000, 4_096), 4_096);
+    }
+
+    #[test]
+    fn a_nonzero_turn_budget_caps_at_the_remaining_budget() {
+        let limits = Budget {
+            tokens_out: 20_000,
+            ..Budget::default()
+        };
+        assert_eq!(turn_output_cap(&limits, 0, 65_536), 20_000);
+        assert_eq!(turn_output_cap(&limits, 20_000, 65_536), 0);
     }
 
     fn sink() -> TurnSink {

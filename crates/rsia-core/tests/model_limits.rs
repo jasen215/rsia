@@ -104,6 +104,22 @@ fn authoritative_catalog_overrides_a_larger_config() {
 }
 
 #[test]
+fn an_authoritative_catalog_lowers_a_larger_configured_output_cap() {
+    let resolved = resolve_model_limits(LimitsInput {
+        config_window: 1_000_000,
+        config_max_output_tokens: 65_536,
+        catalog: Some(&catalog(1_000_000, Some(1_000_000), Some(32_768))),
+        catalog_trust: CatalogTrust::Authoritative,
+        output_counts_in_window: true,
+        header: None,
+        endpoint_family: EndpointFamily::Remote,
+    })
+    .expect("limits resolve");
+    assert_eq!(resolved.limits.model_max_output_tokens, 32_768);
+    assert_eq!(resolved.limits.turn_output_reservation, 32_768);
+}
+
+#[test]
 fn advisory_catalog_never_overrides_an_explicit_config() {
     let resolved = resolve_model_limits(LimitsInput {
         config_window: 1_000_000,
