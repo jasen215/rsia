@@ -27,6 +27,10 @@ pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often the wait loop probes the socket.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+/// How long each launchd start-loop iteration waits for the socket before
+/// rechecking whether the job is still in the domain.
+const LAUNCHD_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
 /// What the manager reports about the unit and its process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceStatus {
@@ -220,13 +224,8 @@ impl Service {
         self.ensure_layout()?;
         self.write_unit()?;
         let report = self.report();
-        let stderr = self.load_and_start()?;
-        if !self.wait_until(true, START_TIMEOUT).await {
-            return Err(ServiceError::StartFailed {
-                stderr,
-                logs: self.spec.logs_dir(),
-            });
-        }
+        let stderr = self.load_and_start().await?;
+        self.wait_for_start(stderr).await?;
         Ok(report)
     }
 
@@ -235,57 +234,25 @@ impl Service {
             return Ok(());
         }
         self.validate_installed_unit()?;
-        let stderr = match self.spec.manager {
+        match self.spec.manager {
             ServiceManager::Launchd => {
-                let domain = self.launchd_domain();
-                let loaded = self
-                    .run("launchctl", &["print".to_string(), domain.clone()])?
-                    .success;
-                if loaded {
-                    self.checked("launchctl", &["kickstart".to_string(), domain])?
-                } else {
-                    let target = format!("gui/{}", self.paths.uid);
-                    let bootstrap = [
-                        "bootstrap".to_string(),
-                        target,
-                        self.unit_path().to_string_lossy().into_owned(),
-                    ];
-                    match self.checked("launchctl", &bootstrap) {
-                        Ok(output) => output,
-                        Err(error) => {
-                            // Another client may have loaded the unit between
-                            // our `print` and `bootstrap`; recheck before
-                            // reporting the original failure.
-                            let loaded_now = self
-                                .run("launchctl", &["print".to_string(), domain.clone()])?
-                                .success;
-                            if loaded_now {
-                                self.checked("launchctl", &["kickstart".to_string(), domain])?
-                            } else {
-                                return Err(error);
-                            }
-                        }
-                    }
-                }
-                .stderr
+                // `start` reports only success; `load_and_start` keeps the
+                // stderr for its report.
+                let _ = self.launchd_start(START_TIMEOUT).await?;
             }
             ServiceManager::Systemd => {
-                self.checked(
-                    "systemctl",
-                    &[
-                        "--user".to_string(),
-                        "start".to_string(),
-                        SYSTEMD_UNIT.to_string(),
-                    ],
-                )?
-                .stderr
+                let stderr = self
+                    .checked(
+                        "systemctl",
+                        &[
+                            "--user".to_string(),
+                            "start".to_string(),
+                            SYSTEMD_UNIT.to_string(),
+                        ],
+                    )?
+                    .stderr;
+                self.wait_for_start(stderr).await?;
             }
-        };
-        if !self.wait_until(true, START_TIMEOUT).await {
-            return Err(ServiceError::StartFailed {
-                stderr,
-                logs: self.spec.logs_dir(),
-            });
         }
         Ok(())
     }
@@ -384,11 +351,7 @@ impl Service {
         let installed = unit_path.exists();
         let running = if installed {
             match self.spec.manager {
-                ServiceManager::Launchd => {
-                    let domain = self.launchd_domain();
-                    self.run("launchctl", &["print".to_string(), domain])?
-                        .success
-                }
+                ServiceManager::Launchd => self.launchd_loaded(&self.launchd_domain())?,
                 ServiceManager::Systemd => {
                     self.run(
                         "systemctl",
@@ -425,8 +388,117 @@ impl Service {
         }
     }
 
+    fn start_failed(&self, stderr: String) -> ServiceError {
+        ServiceError::StartFailed {
+            stderr,
+            logs: self.spec.logs_dir(),
+        }
+    }
+
+    /// Wait for the socket within the start budget, reporting `stderr` on
+    /// failure.
+    async fn wait_for_start(&self, stderr: String) -> Result<(), ServiceError> {
+        if self.wait_until(true, START_TIMEOUT).await {
+            Ok(())
+        } else {
+            Err(self.start_failed(stderr))
+        }
+    }
+
+    /// Start the launchd job and reload it whenever it leaves the domain,
+    /// returning the last successful start command's stderr.
+    ///
+    /// The socket is the only success signal: in the `bootout` unload window,
+    /// `print`, `kickstart`, and `bootstrap` can all exit zero without leaving
+    /// a job that runs. Reload only when `print` shows the job is gone.
+    async fn launchd_start(&self, budget: Duration) -> Result<String, ServiceError> {
+        let deadline = tokio::time::Instant::now() + budget;
+        let domain = self.launchd_domain();
+        let mut stderr = String::new();
+
+        let mut loaded = self.launchd_loaded(&domain)?;
+        if loaded {
+            match self.launchd_kickstart(&domain) {
+                Ok(output) => stderr = output.stderr,
+                Err(error) => {
+                    if self.launchd_loaded(&domain)? {
+                        return Err(error);
+                    }
+                    loaded = false;
+                }
+            }
+        }
+        if !loaded {
+            match self.launchd_bootstrap_recheck(&domain)? {
+                Some(bootstrap_stderr) => stderr = bootstrap_stderr,
+                None => stderr = self.launchd_kickstart(&domain)?.stderr,
+            }
+        }
+
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait = LAUNCHD_RETRY_INTERVAL.min(deadline - now);
+            if self.wait_until(true, wait).await {
+                return Ok(stderr);
+            }
+            // Do not touch launchd once the budget is spent.
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            if !self.launchd_loaded(&domain)?
+                && let Some(bootstrap_stderr) = self.launchd_bootstrap_recheck(&domain)?
+            {
+                stderr = bootstrap_stderr;
+            }
+        }
+        Err(self.start_failed(stderr))
+    }
+
+    fn launchd_target(&self) -> String {
+        format!("gui/{}", self.paths.uid)
+    }
+
     fn launchd_domain(&self) -> String {
-        format!("gui/{}/{}", self.paths.uid, self.spec.manager.label())
+        format!("{}/{}", self.launchd_target(), self.spec.manager.label())
+    }
+
+    fn launchd_loaded(&self, domain: &str) -> Result<bool, ServiceError> {
+        Ok(self
+            .run("launchctl", &["print".to_string(), domain.to_string()])?
+            .success)
+    }
+
+    fn launchd_kickstart(&self, domain: &str) -> Result<RunOutput, ServiceError> {
+        self.checked("launchctl", &["kickstart".to_string(), domain.to_string()])
+    }
+
+    fn launchd_bootstrap(&self) -> Result<RunOutput, ServiceError> {
+        self.checked(
+            "launchctl",
+            &[
+                "bootstrap".to_string(),
+                self.launchd_target(),
+                self.unit_path().to_string_lossy().into_owned(),
+            ],
+        )
+    }
+
+    /// Run `bootstrap`; a failure after another client loaded the job returns
+    /// `None`, while a failure with the job still absent is an error.
+    fn launchd_bootstrap_recheck(&self, domain: &str) -> Result<Option<String>, ServiceError> {
+        match self.launchd_bootstrap() {
+            Ok(output) => Ok(Some(output.stderr)),
+            Err(error) => {
+                if self.launchd_loaded(domain)? {
+                    Ok(None)
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 
     fn ensure_layout(&self) -> Result<(), ServiceError> {
@@ -443,20 +515,12 @@ impl Service {
         set_mode(&path, 0o600)
     }
 
-    fn load_and_start(&self) -> Result<String, ServiceError> {
+    async fn load_and_start(&self) -> Result<String, ServiceError> {
         match self.spec.manager {
             ServiceManager::Launchd => {
                 let domain = self.launchd_domain();
                 let _ = self.run("launchctl", &["bootout".to_string(), domain])?;
-                self.checked(
-                    "launchctl",
-                    &[
-                        "bootstrap".to_string(),
-                        format!("gui/{}", self.paths.uid),
-                        self.unit_path().to_string_lossy().into_owned(),
-                    ],
-                )
-                .map(|output| output.stderr)
+                self.launchd_start(START_TIMEOUT).await
             }
             ServiceManager::Systemd => {
                 self.checked(

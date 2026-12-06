@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -55,6 +56,8 @@ impl CommandRunner for FakeRunner {
 struct ScriptedRunner {
     calls: Arc<Mutex<Vec<Vec<String>>>>,
     responses: Arc<Mutex<VecDeque<(String, bool, String)>>>,
+    always: Arc<Mutex<Vec<(String, bool, String)>>>,
+    reachable: Option<(String, Arc<AtomicBool>)>,
 }
 
 impl ScriptedRunner {
@@ -64,6 +67,17 @@ impl ScriptedRunner {
             .unwrap()
             .push_back((needle.to_string(), success, stderr.to_string()));
     }
+
+    fn always(&self, needle: &str, success: bool, stderr: &str) {
+        self.always
+            .lock()
+            .unwrap()
+            .push((needle.to_string(), success, stderr.to_string()));
+    }
+
+    fn reachable_after(&mut self, needle: &str, flag: Arc<AtomicBool>) {
+        self.reachable = Some((needle.to_string(), flag));
+    }
 }
 
 impl CommandRunner for ScriptedRunner {
@@ -71,23 +85,47 @@ impl CommandRunner for ScriptedRunner {
         let mut call = vec![program.to_string()];
         call.extend(args.iter().cloned());
         self.calls.lock().unwrap().push(call);
-        let mut responses = self.responses.lock().unwrap();
-        let index = responses
-            .iter()
-            .position(|(needle, _, _)| args.iter().any(|arg| arg == needle));
-        if let Some(index) = index {
-            let (_, success, stderr) = responses.remove(index).unwrap();
-            return Ok(RunOutput {
-                success,
-                stdout: String::new(),
-                stderr,
-            });
+        let output = {
+            let mut responses = self.responses.lock().unwrap();
+            let index = responses
+                .iter()
+                .position(|(needle, _, _)| args.iter().any(|arg| arg == needle));
+            if let Some(index) = index {
+                let (_, success, stderr) = responses.remove(index).unwrap();
+                RunOutput {
+                    success,
+                    stdout: String::new(),
+                    stderr,
+                }
+            } else {
+                let fallback = self
+                    .always
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(needle, _, _)| args.iter().any(|arg| arg == needle))
+                    .map(|(_, success, stderr)| (*success, stderr.clone()));
+                match fallback {
+                    Some((success, stderr)) => RunOutput {
+                        success,
+                        stdout: String::new(),
+                        stderr,
+                    },
+                    None => RunOutput {
+                        success: true,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    },
+                }
+            }
+        };
+        if output.success
+            && let Some((needle, flag)) = &self.reachable
+            && args.iter().any(|arg| arg == needle)
+        {
+            flag.store(true, Ordering::SeqCst);
         }
-        Ok(RunOutput {
-            success: true,
-            stdout: String::new(),
-            stderr: String::new(),
-        })
+        Ok(output)
     }
 }
 
@@ -115,6 +153,35 @@ impl SocketStateProbe for FakeProbe {
             }
         })
     }
+}
+
+#[derive(Clone)]
+struct FlagProbe(Arc<AtomicBool>);
+
+impl SocketStateProbe for FlagProbe {
+    fn state(&self) -> StateFuture<'_> {
+        Box::pin(async move {
+            if self.0.load(Ordering::SeqCst) {
+                SocketState::Reachable
+            } else {
+                SocketState::Unreachable
+            }
+        })
+    }
+}
+
+fn count(calls: &[Vec<String>], needle: &str) -> usize {
+    calls
+        .iter()
+        .filter(|call| call.iter().any(|arg| arg == needle))
+        .count()
+}
+
+fn assert_no_kill_flag(calls: &[Vec<String>]) {
+    assert!(
+        calls.iter().all(|call| !call.iter().any(|arg| arg == "-k")),
+        "{calls:?}"
+    );
 }
 
 fn occupied() -> SocketState {
@@ -256,24 +323,120 @@ async fn start_with_an_occupied_socket_and_no_unit_succeeds() {
     assert!(!service.unit_path().exists());
 }
 
+#[tokio::test]
+async fn systemd_start_never_runs_the_launchd_loop() {
+    let home = tempfile::tempdir().unwrap();
+    let runner = FakeRunner::default();
+    let service = service(
+        ServiceManager::Systemd,
+        home.path(),
+        [free(), occupied()],
+        runner.clone(),
+        FakeSignaller::default(),
+    );
+    write_unit(&service);
+    ServiceControl::start(&service).await.unwrap();
+    let calls = runner.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![vec![
+            "systemctl".to_string(),
+            "--user".to_string(),
+            "start".to_string(),
+            "rsia.service".to_string()
+        ]],
+        "{calls:?}"
+    );
+}
+
 #[test]
 fn the_budgets_match_the_contract() {
     assert_eq!(START_TIMEOUT, Duration::from_secs(30));
     assert_eq!(STOP_TIMEOUT, Duration::from_secs(10));
 }
 
-fn launchd_service(home: &Path, probe: FakeProbe, runner: ScriptedRunner) -> Service {
+fn launchd_service_with(
+    home: &Path,
+    probe: Box<dyn SocketStateProbe>,
+    runner: ScriptedRunner,
+) -> Service {
     Service::with_seams(
         spec(ServiceManager::Launchd),
         paths(home),
         Box::new(runner),
-        Box::new(probe),
+        probe,
         Box::new(FakeSignaller::default()),
     )
 }
 
+fn launchd_service(home: &Path, probe: FakeProbe, runner: ScriptedRunner) -> Service {
+    launchd_service_with(home, Box::new(probe), runner)
+}
+
 fn scripted_probe(answers: impl IntoIterator<Item = SocketState>) -> FakeProbe {
     FakeProbe(Arc::new(Mutex::new(answers.into_iter().collect())))
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_reloads_after_the_bootout_window() {
+    let home = tempfile::tempdir().unwrap();
+    let reachable = Arc::new(AtomicBool::new(false));
+    let mut runner = ScriptedRunner::default();
+    runner.reachable_after("bootstrap", Arc::clone(&reachable));
+    runner.queue("print", true, "");
+    runner.queue("kickstart", true, "");
+    runner.queue("print", false, "");
+    runner.queue("bootstrap", true, "");
+    let service = launchd_service_with(
+        home.path(),
+        Box::new(FlagProbe(Arc::clone(&reachable))),
+        runner.clone(),
+    );
+    write_unit(&service);
+    ServiceControl::start(&service).await.unwrap();
+    let calls = runner.calls.lock().unwrap().clone();
+    assert_eq!(count(&calls, "kickstart"), 1, "{calls:?}");
+    assert_eq!(count(&calls, "bootstrap"), 1, "{calls:?}");
+    assert_no_kill_flag(&calls);
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_bootstraps_a_missing_job_and_waits_for_the_socket() {
+    let home = tempfile::tempdir().unwrap();
+    let reachable = Arc::new(AtomicBool::new(false));
+    let mut runner = ScriptedRunner::default();
+    runner.reachable_after("bootstrap", Arc::clone(&reachable));
+    runner.queue("print", false, "");
+    runner.queue("bootstrap", true, "");
+    let service = launchd_service_with(
+        home.path(),
+        Box::new(FlagProbe(Arc::clone(&reachable))),
+        runner.clone(),
+    );
+    write_unit(&service);
+    ServiceControl::start(&service).await.unwrap();
+    let calls = runner.calls.lock().unwrap().clone();
+    assert_eq!(count(&calls, "bootstrap"), 1, "{calls:?}");
+    assert_eq!(count(&calls, "kickstart"), 0, "{calls:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_retries_a_job_that_never_appears_within_the_budget() {
+    let home = tempfile::tempdir().unwrap();
+    let reachable = Arc::new(AtomicBool::new(false));
+    let runner = ScriptedRunner::default();
+    runner.always("print", false, "");
+    let service = launchd_service_with(home.path(), Box::new(FlagProbe(reachable)), runner.clone());
+    write_unit(&service);
+    let started = tokio::time::Instant::now();
+    let error = ServiceControl::start(&service).await.unwrap_err();
+    assert!(matches!(error, ServiceError::StartFailed { .. }), "{error}");
+    assert_eq!(started.elapsed(), START_TIMEOUT);
+    let calls = runner.calls.lock().unwrap().clone();
+    let bootstraps = count(&calls, "bootstrap");
+    // One initial attempt plus at most one reload per retry interval.
+    assert!((2..=31).contains(&bootstraps), "{bootstraps}: {calls:?}");
+    assert_eq!(count(&calls, "kickstart"), 0, "{calls:?}");
 }
 
 #[tokio::test]
@@ -297,37 +460,27 @@ async fn start_kickstarts_a_loaded_job_without_the_kill_flag() {
         ]),
         "{calls:?}"
     );
-    assert!(
-        calls.iter().all(|call| !call.iter().any(|arg| arg == "-k")),
-        "{calls:?}"
-    );
+    assert_no_kill_flag(&calls);
+    assert_eq!(count(&calls, "kickstart"), 1, "{calls:?}");
+    assert_eq!(count(&calls, "bootstrap"), 0, "{calls:?}");
 }
 
 #[tokio::test]
 async fn a_bootstrap_race_rechecks_and_kickstarts() {
     let home = tempfile::tempdir().unwrap();
-    let runner = ScriptedRunner::default();
+    let reachable = Arc::new(AtomicBool::new(false));
+    let mut runner = ScriptedRunner::default();
+    runner.reachable_after("kickstart", Arc::clone(&reachable));
     runner.queue("print", false, "");
     runner.queue("bootstrap", false, "already bootstrapped");
     runner.queue("print", true, "");
-    let service = launchd_service(
-        home.path(),
-        scripted_probe([free(), free(), occupied()]),
-        runner.clone(),
-    );
+    let service = launchd_service_with(home.path(), Box::new(FlagProbe(reachable)), runner.clone());
     write_unit(&service);
     ServiceControl::start(&service).await.unwrap();
     let calls = runner.calls.lock().unwrap().clone();
-    assert!(
-        calls
-            .iter()
-            .any(|call| call.contains(&"kickstart".to_string())),
-        "{calls:?}"
-    );
-    assert!(
-        calls.iter().all(|call| !call.iter().any(|arg| arg == "-k")),
-        "{calls:?}"
-    );
+    assert_eq!(count(&calls, "bootstrap"), 1, "{calls:?}");
+    assert_eq!(count(&calls, "kickstart"), 1, "{calls:?}");
+    assert_no_kill_flag(&calls);
 }
 
 #[tokio::test]
@@ -337,23 +490,32 @@ async fn a_failed_bootstrap_without_a_loaded_job_is_reported() {
     runner.queue("print", false, "");
     runner.queue("bootstrap", false, "load failed");
     runner.queue("print", false, "");
-    let service = launchd_service(home.path(), scripted_probe([free()]), runner);
+    let service = launchd_service(home.path(), scripted_probe([free()]), runner.clone());
     write_unit(&service);
     let error = ServiceControl::start(&service).await.unwrap_err();
     assert!(matches!(error, ServiceError::ManagerFailed { .. }));
     assert!(error.to_string().contains("load failed"), "{error}");
+    let calls = runner.calls.lock().unwrap().clone();
+    assert_eq!(count(&calls, "bootstrap"), 1, "{calls:?}");
+    assert_eq!(count(&calls, "print"), 2, "{calls:?}");
 }
 
 #[tokio::test(start_paused = true)]
 async fn start_waits_for_the_socket_within_the_start_budget() {
     let home = tempfile::tempdir().unwrap();
     let runner = ScriptedRunner::default();
-    let service = launchd_service(home.path(), scripted_probe([free()]), runner);
+    runner.always("print", true, "");
+    let service = launchd_service(home.path(), scripted_probe([free()]), runner.clone());
     write_unit(&service);
     let started = tokio::time::Instant::now();
     let error = ServiceControl::start(&service).await.unwrap_err();
     assert!(matches!(error, ServiceError::StartFailed { .. }));
     assert_eq!(started.elapsed(), START_TIMEOUT);
+    let calls = runner.calls.lock().unwrap().clone();
+    assert_eq!(count(&calls, "kickstart"), 1, "{calls:?}");
+    assert_eq!(count(&calls, "bootstrap"), 0, "{calls:?}");
+    // One initial print plus one per retry interval before the deadline.
+    assert_eq!(count(&calls, "print"), 30, "{calls:?}");
 }
 
 #[tokio::test(start_paused = true)]
