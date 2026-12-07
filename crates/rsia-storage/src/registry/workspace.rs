@@ -705,7 +705,7 @@ fn name_taken(
         .any(|entry| Some(&entry.workspace_id) != except.as_ref() && name_key(&entry.name) == key)
 }
 
-fn available_name(
+pub(crate) fn available_name(
     file: &rsia_protocol::WorkspaceListFile,
     base: &str,
 ) -> Result<String, RegistryError> {

@@ -14,6 +14,7 @@ impl RegistryService {
         // reading a file and upserting its row.
         let _writer = self.lock_writer();
         let mut report = ReconcileReport::default();
+        self.recover_missing_workspace_list()?;
         self.reconcile_workspaces(&mut report)?;
         self.reconcile_sessions(&mut report)?;
         report.unbound_sessions.sort();
@@ -34,8 +35,10 @@ impl RegistryService {
         Ok(())
     }
 
-    /// Project `workspace_list.json`. The file is never rewritten here; a
-    /// corrupt file is an error and leaves the previous rows in place.
+    /// Project `workspace_list.json`. The file is written only when it was
+    /// absent and recovery rebuilt it; an existing or corrupt file is never
+    /// rewritten. A corrupt file is an error and leaves the previous rows in
+    /// place.
     fn reconcile_workspaces(&self, report: &mut ReconcileReport) -> Result<(), RegistryError> {
         let file = self.load_workspace_list()?;
         self.project_workspace_list(&file)?;
