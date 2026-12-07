@@ -286,7 +286,6 @@ async fn a_personal_create_writes_the_drafts_and_a_fixed_agent() {
     assert_eq!(added.len(), 1, "one registration");
     let params = &added[0].params;
     assert_eq!(params["id"], "article");
-    assert_eq!(params["marker"], false);
     assert_eq!(params["name"], Value::Null);
     assert_eq!(
         params["path"].as_str().expect("path"),

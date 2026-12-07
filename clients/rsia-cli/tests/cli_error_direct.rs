@@ -200,6 +200,7 @@ fn a_foreign_subcommand_flag_is_clap_direct() {
         &["agent", "list", "--workspace-root", "/x"][..],
         &["workspace", "list", "--data-root", "/x"][..],
         &["workspace", "add", "/w/proj", "--workspace-root", "/x"][..],
+        &["workspace", "add", "/w/proj", "--marker"][..],
         &["workspace", "remove", "proj", "--bind-workspace", "x"][..],
         &["ask", "hi", "--bind-workspace", "w"][..],
         &["status", "--bind-workspace", "w"][..],

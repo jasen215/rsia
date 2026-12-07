@@ -346,10 +346,8 @@ pub(crate) struct WorkspaceListArgs {
     pub(crate) words: Vec<String>,
 }
 
-/// `workspace add <path> [--to <handle>|--id <id>] [--name <n>] [--mode <m>]
-/// [--marker]`.
-// Every value flag keeps a leading hyphen in its value, as the legacy parser
-// did; `--marker` counts occurrences so a repeat keeps the CLI's own wording.
+/// `workspace add <path> [--to <handle>|--id <id>] [--name <n>] [--mode <m>]`.
+// Every value flag keeps a leading hyphen in its value, as the legacy parser did.
 #[derive(Debug, clap::Args)]
 pub(crate) struct WorkspaceAddArgs {
     /// add the path as an extra root of this workspace
@@ -364,9 +362,6 @@ pub(crate) struct WorkspaceAddArgs {
     /// root mode: ro or rw
     #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "ro|rw")]
     pub(crate) mode: Vec<String>,
-    /// write .rsia/WORKSPACE.md
-    #[arg(long, action = ArgAction::Count)]
-    pub(crate) marker: u8,
     /// directory to register
     #[arg(value_name = "path", num_args = 0..)]
     pub(crate) words: Vec<String>,

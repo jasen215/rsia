@@ -176,7 +176,6 @@ async fn register(
             json!({
                 "path": path.display().to_string(),
                 "id": id,
-                "marker": false,
                 "idempotency_key": key.as_str(),
             }),
         )

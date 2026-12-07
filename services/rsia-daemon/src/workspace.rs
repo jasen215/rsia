@@ -180,7 +180,7 @@ impl Handler for WorkspaceAddHandler {
                     id: params.id,
                     name: params.name,
                     mode: params.mode,
-                    write_marker: params.marker.unwrap_or(false),
+                    write_marker: false,
                 })
                 .map_err(wire)?;
             encode(view(&workspace))
@@ -407,17 +407,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn add_with_marker_writes_only_the_marker() {
+    async fn add_writes_nothing_into_the_project_directory() {
         let fixture = Fixture::new();
         let path = fixture.project();
-        let view = call(&fixture.add(), json!({"path": path, "marker": true}))
-            .await
-            .unwrap();
-        let marker = fixture.project.join(".rsia/WORKSPACE.md");
-        let text = std::fs::read_to_string(marker).expect("marker");
-        assert!(text.contains(view["handle"].as_str().unwrap()));
-        assert_eq!(std::fs::read_dir(&fixture.project).unwrap().count(), 1);
-        assert!(!fixture.project.join("Cargo.toml").exists());
+        call(&fixture.add(), json!({"path": path})).await.unwrap();
+        assert_eq!(
+            std::fs::read_dir(&fixture.project).unwrap().count(),
+            0,
+            "workspace.add must not write into the project directory"
+        );
     }
 
     #[tokio::test]

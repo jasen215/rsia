@@ -44,14 +44,12 @@ async fn execute(command: WorkspaceCommand) -> Result<(), CliError> {
             id,
             name,
             mode,
-            marker,
             json,
             connection,
         } => {
             let client = connect(&connection).await?;
             let mut params = json!({
                 "path": path.display().to_string(),
-                "marker": marker,
                 "idempotency_key": new_key(),
             });
             set(&mut params, "to", to.map(Value::from));

@@ -671,3 +671,16 @@ fn credential_put_rejects_an_empty_or_oversized_value_without_echoing_it() {
     assert_eq!(error.code, ErrorCode::InvalidParams);
     assert_eq!(error.details.unwrap()["path"], "params.value");
 }
+
+#[test]
+fn workspace_add_rejects_the_removed_marker_key() {
+    // `validate_params` rejects a key that is not in `FIELDS` before deserialising,
+    // so the marker value never reaches serde and one value covers all three.
+    let error = validate_params::<WorkspaceAddParams>(&json!({"path": "/tmp/x", "marker": false}))
+        .expect_err("marker is not a field");
+    assert_eq!(error.code, ErrorCode::InvalidParams);
+    assert_eq!(error.details.unwrap()["path"], "params.marker");
+    let parsed: WorkspaceAddParams =
+        validate_params(&json!({"path": "/tmp/x"})).expect("omitting marker is the new shape");
+    assert_eq!(parsed.path, "/tmp/x");
+}
