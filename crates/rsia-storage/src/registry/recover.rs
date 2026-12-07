@@ -232,7 +232,12 @@ impl RegistryService {
             accepted_roots.extend(roots.into_iter().map(|root| root.path));
         }
 
-        file.revision = file.next_revision();
+        // An empty reconstruction keeps revision 0, exactly like the old
+        // "absent means an empty document" write. A non-empty reconstruction
+        // is a real first write and bumps once.
+        if !file.workspaces.is_empty() {
+            file.revision = file.next_revision();
+        }
         tracing::info!(
             "workspace_list.recovered entries={} skipped={}",
             file.workspaces.len(),
