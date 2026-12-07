@@ -6,6 +6,7 @@
 //! `workspace_list.json` and reports session directories without a row.
 
 use super::{ReconcileReport, RegistryError, RegistryService};
+use rsia_protocol::WorkspaceListFile;
 
 impl RegistryService {
     /// Run one reconciliation pass over workspaces and sessions.
@@ -14,7 +15,8 @@ impl RegistryService {
         // reading a file and upserting its row.
         let _writer = self.lock_writer();
         let mut report = ReconcileReport::default();
-        self.reconcile_workspaces(&mut report)?;
+        let file = self.recover_missing_workspace_list()?;
+        self.reconcile_workspaces(&file, &mut report)?;
         self.reconcile_sessions(&mut report)?;
         report.unbound_sessions.sort();
         self.mark_reconciled();
@@ -34,11 +36,15 @@ impl RegistryService {
         Ok(())
     }
 
-    /// Project `workspace_list.json`. The file is never rewritten here; a
-    /// corrupt file is an error and leaves the previous rows in place.
-    fn reconcile_workspaces(&self, report: &mut ReconcileReport) -> Result<(), RegistryError> {
-        let file = self.load_workspace_list()?;
-        self.project_workspace_list(&file)?;
+    /// Project the list recovery returned. Recovery has already read or
+    /// rebuilt the file, so this pass only projects it; a corrupt file is an
+    /// error and leaves the previous rows in place.
+    fn reconcile_workspaces(
+        &self,
+        file: &WorkspaceListFile,
+        report: &mut ReconcileReport,
+    ) -> Result<(), RegistryError> {
+        self.project_workspace_list(file)?;
         report.workspaces_upserted = u32::try_from(file.workspaces.len()).unwrap_or(u32::MAX);
         Ok(())
     }

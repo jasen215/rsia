@@ -217,7 +217,7 @@ fn workspace_and_prose_files_are_not_part_of_the_publication() {
     deployment_toml(noisy.path(), "[agents.scout]\nname = \"Scout\"\n");
     let workspace = noisy.path().join("workspaces").join("other");
     std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::write(workspace.join("WORKSPACE.md"), "---\nbogus: 1\n---\n").unwrap();
+    std::fs::write(workspace.join("notes.md"), "---\nbogus: 1\n---\n").unwrap();
     std::fs::write(noisy.path().join("USER.md"), "---\nbogus: 1\n---\n").unwrap();
     std::fs::write(noisy.path().join("SOUL.md"), "---\nbogus: 1\n---\n").unwrap();
 

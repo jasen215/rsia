@@ -17,6 +17,7 @@ mod paths;
 mod port;
 mod preset;
 mod reconcile;
+mod recover;
 mod sandbox;
 mod session;
 mod session_create;

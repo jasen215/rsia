@@ -653,7 +653,7 @@ impl RegistryService {
     }
 
     /// Refuse a root that overlaps any listed workspace, except `target`.
-    fn check_root_available(
+    pub(crate) fn check_root_available(
         &self,
         file: &rsia_protocol::WorkspaceListFile,
         root: &Path,
@@ -679,7 +679,7 @@ impl RegistryService {
 }
 
 /// The list entry form of a workspace.
-fn entry_from_workspace(workspace: &Workspace) -> WorkspaceEntry {
+pub(crate) fn entry_from_workspace(workspace: &Workspace) -> WorkspaceEntry {
     WorkspaceEntry {
         workspace_id: workspace.id.clone(),
         name: workspace.name.clone(),
@@ -705,7 +705,7 @@ fn name_taken(
         .any(|entry| Some(&entry.workspace_id) != except.as_ref() && name_key(&entry.name) == key)
 }
 
-fn available_name(
+pub(crate) fn available_name(
     file: &rsia_protocol::WorkspaceListFile,
     base: &str,
 ) -> Result<String, RegistryError> {
