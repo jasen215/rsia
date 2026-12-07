@@ -5,9 +5,10 @@ mod support;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use rsia_core::domain::WorkspaceRoot;
 use rsia_protocol::{
-    AgentId, Event, EventId, SessionEvent, SessionHeader, SessionId, Timestamp, WorkspaceId,
-    WorkspaceListFile,
+    AgentId, Event, EventId, RootMode, SessionEvent, SessionHeader, SessionId, Timestamp,
+    WorkspaceId, WorkspaceListFile,
 };
 use rsia_storage::JsonlEventStore;
 use rsia_storage::import_session_rows;
@@ -362,4 +363,114 @@ fn an_unreadable_header_is_skipped() {
     let items = r.list_workspaces(None, 10).expect("list").page.items;
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].primary_root, good);
+}
+
+fn write_definition(
+    paths: &rsia_storage::DataPaths,
+    id: &WorkspaceId,
+    generation: u64,
+    roots_json: &str,
+    created_at: i64,
+) {
+    let dir = paths.workspaces.join(id.as_str()).join("generations");
+    std::fs::create_dir_all(&dir).expect("generations");
+    std::fs::write(
+        dir.join(format!("{generation}.json")),
+        format!(
+            r#"{{"schema":"rsia.workspace-generation/v1","workspace_id":"{id}","generation":{generation},"roots":{roots_json},"created_at":{created_at}}}"#
+        ),
+    )
+    .expect("definition");
+}
+
+#[test]
+fn a_definition_file_wins_over_the_session_headers() {
+    let (dir, r) = service();
+    let id = WorkspaceId::parse("proj").unwrap();
+    let primary = fake_root(&dir, "def-primary");
+    let aux = fake_root(&dir, "def-aux");
+    let roots = format!(
+        r#"[{{"path":"{}","mode":"rw","primary":true}},{{"path":"{}","mode":"ro","primary":false}}]"#,
+        primary.to_string_lossy(),
+        aux.to_string_lossy()
+    );
+    write_definition(r.paths(), &id, 2, &roots, 500);
+    let generations = r.paths().workspaces.join(id.as_str()).join("generations");
+    // The headers are unusable as a source; the definition still wins.
+    append(
+        r.store(),
+        header(&id, Some(PathBuf::from("relative/path")), 9, 1),
+    );
+    append(r.store(), header(&id, None, 9, 2));
+
+    r.reconcile().expect("reconcile");
+
+    let entry = r.get_workspace(id.clone()).expect("workspace");
+    assert_eq!(entry.generation, 2);
+    assert_eq!(entry.primary_root, primary);
+    assert_eq!(
+        entry.roots,
+        vec![
+            WorkspaceRoot {
+                path: primary,
+                mode: RootMode::Rw,
+                primary: true,
+            },
+            WorkspaceRoot {
+                path: aux,
+                mode: RootMode::Ro,
+                primary: false,
+            },
+        ]
+    );
+    assert_eq!(entry.created_at, Timestamp::from_millis(500));
+    assert_eq!(std::fs::read_dir(&generations).expect("dir").count(), 1);
+}
+
+#[test]
+fn a_corrupt_definition_falls_back_to_the_headers() {
+    let (dir, r) = service();
+    let id = WorkspaceId::parse("proj").unwrap();
+    let generations = r.paths().workspaces.join(id.as_str()).join("generations");
+    std::fs::create_dir_all(&generations).expect("generations");
+    std::fs::write(generations.join("1.json"), b"{not json").expect("corrupt");
+    let cwd = fake_root(&dir, "fallback");
+    append(r.store(), header(&id, Some(cwd.clone()), 1, 1));
+
+    r.reconcile()
+        .expect("recovery must not fail on a corrupt definition");
+
+    let entry = r.get_workspace(id).expect("workspace");
+    assert_eq!(entry.primary_root, cwd);
+    assert_eq!(entry.generation, 2);
+    assert!(generations.join("2.json").is_file());
+}
+
+#[test]
+fn a_definition_without_exactly_one_primary_falls_back_to_the_headers() {
+    let (dir, r) = service();
+    let id = WorkspaceId::parse("proj").unwrap();
+    let first = fake_root(&dir, "first");
+    let second = fake_root(&dir, "second");
+    let roots = format!(
+        r#"[{{"path":"{}","mode":"rw","primary":true}},{{"path":"{}","mode":"rw","primary":true}}]"#,
+        first.to_string_lossy(),
+        second.to_string_lossy()
+    );
+    write_definition(r.paths(), &id, 1, &roots, 10);
+    let cwd = fake_root(&dir, "header-root");
+    append(r.store(), header(&id, Some(cwd.clone()), 1, 20));
+
+    r.reconcile().expect("reconcile");
+
+    let entry = r.get_workspace(id).expect("workspace");
+    assert_eq!(entry.primary_root, cwd);
+    assert_eq!(entry.generation, 2);
+    assert!(
+        r.paths()
+            .workspaces
+            .join(entry.id.as_str())
+            .join("generations/2.json")
+            .is_file()
+    );
 }

@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use rsia_core::domain::WorkspaceRoot;
 use rsia_protocol::{RootMode, Timestamp, WorkspaceEntry, WorkspaceId, WorkspaceListFile};
 
+use super::generation::WorkspaceGenerationFile;
 use super::paths::{path_leaf, roots_overlap};
 use super::workspace::available_name;
 use super::workspace_list::records_from_roots;
@@ -58,6 +59,24 @@ impl Group {
 }
 
 impl Candidate {
+    fn from_definition(definition: WorkspaceGenerationFile) -> Option<Self> {
+        if definition.roots.iter().filter(|root| root.primary).count() != 1 {
+            return None;
+        }
+        let primary_index = definition.roots.iter().position(|root| root.primary)?;
+        if !is_usable_absolute(&definition.roots[primary_index].path) {
+            return None;
+        }
+        let primary_root = definition.roots[primary_index].path.clone();
+        Some(Self {
+            workspace_id: definition.workspace_id,
+            roots: definition.roots,
+            primary_root,
+            created_at: definition.created_at,
+            generation: Some(definition.generation),
+        })
+    }
+
     fn from_headers(workspace_id: WorkspaceId, group: &Group) -> Option<Self> {
         let primary_root = group.best_cwd()?;
         let created_at = group.created_at?;
@@ -135,7 +154,22 @@ impl RegistryService {
         let group_count = groups.len();
         let mut candidates: Vec<Candidate> = groups
             .into_iter()
-            .filter_map(|(id, group)| Candidate::from_headers(id, &group))
+            .filter_map(|(id, group)| {
+                let definition = match self.latest_definition(id.clone()) {
+                    Ok(definition) => definition,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            workspace = %id,
+                            "workspace definition unreadable during recovery"
+                        );
+                        None
+                    }
+                };
+                definition
+                    .and_then(Candidate::from_definition)
+                    .or_else(|| Candidate::from_headers(id, &group))
+            })
             .collect();
         skipped += group_count - candidates.len();
         candidates.sort_by(|left, right| {

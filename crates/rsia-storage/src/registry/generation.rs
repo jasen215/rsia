@@ -127,12 +127,23 @@ impl RegistryService {
         })
     }
 
-    /// The file or row for exactly `workspace`, with no alias resolution.
-    fn direct_generation(
+    /// The highest generation's definition file, if one parses.
+    pub(crate) fn latest_definition(
+        &self,
+        id: WorkspaceId,
+    ) -> Result<Option<WorkspaceGenerationFile>, RegistryError> {
+        let Some(generation) = self.latest_generation(id.clone())? else {
+            return Ok(None);
+        };
+        self.read_generation_file(id, generation)
+    }
+
+    /// The file for exactly `workspace:generation`, with no alias resolution.
+    fn read_generation_file(
         &self,
         workspace: WorkspaceId,
         generation: u64,
-    ) -> Result<Option<ResolvedWorkspace>, RegistryError> {
+    ) -> Result<Option<WorkspaceGenerationFile>, RegistryError> {
         let path = self.workspace_generation_file(workspace.clone(), generation);
         if path.exists() {
             let bytes = fs::read(&path).map_err(|error| {
@@ -161,13 +172,24 @@ impl RegistryService {
                     ),
                 });
             }
-            return Ok(Some(ResolvedWorkspace {
+            return Ok(Some(file));
+        }
+        Ok(None)
+    }
+
+    /// The file for exactly `workspace`, with no alias resolution.
+    fn direct_generation(
+        &self,
+        workspace: WorkspaceId,
+        generation: u64,
+    ) -> Result<Option<ResolvedWorkspace>, RegistryError> {
+        Ok(self
+            .read_generation_file(workspace, generation)?
+            .map(|file| ResolvedWorkspace {
                 workspace_id: file.workspace_id,
                 generation: file.generation,
                 roots: file.roots,
-            }));
-        }
-        Ok(None)
+            }))
     }
 
     fn generation_upsert_row(
