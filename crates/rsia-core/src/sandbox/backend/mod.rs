@@ -36,6 +36,12 @@ use super::{
 pub mod bwrap;
 pub mod seatbelt;
 
+/// The fallback git author name when a workspace sets none (spec 232 §3.2).
+pub const FALLBACK_GIT_AUTHOR_NAME: &str = "rsia";
+
+/// The fallback git author email; `.invalid` is reserved and never routable.
+pub const FALLBACK_GIT_AUTHOR_EMAIL: &str = "agent@rsia.invalid";
+
 /// The sandbox temp path Bubblewrap binds each execution's private directory
 /// onto. Seatbelt needs no mount, so it uses the host directory instead.
 const EXEC_TMP: &str = bwrap::SELFTEST_TMP;
@@ -273,12 +279,18 @@ impl SandboxHandle {
         // Armed first: a failure after the directory exists must still remove it.
         let _guard = ExecDir(exec_dir.clone());
         create_private_dir(&exec_dir).map_err(|error| {
-            tracing::warn!(
-                path = %exec_dir.display(),
-                %error,
-                "could not create the private sandbox exec directory"
-            );
-            SandboxError::SandboxUnavailable
+            setup_failed(
+                &exec_dir,
+                &error,
+                "could not create the private sandbox exec directory",
+            )
+        })?;
+        write_fallback_gitconfig(&exec_dir).map_err(|error| {
+            setup_failed(
+                &exec_dir,
+                &error,
+                "could not write the fallback sandbox gitconfig",
+            )
         })?;
         self.launch(
             &request,
@@ -560,10 +572,17 @@ fn map_process_error(error: ProcessError) -> SandboxError {
     }
 }
 
+/// Map a private-file setup failure onto the caller's sandbox error.
+fn setup_failed(path: &Path, error: &std::io::Error, message: &str) -> SandboxError {
+    tracing::warn!(path = %path.display(), %error, "{message}");
+    SandboxError::SandboxUnavailable
+}
+
 /// Create `dir` and, on Unix, restrict it to the owner.
 ///
-/// The directory holds `HOME` and the XDG redirects for one call, so another
-/// local user must not be able to enter or list it.
+/// The directory holds `HOME`, the XDG redirects, and the fallback
+/// `$HOME/.gitconfig` for one call, so another local user must not be able to
+/// enter or list it.
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
@@ -572,6 +591,42 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+/// Write the per-execution global git identity into `dir`.
+///
+/// The file is `0600` from the moment it exists: it is the child's
+/// `$HOME/.gitconfig`, so another host user must not read or replace it
+/// between writing and execution.
+fn write_fallback_gitconfig(dir: &Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let path = dir.join(".gitconfig");
+    let mut file = open_private_file(&path, true)?;
+    writeln!(file, "[user]")?;
+    writeln!(file, "\tname = {FALLBACK_GIT_AUTHOR_NAME}")?;
+    writeln!(file, "\temail = {FALLBACK_GIT_AUTHOR_EMAIL}")?;
+    Ok(())
+}
+
+/// Open a file only the owner can read or write.
+///
+/// `create_new` is used for a name that may already exist from an earlier
+/// execution, so a planted symlink cannot redirect the write.
+fn open_private_file(path: &Path, create_new: bool) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if create_new {
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 /// Removes one private execution directory when it drops.

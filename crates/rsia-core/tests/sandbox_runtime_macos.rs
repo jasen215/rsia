@@ -2,9 +2,13 @@
 mod support;
 
 use rsia_core::sandbox::SandboxBackend;
+use rsia_core::sandbox::{FALLBACK_GIT_AUTHOR_EMAIL, FALLBACK_GIT_AUTHOR_NAME};
 use rsia_core::sandbox::{NetworkEgress, Platform, SandboxConfig, ScratchTmp};
 use rsia_protocol::SandboxMode;
-use support::sandbox::{fixture, fixture_with_config, program, run, session};
+use support::sandbox::{
+    assert_hostile_git_config_is_neutralized, fixture, fixture_with_config, git_author_ident,
+    host_git, init_git_repository, program, run, session,
+};
 
 fn require_seatbelt() {
     if std::process::Command::new("/usr/bin/sandbox-exec")
@@ -527,5 +531,60 @@ async fn private_tmp_chmod_scoped_macos() {
         .await
         .status,
         0
+    );
+}
+
+#[tokio::test]
+async fn a_hostile_repository_config_is_neutralized() {
+    require_seatbelt();
+    let fixture = fixture(Platform::MacOs);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    assert_hostile_git_config_is_neutralized(&session, &fixture.workspace).await;
+}
+
+#[tokio::test]
+async fn the_repository_identity_wins_over_the_fallback() {
+    require_seatbelt();
+    let fixture = fixture(Platform::MacOs);
+    init_git_repository(
+        &fixture.workspace,
+        &[
+            ("user.name", "Repo User"),
+            ("user.email", "repo@example.com"),
+        ],
+    );
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let ident = git_author_ident(&session, &fixture.workspace).await;
+    assert!(
+        ident.starts_with("Repo User <repo@example.com> "),
+        "{ident}"
+    );
+}
+
+#[tokio::test]
+async fn the_fallback_identity_applies_without_repository_identity() {
+    require_seatbelt();
+    let fixture = fixture(Platform::MacOs);
+    host_git(&fixture.workspace, &["init", "-q"]);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let ident = git_author_ident(&session, &fixture.workspace).await;
+    assert!(
+        ident.starts_with(&format!(
+            "{FALLBACK_GIT_AUTHOR_NAME} <{FALLBACK_GIT_AUTHOR_EMAIL}> "
+        )),
+        "{ident}"
+    );
+}
+
+#[tokio::test]
+async fn a_partial_repository_identity_uses_the_fallback_for_the_missing_field() {
+    require_seatbelt();
+    let fixture = fixture(Platform::MacOs);
+    init_git_repository(&fixture.workspace, &[("user.name", "Repo User")]);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let ident = git_author_ident(&session, &fixture.workspace).await;
+    assert!(
+        ident.starts_with(&format!("Repo User <{FALLBACK_GIT_AUTHOR_EMAIL}> ")),
+        "{ident}"
     );
 }

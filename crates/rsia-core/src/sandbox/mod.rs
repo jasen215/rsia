@@ -31,7 +31,10 @@ pub mod text;
 pub mod types;
 
 pub use audit::{NoopAudit, SandboxAuditEvent, SandboxAuditKind, SandboxAuditSink};
-pub use backend::{CandidateBuilder, SandboxHandle, SystemCandidateBuilder};
+pub use backend::{
+    CandidateBuilder, FALLBACK_GIT_AUTHOR_EMAIL, FALLBACK_GIT_AUTHOR_NAME, SandboxHandle,
+    SystemCandidateBuilder,
+};
 pub use bridge::{
     AlwaysReadyBridge, BRIDGE_FAILURE_EXIT, BRIDGE_LISTEN, BRIDGE_PORT, BRIDGE_SOCKET_ENV,
     BRIDGE_STDERR_PREFIX, BRIDGE_SUBCOMMAND, BridgeFacts, BridgeProbe, BridgeProbeFailure,
