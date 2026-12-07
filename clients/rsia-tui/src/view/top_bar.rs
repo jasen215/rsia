@@ -7,10 +7,19 @@ use crate::TuiView;
 use crate::view::SEPARATOR;
 use crate::view::surface::{clean_single_line, truncate_display};
 
+/// The product name at the start of the top bar.
+///
+/// The drawing code splits the row on this prefix so the product name keeps
+/// the default style while the title and the counts are dimmed (spec 229).
+pub(crate) const BRAND: &str = "RSIA";
+
 /// The left half of the top bar, fitted into `reserve` display columns.
 ///
 /// `reserve` excludes the last column, which always carries the connection
 /// glyph. A segment is kept whole or dropped whole; the title yields first.
+/// The result always starts with [`BRAND`]: below the brand's own width it is
+/// a truncated brand with no title or counts. The draw path never reaches that
+/// case, because every drawn top bar reserves at least 19 columns.
 #[must_use]
 pub fn fitted(title: &str, mcp: Option<usize>, skills: Option<usize>, reserve: usize) -> String {
     let mut segments = Vec::with_capacity(2);
@@ -28,19 +37,22 @@ pub fn fitted(title: &str, mcp: Option<usize>, skills: Option<usize>, reserve: u
             format!("{SEPARATOR}{}", segments[..keep].join(SEPARATOR))
         };
         if title.is_empty() {
-            let text = format!("RSIA{suffix}");
+            let text = format!("{BRAND}{suffix}");
             if text.width() <= reserve {
                 return text;
             }
         } else {
-            let fixed_width = "RSIA".width() + SEPARATOR.width() + suffix.width();
+            let fixed_width = BRAND.width() + SEPARATOR.width() + suffix.width();
             if reserve > fixed_width {
                 let budget = u16::try_from(reserve - fixed_width).unwrap_or(u16::MAX);
-                return format!("RSIA{SEPARATOR}{}{suffix}", truncate_display(title, budget));
+                return format!(
+                    "{BRAND}{SEPARATOR}{}{suffix}",
+                    truncate_display(title, budget)
+                );
             }
         }
     }
-    truncate_display("RSIA", u16::try_from(reserve).unwrap_or(u16::MAX))
+    truncate_display(BRAND, u16::try_from(reserve).unwrap_or(u16::MAX))
 }
 
 /// The left half of the top bar for `view`, fitted into `reserve` columns.
