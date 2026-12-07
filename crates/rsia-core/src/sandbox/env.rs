@@ -1,8 +1,9 @@
 //! Environment sanitation for sandboxed shell execution (spec 53 §4.3).
 //!
 //! The child environment is not inherited. It is rebuilt from the p52
-//! passthrough list, with credential and runtime hooks removed, and with the
-//! home and XDG locations redirected into the per-execution sandbox directory.
+//! passthrough list, with credential and runtime hooks removed, with a fixed
+//! git block that neutralizes repository execution keys, and with the home and
+//! XDG locations redirected into the per-execution sandbox directory.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -22,11 +23,13 @@ const SANITIZED_KEYS: &[&str] = &[
     "XDG_RUNTIME_DIR",
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
-    "GIT_ASKPASS",
 ];
 
 /// Whole variable families removed from every sandboxed child.
-const SANITIZED_PREFIXES: &[&str] = &["DYLD_", "RSIA_"];
+///
+/// `GIT_` is structural: a parent `GIT_DIR`, `GIT_WORK_TREE`, or `GIT_CONFIG_*`
+/// must never reach the child, even if a future passthrough change names one.
+const SANITIZED_PREFIXES: &[&str] = &["DYLD_", "GIT_", "RSIA_"];
 
 /// The redirects every child receives, in this fixed trailing order.
 const REDIRECTS: &[&str] = &[
@@ -35,6 +38,28 @@ const REDIRECTS: &[&str] = &[
     "XDG_CACHE_HOME",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
+];
+
+/// The two system git settings every sandboxed child receives (spec 232 §3.3).
+///
+/// They suppress host configuration and interactive credential prompts.
+const GIT_SYSTEM_ENV: &[(&str, &str)] =
+    &[("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_TERMINAL_PROMPT", "0")];
+
+/// The command-scope git pairs every sandboxed child receives (spec 232 §3.3).
+///
+/// These outrank repository configuration, so a workspace `.git/config` cannot
+/// choose the helper, hook path, fsmonitor, ssh command, editor, or signing
+/// flags git uses. `GIT_CONFIG_COUNT` is derived from this table.
+const GIT_CONFIG: &[(&str, &str)] = &[
+    ("credential.helper", ""),
+    ("core.fsmonitor", "false"),
+    ("core.hooksPath", "/dev/null"),
+    ("core.sshCommand", ""),
+    ("core.editor", "true"),
+    ("sequence.editor", "true"),
+    ("commit.gpgsign", "false"),
+    ("tag.gpgsign", "false"),
 ];
 
 /// The proxy variables every proxied child receives, in this fixed order.
@@ -96,9 +121,10 @@ pub fn validate_passthrough(keys: &[String]) -> Result<(), EnvError> {
 /// the redirects. The kept entries are sorted by key and deduplicated.
 /// Toolchain names are then read from the whole `env` slice (including keys
 /// outside `PASSTHROUGH`), inherited values of those names are dropped, and
-/// the resolver re-derives them; those roots are injected before the redirects.
-/// The five redirects are appended in their fixed order, all pointing at
-/// `sandbox_tmp`.
+/// the resolver re-derives them. The fixed git block is injected next: two
+/// system settings, then one command-scope key/value pair per `GIT_CONFIG`
+/// entry. The five redirects are appended in their fixed order, all pointing
+/// at `sandbox_tmp`.
 #[must_use]
 pub fn sanitize(
     env: &[(String, String)],
@@ -126,6 +152,23 @@ pub fn sanitize(
         toolchain_env_roots(&PassthroughEnv { pairs: env })
             .into_iter()
             .map(|(name, path)| (name, path.to_string_lossy().into_owned())),
+    );
+    kept.extend(
+        GIT_SYSTEM_ENV
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
+    );
+    kept.push(("GIT_CONFIG_COUNT".to_owned(), GIT_CONFIG.len().to_string()));
+    kept.extend(
+        GIT_CONFIG
+            .iter()
+            .enumerate()
+            .flat_map(|(index, (key, value))| {
+                [
+                    (format!("GIT_CONFIG_KEY_{index}"), (*key).to_owned()),
+                    (format!("GIT_CONFIG_VALUE_{index}"), (*value).to_owned()),
+                ]
+            }),
     );
     kept.sort_by(|left, right| left.0.cmp(&right.0));
     let tmp = sandbox_tmp.to_string_lossy().into_owned();

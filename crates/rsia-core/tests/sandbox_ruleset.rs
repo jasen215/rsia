@@ -201,7 +201,11 @@ fn sanitize_drops_the_frozen_secret_and_runtime_variables() {
         ("XDG_RUNTIME_DIR".to_owned(), "/run/user/1".to_owned()),
     ];
     let output = rsia_core::sandbox::env::sanitize(&input, &tmp, None);
-    let keys: Vec<&str> = output.iter().map(|(key, _)| key.as_str()).collect();
+    let keys: Vec<&str> = output
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .filter(|key| !key.starts_with("GIT_"))
+        .collect();
     assert_eq!(
         keys,
         vec![
@@ -213,7 +217,7 @@ fn sanitize_drops_the_frozen_secret_and_runtime_variables() {
             "XDG_DATA_HOME"
         ]
     );
-    assert_eq!(output[1].1, "/sandbox/tmp");
+    assert_eq!(env_value(&output, "HOME"), Some("/sandbox/tmp"));
 }
 
 #[test]
@@ -549,28 +553,35 @@ fn a_proxy_endpoint_injects_every_proxy_variable_and_empty_no_proxy() {
         std::path::Path::new("/tmp/rsia-exec"),
         Some(endpoint),
     );
-    let names: Vec<&str> = output[5..].iter().map(|(key, _)| key.as_str()).collect();
-    assert_eq!(
-        names,
-        vec![
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "WS_PROXY",
-            "WSS_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-            "ws_proxy",
-            "wss_proxy",
-            "NO_PROXY",
-            "no_proxy",
-        ]
-    );
-    for (_, value) in &output[5..15] {
-        assert_eq!(value, "http://127.0.0.1:41000");
+    let proxy_keys = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "WS_PROXY",
+        "WSS_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "ws_proxy",
+        "wss_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ];
+    let names: Vec<&str> = output
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .filter(|key| proxy_keys.contains(key))
+        .collect();
+    assert_eq!(names, proxy_keys.to_vec());
+    for key in &proxy_keys[..10] {
+        assert_eq!(
+            env_value(&output, key),
+            Some("http://127.0.0.1:41000"),
+            "{key}"
+        );
     }
-    assert_eq!(output.last().unwrap().1, "");
+    assert_eq!(env_value(&output, "NO_PROXY"), Some(""));
+    assert_eq!(env_value(&output, "no_proxy"), Some(""));
 }
 
 #[test]
@@ -784,29 +795,17 @@ fn a_host_upstream_credential_never_reaches_the_sandbox_environment() {
             .all(|(_, value)| !value.contains("secret") && !value.contains("proxy.corp"))
     );
     assert_eq!(
-        output
-            .iter()
-            .find(|(key, _)| key == "HTTPS_PROXY")
-            .map(|(_, value)| value.as_str()),
+        env_value(&output, "HTTPS_PROXY"),
         Some("http://127.0.0.1:4555")
     );
-    assert_eq!(
-        output
-            .iter()
-            .find(|(key, _)| key == "NO_PROXY")
-            .map(|(_, value)| value.as_str()),
-        Some("")
-    );
+    assert_eq!(env_value(&output, "NO_PROXY"), Some(""));
 }
 
 #[test]
 fn the_tmpdir_redirect_survives_scratch() {
     let redirects =
         rsia_core::sandbox::env::sanitize(&[], std::path::Path::new("/data/tmp/exec/1"), None);
-    let tmpdir = redirects
-        .iter()
-        .find(|(key, _)| key == "TMPDIR")
-        .map(|(_, value)| value.as_str());
+    let tmpdir = env_value(&redirects, "TMPDIR");
     assert_eq!(tmpdir, Some("/data/tmp/exec/1"));
 }
 
@@ -998,4 +997,120 @@ fn a_symlinked_cargo_credential_is_denied_at_its_target() {
         }),
         "a dangling credential link produces no deny entry"
     );
+}
+
+fn env_value<'a>(output: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    output
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
+}
+
+#[test]
+fn the_git_block_is_fixed_and_complete() {
+    let output = rsia_core::sandbox::env::sanitize(
+        &[
+            (
+                "GIT_CONFIG_GLOBAL".to_owned(),
+                "/host/.gitconfig".to_owned(),
+            ),
+            ("GIT_AUTHOR_NAME".to_owned(), "Host User".to_owned()),
+            ("GH_TOKEN".to_owned(), "secret".to_owned()),
+            ("GITHUB_TOKEN".to_owned(), "secret".to_owned()),
+        ],
+        std::path::Path::new("/tmp/rsia-exec"),
+        None,
+    );
+
+    // Restated here rather than read from production constants: this is the
+    // golden contract, so a change to the block must be visible in the diff.
+    let expected: &[(&str, &str)] = &[
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_CONFIG_COUNT", "8"),
+        ("GIT_CONFIG_KEY_0", "credential.helper"),
+        ("GIT_CONFIG_VALUE_0", ""),
+        ("GIT_CONFIG_KEY_1", "core.fsmonitor"),
+        ("GIT_CONFIG_VALUE_1", "false"),
+        ("GIT_CONFIG_KEY_2", "core.hooksPath"),
+        ("GIT_CONFIG_VALUE_2", "/dev/null"),
+        ("GIT_CONFIG_KEY_3", "core.sshCommand"),
+        ("GIT_CONFIG_VALUE_3", ""),
+        ("GIT_CONFIG_KEY_4", "core.editor"),
+        ("GIT_CONFIG_VALUE_4", "true"),
+        ("GIT_CONFIG_KEY_5", "sequence.editor"),
+        ("GIT_CONFIG_VALUE_5", "true"),
+        ("GIT_CONFIG_KEY_6", "commit.gpgsign"),
+        ("GIT_CONFIG_VALUE_6", "false"),
+        ("GIT_CONFIG_KEY_7", "tag.gpgsign"),
+        ("GIT_CONFIG_VALUE_7", "false"),
+    ];
+
+    let git: Vec<&str> = output
+        .iter()
+        .filter(|(key, _)| key.starts_with("GIT_"))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    assert_eq!(git.len(), expected.len(), "{git:?}");
+    for (key, value) in expected {
+        assert_eq!(env_value(&output, key), Some(*value), "{key}");
+    }
+    for key in &git {
+        assert!(
+            expected.iter().any(|(name, _)| name == key),
+            "unexpected git variable {key}"
+        );
+    }
+    for forbidden in [
+        "GIT_AUTHOR_NAME",
+        "GIT_COMMITTER_NAME",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GIT_CONFIG_GLOBAL",
+    ] {
+        assert_eq!(env_value(&output, forbidden), None, "{forbidden}");
+    }
+    for forbidden in ["user.name", "user.email"] {
+        assert!(
+            !output.iter().any(|(key, _)| key == forbidden),
+            "{forbidden}"
+        );
+    }
+}
+
+#[test]
+fn an_inherited_git_variable_cannot_survive_sanitize() {
+    let hostile = [
+        ("GIT_DIR", "/host/.git"),
+        ("GIT_WORK_TREE", "/host/work"),
+        ("GIT_CONFIG_GLOBAL", "/host/.gitconfig"),
+        ("GIT_CONFIG_PARAMETERS", "'core.fsmonitor=/host/evil'"),
+        ("GIT_AUTHOR_NAME", "Host User"),
+    ];
+    let mut input = vec![
+        ("PATH".to_owned(), "/usr/bin".to_owned()),
+        ("GIT_CONFIG_COUNT".to_owned(), "1".to_owned()),
+    ];
+    input.extend(
+        hostile
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
+    );
+
+    let output =
+        rsia_core::sandbox::env::sanitize(&input, std::path::Path::new("/tmp/rsia-exec"), None);
+
+    for (key, _) in hostile {
+        assert_eq!(env_value(&output, key), None, "{key}");
+        assert!(rsia_core::sandbox::env::is_sanitized(key), "{key}");
+        assert!(
+            rsia_core::sandbox::env::validate_passthrough(&[key.to_owned()]).is_err(),
+            "{key}"
+        );
+    }
+    assert!(rsia_core::sandbox::env::is_sanitized("GIT_CONFIG_COUNT"));
+    assert!(
+        rsia_core::sandbox::env::validate_passthrough(&["GIT_CONFIG_COUNT".to_owned()]).is_err()
+    );
+    assert_eq!(env_value(&output, "GIT_CONFIG_COUNT"), Some("8"));
 }

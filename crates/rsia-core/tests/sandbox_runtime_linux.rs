@@ -2,10 +2,12 @@
 mod support;
 
 use rsia_core::sandbox::SandboxBackend;
+use rsia_core::sandbox::{FALLBACK_GIT_AUTHOR_EMAIL, FALLBACK_GIT_AUTHOR_NAME};
 use rsia_core::tools::shell::ExecutorAudit;
 use rsia_protocol::{SandboxMode, SessionId, TurnId};
 use support::sandbox::{
-    fixture, fixture_with_config, program, roots, run, session, try_run, unsandboxed,
+    assert_hostile_git_config_is_neutralized, fixture, fixture_with_config, git_author_ident,
+    host_git, init_git_repository, program, roots, run, session, try_run, unsandboxed,
 };
 
 /// A config that permits network egress; every other field is the default.
@@ -491,4 +493,46 @@ async fn ac1_deny_cannot_reach_loopback_inside_the_sandbox() {
         "a deny policy must keep loopback unreachable inside the sandbox, but the open host port {port} was reachable"
     );
     drop(listener);
+}
+
+#[tokio::test]
+async fn the_repository_identity_wins_over_the_fallback() {
+    require_bwrap();
+    let fixture = fixture(rsia_core::sandbox::Platform::Linux);
+    init_git_repository(
+        &fixture.workspace,
+        &[
+            ("user.name", "Repo User"),
+            ("user.email", "repo@example.com"),
+        ],
+    );
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let ident = git_author_ident(&session, &fixture.workspace).await;
+    assert!(
+        ident.starts_with("Repo User <repo@example.com> "),
+        "{ident}"
+    );
+}
+
+#[tokio::test]
+async fn the_fallback_identity_applies_without_repository_identity() {
+    require_bwrap();
+    let fixture = fixture(rsia_core::sandbox::Platform::Linux);
+    host_git(&fixture.workspace, &["init", "-q"]);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let ident = git_author_ident(&session, &fixture.workspace).await;
+    assert!(
+        ident.starts_with(&format!(
+            "{FALLBACK_GIT_AUTHOR_NAME} <{FALLBACK_GIT_AUTHOR_EMAIL}> "
+        )),
+        "{ident}"
+    );
+}
+
+#[tokio::test]
+async fn a_hostile_repository_config_is_neutralized() {
+    require_bwrap();
+    let fixture = fixture(rsia_core::sandbox::Platform::Linux);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    assert_hostile_git_config_is_neutralized(&session, &fixture.workspace).await;
 }

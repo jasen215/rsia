@@ -235,3 +235,44 @@ async fn a_long_stream_keeps_its_tail_and_reports_the_whole_count() {
             .all(|byte| *byte == 0)
     );
 }
+
+#[tokio::test]
+async fn the_fallback_gitconfig_is_written_private() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let captured = root.path().join("captured-gitconfig");
+    let body = format!(
+        "for f in \"{}\"/tmp/exec/*/.gitconfig; do /bin/cp -p \"$f\" \"{}\"; break; done",
+        data.display(),
+        captured.display()
+    );
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Bubblewrap,
+        launcher_script(root.path(), &body),
+        ruleset(root.path().to_path_buf()),
+        data.clone(),
+        NetworkEgress::Deny,
+    );
+    let output = execute(&handle).await.unwrap();
+    assert_eq!(output.status, 0);
+
+    let content = std::fs::read_to_string(&captured).unwrap();
+    assert_eq!(
+        content,
+        format!(
+            "[user]\n\tname = {}\n\temail = {}\n",
+            rsia_core::sandbox::FALLBACK_GIT_AUTHOR_NAME,
+            rsia_core::sandbox::FALLBACK_GIT_AUTHOR_EMAIL
+        )
+    );
+
+    use std::os::unix::fs::PermissionsExt as _;
+    assert_eq!(
+        std::fs::metadata(&captured).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let leftover = std::fs::read_dir(data.join("tmp/exec"))
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false);
+    assert!(!leftover, "the exec directory and its file must be removed");
+}

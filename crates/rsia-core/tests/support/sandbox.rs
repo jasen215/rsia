@@ -167,6 +167,28 @@ pub async fn unsandboxed(argv: &[&str], cwd: &Path) -> i32 {
     capture.status
 }
 
+/// Resolve the first existing candidate that `reject` accepts.
+fn resolve_program(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    reject: impl Fn(&Path) -> bool,
+) -> Option<String> {
+    for candidate in candidates {
+        if !candidate.is_file() || reject(&candidate) {
+            continue;
+        }
+        // The ruleset grants canonical roots, so execute the canonical path:
+        // a version-manager directory such as `python/3.11` is often a
+        // symlink whose target, not the link path, carries the allow.
+        return Some(
+            std::fs::canonicalize(&candidate)
+                .unwrap_or(candidate)
+                .display()
+                .to_string(),
+        );
+    }
+    None
+}
+
 /// Resolve a required interpreter to an absolute path.
 ///
 /// The standard `/usr/bin` location is preferred, then each `PATH` entry. On
@@ -177,26 +199,44 @@ pub async fn unsandboxed(argv: &[&str], cwd: &Path) -> i32 {
 /// skipping it.
 pub fn program(name: &str) -> String {
     let mut candidates = Vec::new();
-    let standard = Path::new("/usr/bin").join(name);
-    candidates.push(standard);
+    candidates.push(Path::new("/usr/bin").join(name));
     if let Some(path) = std::env::var_os("PATH") {
         candidates.extend(std::env::split_paths(&path).map(|directory| directory.join(name)));
     }
-    for candidate in candidates {
-        if !candidate.is_file() || is_xcrun_stub(&candidate) {
-            continue;
-        }
-        // The ruleset grants canonical roots, so execute the canonical path:
-        // a version-manager directory such as `python/3.11` is often a
-        // symlink whose target, not the link path, carries the allow.
-        return std::fs::canonicalize(&candidate)
-            .unwrap_or(candidate)
-            .display()
-            .to_string();
+    resolve_program(candidates, is_xcrun_stub).unwrap_or_else(|| {
+        panic!(
+            "{name} is required for the sandbox runtime acceptance tests; install {name} and put it on PATH"
+        )
+    })
+}
+
+/// Resolve a git that can run inside the sandbox.
+///
+/// On macOS `/usr/bin/git` is an xcrun shim: it reads
+/// `/private/var/select/developer_dir`, which the sandbox does not grant, and
+/// fails before git starts. Prefer the Homebrew and system installs and the
+/// `PATH` entries; fall back to `/usr/bin/git` only where it is the real
+/// binary.
+#[cfg(unix)]
+pub fn git_program() -> String {
+    let mut candidates = Vec::new();
+    if cfg!(target_os = "macos") {
+        candidates.push(PathBuf::from("/opt/homebrew/bin/git"));
+        candidates.push(PathBuf::from("/usr/local/bin/git"));
     }
-    panic!(
-        "{name} is required for the sandbox runtime acceptance tests; install {name} and put it on PATH"
-    );
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path).map(|directory| directory.join("git")));
+    }
+    if !cfg!(target_os = "macos") {
+        candidates.push(PathBuf::from("/usr/bin/git"));
+    }
+    let reject =
+        |candidate: &Path| cfg!(target_os = "macos") && candidate == Path::new("/usr/bin/git");
+    resolve_program(candidates, reject).unwrap_or_else(|| {
+        panic!(
+            "a real git is required for the sandbox acceptance tests; install git (Homebrew is preferred on macOS)"
+        )
+    })
 }
 
 /// Whether an interpreter is the macOS xcrun stub that delegates to Xcode.
@@ -215,4 +255,216 @@ fn is_xcrun_stub(path: &Path) -> bool {
     }
     let executable = String::from_utf8_lossy(&output.stdout);
     executable.contains("/Xcode.app/") || executable.contains("/CommandLineTools/")
+}
+
+/// Write an executable shell program used by the hostile-config tests.
+#[cfg(unix)]
+pub fn executable(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("a git test program");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .expect("an executable git test program");
+}
+
+/// Run git on the host, outside any sandbox, for acceptance-test setup.
+#[cfg(unix)]
+pub fn host_git(workspace: &Path, args: &[&str]) {
+    let status = std::process::Command::new(git_program())
+        .args(args)
+        .current_dir(workspace)
+        .status()
+        .expect("host git must run");
+    assert!(status.success(), "host git {args:?} failed");
+}
+
+/// Initialize a repository at `workspace` and set each identity pair.
+#[cfg(unix)]
+pub fn init_git_repository(workspace: &Path, identity: &[(&str, &str)]) {
+    host_git(workspace, &["init", "-q"]);
+    for (key, value) in identity {
+        host_git(workspace, &["config", *key, *value]);
+    }
+}
+
+/// Plant an untrusted repository config and prove none of its programs run.
+#[cfg(unix)]
+pub async fn assert_hostile_git_config_is_neutralized(
+    session: &rsia_core::sandbox::SandboxSession,
+    workspace: &Path,
+) {
+    let fsmonitor = workspace.join("fsmonitor.sh");
+    executable(
+        &fsmonitor,
+        &format!("touch {:?}", workspace.join("fsmonitor-ran")),
+    );
+
+    std::fs::create_dir_all(workspace.join("hooks")).unwrap();
+    executable(
+        &workspace.join("hooks/pre-commit"),
+        &format!("touch {:?}", workspace.join("hook-ran")),
+    );
+
+    let credential = workspace.join("credential.sh");
+    executable(
+        &credential,
+        &format!(
+            "touch {:?}\necho username=hostile",
+            workspace.join("credential-ran")
+        ),
+    );
+
+    let editor = workspace.join("editor.sh");
+    executable(
+        &editor,
+        &format!("touch {:?}", workspace.join("editor-ran")),
+    );
+
+    let gpg = workspace.join("gpg.sh");
+    executable(
+        &gpg,
+        &format!("touch {:?}\nexit 1", workspace.join("gpg-ran")),
+    );
+
+    init_git_repository(
+        workspace,
+        &[
+            ("user.name", "Repo User"),
+            ("user.email", "repo@example.com"),
+        ],
+    );
+    for (key, value) in [
+        ("core.fsmonitor", fsmonitor.display().to_string()),
+        (
+            "core.hooksPath",
+            workspace.join("hooks").display().to_string(),
+        ),
+        ("credential.helper", format!("!{}", credential.display())),
+        (
+            "credential.https://example.com.helper",
+            format!("!{}", credential.display()),
+        ),
+        ("core.editor", editor.display().to_string()),
+        ("commit.gpgsign", "true".to_owned()),
+        ("gpg.program", gpg.display().to_string()),
+    ] {
+        host_git(workspace, &["config", key, value.as_str()]);
+    }
+
+    let git = git_program();
+    let sh = "/bin/sh";
+
+    for (key, expected) in [
+        ("core.fsmonitor", "false"),
+        ("core.hooksPath", "/dev/null"),
+        ("core.sshCommand", ""),
+        ("core.editor", "true"),
+        ("sequence.editor", "true"),
+        ("commit.gpgsign", "false"),
+        ("tag.gpgsign", "false"),
+        ("credential.helper", ""),
+    ] {
+        let output = run(session, &[&git, "config", "--get", key], workspace).await;
+        assert_eq!(
+            output.status,
+            0,
+            "{key}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim_end_matches('\n'),
+            expected,
+            "{key}"
+        );
+    }
+
+    let status = run(session, &[&git, "status", "--porcelain"], workspace).await;
+    assert_eq!(
+        status.status,
+        0,
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    assert!(!workspace.join("fsmonitor-ran").exists());
+
+    // `git hook run` consults `core.hooksPath` without writing the index, so
+    // this check also works where the sandbox keeps `.git` read-only.
+    let hook = run(session, &[&git, "hook", "run", "pre-commit"], workspace).await;
+    assert!(
+        !workspace.join("hook-ran").exists(),
+        "{}",
+        String::from_utf8_lossy(&hook.stderr)
+    );
+
+    // The effective editor comes from `core.editor`; reading it does not start
+    // a commit, which would need a writable index.
+    let editor = run(session, &[&git, "var", "GIT_EDITOR"], workspace).await;
+    assert_eq!(
+        String::from_utf8_lossy(&editor.stdout).trim(),
+        "true",
+        "{}",
+        String::from_utf8_lossy(&editor.stderr)
+    );
+
+    // A real commit exercises the hook, editor, and signing paths together.
+    // Bubblewrap mounts a workspace `.git` read-only by design, so only
+    // Seatbelt can run it.
+    if cfg!(target_os = "macos") {
+        std::fs::write(workspace.join("first.txt"), b"first\n").unwrap();
+        let add = run(session, &[&git, "add", "first.txt"], workspace).await;
+        assert_eq!(add.status, 0, "{}", String::from_utf8_lossy(&add.stderr));
+        let commit = run(session, &[&git, "commit", "-m", "first"], workspace).await;
+        assert_eq!(
+            commit.status,
+            0,
+            "{}",
+            String::from_utf8_lossy(&commit.stderr)
+        );
+        assert!(!workspace.join("hook-ran").exists());
+        assert!(!workspace.join("gpg-ran").exists());
+
+        std::fs::write(workspace.join("second.txt"), b"second\n").unwrap();
+        let add = run(session, &[&git, "add", "second.txt"], workspace).await;
+        assert_eq!(add.status, 0, "{}", String::from_utf8_lossy(&add.stderr));
+        let empty_message = run(session, &[&git, "commit"], workspace).await;
+        assert_ne!(empty_message.status, 0, "an empty message must abort");
+        assert!(!workspace.join("editor-ran").exists());
+    }
+
+    let fill_script = format!(
+        "printf 'protocol=https\\nhost=example.com\\n\\n' | {:?} credential fill",
+        git
+    );
+    let fill = run_with_env(
+        session,
+        &[sh, "-c", &fill_script],
+        workspace,
+        &[
+            // A `!` helper runs through this shell. These are the system
+            // directories a real helper would need, so neutralization can be
+            // observed rather than inferred from a missing shell.
+            ("SHELL", "/bin/sh"),
+            ("PATH", "/bin:/usr/bin:/opt/homebrew/bin:/usr/local/bin"),
+        ],
+    )
+    .await;
+    assert!(!workspace.join("credential-ran").exists());
+    assert!(!String::from_utf8_lossy(&fill.stdout).contains("hostile"));
+}
+
+/// The identity git reports inside the sandbox.
+#[cfg(unix)]
+pub async fn git_author_ident(
+    session: &rsia_core::sandbox::SandboxSession,
+    workspace: &Path,
+) -> String {
+    let git = git_program();
+    let output = run(session, &[&git, "var", "GIT_AUTHOR_IDENT"], workspace).await;
+    assert_eq!(
+        output.status,
+        0,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }

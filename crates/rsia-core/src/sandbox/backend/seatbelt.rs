@@ -135,14 +135,7 @@ pub fn write_profile(
     scratch: ScratchTmp,
 ) -> std::io::Result<PathBuf> {
     let path = exec_dir.join(PROFILE_FILE);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&path)?;
+    let mut file = super::open_private_file(&path, false)?;
     file.write_all(
         profile(
             ruleset,
