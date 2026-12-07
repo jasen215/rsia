@@ -16,8 +16,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fs4::FileExt;
 use rsia_core::permissions::{
     PathAccess, PermissionEffect, PermissionMatcher, PermissionRule, PermissionScope,
-    PermissionSnapshot, RuleAuthor, RuleEnvironment, RuleFileError, ToolId, loaded_rule_rejection,
-    statically_forbidden, validate_loaded_rule, validate_rule,
+    PermissionSnapshot, RuleAuthor, RuleEnvironment, RuleFileError, ToolId, covers_credential_path,
+    loaded_credential_rejection, loaded_rule_rejection, statically_forbidden, validate_loaded_rule,
+    validate_rule,
 };
 use rsia_protocol::{PermissionRuleId, SessionId, Timestamp, WorkspaceId};
 use serde::{Deserialize, Serialize};
@@ -36,15 +37,6 @@ const PROJECT_FILE: &str = "PERMISSIONS.toml";
 
 /// Files a stale write rule may not cover.
 const PROTECTED_FILES: &[&str] = &["WORKSPACE.md", "AGENT.md", "PERMISSIONS.toml"];
-
-/// Home directories a stale write rule may not cover.
-const CREDENTIAL_DIRS: &[&str] = &[
-    ".ssh",
-    ".aws",
-    ".config/gcloud",
-    ".netrc",
-    ".git-credentials",
-];
 
 /// An owned rule environment, so the store does not borrow its caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -518,6 +510,10 @@ impl RuleFileStore {
                 warnings.push(error("validation", message));
                 continue;
             }
+            if let Some(message) = loaded_credential_rejection(&rule, &self.env.as_borrowed()) {
+                warnings.push(error("validation", message));
+                continue;
+            }
             match validate_loaded(&rule, &self.env) {
                 Ok(rule) => rules.push(rule),
                 Err(cause) => {
@@ -631,11 +627,11 @@ fn stale_path_is_storable(path: &Path, env: &RuleEnvironmentOwned) -> bool {
         if home.starts_with(path) {
             return false;
         }
-        for credential in CREDENTIAL_DIRS {
-            let credential = home.join(credential);
-            if path.starts_with(&credential) || credential.starts_with(path) {
-                return false;
-            }
+        let canonical_home = fs::canonicalize(home).unwrap_or_else(|_| home.clone());
+        if covers_credential_path(path, home)
+            || (canonical_home != *home && covers_credential_path(path, &canonical_home))
+        {
+            return false;
         }
     }
     true

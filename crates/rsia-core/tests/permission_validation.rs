@@ -6,9 +6,9 @@ use std::sync::OnceLock;
 
 use rsia_core::permissions::{
     PathAccess, PermissionEffect, PermissionMatcher, PermissionRule, PermissionScope, RuleAuthor,
-    RuleEnvironment, RuleValidationError, SuggestInput, loaded_rule_rejection, payload_runner,
-    render_matcher, suggest_command_from, suggest_command_prefix, suggest_path, suggest_tool,
-    validate_rule,
+    RuleEnvironment, RuleValidationError, SuggestInput, loaded_credential_rejection,
+    loaded_rule_rejection, payload_runner, render_matcher, suggest_command_from,
+    suggest_command_prefix, suggest_path, suggest_tool, validate_rule,
 };
 use rsia_core::tools::policy::{Access, ApprovalSuggestion, PathCheck};
 use rsia_core::tools::shell::{CommandClass, UnwrappedKind};
@@ -649,5 +649,90 @@ fn absolute_program_paths_do_not_bypass_the_profile_and_bare_entry_minimums() {
             &environment()
         )
         .is_ok()
+    );
+}
+
+#[test]
+fn a_rule_may_not_cover_cargo_credentials() {
+    let (_, home) = env();
+    let env = environment();
+    let cargo = home.join(".cargo");
+    fs::create_dir_all(cargo.join("registry")).expect("a registry directory");
+    fs::create_dir_all(cargo.join("bin")).expect("a bin directory");
+    fs::write(cargo.join("credentials.toml"), b"token").expect("a credential file");
+    fs::write(cargo.join("credentials"), b"token").expect("a legacy credential file");
+    fs::write(cargo.join("config.toml"), b"[net]\n").expect("a cargo config");
+
+    for (target, access) in [
+        (cargo.clone(), PathAccess::Read),
+        (cargo.join("credentials.toml"), PathAccess::Read),
+        (cargo.join("credentials"), PathAccess::Read),
+        (cargo.join("config.toml"), PathAccess::Write),
+    ] {
+        let error = validate_rule(&path_rule(&target, access), &env)
+            .expect_err("a rule covering the cargo credentials");
+        assert!(
+            matches!(error, RuleValidationError::Forbidden { .. }),
+            "{}: {error:?}",
+            target.display()
+        );
+    }
+
+    let allowed = validate_rule(&path_rule(&cargo.join("registry"), PathAccess::Read), &env)
+        .expect("a registry read rule is allowed");
+    assert!(matches!(allowed.matcher, PermissionMatcher::Path { .. }));
+}
+
+#[test]
+fn loaded_rules_covering_cargo_credentials_are_rejected() {
+    let (_, home) = env();
+    let env = environment();
+    let cargo = home.join(".cargo");
+    fs::create_dir_all(cargo.join("registry")).expect("a registry directory");
+    fs::write(cargo.join("credentials.toml"), b"token").expect("a credential file");
+    fs::write(cargo.join("config.toml"), b"[net]\n").expect("a cargo config");
+
+    for (target, access) in [
+        (cargo.clone(), PathAccess::Read),
+        (cargo.join("credentials.toml"), PathAccess::Read),
+        // A stale path: it does not exist, so the literal path is checked.
+        (cargo.join("credentials"), PathAccess::Read),
+        // A write rule on a file normalizes to its parent before the check.
+        (cargo.join("config.toml"), PathAccess::Write),
+    ] {
+        assert!(
+            loaded_credential_rejection(&path_rule(&target, access), &env).is_some(),
+            "{}",
+            target.display()
+        );
+    }
+    assert!(
+        loaded_credential_rejection(&path_rule(&cargo.join("registry"), PathAccess::Read), &env)
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn loaded_rules_under_a_symlinked_home_are_rejected() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let real_home = directory.path().join("real-home");
+    fs::create_dir_all(real_home.join(".cargo")).expect("a cargo directory");
+    let link_home = directory.path().join("home");
+    std::os::unix::fs::symlink(&real_home, &link_home).expect("a home symlink");
+
+    let (data_root, _) = env();
+    let env = RuleEnvironment {
+        data_root,
+        home: Some(&link_home),
+        workspace_roots: &[],
+    };
+    // The stale path is written against the raw (symlinked) home while the
+    // credential table would be joined to the canonical home.
+    let stale = link_home.join(".cargo/credentials");
+    assert!(
+        loaded_credential_rejection(&path_rule(&stale, PathAccess::Read), &env).is_some(),
+        "{}",
+        stale.display()
     );
 }

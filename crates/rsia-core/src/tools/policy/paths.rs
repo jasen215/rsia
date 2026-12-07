@@ -8,8 +8,8 @@ use rsia_protocol::RootMode;
 
 use crate::context::turn_context::TurnContext;
 use crate::domain::WorkspaceRoot;
+use crate::permissions::CREDENTIAL_PATHS;
 use crate::permissions::is_internal_workspace_root;
-use crate::permissions::validate::CREDENTIAL_DIRS;
 use crate::permissions::{ClassifiedPath, PathClass};
 
 use super::error::PolicyError;
@@ -53,7 +53,7 @@ impl From<Vec<WorkspaceRoot>> for WorkspaceRoots {
 /// (spec 45.2 §3.3).
 ///
 /// This is the hardline deny set of the older 07/52 checks: the data root, the
-/// home credential directories (including the macOS keychain store), the
+/// home credential paths (including the macOS keychain store), the
 /// Windows system directory, and the platform system directories.
 #[derive(Debug, Clone, Default)]
 pub struct PathDenySet {
@@ -75,7 +75,7 @@ impl PathDenySet {
         Self::default()
     }
 
-    /// A set denying the data root, the home credential directories, the macOS
+    /// A set denying the data root, the home credential paths, the macOS
     /// keychain store, the Windows system directory, and the platform system
     /// directories.
     ///
@@ -90,7 +90,7 @@ impl PathDenySet {
             paths.push(root.clone());
         }
         if let Some(home) = home {
-            for credential in CREDENTIAL_DIRS {
+            for credential in CREDENTIAL_PATHS {
                 push_existing(&mut paths, &home.join(credential));
             }
             #[cfg(target_os = "macos")]
@@ -150,7 +150,7 @@ impl PathDenySet {
         self.system.iter().any(|root| canonical.starts_with(root))
     }
 
-    /// The data root, credential directories, and the keychain store.
+    /// The data root, credential paths, and the keychain store.
     fn denied_by_credentials(&self, canonical: &Path) -> bool {
         if self
             .data_root
