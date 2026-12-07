@@ -101,8 +101,6 @@ pub struct WorkspaceAddParams {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<RootMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub marker: Option<bool>,
 }
 
 impl Params for WorkspaceAddParams {
@@ -125,10 +123,6 @@ impl Params for WorkspaceAddParams {
         },
         Field {
             name: "mode",
-            required: false,
-        },
-        Field {
-            name: "marker",
             required: false,
         },
     ];

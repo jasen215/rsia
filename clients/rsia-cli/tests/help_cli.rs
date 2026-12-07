@@ -140,7 +140,8 @@ fn every_command_help_names_itself() {
 fn a_subcommand_help_names_that_command() {
     let text = help(&["workspace", "add", "--help"]);
     assert!(text.contains("Usage: rsia workspace add"), "{text}");
-    assert!(text.contains("--marker"), "{text}");
+    assert!(text.contains("--mode"), "{text}");
+    assert!(!text.contains("--marker"), "{text}");
 }
 
 #[test]

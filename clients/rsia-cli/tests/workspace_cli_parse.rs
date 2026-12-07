@@ -37,11 +37,12 @@ fn parses_every_workspace_subcommand() {
         }))
     );
     assert!(matches!(
-        parse("workspace add /w/proj --marker"),
+        parse("workspace add /w/proj"),
         Ok(Command::Workspace(WorkspaceCommand::Add {
-            marker: true,
+            path,
+            mode: None,
             ..
-        }))
+        })) if path == Path::new("/w/proj")
     ));
     assert!(matches!(
         parse("workspace update proj --mode ro --default-agent agent-a"),

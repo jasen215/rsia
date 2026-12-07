@@ -24,7 +24,6 @@ pub enum WorkspaceCommand {
         id: Option<String>,
         name: Option<String>,
         mode: Option<RootMode>,
-        marker: bool,
         json: bool,
         connection: GlobalArgs,
     },
@@ -95,7 +94,6 @@ pub(crate) fn from_tree(
             let id = one(args.id, "--id")?;
             let name = one(args.name, "--name")?;
             let mode = one_mode(args.mode)?;
-            let marker = flag_once(args.marker, "--marker")?;
             if id.is_some() && to.is_some() {
                 return Err(UsageError::new("--id and --to are mutually exclusive"));
             }
@@ -113,7 +111,6 @@ pub(crate) fn from_tree(
                 id,
                 name,
                 mode,
-                marker,
                 json,
                 connection,
             })
