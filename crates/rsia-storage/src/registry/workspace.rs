@@ -18,7 +18,7 @@ use crate::paths::fs::create_dir_all_private;
 
 use super::name_key;
 use super::page::{decode_cursor, encode_cursor, page_bounds};
-use super::paths::{git_root, normalize_root, path_leaf, roots_overlap, write_marker};
+use super::paths::{git_root, normalize_root, path_leaf, roots_overlap};
 use super::workspace_list::{records_from_roots, workspace_from_entry};
 use super::workspace_store::hydrate;
 use super::{
@@ -261,9 +261,6 @@ impl RegistryService {
         file.revision = file.next_revision();
         self.save_workspace_list(&file)?;
         self.project_logged(&file);
-        if req.write_marker {
-            write_marker(&primary_root, workspace.id.clone())?;
-        }
         Ok(hydrate(workspace))
     }
 

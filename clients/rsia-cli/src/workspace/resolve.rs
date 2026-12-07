@@ -11,7 +11,6 @@ use super::catalog::{Catalog, CatalogEntry};
 use super::error::ResolutionError;
 use super::git::git_root;
 use super::handle::resolve_handle;
-use super::marker::{MarkerError, find_marker};
 use super::profile::{Profile, WorkspaceMode};
 
 /// Everything resolution may consult besides the catalog.
@@ -38,7 +37,6 @@ pub enum WorkspaceResolution {
     FromEnv(WorkspaceId),
     FromRegistryRoot { id: WorkspaceId, matched: PathBuf },
     FromGitRoot { id: WorkspaceId, root: PathBuf },
-    FromMarker { id: WorkspaceId, path: PathBuf },
     FromProfileDefault(WorkspaceId),
     Ephemeral(EphemeralResolution),
     RootMissing { id: WorkspaceId, path: PathBuf },
@@ -54,7 +52,6 @@ impl WorkspaceResolution {
             | Self::FromProfileDefault(id)
             | Self::FromRegistryRoot { id, .. }
             | Self::FromGitRoot { id, .. }
-            | Self::FromMarker { id, .. }
             | Self::RootMissing { id, .. } => Some(id.clone()),
             Self::Ephemeral(ephemeral) => Some(ephemeral.id.clone()),
         }
@@ -68,7 +65,6 @@ impl WorkspaceResolution {
             Self::FromEnv(_) => "environment",
             Self::FromRegistryRoot { .. } => "registry-root",
             Self::FromGitRoot { .. } => "git-root",
-            Self::FromMarker { .. } => "marker",
             Self::FromProfileDefault(_) => "profile-default",
             Self::Ephemeral(_) => "ephemeral",
             Self::RootMissing { .. } => "root-missing",
@@ -95,9 +91,8 @@ impl RootWarnings {
 ///
 /// # Errors
 ///
-/// [`ResolutionError`] for a handle that does not resolve, a corrupt or
-/// misplaced marker, or a `Fixed` agent selecting a Workspace other than its
-/// default.
+/// [`ResolutionError`] for a handle that does not resolve, or a `Fixed` agent
+/// selecting a Workspace other than its default.
 pub fn resolve(
     input: &ResolutionInput<'_>,
     catalog: &Catalog,
@@ -138,37 +133,6 @@ pub fn resolve(
         let id = entry.id.clone();
         return finish(catalog, input.profile, id.clone(), || {
             WorkspaceResolution::FromGitRoot { id, root: matched }
-        });
-    }
-
-    if let Some(marker) = find_marker(&cwd) {
-        let marker = marker.map_err(marker_error)?;
-        let Some(entry) = catalog.get(marker.workspace_id.clone()) else {
-            return Err(ResolutionError::MarkerUnregistered {
-                id: marker.workspace_id.clone(),
-                path: marker.path,
-            });
-        };
-        let marker_dir = marker.path.parent().and_then(Path::parent).unwrap_or(&cwd);
-        let under_a_root = entry
-            .roots
-            .iter()
-            .any(|root| under_root(&root.path, marker_dir));
-        // A missing primary root cannot verify placement (the directory was
-        // renamed); the marker is then the only evidence and `finish` reports
-        // RootMissing. A missing auxiliary root is not enough: that would let a
-        // copied marker attach a live workspace to an unrelated directory.
-        let primary_missing = !entry.primary_root.is_dir();
-        if !under_a_root && !primary_missing {
-            return Err(ResolutionError::MarkerMismatch {
-                id: entry.id.clone(),
-                path: marker.path,
-            });
-        }
-        let id = entry.id.clone();
-        let path = marker.path;
-        return finish(catalog, input.profile, id.clone(), || {
-            WorkspaceResolution::FromMarker { id, path }
         });
     }
 
@@ -270,21 +234,4 @@ fn missing_root(entry: &CatalogEntry) -> Option<PathBuf> {
     primary
         .chain(others)
         .find_map(|root| (!root.path.is_dir()).then(|| root.path.clone()))
-}
-
-fn under_root(root: &Path, path: &Path) -> bool {
-    let Ok(root) = std::fs::canonicalize(root) else {
-        return false;
-    };
-    path.starts_with(root)
-}
-
-fn marker_error(error: MarkerError) -> ResolutionError {
-    match error {
-        MarkerError::Corrupt { path, detail } => ResolutionError::MarkerCorrupt { path, detail },
-        MarkerError::UnsupportedSchema { path, found } => ResolutionError::MarkerCorrupt {
-            path,
-            detail: format!("unsupported schema {found}"),
-        },
-    }
 }

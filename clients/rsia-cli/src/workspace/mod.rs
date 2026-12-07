@@ -8,7 +8,6 @@ pub mod catalog;
 pub mod error;
 pub mod git;
 pub mod handle;
-pub mod marker;
 pub mod name;
 pub mod profile;
 pub mod resolve;
@@ -26,7 +25,6 @@ pub use catalog::{Catalog, CatalogEntry, CatalogError, CatalogRoot};
 pub use error::ResolutionError;
 pub use git::git_root;
 pub use handle::{RawHandle, classify, resolve_handle, resolve_handle_with};
-pub use marker::{Marker, MarkerError, find_marker};
 pub use name::name_key;
 pub use profile::{Profile, WorkspaceMode};
 pub use resolve::{

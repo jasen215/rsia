@@ -254,7 +254,6 @@ max_output_tokens = 8192
             id: None,
             name: None,
             mode: Some(RootMode::Rw),
-            write_marker: false,
         })
         .expect("workspace");
     let session = registry

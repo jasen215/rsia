@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use rsia_cli::workspace::{
-    Catalog, Profile, ResolutionError, ResolutionInput, WorkspaceMode, WorkspaceResolution,
-    cwd_outside_hint, resolve,
+    Catalog, EphemeralResolution, Profile, ResolutionError, ResolutionInput, WorkspaceMode,
+    WorkspaceResolution, cwd_outside_hint, git_root, resolve,
 };
 use rsia_protocol::workspace_list::{WorkspaceEntry, WorkspaceListFile, WorkspaceRootRecord};
 use rsia_protocol::{RootMode, Timestamp, WorkspaceId};
@@ -75,16 +75,6 @@ impl Fixture {
             serde_json::to_string_pretty(&file).expect("json"),
         )
         .expect("list");
-    }
-
-    fn marker(&self, project: &Path, id: WorkspaceId) {
-        let dir = project.join(".rsia");
-        std::fs::create_dir_all(&dir).expect("marker dir");
-        std::fs::write(
-            dir.join("WORKSPACE.md"),
-            format!("---\nschema: rsia.workspace-marker/v1\nworkspace_id: {id}\n---\n"),
-        )
-        .expect("marker");
     }
 }
 
@@ -265,90 +255,6 @@ fn a_git_root_matches_a_listed_workspace() {
 }
 
 #[test]
-fn a_marker_selects_its_workspace() {
-    let fixture = Fixture::new();
-    let project = fixture.dir("proj");
-    std::fs::create_dir_all(project.join("src")).expect("src");
-    let alias = fixture.temp.path().join("alias");
-    std::os::unix::fs::symlink(fixture.temp.path(), &alias).expect("symlink");
-    let stored = alias.join("proj");
-    fixture.write(&[(PROJ, "proj", &[(&stored, true)], 1)]);
-    fixture.marker(&project, id(PROJ));
-    let catalog = Catalog::load(&fixture.root()).expect("catalog");
-    let profile = Profile::default();
-
-    let out =
-        resolve(&input(&profile, None, None, &stored.join("src")), &catalog).expect("resolve");
-    assert!(matches!(out, WorkspaceResolution::FromMarker { id: found, .. } if found == id(PROJ)));
-}
-
-#[test]
-fn an_unregistered_marker_id_is_an_error_with_an_add_hint() {
-    let fixture = Fixture::new();
-    let project = fixture.dir("proj");
-    std::fs::create_dir_all(project.join("src")).expect("src");
-    fixture.marker(&project, id(OTHER));
-    let catalog = Catalog::load(&fixture.root()).expect("catalog");
-    let profile = Profile::default();
-
-    let error = resolve(&input(&profile, None, None, &project), &catalog).expect_err("marker");
-    assert!(matches!(error, ResolutionError::MarkerUnregistered { .. }));
-    assert!(error.to_string().contains("workspace add"));
-    assert_eq!(error.exit_code(), 2);
-}
-
-#[test]
-fn a_copied_marker_is_refused() {
-    let fixture = Fixture::new();
-    let registered = fixture.dir("registered");
-    let project = fixture.dir("project");
-    std::fs::create_dir_all(project.join("src")).expect("src");
-    fixture.write(&[(PROJ, "proj", &[(&registered, true)], 1)]);
-    fixture.marker(&project, id(PROJ));
-    let catalog = Catalog::load(&fixture.root()).expect("catalog");
-    let profile = Profile::default();
-
-    let error = resolve(&input(&profile, None, None, &project), &catalog).expect_err("copied");
-    assert!(
-        matches!(&error, ResolutionError::MarkerMismatch { id: found, .. } if found == &id(PROJ))
-    );
-    assert!(error.to_string().contains("workspace add"));
-}
-
-#[test]
-fn a_copied_marker_is_refused_when_only_an_auxiliary_root_is_missing() {
-    let fixture = Fixture::new();
-    let primary = fixture.dir("primary");
-    let aux = fixture.dir("aux");
-    let project = fixture.dir("project");
-    fixture.write(&[(PROJ, "proj", &[(&primary, true), (&aux, false)], 1)]);
-    std::fs::remove_dir_all(&aux).expect("remove aux");
-    fixture.marker(&project, id(PROJ));
-    let catalog = Catalog::load(&fixture.root()).expect("catalog");
-    let profile = Profile::default();
-
-    let error = resolve(&input(&profile, None, None, &project), &catalog).expect_err("copied");
-    assert!(matches!(error, ResolutionError::MarkerMismatch { .. }));
-}
-
-#[test]
-fn a_marker_on_a_renamed_root_is_reported_as_missing() {
-    let fixture = Fixture::new();
-    let old = fixture.dir("proj");
-    let moved = fixture.dir("moved");
-    fixture.write(&[(PROJ, "proj", &[(&old, true)], 1)]);
-    fixture.marker(&moved, id(PROJ));
-    std::fs::remove_dir_all(&old).expect("remove old root");
-    let catalog = Catalog::load(&fixture.root()).expect("catalog");
-    let profile = Profile::default();
-
-    let out = resolve(&input(&profile, None, None, &moved), &catalog).expect("resolve");
-    assert!(
-        matches!(&out, WorkspaceResolution::RootMissing { id: found, .. } if found == &id(PROJ))
-    );
-}
-
-#[test]
 fn the_profile_default_is_the_last_resort() {
     let fixture = Fixture::new();
     let root = fixture.dir("proj");
@@ -498,4 +404,64 @@ fn a_missing_cwd_is_an_invalid_path() {
         }
     ));
     assert_eq!(error.exit_code(), 2);
+}
+
+#[test]
+fn a_leftover_marker_is_ignored_and_kept() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let project = dir.path().join("loose");
+    std::fs::create_dir_all(project.join(".rsia")).expect("project");
+    std::fs::write(
+        project.join(".rsia/WORKSPACE.md"),
+        format!(
+            "---\nschema: rsia.workspace-marker/v1\nworkspace_id: {}\n---\n",
+            id(PROJ)
+        ),
+    )
+    .expect("legacy marker");
+    let project = canonical(&project);
+    assert!(
+        git_root(&project).is_none(),
+        "the fixture must not be inside a git tree"
+    );
+    let catalog = Catalog::load(dir.path()).expect("catalog");
+    let profile = Profile::default();
+
+    let out = resolve(&input(&profile, None, None, &project), &catalog).expect("resolve");
+    assert_eq!(
+        out,
+        WorkspaceResolution::Ephemeral(EphemeralResolution {
+            id: WorkspaceId::ephemeral(&project.to_string_lossy()),
+            cwd: project.clone(),
+            primary_root: project.clone(),
+        })
+    );
+    assert!(
+        project.join(".rsia/WORKSPACE.md").is_file(),
+        "the marker file belongs to the user; rsia must not delete it"
+    );
+}
+
+#[test]
+fn a_renamed_directory_is_ephemeral_not_the_old_workspace() {
+    let fixture = Fixture::new();
+    let old = fixture.dir("proj");
+    fixture.write(&[(PROJ, "proj", &[(&old, true)], 1)]);
+    let renamed = fixture.temp.path().join("proj-renamed");
+    std::fs::rename(&old, &renamed).expect("rename");
+    let renamed = canonical(&renamed);
+    assert!(
+        git_root(&renamed).is_none(),
+        "the fixture must not be inside a git tree"
+    );
+    let catalog = Catalog::load(&fixture.root()).expect("catalog");
+    let profile = Profile::default();
+
+    let out = resolve(&input(&profile, None, None, &renamed), &catalog).expect("resolve");
+    let WorkspaceResolution::Ephemeral(ephemeral) = out else {
+        panic!("expected ephemeral, found {out:?}")
+    };
+    assert_ne!(ephemeral.id, id(PROJ));
+    assert_eq!(ephemeral.cwd, renamed);
+    assert_eq!(ephemeral.primary_root, renamed);
 }

@@ -117,7 +117,6 @@ fn register(service: &RegistryService, path: &Path) -> Workspace {
             id: None,
             name: None,
             mode: None,
-            write_marker: false,
         })
         .expect("register")
 }
@@ -237,4 +236,50 @@ fn create_in_a_listed_subdirectory_keeps_cwd_separate_from_the_primary_root() {
         workspace.primary_root,
         std::path::PathBuf::from(canonical(repo.path()))
     );
+}
+
+#[test]
+fn a_leftover_marker_does_not_claim_the_workspace() {
+    let (_dir, r, agent) = agent_service();
+    let registered = support::temp_dir();
+    let workspace = register(&r, registered.path());
+    let loose = support::temp_dir();
+    std::fs::create_dir_all(loose.path().join(".rsia")).expect("marker dir");
+    std::fs::write(
+        loose.path().join(".rsia").join("WORKSPACE.md"),
+        format!(
+            "---\nschema: rsia.workspace-marker/v1\nworkspace_id: {}\n---\n",
+            workspace.id
+        ),
+    )
+    .expect("legacy marker");
+    let cwd = canonical(loose.path());
+    assert!(
+        rsia_core::git::checkout_root(std::path::Path::new(&cwd)).is_none(),
+        "the fixture must not be inside a git tree"
+    );
+
+    let handle = r
+        .create_session(session_request(agent, None, Some(cwd.clone())))
+        .expect("create");
+    assert_eq!(handle.workspace_id, WorkspaceId::ephemeral(&cwd));
+    assert_ne!(handle.workspace_id, workspace.id);
+    assert!(loose.path().join(".rsia").join("WORKSPACE.md").is_file());
+}
+
+#[test]
+fn a_renamed_root_is_ephemeral_not_the_registered_workspace() {
+    let (_dir, r, agent) = agent_service();
+    let project = support::temp_dir();
+    let workspace = register(&r, project.path());
+    let moved = support::temp_dir();
+    let destination = moved.path().join("moved-project");
+    std::fs::rename(project.path(), &destination).expect("rename");
+    let cwd = canonical(&destination);
+
+    let handle = r
+        .create_session(session_request(agent, None, Some(cwd.clone())))
+        .expect("create");
+    assert_eq!(handle.workspace_id, WorkspaceId::ephemeral(&cwd));
+    assert_ne!(handle.workspace_id, workspace.id);
 }

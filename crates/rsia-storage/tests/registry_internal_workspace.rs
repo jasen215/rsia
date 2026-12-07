@@ -33,7 +33,6 @@ fn register(path: &Path, id: Option<&str>) -> RegisterWorkspace {
         id: id.map(str::to_owned),
         name: None,
         mode: None,
-        write_marker: false,
     }
 }
 
@@ -346,7 +345,6 @@ fn an_internal_workspace_accepts_no_auxiliary_root() {
             id: None,
             name: None,
             mode: None,
-            write_marker: false,
         })
         .expect_err("auxiliary root");
     assert!(

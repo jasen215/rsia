@@ -770,7 +770,6 @@ impl LifecycleHarness {
                 id: None,
                 name: None,
                 mode: Some(rsia_protocol::RootMode::Rw),
-                write_marker: false,
             })
             .expect("the second workspace")
             .id;
@@ -782,7 +781,6 @@ impl LifecycleHarness {
                 id: None,
                 name: None,
                 mode: Some(rsia_protocol::RootMode::Rw),
-                write_marker: false,
             })
             .expect("the third workspace")
             .id;

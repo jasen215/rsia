@@ -1,4 +1,4 @@
-//! The five `workspace.*` handlers (spec 40 §4, workspace-list design §4).
+//! The six `workspace.*` handlers (spec 40 §4, workspace-list design §4).
 //!
 //! The registry already owns validation, uniqueness, overlap, generation
 //! bumps, and list ordering. This module only parses the wire handle, maps the
@@ -180,7 +180,6 @@ impl Handler for WorkspaceAddHandler {
                     id: params.id,
                     name: params.name,
                     mode: params.mode,
-                    write_marker: false,
                 })
                 .map_err(wire)?;
             encode(view(&workspace))

@@ -197,13 +197,6 @@ impl Catalog {
     }
 }
 
-/// The text between a leading `---` line and the next `---` line.
-pub(crate) fn front_matter(text: &str) -> Option<&str> {
-    let rest = text.strip_prefix("---\n")?;
-    let end = rest.find("\n---\n")?;
-    Some(&rest[..end])
-}
-
 /// Whether `path` is `prefix` or below it, comparing components and folding
 /// case on the platforms the registry folds (spec 26 §3.2 rule 3).
 fn component_prefix(prefix: &Path, path: &Path) -> bool {

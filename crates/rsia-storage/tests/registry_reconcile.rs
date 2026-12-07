@@ -22,7 +22,6 @@ fn register(service: &RegistryService) -> rsia_core::domain::Workspace {
             id: None,
             name: None,
             mode: None,
-            write_marker: false,
         })
         .expect("register")
 }

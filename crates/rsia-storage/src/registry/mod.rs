@@ -58,7 +58,6 @@ pub(crate) fn db(error: rusqlite::Error) -> RegistryError {
         detail: error.to_string(),
     })
 }
-pub use frontmatter::{SchemaCheck, read_front_matter, write_front_matter_atomic};
 #[allow(unused_imports)]
 pub(crate) use keys::has_active_turn;
 pub use page::{MAX_LIMIT, decode_cursor, encode_cursor, page_bounds};
@@ -196,8 +195,6 @@ pub struct RegisterWorkspace {
     /// Omitted means the leaf of the primary root.
     pub name: Option<String>,
     pub mode: Option<rsia_protocol::RootMode>,
-    /// Write `.rsia/WORKSPACE.md` after a successful registration.
-    pub write_marker: bool,
 }
 
 /// `workspace.update`.

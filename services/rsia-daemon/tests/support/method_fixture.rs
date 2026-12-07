@@ -664,7 +664,6 @@ impl Fixture {
                         id: (selector == SessionWorkspace::Internal).then(|| "article".to_owned()),
                         name: None,
                         mode: Some(rsia_protocol::RootMode::Rw),
-                        write_marker: false,
                     })
                     .expect("workspace");
                 (Some(workspace.id), None)

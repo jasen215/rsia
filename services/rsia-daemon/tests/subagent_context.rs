@@ -85,7 +85,6 @@ impl Fixture {
                 id: None,
                 name: None,
                 mode: Some(RootMode::Rw),
-                write_marker: false,
             })
             .expect("workspace");
 
