@@ -3,6 +3,7 @@
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::style::{Color, Modifier};
 use rsia_protocol::{AgentId, SessionId, WorkspaceId};
 use rsia_tui::layout;
 use rsia_tui::view::top_bar::fitted;
@@ -245,4 +246,131 @@ fn a_wide_title_truncates_by_display_columns() {
     assert!(line.contains("[MCP] 2 · [Skill] 1"), "line: {line:?}");
     assert!(line.contains('…'), "line: {line:?}");
     assert_eq!(line.chars().last(), Some('●'), "line: {line:?}");
+}
+
+/// Asserts the three-band contract of spec 229 §3.1 on the first row.
+///
+/// Band one is the product name in the default style, band two is the title
+/// and the counts under `hint_style()`, band three is the padding and the
+/// connection glyph in the default style.
+fn assert_three_bands(title: &str, mcp: Option<usize>, skills: Option<usize>, width: u16) {
+    let view = top_bar_view(title, mcp, skills);
+    let buffer = render_buffer(&view, width, 24);
+    let left = fitted(title, mcp, skills, usize::from(width - 1));
+    let left_columns = u16::try_from(left.width()).expect("the left text fits in u16");
+    let brand_columns = u16::try_from("RSIA".width()).expect("the brand width fits in u16");
+
+    let brand: String = (0..brand_columns)
+        .map(|x| buffer[(x, 0)].symbol())
+        .collect();
+    assert_eq!(brand, "RSIA", "width {width}");
+    for x in 0..brand_columns {
+        let style = buffer[(x, 0)].style();
+        assert!(
+            !style.add_modifier.contains(Modifier::DIM),
+            "brand column {x} is dim at width {width}: {style:?}"
+        );
+        assert_eq!(
+            style.fg,
+            Some(Color::Reset),
+            "brand column {x} is coloured at width {width}: {style:?}"
+        );
+    }
+
+    let mut dimmed = 0_u16;
+    for x in brand_columns..left_columns {
+        let cell = &buffer[(x, 0)];
+        if cell.symbol().trim().is_empty() {
+            continue;
+        }
+        dimmed += 1;
+        let style = cell.style();
+        assert!(
+            style.add_modifier.contains(Modifier::DIM),
+            "column {x} ({:?}) is not dim at width {width}",
+            cell.symbol()
+        );
+        assert_eq!(
+            style.fg,
+            Some(Color::Reset),
+            "column {x} is coloured at width {width}: {style:?}"
+        );
+    }
+    assert!(
+        left_columns == brand_columns || dimmed > 0,
+        "the low-emphasis band is empty at width {width}, so the check would be vacuous"
+    );
+
+    for x in left_columns..width - 1 {
+        let cell = &buffer[(x, 0)];
+        assert!(
+            cell.symbol().trim().is_empty(),
+            "unexpected text at padding column {x}: {:?}",
+            cell.symbol()
+        );
+        assert!(
+            !cell.style().add_modifier.contains(Modifier::DIM),
+            "padding column {x} inherited the dim modifier"
+        );
+    }
+
+    let glyph = &buffer[(width - 1, 0)];
+    assert!(
+        matches!(glyph.symbol(), "●" | "◌" | "○"),
+        "the last column is not a connection glyph: {:?}",
+        glyph.symbol()
+    );
+    assert!(
+        !glyph.style().add_modifier.contains(Modifier::DIM),
+        "the connection glyph is dim"
+    );
+    assert_eq!(
+        glyph.style().fg,
+        Some(Color::Reset),
+        "the connection glyph is coloured"
+    );
+}
+
+#[test]
+fn the_title_and_counts_use_the_hint_style() {
+    assert_three_bands("demo", Some(2), Some(14), 120);
+}
+
+#[test]
+fn a_narrow_top_bar_keeps_the_same_three_bands() {
+    assert_three_bands("demo-session", Some(2), Some(14), 20);
+}
+
+#[test]
+fn an_untitled_bar_with_no_counts_is_brand_padding_and_glyph() {
+    assert_three_bands("", None, None, 80);
+}
+
+#[test]
+fn the_top_bar_stays_low_emphasis_without_colour() {
+    let _guard = rsia_tui::theme::install_for_test(
+        rsia_tui::theme::Theme::plain(),
+        None,
+        rsia_tui::theme::ThemeSource::Fallback,
+    );
+    assert_three_bands("demo", Some(2), Some(14), 120);
+}
+
+#[test]
+fn a_title_that_starts_with_the_brand_keeps_only_the_leading_prefix_default() {
+    // Only the leading product name is default-styled; a title that opens with
+    // the same letters is ordinary low-emphasis text (spec 229 §3.2).
+    let title = "RSIA corp";
+    let view = top_bar_view(title, Some(2), Some(1));
+    let buffer = render_buffer(&view, 80, 24);
+    let row: String = (0..80).map(|x| buffer[(x, 0)].symbol()).collect();
+    assert!(row.starts_with(&format!("RSIA · {title}")), "row: {row:?}");
+    let title_start = u16::try_from("RSIA · ".width()).expect("the prefix width fits in u16");
+    let title_end = title_start + u16::try_from(title.width()).expect("the title fits in u16");
+    for x in title_start..title_end {
+        assert!(
+            buffer[(x, 0)].style().add_modifier.contains(Modifier::DIM),
+            "the title copy at column {x} is not dim"
+        );
+    }
 }

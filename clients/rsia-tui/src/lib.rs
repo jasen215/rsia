@@ -10,7 +10,7 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::text::Line;
+use ratatui::text::{Line, Span as TextSpan};
 use ratatui::widgets::{Clear, Paragraph, Widget};
 use rsia_keymap::{ActionId, Binding, DEFAULT_BINDINGS, primary_chord};
 use rsia_ui_model::UiPage;
@@ -307,6 +307,10 @@ pub fn editor_cursor_position(view: &TuiView, area: Rect) -> Option<(u16, u16)> 
 
 /// Draws the product name, session title, deployment counts, and connection
 /// glyph on one row.
+///
+/// The product name and the glyph keep the default style; the title and the
+/// counts use the shared low-emphasis hint style, so the row reads as
+/// background information (spec 229 §3.1).
 fn draw_top_bar(view: &TuiView, area: Rect, buffer: &mut Buffer) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -314,9 +318,20 @@ fn draw_top_bar(view: &TuiView, area: Rect, buffer: &mut Buffer) {
     let glyph = connection_glyph(&view.connection);
     let reserve = usize::from(area.width).saturating_sub(1);
     let left = view::top_bar::render(view, reserve);
+    // Every drawn top bar is at least 20 columns wide, so `render` always
+    // returns the full brand prefix; its brand-truncating fallback is
+    // unreachable from here. `strip_prefix` still degrades quietly instead of
+    // panicking if that ever changes.
+    let rest = left.strip_prefix(view::top_bar::BRAND).unwrap_or_default();
+    let brand = &left[..left.len() - rest.len()];
     let padding = reserve.saturating_sub(left.width());
-    let text = format!("{left}{}{glyph}", " ".repeat(padding));
-    Paragraph::new(text).render(area, buffer);
+
+    let line = Line::from(vec![
+        TextSpan::raw(brand),
+        TextSpan::styled(rest, theme::hint_style()),
+        TextSpan::raw(format!("{}{glyph}", " ".repeat(padding))),
+    ]);
+    Paragraph::new(line).render(area, buffer);
 }
 
 const fn connection_glyph(state: &ResumeStatus) -> &'static str {
