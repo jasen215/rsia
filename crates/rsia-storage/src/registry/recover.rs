@@ -1,17 +1,16 @@
 //! Rebuild `workspace_list.json` from session headers when the file is absent
-//! (spec 227 §4). A generation definition is preferred when one parses; this
-//! module never writes a session log.
+//! (spec 227 §4.3-§4.5). Writes the list and, for header-derived entries, a
+//! generation definition; session logs are read-only.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
-use rsia_core::domain::WorkspaceRoot;
-use rsia_protocol::{RootMode, Timestamp, WorkspaceEntry, WorkspaceId, WorkspaceListFile};
+use rsia_core::domain::{Workspace, WorkspaceRoot};
+use rsia_protocol::{RootMode, Timestamp, WorkspaceId, WorkspaceListFile};
 
 use super::generation::WorkspaceGenerationFile;
-use super::paths::{path_leaf, roots_overlap};
-use super::workspace::available_name;
-use super::workspace_list::records_from_roots;
+use super::paths::path_leaf;
+use super::workspace::{available_name, entry_from_workspace};
 use super::{RegistryError, RegistryService};
 use crate::session_import::log::read_header;
 
@@ -25,20 +24,27 @@ struct Candidate {
     generation: Option<u64>,
 }
 
+struct CwdObservation {
+    count: u32,
+    first_seen: Timestamp,
+}
+
 #[derive(Default)]
 struct Group {
     created_at: Option<Timestamp>,
-    /// cwd -> (occurrences, earliest header time)
-    cwds: HashMap<PathBuf, (u32, Timestamp)>,
+    cwds: HashMap<PathBuf, CwdObservation>,
 }
 
 impl Group {
     fn observe(&mut self, cwd: Option<PathBuf>, at: Timestamp) {
         self.created_at = Some(self.created_at.map_or(at, |current| current.min(at)));
         if let Some(cwd) = cwd {
-            let seen = self.cwds.entry(cwd).or_insert((0, at));
-            seen.0 += 1;
-            seen.1 = seen.1.min(at);
+            let seen = self.cwds.entry(cwd).or_insert(CwdObservation {
+                count: 0,
+                first_seen: at,
+            });
+            seen.count += 1;
+            seen.first_seen = seen.first_seen.min(at);
         }
     }
 
@@ -49,9 +55,9 @@ impl Group {
             .iter()
             .max_by(|left, right| {
                 left.1
-                    .0
-                    .cmp(&right.1.0)
-                    .then_with(|| right.1.1.cmp(&left.1.1))
+                    .count
+                    .cmp(&right.1.count)
+                    .then_with(|| right.1.first_seen.cmp(&left.1.first_seen))
                     .then_with(|| right.0.cmp(left.0))
             })
             .map(|(path, _)| path.to_path_buf())
@@ -60,14 +66,15 @@ impl Group {
 
 impl Candidate {
     fn from_definition(definition: WorkspaceGenerationFile) -> Option<Self> {
-        if definition.roots.iter().filter(|root| root.primary).count() != 1 {
+        let mut primaries = definition.roots.iter().filter(|root| root.primary);
+        let primary = primaries.next()?;
+        if primaries.next().is_some() {
             return None;
         }
-        let primary_index = definition.roots.iter().position(|root| root.primary)?;
-        if !is_usable_absolute(&definition.roots[primary_index].path) {
+        if !is_absolute_without_parent(&primary.path) {
             return None;
         }
-        let primary_root = definition.roots[primary_index].path.clone();
+        let primary_root = primary.path.clone();
         Some(Self {
             workspace_id: definition.workspace_id,
             roots: definition.roots,
@@ -94,14 +101,23 @@ impl Candidate {
     }
 }
 
-fn is_usable_absolute(path: &Path) -> bool {
-    path.is_absolute() && !path.components().any(|c| c == Component::ParentDir)
+fn is_absolute_without_parent(path: &Path) -> bool {
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return false;
+    }
+    // A filesystem root legitimately ends in a separator; every other path
+    // must not, matching `WorkspaceListFile::validate`.
+    if path.parent().is_none() {
+        return true;
+    }
+    let text = path.as_os_str().to_string_lossy();
+    !(text.ends_with('/') || text.ends_with('\\'))
 }
 
 /// A header cwd the list can hold: absolute, no `..`, canonical when it exists.
 fn usable_cwd(text: &str) -> Option<PathBuf> {
     let path = PathBuf::from(text);
-    if !is_usable_absolute(&path) {
+    if !is_absolute_without_parent(&path) {
         return None;
     }
     Some(std::fs::canonicalize(&path).unwrap_or(path))
@@ -112,12 +128,15 @@ impl RegistryService {
     ///
     /// An empty array and a corrupt file are left alone; only a missing file
     /// is rebuilt. The caller holds the writer lock.
-    pub(crate) fn recover_missing_workspace_list(&self) -> Result<(), RegistryError> {
-        if self.load_workspace_list_if_present()?.is_some() {
-            return Ok(());
+    pub(crate) fn recover_missing_workspace_list(
+        &self,
+    ) -> Result<WorkspaceListFile, RegistryError> {
+        if let Some(file) = self.load_workspace_list_if_present()? {
+            return Ok(file);
         }
         let file = self.rebuild_workspace_list()?;
-        self.save_workspace_list(&file)
+        self.save_workspace_list(&file)?;
+        Ok(file)
     }
 
     fn rebuild_workspace_list(&self) -> Result<WorkspaceListFile, RegistryError> {
@@ -126,16 +145,23 @@ impl RegistryService {
             .sessions_on_disk()
             .map_err(RegistryError::Storage)?;
         let mut groups: HashMap<WorkspaceId, Group> = HashMap::new();
+        let mut cwd_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
         let mut skipped = 0usize;
 
         for session in sessions {
             match read_header(&self.store, session) {
                 Ok(Some(header)) => match header.workspace_id.clone() {
                     Some(id) if !id.is_ephemeral() => {
-                        groups.entry(id).or_default().observe(
-                            header.cwd.as_deref().and_then(usable_cwd),
-                            header.created_at,
-                        );
+                        let cwd = header.cwd.as_deref().and_then(|text| {
+                            cwd_cache
+                                .entry(text.to_owned())
+                                .or_insert_with(|| usable_cwd(text))
+                                .clone()
+                        });
+                        groups
+                            .entry(id)
+                            .or_default()
+                            .observe(cwd, header.created_at);
                     }
                     _ => skipped += 1,
                 },
@@ -151,7 +177,6 @@ impl RegistryService {
             }
         }
 
-        let group_count = groups.len();
         let mut candidates: Vec<Candidate> = groups
             .into_iter()
             .filter_map(|(id, group)| {
@@ -166,12 +191,15 @@ impl RegistryService {
                         None
                     }
                 };
-                definition
+                let candidate = definition
                     .and_then(Candidate::from_definition)
-                    .or_else(|| Candidate::from_headers(id, &group))
+                    .or_else(|| Candidate::from_headers(id, &group));
+                if candidate.is_none() {
+                    skipped += 1;
+                }
+                candidate
             })
             .collect();
-        skipped += group_count - candidates.len();
         candidates.sort_by(|left, right| {
             left.created_at
                 .cmp(&right.created_at)
@@ -179,13 +207,12 @@ impl RegistryService {
         });
 
         let mut file = WorkspaceListFile::default();
-        let mut accepted_roots: Vec<PathBuf> = Vec::new();
         for candidate in candidates {
-            if candidate.roots.iter().any(|root| {
-                accepted_roots
-                    .iter()
-                    .any(|accepted| roots_overlap(&root.path, accepted))
-            }) {
+            if candidate
+                .roots
+                .iter()
+                .any(|root| self.check_root_available(&file, &root.path, None).is_err())
+            {
                 tracing::warn!(
                     workspace = %candidate.workspace_id,
                     "workspace list recovery dropped an overlapping workspace"
@@ -200,10 +227,6 @@ impl RegistryService {
                 created_at,
                 generation,
             } = candidate;
-            let generation = match generation {
-                Some(generation) => generation,
-                None => self.ensure_generation_for(workspace_id.clone(), &roots, created_at)?,
-            };
             let base = path_leaf(&primary_root);
             let Ok(name) = available_name(&file, &base) else {
                 tracing::warn!(
@@ -214,22 +237,27 @@ impl RegistryService {
                 skipped += 1;
                 continue;
             };
-            file.workspaces.push(WorkspaceEntry {
-                workspace_id,
+            let generation = match generation {
+                Some(generation) => generation,
+                None => self.ensure_generation_for(workspace_id.clone(), &roots, created_at)?,
+            };
+            let workspace = Workspace {
+                id: workspace_id,
                 name,
-                primary_root: primary_root.to_string_lossy().into_owned(),
-                roots: records_from_roots(&roots),
+                primary_root,
+                roots,
                 default_agent_id: None,
                 generation,
                 created_at,
-            });
+                missing: false,
+            };
+            file.workspaces.push(entry_from_workspace(&workspace));
             if let Err(error) = file.validate() {
                 file.workspaces.pop();
                 tracing::warn!(%error, "workspace list recovery dropped an invalid entry");
                 skipped += 1;
                 continue;
             }
-            accepted_roots.extend(roots.into_iter().map(|root| root.path));
         }
 
         // An empty reconstruction keeps revision 0, exactly like the old

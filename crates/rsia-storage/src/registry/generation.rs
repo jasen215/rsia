@@ -76,8 +76,8 @@ impl RegistryService {
     ) -> Result<u64, RegistryError> {
         let latest = self.latest_generation(id.clone())?;
         if let Some(generation) = latest
-            && let Ok(resolved) = self.resolve_workspace_generation(id.clone(), generation)
-            && resolved.roots == roots
+            && let Ok(Some(definition)) = self.read_generation_file(id.clone(), generation)
+            && definition.roots == roots
         {
             return Ok(generation);
         }
@@ -114,7 +114,7 @@ impl RegistryService {
         if let Some(resolved) = self.direct_generation(workspace.clone(), generation)? {
             return Ok(resolved);
         }
-        let file = self.load_workspace_list()?;
+        let file = self.load_workspace_list_if_present()?.unwrap_or_default();
         let mapped = file.resolve_alias(workspace.clone());
         if mapped != workspace
             && let Some(resolved) = self.direct_generation(mapped, generation)?
@@ -127,7 +127,8 @@ impl RegistryService {
         })
     }
 
-    /// The highest generation's definition file, if one parses.
+    /// The highest generation's definition file; an unreadable or mismatched
+    /// file is an error.
     pub(crate) fn latest_definition(
         &self,
         id: WorkspaceId,
@@ -145,39 +146,39 @@ impl RegistryService {
         generation: u64,
     ) -> Result<Option<WorkspaceGenerationFile>, RegistryError> {
         let path = self.workspace_generation_file(workspace.clone(), generation);
-        if path.exists() {
-            let bytes = fs::read(&path).map_err(|error| {
-                RegistryError::Storage(StorageError::Io {
-                    path: path.clone(),
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(RegistryError::Storage(StorageError::Io {
+                    path,
                     detail: error.to_string(),
-                })
-            })?;
-            let file: WorkspaceGenerationFile =
-                serde_json::from_slice(&bytes).map_err(|error| {
-                    RegistryError::Storage(StorageError::Serialization {
-                        detail: error.to_string(),
-                    })
-                })?;
-            if file.schema != SCHEMA {
-                return Err(RegistryError::Storage(StorageError::Serialization {
-                    detail: format!("expected {SCHEMA}, found {}", file.schema),
                 }));
             }
-            if file.workspace_id != workspace || file.generation != generation {
-                return Err(RegistryError::Validation {
-                    field: "workspace_generation",
-                    detail: format!(
-                        "{}:{} contains {}:{}",
-                        workspace, generation, file.workspace_id, file.generation
-                    ),
-                });
-            }
-            return Ok(Some(file));
+        };
+        let file: WorkspaceGenerationFile = serde_json::from_slice(&bytes).map_err(|error| {
+            RegistryError::Storage(StorageError::Serialization {
+                detail: error.to_string(),
+            })
+        })?;
+        if file.schema != SCHEMA {
+            return Err(RegistryError::Storage(StorageError::Serialization {
+                detail: format!("expected {SCHEMA}, found {}", file.schema),
+            }));
         }
-        Ok(None)
+        if file.workspace_id != workspace || file.generation != generation {
+            return Err(RegistryError::Validation {
+                field: "workspace_generation",
+                detail: format!(
+                    "{}:{} contains {}:{}",
+                    workspace, generation, file.workspace_id, file.generation
+                ),
+            });
+        }
+        Ok(Some(file))
     }
 
-    /// The file for exactly `workspace`, with no alias resolution.
+    /// The file for exactly `workspace:generation`, with no alias resolution.
     fn direct_generation(
         &self,
         workspace: WorkspaceId,

@@ -170,7 +170,7 @@ fn the_environment_is_second() {
 }
 
 #[test]
-fn a_registered_root_resolves_without_a_marker() {
+fn a_registered_root_resolves() {
     let fixture = Fixture::new();
     let primary = fixture.dir("proj");
     std::fs::create_dir_all(primary.join("src")).expect("src");
