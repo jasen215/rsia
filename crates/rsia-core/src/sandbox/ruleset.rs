@@ -22,16 +22,7 @@ use super::config::SandboxConfig;
 use super::env::EnvView;
 use super::roots;
 use crate::domain::WorkspaceRoot;
-use crate::permissions::ExternalRoot;
-
-/// Credential paths denied under the user's home.
-const HOME_DENY: &[&str] = &[
-    ".ssh",
-    ".aws",
-    ".config/gcloud",
-    ".netrc",
-    ".git-credentials",
-];
+use crate::permissions::{CREDENTIAL_PATHS, ExternalRoot};
 
 /// Data-root subdirectories denied in every mode. `run` is always listed, so
 /// the daemon socket directory is masked even when it is empty.
@@ -245,7 +236,7 @@ impl RuleSet {
         Ok(Self {
             read,
             write,
-            deny: build_deny(env.home().as_deref(), paths),
+            deny: build_deny(env, paths),
             temp_root: paths.data_root.join("tmp"),
             mode,
         })
@@ -460,11 +451,23 @@ fn dedupe(paths: &mut Vec<PathBuf>) {
 ///
 /// Entries are canonicalized, kept only when the path exists, then sorted and
 /// deduplicated so every backend receives the same order.
-fn build_deny(home: Option<&Path>, paths: &SandboxPaths) -> Vec<DenyPath> {
+fn build_deny(env: &dyn EnvView, paths: &SandboxPaths) -> Vec<DenyPath> {
     let mut entries = Vec::new();
-    if let Some(home) = home {
-        for relative in HOME_DENY {
+    if let Some(home) = env.home() {
+        for relative in CREDENTIAL_PATHS {
             push_if_present(&mut entries, home.join(relative));
+        }
+    }
+    // A CARGO_HOME outside home is still a toolchain read root; its entries are
+    // the table's `.cargo/` rows, derived so a new row needs no second edit.
+    if let Some((_, root)) = roots::toolchain_env_roots(env)
+        .into_iter()
+        .find(|(name, _)| name == "CARGO_HOME")
+    {
+        for relative in CREDENTIAL_PATHS {
+            if let Some(relative) = relative.strip_prefix(".cargo/") {
+                push_if_present(&mut entries, root.join(relative));
+            }
         }
     }
     for dir in DATA_DENY_DIRS {

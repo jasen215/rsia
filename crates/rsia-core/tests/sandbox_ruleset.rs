@@ -809,3 +809,193 @@ fn the_tmpdir_redirect_survives_scratch() {
         .map(|(_, value)| value.as_str());
     assert_eq!(tmpdir, Some("/data/tmp/exec/1"));
 }
+
+#[test]
+fn cargo_credential_files_are_denied() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let cargo = home.join(".cargo");
+    std::fs::create_dir_all(cargo.join("registry")).unwrap();
+    std::fs::create_dir_all(cargo.join("git")).unwrap();
+    std::fs::create_dir_all(cargo.join("bin")).unwrap();
+    std::fs::write(cargo.join("credentials"), b"token").unwrap();
+    std::fs::write(cargo.join("credentials.toml"), b"token").unwrap();
+    std::fs::write(cargo.join("config.toml"), b"[net]\n").unwrap();
+    std::fs::write(cargo.join("bin/cargo"), b"#!/bin/sh\n").unwrap();
+
+    let env = FakeEnv {
+        home: home.clone(),
+        path: vec![],
+        vars: vec![],
+    };
+    let rw = root.path().join("rw");
+    std::fs::create_dir_all(&rw).unwrap();
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let paths = SandboxPaths {
+        data_root: root.path().join("data"),
+        socket: root.path().join("s.sock"),
+    };
+    let set = RuleSet::build(
+        &SandboxConfig::default(),
+        &roots,
+        SandboxMode::WorkspaceWrite,
+        &paths,
+        &env,
+    )
+    .unwrap();
+
+    for relative in [".cargo/credentials", ".cargo/credentials.toml"] {
+        let path = std::fs::canonicalize(home.join(relative)).unwrap();
+        assert_eq!(set.access(&path), PathAccess::Denied, "{relative}");
+        let entry = set
+            .deny
+            .iter()
+            .find(|entry| entry.path == path)
+            .expect("a deny entry for the credential file");
+        assert_eq!(entry.kind, DenyKind::File, "{relative}");
+    }
+}
+
+#[test]
+fn cargo_program_files_stay_readable() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let cargo = home.join(".cargo");
+    std::fs::create_dir_all(cargo.join("registry")).unwrap();
+    std::fs::create_dir_all(cargo.join("git")).unwrap();
+    std::fs::create_dir_all(cargo.join("bin")).unwrap();
+    std::fs::write(cargo.join("config.toml"), b"[net]\n").unwrap();
+    std::fs::write(cargo.join("bin/cargo"), b"#!/bin/sh\n").unwrap();
+
+    let env = FakeEnv {
+        home: home.clone(),
+        path: vec![],
+        vars: vec![],
+    };
+    let rw = root.path().join("rw");
+    std::fs::create_dir_all(&rw).unwrap();
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let paths = SandboxPaths {
+        data_root: root.path().join("data"),
+        socket: root.path().join("s.sock"),
+    };
+    let set = RuleSet::build(
+        &SandboxConfig::default(),
+        &roots,
+        SandboxMode::WorkspaceWrite,
+        &paths,
+        &env,
+    )
+    .unwrap();
+
+    for relative in ["bin/cargo", "registry", "git", "config.toml"] {
+        let path = std::fs::canonicalize(cargo.join(relative)).unwrap();
+        assert_eq!(set.access(&path), PathAccess::Read, "{relative}");
+    }
+}
+
+#[test]
+fn an_explicit_cargo_home_outside_home_is_denied_at_its_credentials() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let cargo_home = root.path().join("tools/cargo");
+    std::fs::create_dir_all(&cargo_home).unwrap();
+    std::fs::write(cargo_home.join("credentials"), b"token").unwrap();
+    std::fs::write(cargo_home.join("credentials.toml"), b"token").unwrap();
+
+    let env = FakeEnv {
+        home: home.clone(),
+        path: vec![],
+        vars: vec![("CARGO_HOME".to_owned(), cargo_home.clone())],
+    };
+    let rw = root.path().join("rw");
+    std::fs::create_dir_all(&rw).unwrap();
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let paths = SandboxPaths {
+        data_root: root.path().join("data"),
+        socket: root.path().join("s.sock"),
+    };
+    let set = RuleSet::build(
+        &SandboxConfig::default(),
+        &roots,
+        SandboxMode::WorkspaceWrite,
+        &paths,
+        &env,
+    )
+    .unwrap();
+
+    for name in ["credentials", "credentials.toml"] {
+        let path = std::fs::canonicalize(cargo_home.join(name)).unwrap();
+        assert_eq!(set.access(&path), PathAccess::Denied, "{name}");
+    }
+    assert_eq!(
+        set.access(&std::fs::canonicalize(&cargo_home).unwrap()),
+        PathAccess::Read,
+        "the toolchain root itself stays readable"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_cargo_credential_is_denied_at_its_target() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let cargo = home.join(".cargo");
+    std::fs::create_dir_all(&cargo).unwrap();
+    let real = root.path().join("real-token.toml");
+    std::fs::write(&real, b"token").unwrap();
+    std::os::unix::fs::symlink(&real, cargo.join("credentials.toml")).unwrap();
+    std::os::unix::fs::symlink(root.path().join("missing"), cargo.join("credentials")).unwrap();
+
+    let env = FakeEnv {
+        home: home.clone(),
+        path: vec![],
+        vars: vec![],
+    };
+    let rw = root.path().join("rw");
+    std::fs::create_dir_all(&rw).unwrap();
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let paths = SandboxPaths {
+        data_root: root.path().join("data"),
+        socket: root.path().join("s.sock"),
+    };
+    let set = RuleSet::build(
+        &SandboxConfig::default(),
+        &roots,
+        SandboxMode::WorkspaceWrite,
+        &paths,
+        &env,
+    )
+    .unwrap();
+
+    assert_eq!(
+        set.access(&std::fs::canonicalize(&real).unwrap()),
+        PathAccess::Denied
+    );
+    assert!(
+        !set.deny.iter().any(|entry| {
+            entry
+                .path
+                .file_name()
+                .is_some_and(|name| name == std::ffi::OsStr::new("credentials"))
+        }),
+        "a dangling credential link produces no deny entry"
+    );
+}

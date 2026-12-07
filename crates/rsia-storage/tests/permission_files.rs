@@ -624,3 +624,51 @@ fn a_legacy_rtk_rule_is_dropped_and_the_rest_of_the_file_still_loads() {
     assert_eq!(snapshot.warnings[0].code, "validation");
     assert!(snapshot.warnings[0].message.contains("rtk"));
 }
+
+fn three_rule_body(cargo: &Path, allowed: &Path) -> String {
+    format!(
+        "schema = \"rsia.permissions/v1\"\nrevision = 1\nupdated_at = 1\n\n\
+         [[rules]]\nid = \"prm_01JB7Y8Z0K9V3Q2M4N6P8R0T2W\"\neffect = \"allow\"\n\
+         scope = \"user\"\ncreated_at = 1\ncreated_by = \"user\"\n\n\
+         [rules.matcher]\ntype = \"path\"\npath = '{cargo}'\naccess = \"read\"\n\n\
+         [[rules]]\nid = \"prm_01JB7Y8Z0K9V3Q2M4N6P8R0T2X\"\neffect = \"allow\"\n\
+         scope = \"user\"\ncreated_at = 1\ncreated_by = \"user\"\n\n\
+         [rules.matcher]\ntype = \"path\"\npath = '{cargo}/credentials.toml'\naccess = \"read\"\n\n\
+         [[rules]]\nid = \"prm_01JB7Y8Z0K9V3Q2M4N6P8R0T2Y\"\neffect = \"allow\"\n\
+         scope = \"user\"\ncreated_at = 1\ncreated_by = \"user\"\n\n\
+         [rules.matcher]\ntype = \"path\"\npath = '{allowed}'\naccess = \"read\"\n",
+        cargo = cargo.display(),
+        allowed = allowed.display()
+    )
+}
+
+#[test]
+fn a_loaded_cargo_rule_is_dropped_without_rejecting_the_file() {
+    let fixture = fixture();
+    let home = fixture.env.home.as_ref().unwrap().clone();
+    fs::create_dir_all(&home).unwrap();
+    let home = fs::canonicalize(&home).unwrap();
+    let cargo = home.join(".cargo");
+    fs::create_dir_all(&cargo).unwrap();
+    let allowed_dir = fixture._root.path().join("allowed");
+    fs::create_dir_all(&allowed_dir).unwrap();
+    let allowed = fs::canonicalize(&allowed_dir).unwrap();
+
+    let user = fixture.store.user_path();
+    write_file(&user, &three_rule_body(&cargo, &allowed));
+
+    let snapshot = fixture.store.load(None);
+    assert!(snapshot.errors.is_empty(), "{:?}", snapshot.errors);
+    assert_eq!(snapshot.warnings.len(), 2, "{:?}", snapshot.warnings);
+    assert!(
+        snapshot
+            .warnings
+            .iter()
+            .all(|warning| warning.code == "validation")
+    );
+    assert_eq!(snapshot.user.len(), 1, "only the allowed rule survives");
+    match &snapshot.user[0].matcher {
+        PermissionMatcher::Path { path, .. } => assert_eq!(path, &allowed),
+        other => panic!("expected a path matcher, got {other:?}"),
+    }
+}

@@ -11,21 +11,13 @@ use std::path::{Path, PathBuf};
 
 use crate::command_profile::{WrapperKind, profile_for_basename};
 
+use super::covers_credential_path;
 use super::suggest::{payload_takes_argument, prefix_ends_with_payload_runner};
 use super::types::{PathAccess, PermissionEffect, PermissionMatcher, PermissionRule};
 
 /// The roots no rule may name or cover.
 const SYSTEM_ROOTS: &[&str] = &[
     "/", "/Users", "/etc", "/usr", "/bin", "/sbin", "/boot", "/System", "/Library",
-];
-
-/// Home directories that hold credentials no rule may cover.
-pub(crate) const CREDENTIAL_DIRS: &[&str] = &[
-    ".ssh",
-    ".aws",
-    ".config/gcloud",
-    ".netrc",
-    ".git-credentials",
 ];
 
 /// Workspace files a write rule may not cover.
@@ -105,7 +97,7 @@ impl std::error::Error for RuleValidationError {}
 /// # Errors
 ///
 /// Returns [`RuleValidationError::Forbidden`] when the rule covers a protected
-/// root, home credential directory, or workspace instruction file, and
+/// root, home credential path, or workspace instruction file, and
 /// [`RuleValidationError::Invalid`] when its shape is wrong or a path cannot
 /// be canonicalized.
 pub fn validate_rule(
@@ -221,23 +213,8 @@ fn validate_path(
     access: PathAccess,
     env: &RuleEnvironment<'_>,
 ) -> Result<PathBuf, RuleValidationError> {
-    let canonical = fs::canonicalize(path).map_err(|error| {
-        RuleValidationError::invalid(
-            "path",
-            format!("{} cannot be canonicalized: {error}", path.display()),
-        )
-    })?;
-
-    let target = if access == PathAccess::Write && canonical.is_file() {
-        canonical.parent().map(Path::to_path_buf).ok_or_else(|| {
-            RuleValidationError::invalid(
-                "path",
-                format!("{} has no parent directory", canonical.display()),
-            )
-        })?
-    } else {
-        canonical
-    };
+    let target = normalize_target(path, access)
+        .map_err(|detail| RuleValidationError::invalid("path", detail))?;
 
     if let Some(detail) = statically_forbidden(&target) {
         return Err(RuleValidationError::forbidden("path", detail));
@@ -269,16 +246,13 @@ fn validate_path(
                 format!("{} covers the home directory", target.display()),
             ));
         }
-        for credential in CREDENTIAL_DIRS {
-            let credential = home.join(credential);
-            // Refuse both a target inside the credential path and one that
-            // covers it, so `~/.config` cannot authorize `~/.config/gcloud`.
-            if target.starts_with(&credential) || credential.starts_with(&target) {
-                return Err(RuleValidationError::forbidden(
-                    "path",
-                    format!("{} covers a credential path", target.display()),
-                ));
-            }
+        // Refuse both a target inside a credential path and one that covers
+        // it, so `~/.config` cannot authorize `~/.config/gcloud`.
+        if covers_credential_path(&target, &home) {
+            return Err(RuleValidationError::forbidden(
+                "path",
+                format!("{} covers a credential path", target.display()),
+            ));
         }
     }
 
@@ -306,6 +280,22 @@ fn validate_path(
     }
 
     Ok(target)
+}
+
+/// Canonicalize `path` and, for a write rule on a file, take its parent.
+///
+/// The error is the detail string [`validate_path`] reports.
+fn normalize_target(path: &Path, access: PathAccess) -> Result<PathBuf, String> {
+    let canonical = fs::canonicalize(path)
+        .map_err(|error| format!("{} cannot be canonicalized: {error}", path.display()))?;
+    if access == PathAccess::Write && canonical.is_file() {
+        canonical
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| format!("{} has no parent directory", canonical.display()))
+    } else {
+        Ok(canonical)
+    }
 }
 
 /// Trims and validates command tokens.
@@ -396,6 +386,46 @@ pub fn loaded_rule_rejection(rule: &PermissionRule) -> Option<String> {
     command_scope_violation(argv, false)
         .err()
         .map(|error| format!("dropped legacy allow rule: {error}"))
+}
+
+/// The reason a loaded path rule must be dropped for covering a credential
+/// path, if any.
+///
+/// A canonicalizable target is normalized the same way `validate_path` does it:
+/// a write rule on a file becomes its parent directory. A target that cannot be
+/// canonicalized is compared literally when absolute, which covers a stale rule,
+/// and returns `None` when relative. A target at or above the home directory
+/// returns `None`, so those stay file-level failures.
+#[must_use]
+pub fn loaded_credential_rejection(
+    rule: &PermissionRule,
+    env: &RuleEnvironment<'_>,
+) -> Option<String> {
+    let PermissionMatcher::Path { path, access } = &rule.matcher else {
+        return None;
+    };
+    let raw_home = env.home?;
+    let canonical_home = canonical_or_raw(raw_home);
+    let target = match normalize_target(path, *access) {
+        Ok(target) => target,
+        Err(_) if path.is_absolute() => path.clone(),
+        Err(_) => return None,
+    };
+    if raw_home.starts_with(&target) || canonical_home.starts_with(&target) {
+        // The home directory and its ancestors stay file-level failures; only a
+        // target below home can be dropped rule by rule (spec 231 §4 rule 7).
+        return None;
+    }
+    // A stale target may be written against the raw home while the credential
+    // table is joined to the canonical one, so compare both forms.
+    let covers = covers_credential_path(&target, raw_home)
+        || (canonical_home != *raw_home && covers_credential_path(&target, &canonical_home));
+    covers.then(|| {
+        format!(
+            "dropped a rule covering credential path {}",
+            target.display()
+        )
+    })
 }
 
 /// The 138 minimum-scope violations shared by creation and load.
