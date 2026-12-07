@@ -3,8 +3,6 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use rsia_protocol::WorkspaceId;
-
 /// A failure before a Workspace is chosen.
 ///
 /// These are CLI display categories, not wire error codes (spec 40 §5).
@@ -32,18 +30,6 @@ pub enum ResolutionError {
         reason: &'static str,
         detail: String,
     },
-    MarkerCorrupt {
-        path: PathBuf,
-        detail: String,
-    },
-    MarkerUnregistered {
-        id: WorkspaceId,
-        path: PathBuf,
-    },
-    MarkerMismatch {
-        id: WorkspaceId,
-        path: PathBuf,
-    },
 }
 
 impl ResolutionError {
@@ -55,10 +41,7 @@ impl ResolutionError {
             Self::Forbidden { .. } => 4,
             Self::InvalidPath { .. }
             | Self::UnregisteredPath { .. }
-            | Self::UnknownHandle { .. }
-            | Self::MarkerCorrupt { .. }
-            | Self::MarkerUnregistered { .. }
-            | Self::MarkerMismatch { .. } => 2,
+            | Self::UnknownHandle { .. } => 2,
         }
     }
 }
@@ -108,21 +91,6 @@ impl fmt::Display for ResolutionError {
                     "workspace selection is forbidden ({reason}): {detail}"
                 )
             }
-            Self::MarkerCorrupt { path, detail } => write!(
-                formatter,
-                "workspace marker {} is invalid: {detail}; rebuild or remove it",
-                path.display()
-            ),
-            Self::MarkerUnregistered { id, path } => write!(
-                formatter,
-                "marker points at unregistered workspace {id}; run `rsia workspace add {}`",
-                path.display()
-            ),
-            Self::MarkerMismatch { id, path } => write!(
-                formatter,
-                "marker {id} belongs to another workspace; run `rsia workspace add {}`",
-                path.display()
-            ),
         }
     }
 }

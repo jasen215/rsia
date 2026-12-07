@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use rsia_core::domain::{EphemeralWorkspace, Workspace, WorkspaceRoot};
 use rsia_protocol::{AgentId, RootMode, WorkspaceEntry, WorkspaceId};
 
-use super::paths::{git_root, normalize_root, path_within, read_marker};
+use super::paths::{git_root, normalize_root, path_within};
 use super::workspace_list::workspace_from_entry;
 use super::workspace_store::hydrate;
 use super::{RegistryError, RegistryService};
@@ -27,9 +27,8 @@ pub enum WorkspaceIdentity {
 impl RegistryService {
     /// Resolve `cwd` to a listed or ephemeral workspace.
     ///
-    /// Order: longest listed root prefix, then the git root, then a listed
-    /// `.rsia/WORKSPACE.md` marker, then the agent's default workspace, then an
-    /// ephemeral identity.
+    /// Order: longest listed root prefix, then the git root, then the agent's
+    /// default workspace, then an ephemeral identity.
     pub(crate) fn resolve_identity(
         &self,
         cwd: &Path,
@@ -68,20 +67,6 @@ impl RegistryService {
             return Ok(WorkspaceIdentity::Listed(hydrate(workspace_from_entry(
                 entry,
             ))));
-        }
-
-        if let Some(id) = read_marker(&cwd) {
-            let id = file.resolve_alias(id);
-            if let Some(entry) = file.find(&id)
-                && entry
-                    .roots
-                    .iter()
-                    .any(|root| path_within(Path::new(&root.path), &cwd))
-            {
-                return Ok(WorkspaceIdentity::Listed(hydrate(workspace_from_entry(
-                    entry,
-                ))));
-            }
         }
 
         if let Some(agent_id) = agent {

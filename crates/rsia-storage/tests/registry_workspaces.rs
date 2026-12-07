@@ -36,7 +36,6 @@ fn request(path: &Path) -> RegisterWorkspace {
         id: None,
         name: None,
         mode: None,
-        write_marker: false,
     }
 }
 
@@ -397,7 +396,6 @@ fn id_and_to_are_mutually_exclusive() {
             id: Some("extra".into()),
             name: None,
             mode: None,
-            write_marker: false,
         })
         .expect_err("exclusive");
     assert!(matches!(
@@ -570,18 +568,6 @@ fn the_list_pages_in_order_and_rejects_a_foreign_cursor() {
         r.list_workspaces(Some(foreign), 2),
         Err(RegistryError::CursorInvalid { .. })
     ));
-}
-
-#[test]
-fn write_marker_records_the_path_derived_identity() {
-    let (_dir, r) = service();
-    let project = tempdir();
-    let mut add = request(project.path());
-    add.write_marker = true;
-    let workspace = r.register_workspace(add).expect("register");
-    let marker =
-        std::fs::read_to_string(project.path().join(".rsia").join("WORKSPACE.md")).expect("marker");
-    assert!(marker.contains(&workspace.id.to_string()), "{marker}");
 }
 
 #[test]

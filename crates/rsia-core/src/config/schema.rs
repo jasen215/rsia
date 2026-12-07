@@ -17,8 +17,6 @@ use crate::Capability;
 use crate::context::budget::{BudgetRef, ContextBudget, ContextBudgetOverrides};
 use crate::permissions::{ExternalDefault, PermissionDefaults, WorkspaceWriteDefault};
 
-/// `.rsia/WORKSPACE.md`, owned by feature 26.
-pub const MARKER_SCHEMA: &str = "rsia.workspace-marker/v1";
 /// The deployment document. `config.toml` has no `schema` key; the builtin
 /// layer supplies this constant (spec 28 rule 11, accepted reconciliation).
 pub const DEPLOYMENT_SCHEMA: &str = "rsia.deployment/v1";

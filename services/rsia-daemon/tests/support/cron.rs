@@ -1005,7 +1005,6 @@ impl CronHarness {
                 id: None,
                 name: None,
                 mode: None,
-                write_marker: false,
             })
             .expect("workspace");
         let created = registry

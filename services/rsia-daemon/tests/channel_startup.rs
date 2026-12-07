@@ -92,7 +92,6 @@ async fn prepare_with_channels_builds_the_service_and_shuts_down() {
             id: None,
             name: None,
             mode: Some(rsia_protocol::RootMode::Rw),
-            write_marker: false,
         })
         .expect("the workspace")
         .id;

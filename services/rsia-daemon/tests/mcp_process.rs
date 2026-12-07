@@ -163,7 +163,6 @@ fn seed_session(layout: &DataPaths) -> (SessionId, TempDir) {
             id: None,
             name: None,
             mode: None,
-            write_marker: false,
         })
         .expect("register workspace");
     let created = service

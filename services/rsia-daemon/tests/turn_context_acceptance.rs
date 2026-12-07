@@ -238,7 +238,6 @@ impl Fixture {
                 id: None,
                 name: None,
                 mode: Some(RootMode::Rw),
-                write_marker: false,
             })
             .expect("workspace");
         let project_root = workspace.roots[0].path.clone();

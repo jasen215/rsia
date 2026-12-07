@@ -25,7 +25,6 @@ pub fn seed_bound_session_without_row(paths: &DataPaths) -> SessionId {
             id: None,
             name: None,
             mode: None,
-            write_marker: false,
         })
         .expect("workspace");
     let created = service

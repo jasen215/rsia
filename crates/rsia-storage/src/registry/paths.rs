@@ -1,5 +1,4 @@
-//! Root normalization and the `.rsia/WORKSPACE.md` marker (spec 26 §3.2
-//! rules 2-4, 6).
+//! Root normalization (spec 26 §3.2 rules 2-5).
 //!
 //! A root is normalized exactly once, at registration. Afterwards a missing
 //! directory is state, not an error, so nothing here re-canonicalizes on read.
@@ -7,50 +6,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-
-use rsia_protocol::WorkspaceId;
-
-use rsia_core::config::MARKER_SCHEMA;
-
 use super::RegistryError;
-
-/// The marker file a project directory may carry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MarkerFrontMatter {
-    pub schema: String,
-    pub workspace_id: WorkspaceId,
-}
-
-impl super::SchemaCheck for MarkerFrontMatter {
-    const SCHEMA: &'static str = MARKER_SCHEMA;
-
-    fn schema(&self) -> &str {
-        &self.schema
-    }
-}
-
-/// The marker path inside a root.
-pub fn marker_path(root: &Path) -> PathBuf {
-    root.join(".rsia").join("WORKSPACE.md")
-}
-
-/// Read a marker hint, ignoring a missing or invalid file.
-pub fn read_marker(root: &Path) -> Option<WorkspaceId> {
-    super::read_front_matter::<MarkerFrontMatter>(&marker_path(root))
-        .ok()
-        .map(|marker| marker.workspace_id)
-}
-
-/// Write a marker file containing only `schema` and `workspace_id`.
-pub fn write_marker(root: &Path, id: WorkspaceId) -> Result<(), RegistryError> {
-    let marker = MarkerFrontMatter {
-        schema: MARKER_SCHEMA.into(),
-        workspace_id: id,
-    };
-    super::write_front_matter_atomic(&marker_path(root), &marker, "")
-}
 
 /// Normalize a registration path: absolute, existing, a directory, then
 /// `realpath`-resolved once.

@@ -20,7 +20,6 @@ rsia-protocol = { path = "../../crates/rsia-protocol" }
 rsia-tui = { path = "../rsia-tui" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml_ng = { workspace = true }
 tokio = { workspace = true, features = ["io-std"] }
 toml_edit = { workspace = true }
 ulid = { workspace = true }

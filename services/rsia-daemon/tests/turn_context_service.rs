@@ -113,7 +113,6 @@ impl Fixture {
                 id: None,
                 name: None,
                 mode: Some(RootMode::Rw),
-                write_marker: false,
             })
             .expect("workspace");
         // The registry canonicalizes the root, and the frozen runtime facts use
@@ -1123,7 +1122,6 @@ fn an_internal_workspace_scans_its_central_and_global_roots() {
             id: None,
             name: None,
             mode: Some(RootMode::Rw),
-            write_marker: false,
         })
         .expect("internal workspace");
     write_skill(
