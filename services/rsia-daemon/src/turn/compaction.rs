@@ -31,16 +31,16 @@ use rsia_core::context::turn_context::{
 };
 use rsia_core::surface::{Surface, project};
 use rsia_core::todo::{active_only, is_todo_follow_up_producer, project_todos};
-use rsia_core::turn::AbortCell;
 use rsia_core::turn::MAX_STREAM_OUTPUT_BYTES;
-use rsia_core::turn::{Clock, IdSource, Meter};
+use rsia_core::turn::{AbortCause, AbortCell};
+use rsia_core::turn::{Clock, IdSource, Meter, SessionMeter};
 use rsia_extension::{
     CallCtx, Completion, CompletionRequest, DeltaSink, Limits, Provider, SegmentKind, SinkClosed,
     SnapshotInput, ToolCallDelta,
 };
 use rsia_protocol::{
-    ContentBlock, Event, EventId, MessageRole, MessageSource, PromptRole, SessionEvent, SessionId,
-    SessionMessage, TurnId, TurnUsage,
+    Budget, ContentBlock, Event, EventId, MessageRole, MessageSource, PromptRole, SessionEvent,
+    SessionId, SessionMessage, TurnId, TurnUsage,
 };
 use rsia_runtime::{TurnEventSink, TurnLog, TurnSessionStore};
 
@@ -56,6 +56,8 @@ pub struct CompactionDeps<'a> {
     pub sink: &'a dyn TurnEventSink,
     /// Per-turn usage.
     pub meter: &'a dyn Meter,
+    /// Session limits and committed usage for a model summary.
+    pub session_budget: Option<(Budget, &'a dyn SessionMeter)>,
     /// The provider used for the summary call.
     pub provider: &'a dyn Provider,
     /// The turn's abort cell.
@@ -625,26 +627,56 @@ impl CompactionService {
         while attempts < self.policy.max_summary_attempts {
             // The summary call shares the turn's wall budget; with nothing left,
             // skip the model and write the rule summary.
-            let remaining_wall = if wall_limit == 0 {
+            let current = deps.meter.usage(turn_id);
+            let mut remaining_wall = if wall_limit == 0 {
                 u64::MAX
             } else {
-                wall_limit.saturating_sub(deps.meter.usage(turn_id).budget.wall_time_ms)
+                wall_limit.saturating_sub(current.budget.wall_time_ms)
             };
-            if remaining_wall == 0 {
+            let mut output_cap = self.policy.summary_max_tokens;
+            if let Some((limits, meter)) = deps.session_budget {
+                let turn_limits = build.context.budget_limits();
+                output_cap = output_cap.min(u64::from(build.context.model_max_output_tokens()));
+                if turn_limits.tokens_out != 0 {
+                    output_cap = output_cap.min(
+                        turn_limits
+                            .tokens_out
+                            .saturating_sub(current.budget.tokens_out),
+                    );
+                }
+                let view = meter.usage(build.context.session_id()).plus_turn(&current);
+                if view.exceeded(&limits).is_some() {
+                    deps.abort.raise(AbortCause::BudgetExceeded);
+                    return Err(SelectionError::Fatal(CompactionError::Cancelled));
+                }
+                remaining_wall = remaining_wall.min(view.remaining_wall(&limits));
+                output_cap = output_cap.min(view.output_cap(&limits));
+            }
+            if remaining_wall == 0 || output_cap == 0 {
                 return Ok(ModelSummary::Fallback { attempts, usage });
             }
             attempts = attempts.saturating_add(1);
-            match self
+            let result = self
                 .summary_call(
                     deps,
                     build,
                     &system_text,
                     &selected,
                     &instruction,
-                    remaining_wall,
+                    Limits::new(remaining_wall, MAX_STREAM_OUTPUT_BYTES),
+                    output_cap,
                 )
-                .await
-            {
+                .await;
+            if let Some((limits, meter)) = deps.session_budget {
+                let view = meter
+                    .usage(build.context.session_id())
+                    .plus_turn(&deps.meter.usage(turn_id));
+                if view.exceeded(&limits).is_some() {
+                    deps.abort.raise(AbortCause::BudgetExceeded);
+                    return Err(SelectionError::Fatal(CompactionError::Cancelled));
+                }
+            }
+            match result {
                 SummaryCall::Cancelled => {
                     return Err(SelectionError::Fatal(CompactionError::Cancelled));
                 }
@@ -697,6 +729,7 @@ impl CompactionService {
     }
 
     /// Run one tool-free summary request under the turn's cancellation token.
+    #[allow(clippy::too_many_arguments)]
     async fn summary_call(
         &self,
         deps: &CompactionDeps<'_>,
@@ -704,7 +737,8 @@ impl CompactionService {
         system_text: &str,
         folded: &[SessionMessage],
         instruction: &str,
-        remaining_wall: u64,
+        limits: Limits,
+        output_cap: u64,
     ) -> SummaryCall {
         let created_at = deps.clock.now();
         let Ok(system) = request::system_message(deps.ids.message_id(), system_text, created_at)
@@ -746,17 +780,12 @@ impl CompactionService {
         messages.push(user);
         let tools = build.frozen.tools.clone();
         let estimated_input_tokens = request::request_token_estimate(&messages, &tools);
-        let req = CompletionRequest::new(
-            build.context.model(),
-            messages,
-            tools,
-            self.policy.summary_max_tokens,
-        )
-        .with_message_id(deps.ids.message_id());
-        let limits = Limits::new(remaining_wall, MAX_STREAM_OUTPUT_BYTES);
+        let req = CompletionRequest::new(build.context.model(), messages, tools, output_cap)
+            .with_message_id(deps.ids.message_id());
         let token = deps.abort.token();
         let call_ctx = CallCtx::new(Some(build.context.turn_id()), None, &limits, &token);
         let sink = NullSink;
+        let before = deps.meter.usage(turn_id);
         let started = Instant::now();
         let call = deps.provider.complete(req, &sink, &call_ctx);
         tokio::pin!(call);
@@ -764,10 +793,15 @@ impl CompactionService {
             result = &mut call => result,
             () = token.cancelled() => return SummaryCall::Cancelled,
         };
-        if token.is_cancelled() {
-            return SummaryCall::Cancelled;
-        }
-        let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let after = deps.meter.usage(turn_id);
+        let wall_ms = u64::try_from(started.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_sub(
+                after
+                    .budget
+                    .wall_time_ms
+                    .saturating_sub(before.budget.wall_time_ms),
+            );
         match result {
             Ok(completion) => {
                 let usage = completion_usage(&completion, estimated_input_tokens, wall_ms);
@@ -778,6 +812,26 @@ impl CompactionService {
                 }
             }
             Err(error) => {
+                if !deps.provider.meters_failed_attempts()
+                    && deps.abort.cause() != Some(AbortCause::BudgetExceeded)
+                {
+                    deps.meter.record(
+                        turn_id,
+                        &TurnUsage {
+                            budget: Budget {
+                                tokens_in: estimated_input_tokens,
+                                wall_time_ms: wall_ms,
+                                ..Budget::default()
+                            },
+                            attempts: 1,
+                            estimated: true,
+                            ..TurnUsage::default()
+                        },
+                    );
+                }
+                if token.is_cancelled() {
+                    return SummaryCall::Cancelled;
+                }
                 deps.log.line(&format!(
                     "turn.compaction_summary_provider_error turn={turn_id} error={error}"
                 ));

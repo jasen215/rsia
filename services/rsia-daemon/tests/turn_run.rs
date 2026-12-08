@@ -684,6 +684,8 @@ async fn an_exhausted_budget_closes_before_the_provider() {
                 },
                 cache_read_tokens: None,
                 cache_write_tokens: None,
+                reasoning_tokens: None,
+                attempts: 0,
                 estimated: false,
             },
         );
@@ -762,6 +764,8 @@ async fn a_zero_output_limit_with_a_seeded_meter_still_uses_the_model_cap() {
             },
             cache_read_tokens: None,
             cache_write_tokens: None,
+            reasoning_tokens: None,
+            attempts: 0,
             estimated: false,
         },
     );
@@ -933,6 +937,8 @@ async fn the_remaining_wall_clock_is_the_call_timeout() {
             },
             cache_read_tokens: None,
             cache_write_tokens: None,
+            reasoning_tokens: None,
+            attempts: 0,
             estimated: false,
         },
     );

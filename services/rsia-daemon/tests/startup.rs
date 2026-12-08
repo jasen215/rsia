@@ -397,6 +397,8 @@ async fn startup_backfills_missing_turn_usage_rows() {
         },
         cache_read_tokens: None,
         cache_write_tokens: None,
+        reasoning_tokens: None,
+        attempts: 0,
         estimated: false,
     };
     store

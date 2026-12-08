@@ -821,6 +821,7 @@ async fn ac6_failed_attempts_bill_the_turn_budget() {
         "a failed attempt is billed as an estimate"
     );
     let total = usage.expect("the turn reports usage");
+    assert_eq!(total.attempts, 2);
     assert!(
         total.budget.tokens_in >= failed_usage.budget.tokens_in,
         "the turn bills at least the failed attempt: {} >= {}",
@@ -831,6 +832,23 @@ async fn ac6_failed_attempts_bill_the_turn_budget() {
         total.budget.tokens_in >= 1,
         "the failed attempt spends the configured input budget"
     );
+}
+
+#[tokio::test]
+async fn session_input_budget_stops_before_the_next_candidate() {
+    let document = ROUTED_CONFIG.replace("# agent-extra", "session_budget = { tokens_in = 1 }");
+    let (providers, handles) = scripted_providers(&[
+        ("a", vec![failed(ProviderFailure::RateLimited, None)]),
+        ("b", vec![text("must not run")]),
+    ]);
+    let mut fixture = Fixture::new_routed(&document, providers);
+
+    let turn_id = fixture.run_turn("hello").await;
+    let (reason, usage) = turn_end(&fixture, turn_id);
+    assert_eq!(reason, TurnEndReason::BudgetExceeded);
+    assert_eq!(usage.unwrap().attempts, 1);
+    handles["a"].assert_call_count(1);
+    handles["b"].assert_call_count(0);
 }
 
 /// AC-6: `max_attempts` and the budget are both caps; the attempt cap stops

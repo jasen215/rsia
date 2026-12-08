@@ -1109,6 +1109,7 @@ impl TurnFixture {
         let deps = CompactionDeps {
             events: &events,
             sink: &sink,
+            session_budget: None,
             meter: self.meter.as_ref(),
             provider: &provider,
             abort: &self.abort,

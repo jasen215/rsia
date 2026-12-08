@@ -1419,6 +1419,11 @@ impl Fixture {
         ));
     }
 
+    /// Set the Agent's Session-level tool call limit.
+    pub fn set_agent_session_tool_calls(&self, limit: u32) {
+        self.rewrite_agent_entry(&format!("session_budget = {{ tool_calls = {limit} }}\n"));
+    }
+
     /// Add one line to the Agent's `[agents.<id>]` table in `config.toml`.
     fn rewrite_agent_entry(&self, insertion: &str) {
         let file = self.paths.root.join("config.toml");

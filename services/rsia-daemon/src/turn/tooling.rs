@@ -37,7 +37,9 @@ use rsia_core::tools::{
     BuiltinToolProvider, META_DESCRIBE_ID, META_DESCRIBE_NAME, META_SEARCH_ID, META_SEARCH_NAME,
     ToolRegistry, ToolView, TurnToolSet, tool_token_budget, validate_call_args,
 };
-use rsia_core::turn::{AbortCell, Clock, Meter, remaining_wall_ms};
+use rsia_core::turn::{
+    AbortCell, Clock, Meter, SessionBudgetDimension, SessionMeter, remaining_wall_ms,
+};
 use rsia_extension::tool::output::{RedactionMode, SourceKind};
 use rsia_extension::{
     Capability, GitAuthor, Limits, SeamFuture, ToolCall, ToolError, ToolId, ToolSource, ToolSpec,
@@ -230,6 +232,7 @@ pub struct TurnTooling {
     meter: Arc<dyn Meter>,
     clock: Arc<dyn Clock>,
     budget_limits: rsia_protocol::Budget,
+    session_budget: Option<(rsia_protocol::Budget, Arc<dyn SessionMeter>)>,
     dispatch: Arc<BuiltinDispatch>,
     observer: Arc<DaemonPolicyObserver>,
     log: Arc<DaemonLog>,
@@ -322,19 +325,46 @@ impl TurnTooling {
             .expect("spec_for is called with an id resolve returned")
     }
 
+    pub(crate) fn with_session_budget(
+        mut self,
+        limits: rsia_protocol::Budget,
+        meter: Arc<dyn SessionMeter>,
+    ) -> Self {
+        if SessionBudgetDimension::ALERTABLE
+            .iter()
+            .any(|dimension| dimension.limit(&limits) > 0)
+        {
+            self.session_budget = Some((limits, meter));
+        }
+        self
+    }
+
     /// The turn-wide limits a tool call starts from.
     ///
     /// A zero `wall_time_ms` budget means "no turn-level limit" and becomes
     /// [`u64::MAX`], which is how [`Limits`] spells unbounded.
     #[must_use]
     pub fn turn_limits(&self) -> Limits {
-        let used = self.meter.usage(self.turn_id).budget.wall_time_ms;
+        let used = self.meter.usage(self.turn_id);
         let limit = self.budget_limits.wall_time_ms;
         let remaining = if limit == 0 {
             u64::MAX
         } else {
-            remaining_wall_ms(limit, used)
+            remaining_wall_ms(limit, used.budget.wall_time_ms)
         };
+        let remaining = self
+            .session_budget
+            .as_ref()
+            .map_or(remaining, |(limits, meter)| {
+                if limits.wall_time_ms == 0 {
+                    return remaining;
+                }
+                let total = meter.usage(self.session_id).plus_turn(&used);
+                remaining.min(remaining_wall_ms(
+                    limits.wall_time_ms,
+                    total.budget.wall_time_ms,
+                ))
+            });
         Limits::new(remaining, 0)
     }
 
@@ -353,6 +383,10 @@ impl TurnTooling {
                 meter: Arc::clone(&self.meter),
                 turn_id: self.turn_id,
                 limits: self.budget_limits,
+                session_budget: self
+                    .session_budget
+                    .as_ref()
+                    .map(|(limits, meter)| (self.session_id, limits, meter.as_ref())),
             };
             let clock = DaemonPolicyClock {
                 clock: Arc::clone(&self.clock),
@@ -771,6 +805,7 @@ pub async fn build_turn_tooling(
         meter: deps.meter,
         clock: deps.clock,
         budget_limits: context.budget_limits(),
+        session_budget: None,
         dispatch,
         observer,
         log: Arc::clone(deps.log),

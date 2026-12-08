@@ -457,11 +457,16 @@ fn prepare_next_round(
 ) -> Result<PreparedCall, RoundError> {
     // The cap is recomputed from the meter: a later round must never request
     // more than the remaining `tokens_out` budget allows.
+    let current = deps.meter.usage(turn_id);
     *cap = turn_output_cap(
         limits,
-        deps.meter.usage(turn_id).budget.tokens_out,
+        current.budget.tokens_out,
         build.context.model_max_output_tokens(),
     );
+    if deps.session_budget.tokens_out != 0 {
+        let view = deps.session_meter.usage(session_id).plus_turn(&current);
+        *cap = (*cap).min(view.output_cap(&deps.session_budget));
+    }
     *round = round.saturating_add(1);
     reload_log(deps, session_id, turn_id, events, journal).map_err(RoundError::Storage)?;
     refresh_active_todos(build, events);
@@ -559,15 +564,23 @@ pub(crate) async fn run_turn(
     let mut journal = Journal::resume_after(deps.events, session_id, turn_context_id, next_seq);
 
     let limits = build.context.budget_limits();
+    for dimension in SessionBudgetDimension::ALL {
+        if !dimension.alertable() && dimension.limit(&deps.session_budget) != 0 {
+            deps.log_line(format!(
+                "session.budget_unsupported dimension={} session={session_id}",
+                dimension.as_str(),
+            ));
+        }
+    }
     let consumed = deps.meter.usage(turn_id);
-    warn_at_checkpoint(deps, session_id, journal.last_seq(), &consumed);
+    let session_usage = session_checkpoint(deps, session_id, journal.last_seq(), &consumed);
 
     // Checkpoint a: enforce the budget before the expensive candidate render.
     // A cause ranked above the budget (Estop, Shutdown) keeps its own tail;
     // otherwise the budget hit is raised and the turn closes before the
     // provider. A zero limit means "no turn-level limit", so it never trips
     // here (see `exceeded_dimension`).
-    if let Some(dimension) = exceeded_dimension(&limits, &consumed.budget) {
+    if let Some(dimension) = budget_hit(deps, &limits, &consumed, &session_usage) {
         return close_budget_checkpoint(
             &mut journal,
             deps,
@@ -575,7 +588,7 @@ pub(crate) async fn run_turn(
             turn_id,
             BudgetClose {
                 checkpoint: "a",
-                dimension: dimension.as_str(),
+                dimension,
                 cap: None,
                 remaining_wall: None,
                 interrupted: Assistant::None,
@@ -591,7 +604,8 @@ pub(crate) async fn run_turn(
         &limits,
         consumed.budget.tokens_out,
         build.context.model_max_output_tokens(),
-    );
+    )
+    .min(session_usage.output_cap(&deps.session_budget));
 
     // The turn-start build mints its own ids; each later round mints a fresh
     // pair, so a rebuild after a compaction never reuses an id the client saw
@@ -768,17 +782,19 @@ pub(crate) async fn run_turn(
             let estimated_input_tokens = prepared.estimated_input_tokens;
             deps.progress
                 .set_last_context_tokens(estimated_input_tokens);
-            let model_request = prepared.model_request.clone();
+            let mut model_request = prepared.model_request.clone();
 
             // Pre-call checkpoint: a cause raised before the provider future is
             // built closes the turn without calling the provider.
             if let Some((reason, error_code)) = abort_tail(deps.abort) {
                 let sink = TurnSink::new(token.clone());
-                record_interrupted_usage(
-                    deps,
-                    turn_id,
-                    interrupted_usage(&sink, estimated_input_tokens, 0),
-                );
+                if reason != TurnEndReason::BudgetExceeded {
+                    record_interrupted_usage(
+                        deps,
+                        turn_id,
+                        interrupted_usage(&sink, estimated_input_tokens, 0),
+                    );
+                }
                 return close_interrupted(
                     &mut journal,
                     deps,
@@ -796,22 +812,26 @@ pub(crate) async fn run_turn(
             // keeps the ordering a budget hit beats a user cancellation while an
             // Estop/Shutdown still beats the budget.
             let consumed = deps.meter.usage(turn_id);
-            warn_at_checkpoint(deps, session_id, journal.last_seq(), &consumed);
+            let session_usage = session_checkpoint(deps, session_id, journal.last_seq(), &consumed);
             let remaining_wall =
-                turn_remaining_wall_ms(limits.wall_time_ms, consumed.budget.wall_time_ms);
+                turn_remaining_wall_ms(limits.wall_time_ms, consumed.budget.wall_time_ms).min(
+                    turn_remaining_wall_ms(
+                        deps.session_budget.wall_time_ms,
+                        session_usage.budget.wall_time_ms,
+                    ),
+                );
             let call_cap = turn_output_cap(
                 &limits,
                 consumed.budget.tokens_out,
                 build.context.model_max_output_tokens(),
-            );
-            let budget_hit = exceeded_dimension(&limits, &consumed.budget);
+            )
+            .min(session_usage.output_cap(&deps.session_budget));
+            let budget_hit = budget_hit(deps, &limits, &consumed, &session_usage);
             if budget_hit.is_some() || call_cap == 0 || remaining_wall == 0 {
                 // A nonzero `tokens_out` at or below the meter reports
                 // `tokens_out` above; a zero cap here is only the defensive
                 // fallback, so it is logged as `cap` rather than mislabelled.
-                let dimension = budget_hit
-                    .map(BudgetDimension::as_str)
-                    .unwrap_or(if call_cap == 0 { "cap" } else { "wall" });
+                let dimension = budget_hit.unwrap_or(if call_cap == 0 { "cap" } else { "wall" });
                 return close_budget_checkpoint(
                     &mut journal,
                     deps,
@@ -829,6 +849,7 @@ pub(crate) async fn run_turn(
                 );
             }
 
+            model_request.max_output_tokens = model_request.max_output_tokens.min(call_cap);
             let (termination, sink, call_wall_ms, retry) = stream_completion(
                 deps,
                 session_id,
@@ -844,6 +865,13 @@ pub(crate) async fn run_turn(
                 append_provider_retry(&mut journal, deps, turn_id, summary);
             }
 
+            let after_attempts = deps.meter.usage(turn_id);
+            let call_wall_ms = call_wall_ms.saturating_sub(
+                after_attempts
+                    .budget
+                    .wall_time_ms
+                    .saturating_sub(consumed.budget.wall_time_ms),
+            );
             match termination {
                 Termination::Completed(Ok(completion)) => {
                     // Calibration is a diagnostic of a call the provider
@@ -865,14 +893,28 @@ pub(crate) async fn run_turn(
                     );
                 }
                 Termination::Completed(Err(error)) => {
+                    let already_metered = after_attempts.attempts > consumed.attempts;
+                    let mut usage = interrupted_usage(&sink, estimated_input_tokens, call_wall_ms);
+                    if already_metered {
+                        usage.budget.tokens_in = 0;
+                        usage.budget.wall_time_ms = 0;
+                        if usage.budget.tokens_out > 0 {
+                            record_interrupted_usage(deps, turn_id, usage);
+                        }
+                    } else if deps.abort.cause() != Some(AbortCause::BudgetExceeded)
+                        && !deps.provider.meters_failed_attempts()
+                    {
+                        usage.attempts = 1;
+                        record_interrupted_usage(deps, turn_id, usage);
+                    }
+                    let usage = deps.meter.usage(turn_id);
+                    let view = session_checkpoint(deps, session_id, journal.last_seq(), &usage);
+                    if view.exceeded(&deps.session_budget).is_some() {
+                        deps.abort.raise(AbortCause::BudgetExceeded);
+                    }
                     // A raised cause wins over the provider error: the cause
                     // carries the ranked attribution.
                     if let Some((reason, error_code)) = abort_tail(deps.abort) {
-                        record_interrupted_usage(
-                            deps,
-                            turn_id,
-                            interrupted_usage(&sink, estimated_input_tokens, call_wall_ms),
-                        );
                         return close_interrupted(
                             &mut journal,
                             deps,
@@ -924,11 +966,16 @@ pub(crate) async fn run_turn(
                             reload_log(deps, session_id, turn_id, &mut events, &mut journal)?;
                             refresh_goal_round(build, &events);
                             summary = latest_summary(&events).map(str::to_owned);
+                            let current = deps.meter.usage(turn_id);
                             cap = turn_output_cap(
                                 &limits,
-                                deps.meter.usage(turn_id).budget.tokens_out,
+                                current.budget.tokens_out,
                                 build.context.model_max_output_tokens(),
                             );
+                            if deps.session_budget.tokens_out != 0 {
+                                let view = deps.session_meter.usage(session_id).plus_turn(&current);
+                                cap = cap.min(view.output_cap(&deps.session_budget));
+                            }
                             prepared = match prepare_call(
                                 build,
                                 deps,
@@ -971,11 +1018,6 @@ pub(crate) async fn run_turn(
                         ));
                     }
                     let (reason, error_code) = provider_error_mapping(&error);
-                    record_interrupted_usage(
-                        deps,
-                        turn_id,
-                        interrupted_usage(&sink, estimated_input_tokens, call_wall_ms),
-                    );
                     return close_interrupted(
                         &mut journal,
                         deps,
@@ -987,13 +1029,18 @@ pub(crate) async fn run_turn(
                     );
                 }
                 Termination::Cancelled => {
-                    let (reason, error_code) =
-                        abort_tail(deps.abort).unwrap_or((TurnEndReason::Cancelled, None));
-                    record_interrupted_usage(
-                        deps,
-                        turn_id,
-                        interrupted_usage(&sink, estimated_input_tokens, call_wall_ms),
-                    );
+                    if deps.abort.cause() != Some(AbortCause::BudgetExceeded) {
+                        let mut usage =
+                            interrupted_usage(&sink, estimated_input_tokens, call_wall_ms);
+                        usage.attempts = 1;
+                        record_interrupted_usage(deps, turn_id, usage);
+                    }
+                    let usage = deps.meter.usage(turn_id);
+                    let view = session_checkpoint(deps, session_id, journal.last_seq(), &usage);
+                    if view.exceeded(&deps.session_budget).is_some() {
+                        deps.abort.raise(AbortCause::BudgetExceeded);
+                    }
+                    let tail = abort_tail(deps.abort).unwrap_or((TurnEndReason::Cancelled, None));
                     return close_interrupted(
                         &mut journal,
                         deps,
@@ -1001,11 +1048,58 @@ pub(crate) async fn run_turn(
                         turn_id,
                         &sink,
                         assistant_id,
-                        (reason, error_code),
+                        tail,
                     );
                 }
             }
         };
+        let usage = completion_usage(&completion, estimated_input_tokens, call_wall_ms);
+        deps.meter.record(turn_id, &usage);
+        let usage = deps.meter.usage(turn_id);
+        let session_usage = session_checkpoint(deps, session_id, journal.last_seq(), &usage);
+        let session_hit = session_usage.exceeded(&deps.session_budget);
+        let has_tool_calls = completion
+            .message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolCall { .. }));
+        // A complete tool-call message needs paired results before closing.
+        // Other replies may close at d immediately, including a cancelled reply.
+        if let Some(dimension) = session_hit
+            && (!has_tool_calls
+                || sink.truncated()
+                || completion.message.id != assistant_id
+                || matches!(completion.finish_reason, FinishReason::Cancelled)
+                || deps.tooling.is_none())
+        {
+            let partial = partial_tail(&sink, assistant_id, deps.clock.now(), deps, turn_id);
+            let exceeded = if !has_tool_calls
+                && !sink.truncated()
+                && completion.message.id == assistant_id
+                && !matches!(completion.finish_reason, FinishReason::Cancelled)
+            {
+                Assistant::Full(completion.message)
+            } else {
+                partial_tail(&sink, assistant_id, deps.clock.now(), deps, turn_id)
+            };
+            return close_budget_checkpoint(
+                &mut journal,
+                deps,
+                session_id,
+                turn_id,
+                BudgetClose {
+                    checkpoint: "d",
+                    dimension: dimension.as_str(),
+                    cap: None,
+                    remaining_wall: None,
+                    interrupted: partial,
+                    exceeded,
+                    finish_reason: matches!(completion.finish_reason, FinishReason::Length)
+                        .then_some(FinishReasonView::Length),
+                },
+            );
+        }
+
         // The call that just returned consumed whatever prompt it carried.
         pending_prompt = None;
 
@@ -1014,13 +1108,6 @@ pub(crate) async fn run_turn(
         // provider that invents an id is a contract violation on any finish
         // reason, including `ToolCalls`.
         if completion.message.id != assistant_id {
-            record_completion_usage(
-                deps,
-                turn_id,
-                &completion,
-                estimated_input_tokens,
-                call_wall_ms,
-            );
             return close_turn(
                 &mut journal,
                 deps,
@@ -1045,23 +1132,12 @@ pub(crate) async fn run_turn(
         // A completion that carries tool calls opens a batch on the round loop.
         // `Stop`/`Length` may not execute a call: the stream ended, so every call
         // gets a placeholder and the turn continues with the next model round.
-        let tool_bearing = completion
-            .message
-            .content
-            .iter()
-            .any(|block| matches!(block, ContentBlock::ToolCall { .. }))
-            && !matches!(completion.finish_reason, FinishReason::Cancelled);
+        let tool_bearing =
+            has_tool_calls && !matches!(completion.finish_reason, FinishReason::Cancelled);
         // The accumulator stopped at the output ceiling, so the completed message
         // is not a complete set of calls. The partial tail persists only the text
         // that arrived, which keeps every call out of the log (p32 rule 24).
         if tool_bearing && sink.truncated() {
-            record_completion_usage(
-                deps,
-                turn_id,
-                &completion,
-                estimated_input_tokens,
-                call_wall_ms,
-            );
             return close_turn(
                 &mut journal,
                 deps,
@@ -1080,13 +1156,6 @@ pub(crate) async fn run_turn(
                 // The v1 contract: no tooling bundle means the turn cannot dispatch
                 // the calls. The assembled message is still the truthful record, so
                 // it is persisted with the error flag.
-                record_completion_usage(
-                    deps,
-                    turn_id,
-                    &completion,
-                    estimated_input_tokens,
-                    call_wall_ms,
-                );
                 let mut message = completion.message;
                 message.is_error = true;
                 return close_turn(
@@ -1102,14 +1171,6 @@ pub(crate) async fn run_turn(
                     },
                 );
             };
-
-            record_completion_usage(
-                deps,
-                turn_id,
-                &completion,
-                estimated_input_tokens,
-                call_wall_ms,
-            );
 
             let calls = pending_calls(&completion.message);
             // The assistant message must be durable before any call executes;
@@ -1128,7 +1189,14 @@ pub(crate) async fn run_turn(
             };
 
             let execute = matches!(completion.finish_reason, FinishReason::ToolCalls);
-            let batch = if execute {
+            let batch = if execute || session_hit.is_some() {
+                if let Some(dimension) = session_hit {
+                    deps.log_line(format!(
+                        "turn.budget_exceeded checkpoint=d dimension={} turn={turn_id}",
+                        dimension.as_str(),
+                    ));
+                    deps.abort.raise(AbortCause::BudgetExceeded);
+                }
                 run_tool_batch(
                     &mut journal,
                     deps,
@@ -1154,6 +1222,15 @@ pub(crate) async fn run_turn(
                     "turn.append_failed stage=tool turn={turn_id} error={error}"
                 ));
                 return close_failed(&mut journal, deps, session_id, turn_id, code);
+            }
+            let usage = deps.meter.usage(turn_id);
+            let view = session_checkpoint(deps, session_id, journal.last_seq(), &usage);
+            if let Some(dimension) = view.exceeded(&deps.session_budget) {
+                deps.abort.raise(AbortCause::BudgetExceeded);
+                deps.log_line(format!(
+                    "turn.budget_exceeded checkpoint=d dimension={} turn={turn_id}",
+                    dimension.as_str(),
+                ));
             }
             tool_rounds = tool_rounds.saturating_add(1);
 
@@ -1236,13 +1313,6 @@ pub(crate) async fn run_turn(
             // the v1 contract: the assembled message is persisted with the error
             // flag and the turn closes failed.
             FinishReason::ToolCalls => {
-                record_completion_usage(
-                    deps,
-                    turn_id,
-                    &completion,
-                    estimated_input_tokens,
-                    call_wall_ms,
-                );
                 let mut message = completion.message;
                 message.is_error = true;
                 return close_turn(
@@ -1259,13 +1329,6 @@ pub(crate) async fn run_turn(
                 );
             }
             FinishReason::Cancelled => {
-                record_completion_usage(
-                    deps,
-                    turn_id,
-                    &completion,
-                    estimated_input_tokens,
-                    call_wall_ms,
-                );
                 return close_turn(
                     &mut journal,
                     deps,
@@ -1299,13 +1362,6 @@ pub(crate) async fn run_turn(
         {
             let pending = deps.inputs.take_pending();
             if !pending.is_empty() {
-                record_completion_usage(
-                    deps,
-                    turn_id,
-                    &completion,
-                    estimated_input_tokens,
-                    call_wall_ms,
-                );
                 if let Err(code) = append_completed_assistant(
                     &mut journal,
                     deps,
@@ -1353,13 +1409,6 @@ pub(crate) async fn run_turn(
         // The accumulator stopped at the output ceiling, so the persisted message
         // would silently lose text (p32 rule 24).
         if sink.truncated() {
-            record_completion_usage(
-                deps,
-                turn_id,
-                &completion,
-                estimated_input_tokens,
-                call_wall_ms,
-            );
             return close_turn(
                 &mut journal,
                 deps,
@@ -1384,17 +1433,10 @@ pub(crate) async fn run_turn(
             ));
         }
 
-        deps.meter.record(
-            turn_id,
-            &completion_usage(&completion, estimated_input_tokens, call_wall_ms),
-        );
-        let usage = deps.meter.usage(turn_id);
-        warn_at_checkpoint(deps, session_id, journal.last_seq(), &usage);
-
         // Checkpoint d: after the completion usage is metered, re-check the budget.
         // The message is already generated, so a budget hit keeps it; an
         // Estop/Shutdown still beats the budget but closes with the partial text.
-        if let Some(dimension) = exceeded_dimension(&limits, &usage.budget) {
+        if let Some(dimension) = budget_hit(deps, &limits, &usage, &session_usage) {
             return close_budget_checkpoint(
                 &mut journal,
                 deps,
@@ -1402,7 +1444,7 @@ pub(crate) async fn run_turn(
                 turn_id,
                 BudgetClose {
                     checkpoint: "d",
-                    dimension: dimension.as_str(),
+                    dimension,
                     cap: None,
                     remaining_wall: None,
                     interrupted: partial_tail(&sink, assistant_id, deps.clock.now(), deps, turn_id),
@@ -1743,7 +1785,22 @@ async fn run_tool_batch(
         // A cancellation or estop raised during the batch leaves no call
         // unpaired: the rest are placeholders the model can still read.
         if deps.abort.cause().is_some() {
-            batch.placeholders(calls, index, false)?;
+            batch.placeholders(
+                calls,
+                index,
+                deps.abort.cause() == Some(AbortCause::BudgetExceeded),
+            )?;
+            return Ok(());
+        }
+        let usage = deps.meter.usage(turn_id);
+        let view = session_checkpoint(deps, batch.session_id, batch.journal.last_seq(), &usage);
+        if let Some(dimension) = view.exceeded(&deps.session_budget) {
+            batch.placeholders(calls, index, true)?;
+            deps.abort.raise(AbortCause::BudgetExceeded);
+            deps.log_line(format!(
+                "turn.budget_exceeded checkpoint=c dimension={} turn={turn_id}",
+                dimension.as_str(),
+            ));
             return Ok(());
         }
         let pending = &calls[index];
@@ -2730,19 +2787,6 @@ fn turn_remaining_wall_ms(limit_ms: u64, used_ms: u64) -> u64 {
 /// The provider has already reported what the call cost, so `turn.end.usage`
 /// must not stay zero on a tool-call, cancelled, truncated, or id-mismatch
 /// tail (p59 rule 6).
-fn record_completion_usage(
-    deps: &Host<'_>,
-    turn_id: TurnId,
-    completion: &Completion,
-    estimated_input_tokens: u64,
-    wall_ms: u64,
-) {
-    deps.meter.record(
-        turn_id,
-        &completion_usage(completion, estimated_input_tokens, wall_ms),
-    );
-}
-
 /// The usage one completion contributes, estimating when unreported.
 ///
 /// Shared by the success path and every tail that closes after the provider
@@ -2763,6 +2807,8 @@ pub fn completion_usage(
             },
             cache_read_tokens: None,
             cache_write_tokens: None,
+            reasoning_tokens: None,
+            attempts: 1,
             estimated: true,
         }
     } else {
@@ -2827,6 +2873,8 @@ fn interrupted_usage(sink: &TurnSink, estimated_input_tokens: u64, wall_ms: u64)
         },
         cache_read_tokens: None,
         cache_write_tokens: None,
+        reasoning_tokens: None,
+        attempts: 0,
         estimated: true,
     }
 }
@@ -2843,14 +2891,34 @@ fn session_budget_active(limits: &Budget) -> bool {
         .any(|dimension| dimension.limit(limits) > 0)
 }
 
-/// Evaluate the checkpoint view of `current` against the committed total.
-/// Skipped entirely when no alertable Session limit is configured.
-fn warn_at_checkpoint(deps: &Host<'_>, session: SessionId, seq: u64, current: &TurnUsage) {
+fn budget_hit(
+    deps: &Host<'_>,
+    limits: &Budget,
+    current: &TurnUsage,
+    session: &SessionUsage,
+) -> Option<&'static str> {
+    exceeded_dimension(limits, &current.budget)
+        .map(BudgetDimension::as_str)
+        .or_else(|| {
+            session
+                .exceeded(&deps.session_budget)
+                .map(SessionBudgetDimension::as_str)
+        })
+}
+
+/// Reads committed usage and incorporates the current uncommitted turn once.
+fn session_checkpoint(
+    deps: &Host<'_>,
+    session: SessionId,
+    seq: u64,
+    current: &TurnUsage,
+) -> SessionUsage {
     if !session_budget_active(&deps.session_budget) {
-        return;
+        return SessionUsage::default();
     }
     let view = deps.session_meter.usage(session).plus_turn(current);
     emit_session_warnings(deps, session, seq, &view, deps.clock.now());
+    view
 }
 
 /// Evaluate the final committed total after `turn.end` is durable.

@@ -615,6 +615,8 @@ fn turn_usage(
         },
         cache_read_tokens: read,
         cache_write_tokens: write,
+        reasoning_tokens: None,
+        attempts: 0,
         estimated,
     }
 }
@@ -632,6 +634,7 @@ fn session_usage(
         },
         cache_read_tokens: read,
         cache_write_tokens: Some(100),
+        reasoning_tokens: None,
         completed_turns: completed,
         estimated_turns: estimated,
         degraded: false,

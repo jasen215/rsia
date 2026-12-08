@@ -354,6 +354,8 @@ fn meter_accumulates_per_turn() {
             budget: Budget::default(),
             cache_read_tokens: None,
             cache_write_tokens: None,
+            reasoning_tokens: None,
+            attempts: 0,
             estimated: false,
         },
         "unknown turn is the default usage"
@@ -374,6 +376,8 @@ fn meter_accumulates_per_turn() {
             },
             cache_read_tokens: Some(5),
             cache_write_tokens: Some(6),
+            reasoning_tokens: None,
+            attempts: 0,
             estimated: false,
         },
     );
@@ -392,6 +396,8 @@ fn meter_accumulates_per_turn() {
             },
             cache_read_tokens: Some(7),
             cache_write_tokens: Some(8),
+            reasoning_tokens: None,
+            attempts: 0,
             estimated: true,
         },
     );
@@ -442,4 +448,44 @@ fn meter_poisons_cache_only_when_a_call_is_unknown() {
     meter.record(turn, &turn_usage(unknown, false));
     assert_eq!(meter.usage(turn).cache_read_tokens, None);
     assert_eq!(meter.usage(turn).cache_write_tokens, Some(5));
+}
+
+#[test]
+fn reasoning_counts_only_model_attempts_and_propagates_unknown() {
+    let meter = TurnMeter::new();
+    let turn = rsia_protocol::TurnId::new();
+    let mut usage = Usage::default();
+    usage.output_tokens = 5;
+    usage.reasoning_tokens = Some(3);
+    meter.record(turn, &turn_usage(usage, false));
+    meter.record(
+        turn,
+        &TurnUsage {
+            budget: Budget {
+                tool_calls: 1,
+                ..Budget::default()
+            },
+            ..TurnUsage::default()
+        },
+    );
+    assert_eq!(meter.usage(turn).reasoning_tokens, Some(3));
+    assert_eq!(meter.usage(turn).attempts, 1);
+
+    usage.output_tokens = 2;
+    usage.reasoning_tokens = Some(1);
+    meter.record(turn, &turn_usage(usage, false));
+    let total = meter.usage(turn);
+    assert_eq!(total.reasoning_tokens, Some(4));
+    assert_eq!(total.budget.tokens_out, 7);
+
+    meter.record(
+        turn,
+        &TurnUsage {
+            attempts: 1,
+            estimated: true,
+            ..TurnUsage::default()
+        },
+    );
+    assert_eq!(meter.usage(turn).reasoning_tokens, None);
+    assert_eq!(meter.usage(turn).attempts, 3);
 }

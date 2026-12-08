@@ -1,9 +1,9 @@
 //! The p65 compaction adapter (spec 44.2 §3.3).
 
 use rsia_core::context::compaction::{CompactionError, TriggerPoint};
-use rsia_core::turn::{AbortCell, Clock, IdSource, Meter};
+use rsia_core::turn::{AbortCell, Clock, IdSource, Meter, SessionBudgetDimension, SessionMeter};
 use rsia_extension::{Provider, SeamFuture};
-use rsia_protocol::TurnId;
+use rsia_protocol::{Budget, TurnId};
 use rsia_runtime::{
     CompactionOutcome, CompactionRequest, TurnCompaction, TurnEventSink, TurnLog, TurnSessionStore,
 };
@@ -15,6 +15,7 @@ pub struct DaemonCompaction<'a> {
     service: &'a CompactionService,
     events: &'a dyn TurnSessionStore,
     meter: &'a dyn Meter,
+    session_budget: Option<(Budget, &'a dyn SessionMeter)>,
     provider: &'a dyn Provider,
     abort: &'a AbortCell,
     clock: &'a dyn Clock,
@@ -42,6 +43,7 @@ impl<'a> DaemonCompaction<'a> {
             service,
             events,
             meter,
+            session_budget: None,
             provider,
             abort,
             clock,
@@ -49,6 +51,19 @@ impl<'a> DaemonCompaction<'a> {
             log,
             blobs,
         }
+    }
+    pub(crate) fn with_session_budget(
+        mut self,
+        limits: Budget,
+        meter: &'a dyn SessionMeter,
+    ) -> Self {
+        if SessionBudgetDimension::ALERTABLE
+            .iter()
+            .any(|dimension| dimension.limit(&limits) > 0)
+        {
+            self.session_budget = Some((limits, meter));
+        }
+        self
     }
 }
 
@@ -78,6 +93,7 @@ impl TurnCompaction for DaemonCompaction<'_> {
                 events: self.events,
                 sink,
                 meter: self.meter,
+                session_budget: self.session_budget,
                 provider: self.provider,
                 abort: self.abort,
                 clock: self.clock,

@@ -1044,6 +1044,8 @@ async fn a_spent_wall_budget_skips_the_model_summary() {
             },
             cache_read_tokens: None,
             cache_write_tokens: None,
+            reasoning_tokens: None,
+            attempts: 0,
             estimated: false,
         },
     );

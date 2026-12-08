@@ -22,7 +22,17 @@ pub struct TurnUsage {
     pub cache_read_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<u64>,
+    /// Reported reasoning tokens, already included in output tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    /// Model candidate attempts accounted for by this turn.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attempts: u32,
     pub estimated: bool,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// The first event of a session: identity, format version, and origin.

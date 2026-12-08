@@ -19,7 +19,7 @@ use rsia_core::permissions::{OneShotRoot, RuleValidationError};
 use rsia_core::todo::is_kernel_producer;
 use rsia_core::tools::fs::FsRoots;
 use rsia_core::tools::goal::GoalToolFacts;
-use rsia_core::turn::AbortCell;
+use rsia_core::turn::{AbortCell, SessionBudgetDimension, SessionMeter};
 use rsia_extension::{BacklogEntry, CredentialHandle, ToolId, ToolSpec};
 use rsia_protocol::attachment::{
     MAX_TURN_ATTACHMENT_BYTES, is_allowed_mime, is_image_mime, is_text_mime,
@@ -1173,180 +1173,198 @@ impl TurnStartHandler {
         // The receipt names the preferred candidate even before the loop runs.
         let receipt_provider = build.context.provider().to_owned();
         let receipt_model = build.context.model().to_owned();
-        let resolved = match self.resolve_provider(&build, &scrubber, credential).await {
-            Ok(resolved) => resolved,
-            Err(error_code) => {
-                return self.failed_receipt(
-                    &mut journal,
-                    session,
-                    turn_id,
-                    input_message_id,
-                    &scrubber,
-                    (&receipt_provider, &receipt_model),
-                    error_code,
-                );
-            }
-        };
-
-        // Capabilities are recomputed for this exact preset revision (spec 44.1
-        // §3.2 rule 4), and the workspace roots come from the frozen generation,
-        // never the live workspace row.
-        let generation = match self.runtime.registry.resolve_workspace_generation(
-            binding.workspace_id.clone(),
-            binding.workspace_generation,
-        ) {
-            Ok(generation) => generation,
-            Err(error) => {
-                self.runtime.log.line_scrubbed(
-                    &scrubber,
-                    &format!("turn.start workspace generation failed turn={turn_id}: {error}"),
-                );
-                return self.failed_receipt(
-                    &mut journal,
-                    session,
-                    turn_id,
-                    input_message_id,
-                    &scrubber,
-                    (&receipt_provider, &receipt_model),
-                    ErrorCode::InternalError,
-                );
-            }
-        };
-        let capabilities = match self.runtime.registry.tool_capabilities(PresetRef {
-            preset_id: binding.preset_id,
-            generation: binding.preset_generation,
-        }) {
-            Ok(capabilities) => capabilities,
-            Err(error) => {
-                self.runtime.log.line_scrubbed(
-                    &scrubber,
-                    &format!("turn.start tool capabilities failed turn={turn_id}: {error}"),
-                );
-                return self.failed_receipt(
-                    &mut journal,
-                    session,
-                    turn_id,
-                    input_message_id,
-                    &scrubber,
-                    (&receipt_provider, &receipt_model),
-                    ErrorCode::InternalError,
-                );
-            }
-        };
-
-        // The child sees the parent's frozen set minus `task.delegate`; the
-        // role filter adds its own `task.complete`.
-        let child_tool_allowlist = subagent_child_tools(&build);
-        let task = Arc::new(TaskToolContext {
-            session_id: session,
-            turn_id,
-            turn_context_id: build.context.id(),
-            provider_id: build.context.provider().to_owned(),
-            model: build.context.model().to_owned(),
-            binding: binding.clone(),
-            cwd: std::path::PathBuf::from(build.context.cwd()),
-            child_tool_allowlist,
-            parent_tool_policy_hash: build.context.tool_policy_hash().clone(),
-            group_scope: group_scope.clone(),
-            group_audit: group_audit.clone(),
-            approval_key: approval_key.clone(),
-            completion: None,
-            delegate: Some(self.runtime.subagent() as Arc<dyn TaskDelegate>),
-        });
-
-        // Construction, including the sandbox preparation, finishes before the
-        // loop is spawned: a turn that cannot build its frozen tooling closes
-        // here instead of running with a different set.
-        // The turn is already durable, so a failure here must close it like
-        // every other failure after `finalize`: returning early would leave no
-        // `TurnEnd` and no terminal notice, and a retry could open a second
-        // durable turn.
-        let sandbox_service = match self.runtime.sandbox_for(session) {
-            Ok(service) => service,
-            Err(error) => {
-                self.runtime.log.line_scrubbed(
-                    &scrubber,
-                    &format!("turn.sandbox_config_failed turn={turn_id} error={error}"),
-                );
-                return self.failed_receipt(
-                    &mut journal,
-                    session,
-                    turn_id,
-                    input_message_id,
-                    &scrubber,
-                    (&receipt_provider, &receipt_model),
-                    ErrorCode::InternalError,
-                );
-            }
-        };
-        let snapshot = self.runtime.config.snapshot().0;
-        let tooling = match build_turn_tooling(
-            &build,
-            &binding,
-            &generation,
-            ToolingDeps {
-                index: &self.runtime.index,
-                writer: &self.runtime.writer,
-                todo_store: &self.runtime.todo,
-                goal_store: &self.runtime.goal,
-                goal_turn,
-                memory: self.runtime.context.memory(),
-                sandbox: &sandbox_service,
-                sandbox_proxy: &self.runtime.sandbox_proxy,
-                deployment: &snapshot.deployment,
-                leases: &self.runtime.leases,
-                lease_holder: session,
-                approval_root: session,
-                approval_anchor: None,
-                parent_tool_policy_hash: build.context.tool_policy_hash().clone(),
-                write_locks: &self.runtime.write_locks,
-                allowed_tool_ids: None,
-                cron_origin,
-                excluded_tool_ids: &excluded_tool_ids,
-                excluded_tool_prefixes: &excluded_tool_prefixes,
-                approvals: &self.runtime.approvals,
-                meter: Arc::clone(&self.runtime.meter) as Arc<dyn rsia_core::turn::Meter>,
-                clock: Arc::clone(&self.runtime.clock),
-                log: &self.runtime.log,
-                capabilities: &capabilities,
-                task: Some(task),
-                mcp: &self.runtime.mcp,
-                cron: self.runtime.cron.get().and_then(std::sync::Weak::upgrade),
-                mcp_specs: &mcp_specs,
-                add_dirs: &add_dirs,
-                permissions: &self.runtime.permissions,
-                approval_denied: self.runtime.approval_denied.get().cloned(),
-                approval_timeout_ms: self.runtime.context.approval_timeout_ms(session),
-                group_scope: group_scope.as_ref(),
-                group_audit: group_audit.as_ref(),
-                approval_key: approval_key.as_ref(),
-            },
-        )
-        .await
-        {
-            Ok(tooling) => tooling,
-            Err(error) => {
-                if matches!(error, ToolingError::SpecMismatch) {
-                    self.runtime.log.line_scrubbed(
+        // A spent Session can close through checkpoint a without resolving
+        // credentials or setting up tools that cannot be called.
+        let spent = SessionBudgetDimension::ALERTABLE
+            .iter()
+            .any(|dimension| dimension.limit(&session_budget) > 0)
+            && self
+                .runtime
+                .session_meter
+                .usage(session)
+                .exceeded(&session_budget)
+                .is_some();
+        let (resolved, tooling) = if spent {
+            (None, None)
+        } else {
+            let resolved = match self.resolve_provider(&build, &scrubber, credential).await {
+                Ok(resolved) => resolved,
+                Err(error_code) => {
+                    return self.failed_receipt(
+                        &mut journal,
+                        session,
+                        turn_id,
+                        input_message_id,
                         &scrubber,
-                        &format!("turn.tool_spec_mismatch turn={turn_id}"),
-                    );
-                } else {
-                    self.runtime.log.line_scrubbed(
-                        &scrubber,
-                        &format!("turn.tool_build_failed turn={turn_id} error={error}"),
+                        (&receipt_provider, &receipt_model),
+                        error_code,
                     );
                 }
-                return self.failed_receipt(
-                    &mut journal,
-                    session,
-                    turn_id,
-                    input_message_id,
-                    &scrubber,
-                    (&receipt_provider, &receipt_model),
-                    error.to_error_object().code_enum(),
-                );
-            }
+            };
+
+            // Capabilities are recomputed for this exact preset revision (spec 44.1
+            // §3.2 rule 4), and the workspace roots come from the frozen generation,
+            // never the live workspace row.
+            let generation = match self.runtime.registry.resolve_workspace_generation(
+                binding.workspace_id.clone(),
+                binding.workspace_generation,
+            ) {
+                Ok(generation) => generation,
+                Err(error) => {
+                    self.runtime.log.line_scrubbed(
+                        &scrubber,
+                        &format!("turn.start workspace generation failed turn={turn_id}: {error}"),
+                    );
+                    return self.failed_receipt(
+                        &mut journal,
+                        session,
+                        turn_id,
+                        input_message_id,
+                        &scrubber,
+                        (&receipt_provider, &receipt_model),
+                        ErrorCode::InternalError,
+                    );
+                }
+            };
+            let capabilities = match self.runtime.registry.tool_capabilities(PresetRef {
+                preset_id: binding.preset_id,
+                generation: binding.preset_generation,
+            }) {
+                Ok(capabilities) => capabilities,
+                Err(error) => {
+                    self.runtime.log.line_scrubbed(
+                        &scrubber,
+                        &format!("turn.start tool capabilities failed turn={turn_id}: {error}"),
+                    );
+                    return self.failed_receipt(
+                        &mut journal,
+                        session,
+                        turn_id,
+                        input_message_id,
+                        &scrubber,
+                        (&receipt_provider, &receipt_model),
+                        ErrorCode::InternalError,
+                    );
+                }
+            };
+
+            // The child sees the parent's frozen set minus `task.delegate`; the
+            // role filter adds its own `task.complete`.
+            let child_tool_allowlist = subagent_child_tools(&build);
+            let task = Arc::new(TaskToolContext {
+                session_id: session,
+                turn_id,
+                turn_context_id: build.context.id(),
+                provider_id: build.context.provider().to_owned(),
+                model: build.context.model().to_owned(),
+                binding: binding.clone(),
+                cwd: std::path::PathBuf::from(build.context.cwd()),
+                child_tool_allowlist,
+                parent_tool_policy_hash: build.context.tool_policy_hash().clone(),
+                group_scope: group_scope.clone(),
+                group_audit: group_audit.clone(),
+                approval_key: approval_key.clone(),
+                completion: None,
+                delegate: Some(self.runtime.subagent() as Arc<dyn TaskDelegate>),
+            });
+
+            // Construction, including the sandbox preparation, finishes before the
+            // loop is spawned: a turn that cannot build its frozen tooling closes
+            // here instead of running with a different set.
+            // The turn is already durable, so a failure here must close it like
+            // every other failure after `finalize`: returning early would leave no
+            // `TurnEnd` and no terminal notice, and a retry could open a second
+            // durable turn.
+            let sandbox_service = match self.runtime.sandbox_for(session) {
+                Ok(service) => service,
+                Err(error) => {
+                    self.runtime.log.line_scrubbed(
+                        &scrubber,
+                        &format!("turn.sandbox_config_failed turn={turn_id} error={error}"),
+                    );
+                    return self.failed_receipt(
+                        &mut journal,
+                        session,
+                        turn_id,
+                        input_message_id,
+                        &scrubber,
+                        (&receipt_provider, &receipt_model),
+                        ErrorCode::InternalError,
+                    );
+                }
+            };
+            let snapshot = self.runtime.config.snapshot().0;
+            let tooling = match build_turn_tooling(
+                &build,
+                &binding,
+                &generation,
+                ToolingDeps {
+                    index: &self.runtime.index,
+                    writer: &self.runtime.writer,
+                    todo_store: &self.runtime.todo,
+                    goal_store: &self.runtime.goal,
+                    goal_turn,
+                    memory: self.runtime.context.memory(),
+                    sandbox: &sandbox_service,
+                    sandbox_proxy: &self.runtime.sandbox_proxy,
+                    deployment: &snapshot.deployment,
+                    leases: &self.runtime.leases,
+                    lease_holder: session,
+                    approval_root: session,
+                    approval_anchor: None,
+                    parent_tool_policy_hash: build.context.tool_policy_hash().clone(),
+                    write_locks: &self.runtime.write_locks,
+                    allowed_tool_ids: None,
+                    cron_origin,
+                    excluded_tool_ids: &excluded_tool_ids,
+                    excluded_tool_prefixes: &excluded_tool_prefixes,
+                    approvals: &self.runtime.approvals,
+                    meter: Arc::clone(&self.runtime.meter) as Arc<dyn rsia_core::turn::Meter>,
+                    clock: Arc::clone(&self.runtime.clock),
+                    log: &self.runtime.log,
+                    capabilities: &capabilities,
+                    task: Some(task),
+                    mcp: &self.runtime.mcp,
+                    cron: self.runtime.cron.get().and_then(std::sync::Weak::upgrade),
+                    mcp_specs: &mcp_specs,
+                    add_dirs: &add_dirs,
+                    permissions: &self.runtime.permissions,
+                    approval_denied: self.runtime.approval_denied.get().cloned(),
+                    approval_timeout_ms: self.runtime.context.approval_timeout_ms(session),
+                    group_scope: group_scope.as_ref(),
+                    group_audit: group_audit.as_ref(),
+                    approval_key: approval_key.as_ref(),
+                },
+            )
+            .await
+            {
+                Ok(tooling) => {
+                    tooling.with_session_budget(session_budget, self.runtime.session_meter.clone())
+                }
+                Err(error) => {
+                    if matches!(error, ToolingError::SpecMismatch) {
+                        self.runtime.log.line_scrubbed(
+                            &scrubber,
+                            &format!("turn.tool_spec_mismatch turn={turn_id}"),
+                        );
+                    } else {
+                        self.runtime.log.line_scrubbed(
+                            &scrubber,
+                            &format!("turn.tool_build_failed turn={turn_id} error={error}"),
+                        );
+                    }
+                    return self.failed_receipt(
+                        &mut journal,
+                        session,
+                        turn_id,
+                        input_message_id,
+                        &scrubber,
+                        (&receipt_provider, &receipt_model),
+                        error.to_error_object().code_enum(),
+                    );
+                }
+            };
+            (Some(resolved), Some(tooling))
         };
 
         let runtime = Arc::clone(&self.runtime);
@@ -1372,26 +1390,36 @@ impl TurnStartHandler {
             let log = DaemonLogSink::new(runtime.log.as_ref(), scrubber.as_ref());
             // The frozen plan decides the provider shape once: a routed turn
             // walks its candidates, a context without one keeps the adapter.
-            let state = build
-                .context
-                .route()
+            let state = resolved
+                .as_ref()
+                .and(build.context.route())
                 .map(|plan| Arc::new(RouteState::from_plan(plan)));
-            let provider = match state.clone() {
-                Some(state) => TurnProvider::Routed(RoutingProvider::new(
-                    resolved.slots,
-                    runtime.route_cooldowns.as_ref(),
-                    &events,
-                    runtime.meter.as_ref(),
-                    runtime.clock.as_ref(),
-                    build.context.budget_limits(),
-                    turn_id,
-                    &log,
-                    state,
-                )),
-                None => TurnProvider::Single(DaemonProvider::new(
+            let mut resolved = resolved;
+            let provider = match (resolved.as_mut(), state.clone()) {
+                (Some(resolved), Some(state)) => TurnProvider::Routed(
+                    RoutingProvider::new(
+                        std::mem::take(&mut resolved.slots),
+                        runtime.route_cooldowns.as_ref(),
+                        &events,
+                        runtime.meter.as_ref(),
+                        runtime.clock.as_ref(),
+                        build.context.budget_limits(),
+                        turn_id,
+                        &log,
+                        state,
+                    )
+                    .with_session_budget(
+                        session,
+                        session_budget,
+                        runtime.session_meter.as_ref(),
+                        cell.as_ref(),
+                    ),
+                ),
+                (Some(resolved), None) => TurnProvider::Single(DaemonProvider::new(
                     resolved.primary.as_ref(),
                     resolved.primary_credential.clone(),
                 )),
+                (None, _) => TurnProvider::Stopped,
             };
             let compaction = DaemonCompaction::new(
                 runtime.compaction.as_ref(),
@@ -1403,7 +1431,8 @@ impl TurnStartHandler {
                 runtime.ids.as_ref(),
                 &log,
                 runtime.blob_reader.as_ref(),
-            );
+            )
+            .with_session_budget(session_budget, runtime.session_meter.as_ref());
             let input = RuntimeTurnInput {
                 build: &build,
                 input_message_id,
@@ -1416,7 +1445,9 @@ impl TurnStartHandler {
             let outcome = {
                 let ports = TurnPorts {
                     provider: &provider,
-                    tooling: Some(&tooling),
+                    tooling: tooling
+                        .as_ref()
+                        .map(|tooling| tooling as &dyn rsia_runtime::TurnToolExecutor),
                     events: &events,
                     notices: &notices,
                     session: &session_store,

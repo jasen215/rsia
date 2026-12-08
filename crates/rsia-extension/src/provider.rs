@@ -191,6 +191,9 @@ pub struct Usage {
     /// Prompt tokens the provider wrote to cache; `None` means unreported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<u64>,
+    /// Reported reasoning tokens, already included in output tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
     /// The prompt total the provider charges, including cached tokens.
     ///
     /// `None` means [`Self::input_tokens`] is already the total.
@@ -327,6 +330,11 @@ pub trait DeltaSink: Send + Sync {
 pub trait Provider: Send + Sync {
     /// Returns the identifier this provider is registered under.
     fn id(&self) -> ProviderId;
+
+    /// Whether this adapter meters its own failed candidate calls.
+    fn meters_failed_attempts(&self) -> bool {
+        false
+    }
 
     /// Runs one completion, pushing deltas into `sink`.
     ///

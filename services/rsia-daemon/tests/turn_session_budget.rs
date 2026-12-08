@@ -72,14 +72,51 @@ async fn three_turns_including_a_cancelled_one_fold_and_warn_once() {
 }
 
 #[tokio::test]
-async fn a_session_over_limit_does_not_change_the_turn_outcome() {
+async fn an_input_overage_is_metered_and_stops_the_turn() {
     let mut fixture = TurnFixture::new(vec![], "hello").with_session_budget(session_budget(10));
     let outcome = fixture
         .run_with_usage(provider_usage(50, 1))
         .await
-        .expect("the turn still completes");
-    assert_eq!(outcome.reason, TurnEndReason::Completed);
-    assert!(outcome.error_code.is_none());
+        .expect("the turn closes");
+    assert_eq!(outcome.reason, TurnEndReason::BudgetExceeded);
+    assert_eq!(
+        outcome.error_code,
+        Some(rsia_protocol::ErrorCode::BudgetExceeded)
+    );
+    assert_eq!(
+        fixture
+            .session_meter
+            .usage(fixture.session_id)
+            .budget
+            .tokens_in,
+        50
+    );
+}
+
+#[tokio::test]
+async fn remaining_output_caps_the_request_and_a_spent_session_skips_the_provider() {
+    let mut fixture = TurnFixture::new(vec![], "hello").with_session_budget(Budget {
+        tokens_out: 100,
+        ..Budget::default()
+    });
+    fixture.run_with_usage(provider_usage(1, 85)).await.unwrap();
+    advance(&mut fixture);
+
+    let provider = Arc::new(
+        StubProvider::new("text", "text", FinishReason::Stop).with_usage(provider_usage(1, 15)),
+    );
+    fixture.set_provider(provider.clone());
+    let outcome = fixture.run(fixture.input_message_id).await.unwrap();
+    assert_eq!(outcome.reason, TurnEndReason::BudgetExceeded);
+    assert_eq!(provider.last_request().unwrap().max_output_tokens, 15);
+    assert_eq!(outcome.usage.attempts, 1);
+
+    advance(&mut fixture);
+    fixture.set_provider(provider.clone());
+    let outcome = fixture.run(fixture.input_message_id).await.unwrap();
+    assert_eq!(outcome.reason, TurnEndReason::BudgetExceeded);
+    assert_eq!(provider.calls(), 1);
+    assert_eq!(outcome.usage.attempts, 0);
 }
 
 #[tokio::test]

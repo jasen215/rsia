@@ -27,6 +27,8 @@ pub struct SessionUsage {
     pub cache_read_tokens: Option<u64>,
     /// Cache writes observed by 38/39; `None` means at least one turn was unknown.
     pub cache_write_tokens: Option<u64>,
+    /// Reported reasoning tokens across contributing turns.
+    pub reasoning_tokens: Option<u64>,
     /// Turns with a stored usage value.
     pub completed_turns: u32,
     /// Turns whose usage came from an estimate at least once.
@@ -153,6 +155,37 @@ pub fn threshold_reached(used: u64, limit: u64) -> bool {
 }
 
 impl SessionUsage {
+    /// Returns the first enforced Session dimension at or above its positive limit.
+    pub fn exceeded(&self, limits: &Budget) -> Option<SessionBudgetDimension> {
+        SessionBudgetDimension::ALERTABLE
+            .into_iter()
+            .find(|dimension| {
+                let limit = dimension.limit(limits);
+                limit != 0 && dimension.used(self) >= limit
+            })
+    }
+
+    /// Remaining output for one request with a Session output limit.
+    pub fn output_cap(&self, limits: &Budget) -> u64 {
+        if limits.tokens_out == 0 {
+            u64::MAX
+        } else {
+            limits
+                .tokens_out
+                .saturating_sub(self.budget.tokens_out)
+                .min(32_768)
+        }
+    }
+
+    /// Remaining active wall time, or unlimited when unset.
+    pub fn remaining_wall(&self, limits: &Budget) -> u64 {
+        if limits.wall_time_ms == 0 {
+            u64::MAX
+        } else {
+            limits.wall_time_ms.saturating_sub(self.budget.wall_time_ms)
+        }
+    }
+
     /// The view with one turn added, used at a turn checkpoint before the turn
     /// is committed. The current turn is added once, never per model call.
     ///
@@ -192,9 +225,11 @@ impl SessionUsage {
             .cost_micros
             .saturating_add(turn.budget.cost_micros);
         if total.completed_turns == 0 {
+            total.reasoning_tokens = turn.reasoning_tokens;
             total.cache_read_tokens = turn.cache_read_tokens;
             total.cache_write_tokens = turn.cache_write_tokens;
         } else {
+            total.reasoning_tokens = fold_cache(total.reasoning_tokens, turn.reasoning_tokens);
             total.cache_read_tokens = fold_cache(total.cache_read_tokens, turn.cache_read_tokens);
             total.cache_write_tokens =
                 fold_cache(total.cache_write_tokens, turn.cache_write_tokens);
@@ -247,9 +282,11 @@ impl SessionUsage {
             .cost_micros
             .saturating_add(other.budget.cost_micros);
         if total.completed_turns == 0 {
+            total.reasoning_tokens = other.reasoning_tokens;
             total.cache_read_tokens = other.cache_read_tokens;
             total.cache_write_tokens = other.cache_write_tokens;
         } else if other.completed_turns > 0 {
+            total.reasoning_tokens = fold_cache(total.reasoning_tokens, other.reasoning_tokens);
             total.cache_read_tokens = fold_cache(total.cache_read_tokens, other.cache_read_tokens);
             total.cache_write_tokens =
                 fold_cache(total.cache_write_tokens, other.cache_write_tokens);

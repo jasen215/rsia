@@ -22,6 +22,8 @@ fn usage(
         },
         cache_read_tokens: Some(1),
         cache_write_tokens: Some(2),
+        reasoning_tokens: None,
+        attempts: 0,
         estimated,
     }
 }
@@ -133,6 +135,8 @@ fn usage_with_cache(
         },
         cache_read_tokens: read,
         cache_write_tokens: write,
+        reasoning_tokens: None,
+        attempts: 0,
         estimated: false,
     }
 }
