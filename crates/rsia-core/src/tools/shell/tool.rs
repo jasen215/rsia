@@ -7,7 +7,7 @@ use std::sync::Arc;
 use rsia_extension::tool::output::{
     DEFAULT_MAX_LINES, OutputLimits, RedactionPolicy, Retention, SourceKind,
 };
-use rsia_extension::{CallCtx, SeamFuture, ToolError, ToolResult};
+use rsia_extension::{CallCtx, GitAuthor, SeamFuture, ToolError, ToolResult};
 use rsia_protocol::ToolCallId;
 use serde::Serialize;
 
@@ -42,6 +42,8 @@ pub struct ShellToolConfig {
     pub roots: Vec<WorkspaceRoot>,
     /// Rebuilds the sandbox when an invocation mounts external roots.
     pub rebind: Arc<dyn SandboxRebinder>,
+    /// The agent identity this turn's shell commands must use.
+    pub git_author: Option<GitAuthor>,
 }
 
 /// The fixed model-facing copy for a sandbox denial (spec 53 §4.5 item 24).
@@ -146,6 +148,7 @@ pub fn execute_shell<'a>(
                 ExecRequest {
                     plan,
                     capture_max_bytes: MAX_CAPTURE_BYTES_PER_STREAM,
+                    git_author: config.git_author.clone(),
                 },
                 ctx.cancel.clone(),
             )

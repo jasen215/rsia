@@ -15,7 +15,7 @@ use rsia_core::tools::shell::{
 
 use rsia_core::tools::output::default_policy;
 use rsia_extension::tool::output::{RedactionMode, RedactionPolicy, SourceKind};
-use rsia_extension::{CancelToken, SeamFuture};
+use rsia_extension::{CancelToken, GitAuthor, SeamFuture};
 use rsia_protocol::{RootMode, SandboxMode};
 use tempfile::TempDir;
 
@@ -40,6 +40,7 @@ fn config(root: &TempDir, executor: Arc<dyn CommandExecutor>) -> ShellToolConfig
         redaction: redaction(),
         roots,
         rebind: Arc::new(UnavailableRebinder),
+        git_author: None,
     }
 }
 
@@ -52,6 +53,7 @@ struct Fake {
     error: Option<ShellError>,
     calls: Arc<AtomicUsize>,
     seen_env: Arc<Mutex<Vec<(String, String)>>>,
+    seen_git_author: Arc<Mutex<Option<GitAuthor>>>,
 }
 
 impl Fake {
@@ -65,6 +67,7 @@ impl Fake {
             error: None,
             calls: Arc::new(AtomicUsize::new(0)),
             seen_env: Arc::new(Mutex::new(Vec::new())),
+            seen_git_author: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -81,6 +84,10 @@ impl CommandExecutor for Fake {
     ) -> SeamFuture<'_, Result<CommandCapture, ShellError>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         *self.seen_env.lock().expect("the env lock is not poisoned") = request.plan.env.clone();
+        *self
+            .seen_git_author
+            .lock()
+            .expect("the identity lock is not poisoned") = request.git_author.clone();
         let result = match &self.error {
             Some(error) => Err(error.clone()),
             None => Ok(CommandCapture {
@@ -283,6 +290,32 @@ async fn the_sandbox_field_is_the_mode() {
     .await;
     assert_eq!(outcome.sandbox, SandboxMode::DangerFullAccess);
     assert_eq!(outcome.exit_code, Some(0));
+}
+
+#[tokio::test]
+async fn the_human_shell_ignores_the_agent_identity() {
+    let root = TempDir::new().expect("a temp dir");
+    let fake = Arc::new(Fake::new(""));
+    let mut config = config(&root, Arc::clone(&fake) as Arc<dyn CommandExecutor>);
+    config.git_author = Some(GitAuthor {
+        name: "Scout".to_owned(),
+        email: "scout@rsia.invalid".to_owned(),
+    });
+    let outcome = execute_user_shell(
+        &config,
+        SandboxMode::WorkspaceWrite,
+        "echo hi",
+        CancelToken::new(),
+    )
+    .await;
+    assert_eq!(outcome.exit_code, Some(0));
+    assert_eq!(
+        fake.seen_git_author
+            .lock()
+            .expect("the identity lock is not poisoned")
+            .clone(),
+        None
+    );
 }
 
 #[test]

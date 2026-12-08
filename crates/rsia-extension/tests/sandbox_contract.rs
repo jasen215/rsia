@@ -4,8 +4,9 @@
 mod support;
 
 use rsia_extension::{
-    CallCtx, CancelToken, Limits, Sandbox, SandboxCaptureTotals, SandboxEnforcement, SandboxError,
-    SandboxOutput, SandboxRequest, SeamFuture,
+    CallCtx, CancelToken, GitAuthor, Limits, MAX_GIT_AUTHOR_VALUE_BYTES, Sandbox,
+    SandboxCaptureTotals, SandboxEnforcement, SandboxError, SandboxOutput, SandboxRequest,
+    SeamFuture, git_author_value_is_valid,
 };
 use support::block_on;
 
@@ -84,6 +85,41 @@ fn enforcement_wire_names_are_snake_case() {
 fn a_request_defaults_to_no_proxy_endpoint() {
     let request = SandboxRequest::new(vec!["/bin/echo".to_owned()], "/");
     assert_eq!(request.proxy, None);
+}
+
+#[test]
+fn a_request_defaults_to_no_git_author() {
+    let request = SandboxRequest::new(vec!["/bin/echo".to_owned()], "/");
+    assert_eq!(request.git_author, None);
+}
+
+#[test]
+fn a_git_author_round_trips_through_json() {
+    let author = GitAuthor {
+        name: "Scout".to_owned(),
+        email: "scout@rsia.invalid".to_owned(),
+    };
+    let request =
+        SandboxRequest::new(vec!["/bin/echo".to_owned()], "/").with_git_author(author.clone());
+    let json = serde_json::to_value(&request).unwrap();
+    assert_eq!(json["git_author"]["name"], "Scout");
+    let decoded: SandboxRequest = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded.git_author, Some(author));
+}
+
+#[test]
+fn a_git_author_value_must_be_non_blank_short_and_control_free() {
+    assert!(git_author_value_is_valid(" Scout "));
+    assert!(!git_author_value_is_valid(""));
+    assert!(!git_author_value_is_valid("   "));
+    assert!(!git_author_value_is_valid("a\nb"));
+    assert!(!git_author_value_is_valid("a\0b"));
+    assert!(git_author_value_is_valid(
+        &"a".repeat(MAX_GIT_AUTHOR_VALUE_BYTES)
+    ));
+    assert!(!git_author_value_is_valid(
+        &"a".repeat(MAX_GIT_AUTHOR_VALUE_BYTES + 1)
+    ));
 }
 
 #[test]

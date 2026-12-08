@@ -314,6 +314,7 @@ fn shell_hook() -> (ShellPolicyHook, tempfile::TempDir) {
         redaction: redaction(),
         roots: Vec::new(),
         rebind: Arc::new(UnavailableRebinder),
+        git_author: None,
     };
     (ShellPolicyHook::from_config(&config), fixture.temp)
 }

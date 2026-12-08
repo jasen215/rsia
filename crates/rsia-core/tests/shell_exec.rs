@@ -9,7 +9,7 @@ use rsia_core::tools::shell::{
     CommandExecutor, ExecRequest, Launch, Plan, RiskLevel, RiskVerdict, ShellError, TokioExecutor,
     read_bounded,
 };
-use rsia_extension::CancelToken;
+use rsia_extension::{CancelToken, GitAuthor};
 use tokio::io::AsyncReadExt;
 
 fn argv_plan(argv: &[&str], cwd: &Path, timeout_ms: u64) -> Plan {
@@ -30,6 +30,7 @@ fn request(plan: Plan, capture_max_bytes: usize) -> ExecRequest {
     ExecRequest {
         plan,
         capture_max_bytes,
+        git_author: None,
     }
 }
 
@@ -62,6 +63,39 @@ async fn the_environment_contains_only_the_plan_environment() {
         .await
         .unwrap();
     assert_eq!(capture.stdout.tail, b"");
+}
+
+#[tokio::test]
+async fn the_danger_full_access_shell_injects_the_agent_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let plan = argv_plan(
+        &[
+            "sh",
+            "-c",
+            "printf '%s|%s|%s|%s' \"$GIT_AUTHOR_NAME\" \"$GIT_AUTHOR_EMAIL\" \"$GIT_COMMITTER_NAME\" \"$GIT_COMMITTER_EMAIL\"",
+        ],
+        temp.path(),
+        30_000,
+    );
+    let capture = TokioExecutor::new()
+        .execute(
+            ExecRequest {
+                plan,
+                capture_max_bytes: 4096,
+                git_author: Some(GitAuthor {
+                    name: "Scout".to_owned(),
+                    email: "scout@rsia.invalid".to_owned(),
+                }),
+            },
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(capture.status, 0);
+    assert_eq!(
+        capture.stdout.tail,
+        b"Scout|scout@rsia.invalid|Scout|scout@rsia.invalid"
+    );
 }
 
 #[tokio::test]

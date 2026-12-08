@@ -530,6 +530,7 @@ mod tests {
             max_tool_rounds: None,
             budget: None,
             session_budget: None,
+            git_author: None,
         }
     }
 

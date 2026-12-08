@@ -57,6 +57,7 @@ pub fn agent_config(name: &str) -> AgentConfig {
         max_tool_rounds: None,
         budget: None,
         session_budget: None,
+        git_author: None,
     }
 }
 
@@ -64,9 +65,10 @@ pub fn agent_config(name: &str) -> AgentConfig {
 ///
 /// `project_agents` replaces the whole row set, so the helper replays the rows
 /// already projected before adding the new one. The replay can only restore
-/// what `agent.list` returns: `model`, `max_tool_rounds`, `budget`, and
-/// `session_budget` are dropped for every pre-existing row, so a test that
-/// needs those fields must call [`seed_agents`] with the complete map.
+/// what `agent.list` returns: `model`, `max_tool_rounds`, `budget`,
+/// `session_budget`, and `git_author` are dropped for every pre-existing row,
+/// so a test that needs those fields must call [`seed_agents`] with the
+/// complete map.
 pub fn seed_agent(registry: &RegistryService, id: AgentId, config: AgentConfig) -> Agent {
     let mut agents = projected(registry);
     agents.insert(id.clone(), config);
@@ -100,6 +102,7 @@ fn projected(registry: &RegistryService) -> BTreeMap<AgentId, AgentConfig> {
                 max_tool_rounds: None,
                 budget: None,
                 session_budget: None,
+                git_author: None,
             };
             agents.insert(agent.id, config);
         }

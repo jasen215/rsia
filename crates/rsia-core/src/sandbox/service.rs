@@ -23,6 +23,7 @@ use super::clock::{Clock, SystemClock};
 use super::config::{NetworkPolicy, SandboxConfig};
 use super::env::{EnvView, SystemEnv};
 use super::full_probe::{ProbeContext, ProbeResult, full_probe};
+use super::git::{HostAuthorProbe, SystemHostAuthorProbe};
 use super::launcher::{Locator, SystemLocator};
 use super::platform::{Platform, PlatformInfo};
 use super::probe::cheap_report;
@@ -97,6 +98,7 @@ pub struct SandboxService {
     clock: Arc<dyn Clock>,
     audit: Arc<dyn SandboxAuditSink>,
     bridge: Arc<dyn BridgeProbe>,
+    host_author: Arc<dyn HostAuthorProbe>,
     cheap: Mutex<Option<Arc<ProbeReport>>>,
     cache: ProbeCache,
     children: Mutex<HashMap<BlobRef, Arc<SandboxService>>>,
@@ -111,6 +113,7 @@ struct Seams {
     clock: Arc<dyn Clock>,
     audit: Arc<dyn SandboxAuditSink>,
     bridge: Arc<dyn BridgeProbe>,
+    host_author: Arc<dyn HostAuthorProbe>,
 }
 
 impl SandboxService {
@@ -139,6 +142,7 @@ impl SandboxService {
                 clock: Arc::new(SystemClock),
                 audit,
                 bridge: system_bridge_probe(),
+                host_author: Arc::new(SystemHostAuthorProbe::default()),
             },
         )
     }
@@ -159,6 +163,7 @@ impl SandboxService {
                 clock: Arc::new(SystemClock),
                 audit: Arc::new(NoopAudit),
                 bridge: Arc::new(AlwaysReadyBridge),
+                host_author: Arc::new(SystemHostAuthorProbe::default()),
             },
         )
     }
@@ -188,6 +193,7 @@ impl SandboxService {
                 clock: Arc::new(SystemClock),
                 audit: Arc::new(NoopAudit),
                 bridge: Arc::new(AlwaysReadyBridge),
+                host_author: Arc::new(SystemHostAuthorProbe::default()),
             },
         )
     }
@@ -217,6 +223,7 @@ impl SandboxService {
                 clock: Arc::new(SystemClock),
                 audit: Arc::new(NoopAudit),
                 bridge: Arc::new(AlwaysReadyBridge),
+                host_author: Arc::new(SystemHostAuthorProbe::default()),
             },
         )
     }
@@ -240,6 +247,17 @@ impl SandboxService {
         self
     }
 
+    /// Replace the host identity probe on a service this test constructed.
+    ///
+    /// A test hook: the acceptance tests inject a fixed identity so they never
+    /// read or depend on the test machine's `~/.gitconfig`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_test_host_author(mut self, probe: Arc<dyn HostAuthorProbe>) -> Self {
+        self.host_author = probe;
+        self
+    }
+
     fn with_parts(
         config: SandboxConfig,
         paths: SandboxPaths,
@@ -256,6 +274,7 @@ impl SandboxService {
             clock: seams.clock,
             audit: seams.audit,
             bridge: seams.bridge,
+            host_author: seams.host_author,
             cheap: Mutex::new(None),
             cache: ProbeCache::new(),
             children: Mutex::new(HashMap::new()),
@@ -318,6 +337,7 @@ impl SandboxService {
                 clock: Arc::clone(&self.clock),
                 audit: Arc::clone(&self.audit),
                 bridge: Arc::clone(&self.bridge),
+                host_author: Arc::clone(&self.host_author),
             },
         ));
         let mut children = self
@@ -465,7 +485,9 @@ impl SandboxService {
             &self.paths,
             self.env.as_ref(),
         )?;
-        let builder = self.builder.build(&self.config);
+        let builder = self
+            .builder
+            .build(&self.config, Arc::clone(&self.host_author));
         let sandbox = builder
             .build(session.report.selected, &ruleset, &self.config)
             .map_err(|reason| ProbeError::Io {
@@ -515,7 +537,9 @@ impl SandboxService {
             Some(proxy) => (Some(proxy.endpoint), proxy.bridge_socket),
             None => (None, None),
         };
-        let builder = self.builder.build(&self.config);
+        let builder = self
+            .builder
+            .build(&self.config, Arc::clone(&self.host_author));
         let result = full_probe(
             &self.config,
             roots,

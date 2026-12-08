@@ -26,6 +26,7 @@ use super::bridge::{
 };
 use super::classify::{Classified, classify};
 use super::env;
+use super::git::{self, HostAuthor, HostAuthorProbe};
 use super::launcher::{Launcher, Locator};
 use super::platform::Platform;
 use super::{
@@ -35,12 +36,6 @@ use super::{
 
 pub mod bwrap;
 pub mod seatbelt;
-
-/// The fallback git author name when a workspace sets none (spec 232 §3.2).
-pub const FALLBACK_GIT_AUTHOR_NAME: &str = "rsia";
-
-/// The fallback git author email; `.invalid` is reserved and never routable.
-pub const FALLBACK_GIT_AUTHOR_EMAIL: &str = "agent@rsia.invalid";
 
 /// The sandbox temp path Bubblewrap binds each execution's private directory
 /// onto. Seatbelt needs no mount, so it uses the host directory instead.
@@ -80,6 +75,8 @@ pub struct SystemCandidateBuilder {
     /// The `rsia` executable that runs the bridge supervisor, when the egress
     /// policy needs one.
     pub supervisor: Option<PathBuf>,
+    /// The host identity probe every handle this builder creates uses.
+    pub host_author: Arc<dyn HostAuthorProbe>,
 }
 
 impl CandidateBuilder for SystemCandidateBuilder {
@@ -111,7 +108,10 @@ impl CandidateBuilder for SystemCandidateBuilder {
             launcher,
             self.data_root.clone(),
             config,
-            self.supervisor.clone(),
+            HandleSeams {
+                supervisor: self.supervisor.clone(),
+                host_author: self.host_author.clone(),
+            },
         )))
     }
 }
@@ -162,6 +162,15 @@ pub struct SandboxHandle {
     /// The `rsia` executable that runs the bridge supervisor, when one is
     /// needed.
     supervisor: Option<PathBuf>,
+    /// The host identity probe one execution uses.
+    host_author: Arc<dyn HostAuthorProbe>,
+}
+
+/// The non-policy seams a handle carries: one optional supervisor executable
+/// and one host identity probe.
+struct HandleSeams {
+    supervisor: Option<PathBuf>,
+    host_author: Arc<dyn HostAuthorProbe>,
 }
 
 /// One process the handle starts: a launcher directly, or the supervisor that
@@ -189,8 +198,12 @@ impl SandboxHandle {
         launcher: Launcher,
         data_root: PathBuf,
         config: &SandboxConfig,
-        supervisor: Option<PathBuf>,
+        seams: HandleSeams,
     ) -> Self {
+        let HandleSeams {
+            supervisor,
+            host_author,
+        } = seams;
         Self {
             backend,
             dimensions,
@@ -204,6 +217,7 @@ impl SandboxHandle {
                 .is_some_and(|policy| policy.allow_local_bind),
             scratch_tmp: config.scratch_tmp,
             supervisor,
+            host_author,
         }
     }
 
@@ -213,6 +227,15 @@ impl SandboxHandle {
     #[must_use]
     pub fn with_supervisor(mut self, supervisor: Option<PathBuf>) -> Self {
         self.supervisor = supervisor;
+        self
+    }
+
+    /// Attach the host identity probe. A test hook; production uses the
+    /// service's probe.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_host_author_probe(mut self, probe: Arc<dyn HostAuthorProbe>) -> Self {
+        self.host_author = probe;
         self
     }
 
@@ -241,7 +264,10 @@ impl SandboxHandle {
             launcher,
             data_root,
             &config,
-            None,
+            HandleSeams {
+                supervisor: None,
+                host_author: Arc::new(git::NoHostAuthorProbe),
+            },
         )
     }
 
@@ -261,7 +287,10 @@ impl SandboxHandle {
             launcher,
             data_root,
             config,
-            None,
+            HandleSeams {
+                supervisor: None,
+                host_author: Arc::new(git::NoHostAuthorProbe),
+            },
         )
     }
 
@@ -285,12 +314,15 @@ impl SandboxHandle {
                 "could not create the private sandbox exec directory",
             )
         })?;
-        write_fallback_gitconfig(&exec_dir).map_err(|error| {
-            setup_failed(
-                &exec_dir,
-                &error,
-                "could not write the fallback sandbox gitconfig",
-            )
+        // An agent identity must never receive the host identity, so the probe
+        // is skipped entirely when one is set.
+        let host_author = if request.git_author.is_some() {
+            None
+        } else {
+            Some(self.host_author.probe(Path::new(&request.cwd)).await)
+        };
+        write_host_gitconfig(&exec_dir, host_author.as_ref()).map_err(|error| {
+            setup_failed(&exec_dir, &error, "could not write the sandbox gitconfig")
         })?;
         self.launch(
             &request,
@@ -314,10 +346,11 @@ impl SandboxHandle {
         cancel: rsia_extension::CancelToken,
     ) -> Result<SandboxOutput, SandboxError> {
         let sandbox_tmp = self.sandbox_tmp(exec_dir)?;
-        let child_env = env::sanitize(
+        let child_env = env::sanitize_with_author(
             &request.env,
             &sandbox_tmp,
             self.child_proxy_endpoint(request),
+            request.git_author.as_ref(),
         );
         let parts = self.command_parts(request, exec_dir, &child_env)?;
         let mut command = Command::new(&parts.program);
@@ -580,9 +613,9 @@ fn setup_failed(path: &Path, error: &std::io::Error, message: &str) -> SandboxEr
 
 /// Create `dir` and, on Unix, restrict it to the owner.
 ///
-/// The directory holds `HOME`, the XDG redirects, and the fallback
-/// `$HOME/.gitconfig` for one call, so another local user must not be able to
-/// enter or list it.
+/// The directory holds `HOME`, the XDG redirects, and the host-identity
+/// `$HOME/.gitconfig` when one is written, so another local user must not be
+/// able to enter or list it.
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
@@ -593,20 +626,20 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Write the per-execution global git identity into `dir`.
+/// Write the per-execution host git identity into `dir` when one exists.
 ///
 /// The file is `0600` from the moment it exists: it is the child's
 /// `$HOME/.gitconfig`, so another host user must not read or replace it
 /// between writing and execution.
-fn write_fallback_gitconfig(dir: &Path) -> std::io::Result<()> {
+fn write_host_gitconfig(dir: &Path, author: Option<&HostAuthor>) -> std::io::Result<()> {
     use std::io::Write as _;
 
+    let Some(contents) = author.and_then(git::gitconfig_contents) else {
+        return Ok(());
+    };
     let path = dir.join(".gitconfig");
     let mut file = open_private_file(&path, true)?;
-    writeln!(file, "[user]")?;
-    writeln!(file, "\tname = {FALLBACK_GIT_AUTHOR_NAME}")?;
-    writeln!(file, "\temail = {FALLBACK_GIT_AUTHOR_EMAIL}")?;
-    Ok(())
+    file.write_all(contents.as_bytes())
 }
 
 /// Open a file only the owner can read or write.

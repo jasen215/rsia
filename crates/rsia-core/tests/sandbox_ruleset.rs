@@ -5,6 +5,7 @@ use rsia_core::sandbox::{
     DenyKind, EnvView, NetworkEgress, PathAccess, ProbeCanaries, RuleSet, SandboxConfig,
     SandboxPaths,
 };
+use rsia_extension::GitAuthor;
 use rsia_protocol::{RootMode, SandboxMode};
 
 struct FakeEnv {
@@ -1120,6 +1121,42 @@ fn the_git_block_is_fixed_and_complete() {
             "{forbidden}"
         );
     }
+}
+
+#[test]
+fn the_git_block_is_unchanged_and_the_agent_identity_adds_four_variables() {
+    let author = GitAuthor {
+        name: "Scout".to_owned(),
+        email: "scout@rsia.invalid".to_owned(),
+    };
+    let without =
+        rsia_core::sandbox::env::sanitize(&[], std::path::Path::new("/tmp/rsia-exec"), None);
+    assert_eq!(env_value(&without, "GIT_CONFIG_COUNT"), Some("8"));
+    assert_eq!(env_value(&without, "GIT_AUTHOR_NAME"), None);
+
+    let with = rsia_core::sandbox::env::sanitize_with_author(
+        &[],
+        std::path::Path::new("/tmp/rsia-exec"),
+        None,
+        Some(&author),
+    );
+    assert_eq!(env_value(&with, "GIT_CONFIG_COUNT"), Some("8"));
+    assert_eq!(env_value(&with, "GIT_AUTHOR_NAME"), Some("Scout"));
+    assert_eq!(
+        env_value(&with, "GIT_AUTHOR_EMAIL"),
+        Some("scout@rsia.invalid")
+    );
+    assert_eq!(env_value(&with, "GIT_COMMITTER_NAME"), Some("Scout"));
+    assert_eq!(
+        env_value(&with, "GIT_COMMITTER_EMAIL"),
+        Some("scout@rsia.invalid")
+    );
+    let identity: Vec<&str> = with
+        .iter()
+        .filter(|(key, _)| key.starts_with("GIT_AUTHOR_") || key.starts_with("GIT_COMMITTER_"))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    assert_eq!(identity.len(), 4, "{identity:?}");
 }
 
 #[test]

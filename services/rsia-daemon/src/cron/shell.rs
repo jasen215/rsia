@@ -476,6 +476,13 @@ mod tests {
         assert_eq!(request.cwd, "/data");
     }
 
+    #[test]
+    fn the_cron_shell_carries_no_agent_identity() {
+        let request = shell_sandbox_request("git commit -m x", Path::new("/data"));
+        assert_eq!(request.origin, SandboxOrigin::Cron);
+        assert_eq!(request.git_author, None);
+    }
+
     #[tokio::test]
     async fn the_runner_passes_a_five_second_grace_and_returns_the_capture() {
         let capture = CaptureSandbox::new(SandboxOutput::new(0, b"ok\n".to_vec(), Vec::new()));

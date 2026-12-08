@@ -40,7 +40,7 @@ use rsia_core::tools::{
 use rsia_core::turn::{AbortCell, Clock, Meter, remaining_wall_ms};
 use rsia_extension::tool::output::{RedactionMode, SourceKind};
 use rsia_extension::{
-    Capability, Limits, SeamFuture, ToolCall, ToolError, ToolId, ToolSource, ToolSpec,
+    Capability, GitAuthor, Limits, SeamFuture, ToolCall, ToolError, ToolId, ToolSource, ToolSpec,
 };
 use rsia_protocol::{
     AgentId, BlobRef, ConversationKey, ErrorCode, ErrorObject, SessionId, TurnId, WorkspaceId,
@@ -78,6 +78,14 @@ use crate::workspace_lease::{RootLease, WorkspaceLeases};
 
 /// The approval timeout a client-origin turn freezes.
 const APPROVAL_TIMEOUT_MS: u64 = DEFAULT_APPROVAL_TIMEOUT_MS;
+
+/// The git identity configured for one agent, if any.
+fn agent_git_author(deployment: &DeploymentConfig, agent: AgentId) -> Option<GitAuthor> {
+    deployment
+        .agents
+        .get(&agent)
+        .and_then(|config| config.git_author.clone())
+}
 
 /// Everything the constructor reads from the daemon.
 pub struct ToolingDeps<'a> {
@@ -685,6 +693,7 @@ pub async fn build_turn_tooling(
         redaction: default_policy(SourceKind::Terminal, RedactionMode::Sentinel),
         roots: roots.clone(),
         rebind,
+        git_author: agent_git_author(deps.deployment, context.agent_id()),
     };
     let shell_hook = ShellPolicyHook::from_config(&shell_config);
     let shell_preconditions = ShellPreExecution::from_config(&shell_config);
@@ -827,7 +836,7 @@ mod tests {
     use rsia_core::tools::policy::Access;
     use rsia_protocol::ToolCallId;
 
-    use super::{ErrorCode, ToolId, ToolingError};
+    use super::{ErrorCode, ToolId, ToolingError, agent_git_author};
     use crate::turn::tooling_hooks::fs_path_checks;
 
     fn call(id: &str, args: serde_json::Value) -> rsia_extension::ToolCall {
@@ -836,6 +845,28 @@ mod tests {
             ToolId::new(id).expect("a static tool id"),
             args,
         )
+    }
+
+    #[test]
+    fn agent_git_author_comes_from_the_deployment() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[agents.scout.git_author]\nname = \"Scout\"\nemail = \"scout@rsia.invalid\"\n",
+        )
+        .unwrap();
+        let deployment = rsia_core::config::load_deployment(dir.path()).unwrap();
+        assert_eq!(
+            agent_git_author(&deployment, rsia_protocol::AgentId::parse("scout").unwrap()),
+            Some(rsia_extension::GitAuthor {
+                name: "Scout".to_owned(),
+                email: "scout@rsia.invalid".to_owned(),
+            })
+        );
+        assert_eq!(
+            agent_git_author(&deployment, rsia_protocol::AgentId::parse("other").unwrap()),
+            None
+        );
     }
 
     #[test]

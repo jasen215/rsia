@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use rsia_core_domain_imports::*;
 
+use rsia_extension::GitAuthor;
 use rsia_protocol::{AgentId, PresetId, RouteCapability, WorkspaceId};
 use url::{Host, Url};
 
@@ -799,6 +800,9 @@ pub struct AgentConfig {
     pub budget: Option<BudgetOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_budget: Option<BudgetOverride>,
+    /// The complete git identity this agent uses inside the sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_author: Option<GitAuthor>,
 }
 
 /// Deserialize the `[agents]` keyed table.

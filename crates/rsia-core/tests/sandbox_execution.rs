@@ -1,11 +1,16 @@
+mod support;
+
 use std::path::PathBuf;
 
 use rsia_core::sandbox::{
-    Launcher, LauncherKind, NetworkEgress, RuleSet, SandboxBackend, SandboxHandle,
+    HostAuthor, Launcher, LauncherKind, NetworkEgress, RuleSet, SandboxBackend, SandboxHandle,
 };
 use rsia_core::tools::shell::MAX_CAPTURE_BYTES_PER_STREAM;
-use rsia_extension::{CallCtx, CancelToken, Limits, Sandbox, SandboxError, SandboxRequest};
+use rsia_extension::{
+    CallCtx, CancelToken, GitAuthor, Limits, Sandbox, SandboxError, SandboxRequest,
+};
 use rsia_protocol::SandboxMode;
+use support::sandbox::StaticHostAuthorProbe;
 
 fn ruleset(write: PathBuf) -> RuleSet {
     RuleSet {
@@ -237,7 +242,7 @@ async fn a_long_stream_keeps_its_tail_and_reports_the_whole_count() {
 }
 
 #[tokio::test]
-async fn the_fallback_gitconfig_is_written_private() {
+async fn the_sandbox_gitconfig_holds_only_the_host_identity() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");
     let captured = root.path().join("captured-gitconfig");
@@ -252,27 +257,78 @@ async fn the_fallback_gitconfig_is_written_private() {
         ruleset(root.path().to_path_buf()),
         data.clone(),
         NetworkEgress::Deny,
-    );
+    )
+    .with_host_author_probe(std::sync::Arc::new(StaticHostAuthorProbe(HostAuthor {
+        name: Some("Host User".to_owned()),
+        email: Some("host@example.com".to_owned()),
+    })));
     let output = execute(&handle).await.unwrap();
     assert_eq!(output.status, 0);
 
     let content = std::fs::read_to_string(&captured).unwrap();
     assert_eq!(
         content,
-        format!(
-            "[user]\n\tname = {}\n\temail = {}\n",
-            rsia_core::sandbox::FALLBACK_GIT_AUTHOR_NAME,
-            rsia_core::sandbox::FALLBACK_GIT_AUTHOR_EMAIL
-        )
+        "[user]\n\tname = \"Host User\"\n\temail = \"host@example.com\"\n"
     );
-
     use std::os::unix::fs::PermissionsExt as _;
     assert_eq!(
         std::fs::metadata(&captured).unwrap().permissions().mode() & 0o777,
         0o600
     );
+
     let leftover = std::fs::read_dir(data.join("tmp/exec"))
         .map(|mut entries| entries.next().is_some())
         .unwrap_or(false);
     assert!(!leftover, "the exec directory and its file must be removed");
+}
+
+#[tokio::test]
+async fn no_host_identity_creates_no_gitconfig() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let body = format!(
+        "for f in \"{}\"/tmp/exec/*/.gitconfig; do [ -e \"$f\" ] && exit 1; done; exit 0",
+        data.display()
+    );
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Bubblewrap,
+        launcher_script(root.path(), &body),
+        ruleset(root.path().to_path_buf()),
+        data,
+        NetworkEgress::Deny,
+    )
+    .with_host_author_probe(std::sync::Arc::new(StaticHostAuthorProbe(
+        HostAuthor::default(),
+    )));
+    let output = execute(&handle).await.unwrap();
+    assert_eq!(output.status, 0);
+}
+
+#[tokio::test]
+async fn the_sandbox_gitconfig_is_absent_for_an_agent_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let body = format!(
+        "for f in \"{}\"/tmp/exec/*/.gitconfig; do [ -e \"$f\" ] && exit 1; done; exit 0",
+        data.display()
+    );
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Bubblewrap,
+        launcher_script(root.path(), &body),
+        ruleset(root.path().to_path_buf()),
+        data,
+        NetworkEgress::Deny,
+    )
+    .with_host_author_probe(std::sync::Arc::new(StaticHostAuthorProbe(HostAuthor {
+        name: Some("Host User".to_owned()),
+        email: Some("host@example.com".to_owned()),
+    })));
+    let limits = Limits::new(2_000, 4096);
+    let cancel = CancelToken::new();
+    let ctx = CallCtx::new(None, None, &limits, &cancel);
+    let request = SandboxRequest::new(vec!["/bin/echo".into()], "/").with_git_author(GitAuthor {
+        name: "Scout".to_owned(),
+        email: "scout@rsia.invalid".to_owned(),
+    });
+    assert_eq!(handle.execute(request, &ctx).await.unwrap().status, 0);
 }

@@ -2,12 +2,15 @@
 mod support;
 
 use rsia_core::sandbox::SandboxBackend;
-use rsia_core::sandbox::{FALLBACK_GIT_AUTHOR_EMAIL, FALLBACK_GIT_AUTHOR_NAME};
-use rsia_core::sandbox::{NetworkEgress, Platform, SandboxConfig, ScratchTmp};
+use rsia_core::sandbox::{HostAuthor, NetworkEgress, Platform, SandboxConfig, ScratchTmp};
+use rsia_extension::GitAuthor;
 use rsia_protocol::SandboxMode;
 use support::sandbox::{
-    assert_hostile_git_config_is_neutralized, fixture, fixture_with_config, git_author_ident,
-    host_git, init_git_repository, program, run, session,
+    HOST_EMAIL, HOST_NAME, assert_agent_identity_overrides, assert_git_default_identity,
+    assert_host_identity_applies, assert_hostile_git_config_is_neutralized, assert_only_user_keys,
+    assert_repository_identity_wins, assert_special_characters_round_trip, fixture,
+    fixture_with_config, fixture_with_host_author, git_author_ident, host_author, host_git,
+    init_git_repository, program, run, session,
 };
 
 fn require_seatbelt() {
@@ -543,9 +546,17 @@ async fn a_hostile_repository_config_is_neutralized() {
 }
 
 #[tokio::test]
-async fn the_repository_identity_wins_over_the_fallback() {
+async fn the_sandbox_uses_the_host_identity() {
     require_seatbelt();
-    let fixture = fixture(Platform::MacOs);
+    let fixture = fixture_with_host_author(Platform::MacOs, host_author());
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    assert_host_identity_applies(&session, &fixture.workspace).await;
+}
+
+#[tokio::test]
+async fn the_repository_identity_wins_over_the_host_default() {
+    require_seatbelt();
+    let fixture = fixture_with_host_author(Platform::MacOs, host_author());
     init_git_repository(
         &fixture.workspace,
         &[
@@ -554,37 +565,94 @@ async fn the_repository_identity_wins_over_the_fallback() {
         ],
     );
     let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
-    let ident = git_author_ident(&session, &fixture.workspace).await;
-    assert!(
-        ident.starts_with("Repo User <repo@example.com> "),
-        "{ident}"
-    );
+    assert_repository_identity_wins(&session, &fixture.workspace).await;
 }
 
 #[tokio::test]
-async fn the_fallback_identity_applies_without_repository_identity() {
+async fn the_host_identity_applies_without_repository_identity() {
     require_seatbelt();
-    let fixture = fixture(Platform::MacOs);
+    let fixture = fixture_with_host_author(Platform::MacOs, host_author());
     host_git(&fixture.workspace, &["init", "-q"]);
     let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
-    let ident = git_author_ident(&session, &fixture.workspace).await;
-    assert!(
-        ident.starts_with(&format!(
-            "{FALLBACK_GIT_AUTHOR_NAME} <{FALLBACK_GIT_AUTHOR_EMAIL}> "
-        )),
-        "{ident}"
-    );
+    assert_host_identity_applies(&session, &fixture.workspace).await;
 }
 
 #[tokio::test]
-async fn a_partial_repository_identity_uses_the_fallback_for_the_missing_field() {
+async fn a_partial_repository_identity_uses_the_host_identity_for_the_missing_field() {
     require_seatbelt();
-    let fixture = fixture(Platform::MacOs);
+    let fixture = fixture_with_host_author(Platform::MacOs, host_author());
     init_git_repository(&fixture.workspace, &[("user.name", "Repo User")]);
     let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
     let ident = git_author_ident(&session, &fixture.workspace).await;
     assert!(
-        ident.starts_with(&format!("Repo User <{FALLBACK_GIT_AUTHOR_EMAIL}> ")),
+        ident.starts_with(&format!("Repo User <{HOST_EMAIL}> ")),
         "{ident}"
     );
+}
+
+#[tokio::test]
+async fn an_agent_git_author_overrides_the_repository_identity() {
+    require_seatbelt();
+    let fixture = fixture_with_host_author(Platform::MacOs, host_author());
+    init_git_repository(
+        &fixture.workspace,
+        &[
+            ("user.name", "Repo User"),
+            ("user.email", "repo@example.com"),
+        ],
+    );
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    assert_agent_identity_overrides(
+        &session,
+        &fixture.workspace,
+        &GitAuthor {
+            name: "Scout".to_owned(),
+            email: "scout@rsia.invalid".to_owned(),
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn no_identity_uses_git_default() {
+    require_seatbelt();
+    let fixture = fixture_with_host_author(Platform::MacOs, HostAuthor::default());
+    host_git(&fixture.workspace, &["init", "-q"]);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    assert_git_default_identity(&session, &fixture.workspace).await;
+}
+
+#[tokio::test]
+async fn only_the_host_user_name_and_email_cross_into_the_sandbox() {
+    require_seatbelt();
+    let fixture = fixture_with_host_author(Platform::MacOs, host_author());
+    init_git_repository(
+        &fixture.workspace,
+        &[("user.name", HOST_NAME), ("user.email", HOST_EMAIL)],
+    );
+    for (key, value) in [
+        ("credential.helper", "!false"),
+        ("user.signingkey", "DEADBEEF"),
+        ("core.fsmonitor", "true"),
+    ] {
+        host_git(&fixture.workspace, &["config", key, value]);
+    }
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    assert_only_user_keys(&session, &fixture.workspace).await;
+}
+
+#[tokio::test]
+async fn a_host_identity_with_special_characters_round_trips() {
+    require_seatbelt();
+    let name = "  Host \"Q\" \\ # ;  ";
+    let fixture = fixture_with_host_author(
+        Platform::MacOs,
+        HostAuthor {
+            name: Some(name.to_owned()),
+            email: Some(HOST_EMAIL.to_owned()),
+        },
+    );
+    host_git(&fixture.workspace, &["init", "-q"]);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    assert_special_characters_round_trip(&session, &fixture.workspace, name).await;
 }

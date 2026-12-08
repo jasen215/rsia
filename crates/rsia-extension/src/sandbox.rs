@@ -80,6 +80,32 @@ impl ProxyEndpoint {
     }
 }
 
+/// The longest accepted git identity value, in bytes.
+pub const MAX_GIT_AUTHOR_VALUE_BYTES: usize = 256;
+
+/// Whether one git identity value is usable: non-blank after trimming,
+/// at most [`MAX_GIT_AUTHOR_VALUE_BYTES`], and free of control characters.
+#[must_use]
+pub fn git_author_value_is_valid(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= MAX_GIT_AUTHOR_VALUE_BYTES
+        && !value.chars().any(char::is_control)
+}
+
+/// A complete git identity for one agent.
+///
+/// Both fields are required when the table appears; there is no partial agent
+/// identity. The same type is the `[agents.<id>.git_author]` schema type and
+/// the value carried by [`SandboxRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitAuthor {
+    /// The author and committer name.
+    pub name: String,
+    /// The author and committer email.
+    pub email: String,
+}
+
 /// Where a sandboxed execution came from.
 ///
 /// The origin travels with the request so a backend, a proxy gate, or a log
@@ -127,6 +153,9 @@ pub struct SandboxRequest {
     /// Who started this execution.
     #[serde(default)]
     pub origin: SandboxOrigin,
+    /// The agent identity that must override repository and host identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_author: Option<GitAuthor>,
 }
 
 impl SandboxRequest {
@@ -139,7 +168,15 @@ impl SandboxRequest {
             env: Vec::new(),
             proxy: None,
             origin: SandboxOrigin::Turn,
+            git_author: None,
         }
+    }
+
+    /// Attaches the agent identity this execution must use.
+    #[must_use]
+    pub fn with_git_author(mut self, git_author: GitAuthor) -> Self {
+        self.git_author = Some(git_author);
+        self
     }
 
     /// Attaches the proxy endpoint this execution must use.
