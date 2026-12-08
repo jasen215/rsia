@@ -53,7 +53,7 @@ use rsia_core::turn::{
     MAX_STREAM_OUTPUT_BYTES, Meter, SNAPSHOT_CLEAR_TEXT, SessionBudgetDimension, SessionMeter,
     SessionUsage, SnapshotDecision, SnapshotPlan, TurnOutcome, classify_completion,
     exceeded_dimension, output_cap, plan_snapshot, provider_error_mapping, remaining_wall_ms,
-    turn_usage,
+    session_limit_active, turn_usage,
 };
 use rsia_extension::{
     CallCtx, CancelToken, Completion, CompletionRequest, FinishReason, Limits, Provider,
@@ -465,7 +465,7 @@ fn prepare_next_round(
     );
     if deps.session_budget.tokens_out != 0 {
         let view = deps.session_meter.usage(session_id).plus_turn(&current);
-        *cap = (*cap).min(view.output_cap(&deps.session_budget));
+        *cap = view.output_cap(&deps.session_budget, *cap);
     }
     *round = round.saturating_add(1);
     reload_log(deps, session_id, turn_id, events, journal).map_err(RoundError::Storage)?;
@@ -600,12 +600,14 @@ pub(crate) async fn run_turn(
 
     // The output cap feeds the budgeted build; the remaining wall clock is
     // recomputed at checkpoint b right before the call.
-    let mut cap = turn_output_cap(
-        &limits,
-        consumed.budget.tokens_out,
-        build.context.model_max_output_tokens(),
-    )
-    .min(session_usage.output_cap(&deps.session_budget));
+    let mut cap = session_usage.output_cap(
+        &deps.session_budget,
+        turn_output_cap(
+            &limits,
+            consumed.budget.tokens_out,
+            build.context.model_max_output_tokens(),
+        ),
+    );
 
     // The turn-start build mints its own ids; each later round mints a fresh
     // pair, so a rebuild after a compaction never reuses an id the client saw
@@ -820,12 +822,14 @@ pub(crate) async fn run_turn(
                         session_usage.budget.wall_time_ms,
                     ),
                 );
-            let call_cap = turn_output_cap(
-                &limits,
-                consumed.budget.tokens_out,
-                build.context.model_max_output_tokens(),
-            )
-            .min(session_usage.output_cap(&deps.session_budget));
+            let call_cap = session_usage.output_cap(
+                &deps.session_budget,
+                turn_output_cap(
+                    &limits,
+                    consumed.budget.tokens_out,
+                    build.context.model_max_output_tokens(),
+                ),
+            );
             let budget_hit = budget_hit(deps, &limits, &consumed, &session_usage);
             if budget_hit.is_some() || call_cap == 0 || remaining_wall == 0 {
                 // A nonzero `tokens_out` at or below the meter reports
@@ -974,7 +978,7 @@ pub(crate) async fn run_turn(
                             );
                             if deps.session_budget.tokens_out != 0 {
                                 let view = deps.session_meter.usage(session_id).plus_turn(&current);
-                                cap = cap.min(view.output_cap(&deps.session_budget));
+                                cap = view.output_cap(&deps.session_budget, cap);
                             }
                             prepared = match prepare_call(
                                 build,
@@ -1223,6 +1227,9 @@ pub(crate) async fn run_turn(
                 ));
                 return close_failed(&mut journal, deps, session_id, turn_id, code);
             }
+            // Checkpoint d, re-read after the batch: a delegation's committed
+            // child turns only join the parent fold once the child ends, so the
+            // post-batch view is the first one that can see them.
             let usage = deps.meter.usage(turn_id);
             let view = session_checkpoint(deps, session_id, journal.last_seq(), &usage);
             if let Some(dimension) = view.exceeded(&deps.session_budget) {
@@ -1792,17 +1799,10 @@ async fn run_tool_batch(
             )?;
             return Ok(());
         }
-        let usage = deps.meter.usage(turn_id);
-        let view = session_checkpoint(deps, batch.session_id, batch.journal.last_seq(), &usage);
-        if let Some(dimension) = view.exceeded(&deps.session_budget) {
-            batch.placeholders(calls, index, true)?;
-            deps.abort.raise(AbortCause::BudgetExceeded);
-            deps.log_line(format!(
-                "turn.budget_exceeded checkpoint=c dimension={} turn={turn_id}",
-                dimension.as_str(),
-            ));
-            return Ok(());
-        }
+        // Checkpoint c is the dispatch gate's own `charge_tool_call`: it re-reads
+        // both the turn and the Session limits before each dispatch and refuses
+        // without charging (spec 59.1 §4.3 rule 3, AC-8). Re-checking here would
+        // fold every direct child again for every call in the batch.
         let pending = &calls[index];
         let Ok(tool_id) = tooling.resolve(&pending.name) else {
             batch.announce(pending, &pending.name);
@@ -2781,12 +2781,6 @@ fn turn_remaining_wall_ms(limit_ms: u64, used_ms: u64) -> u64 {
     }
 }
 
-/// Accumulates one completion's usage, before a turn closes without taking the
-/// success path.
-///
-/// The provider has already reported what the call cost, so `turn.end.usage`
-/// must not stay zero on a tool-call, cancelled, truncated, or id-mismatch
-/// tail (p59 rule 6).
 /// The usage one completion contributes, estimating when unreported.
 ///
 /// Shared by the success path and every tail that closes after the provider
@@ -2884,13 +2878,6 @@ fn record_interrupted_usage(deps: &Host<'_>, turn_id: TurnId, usage: TurnUsage) 
     deps.meter.record(turn_id, &usage);
 }
 
-/// Whether any alertable Session limit is configured.
-fn session_budget_active(limits: &Budget) -> bool {
-    SessionBudgetDimension::ALERTABLE
-        .iter()
-        .any(|dimension| dimension.limit(limits) > 0)
-}
-
 fn budget_hit(
     deps: &Host<'_>,
     limits: &Budget,
@@ -2913,7 +2900,7 @@ fn session_checkpoint(
     seq: u64,
     current: &TurnUsage,
 ) -> SessionUsage {
-    if !session_budget_active(&deps.session_budget) {
+    if !session_limit_active(&deps.session_budget) {
         return SessionUsage::default();
     }
     let view = deps.session_meter.usage(session).plus_turn(current);
@@ -2923,7 +2910,7 @@ fn session_checkpoint(
 
 /// Evaluate the final committed total after `turn.end` is durable.
 fn warn_final(deps: &Host<'_>, session: SessionId, seq: u64, created_at: Timestamp) {
-    if !session_budget_active(&deps.session_budget) {
+    if !session_limit_active(&deps.session_budget) {
         return;
     }
     emit_session_warnings(

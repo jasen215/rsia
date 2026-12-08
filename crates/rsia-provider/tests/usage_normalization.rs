@@ -1,5 +1,8 @@
 use rsia_provider::usage::normalize_usage;
 
+mod support;
+use support::tracing_capture::Captured;
+
 #[test]
 fn openai_nested_cached_tokens_are_read() {
     let usage = normalize_usage(&serde_json::json!({
@@ -71,15 +74,31 @@ fn an_absent_cache_field_is_none_not_zero() {
 
 #[test]
 fn contradictory_usage_is_clamped() {
-    let usage = normalize_usage(&serde_json::json!({
-        "prompt_tokens": 10,
-        "completion_tokens": 40,
-        "prompt_tokens_details": {"cached_tokens": 20},
-        "completion_tokens_details": {"reasoning_tokens": 50}
-    }));
+    let captured = Captured::new();
+    let usage = captured.scope(|| {
+        normalize_usage(&serde_json::json!({
+            "prompt_tokens": 10,
+            "completion_tokens": 40,
+            "prompt_tokens_details": {"cached_tokens": 20},
+            "completion_tokens_details": {"reasoning_tokens": 50}
+        }))
+    });
     assert_eq!(usage.input_tokens, 20);
     assert_eq!(usage.output_tokens, 40);
     assert_eq!(usage.reasoning_tokens, Some(40));
+    // AC-3: the contradiction is clamped *and* logged, so an operator can see
+    // that a provider reported impossible numbers instead of silently
+    // trusting them.
+    assert!(
+        captured.contains("clamped provider input usage"),
+        "the input clamp is logged: {:?}",
+        captured.messages()
+    );
+    assert!(
+        captured.contains("clamped provider reasoning usage"),
+        "the reasoning clamp is logged: {:?}",
+        captured.messages()
+    );
 }
 
 #[test]

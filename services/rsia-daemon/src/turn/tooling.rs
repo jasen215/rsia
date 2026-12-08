@@ -38,7 +38,7 @@ use rsia_core::tools::{
     ToolRegistry, ToolView, TurnToolSet, tool_token_budget, validate_call_args,
 };
 use rsia_core::turn::{
-    AbortCell, Clock, Meter, SessionBudgetDimension, SessionMeter, remaining_wall_ms,
+    AbortCell, Clock, Meter, SessionMeter, remaining_wall_ms, session_limit_active,
 };
 use rsia_extension::tool::output::{RedactionMode, SourceKind};
 use rsia_extension::{
@@ -330,10 +330,7 @@ impl TurnTooling {
         limits: rsia_protocol::Budget,
         meter: Arc<dyn SessionMeter>,
     ) -> Self {
-        if SessionBudgetDimension::ALERTABLE
-            .iter()
-            .any(|dimension| dimension.limit(&limits) > 0)
-        {
+        if session_limit_active(&limits) {
             self.session_budget = Some((limits, meter));
         }
         self

@@ -287,10 +287,7 @@ impl<'d> RoutingProvider<'d> {
         meter: &'d dyn SessionMeter,
         abort: &'d AbortCell,
     ) -> Self {
-        if rsia_core::turn::SessionBudgetDimension::ALERTABLE
-            .iter()
-            .any(|dimension| dimension.limit(&limits) > 0)
-        {
+        if rsia_core::turn::session_limit_active(&limits) {
             self.session_budget = Some(Box::new(SessionRouteBudget {
                 session,
                 limits,
@@ -301,7 +298,11 @@ impl<'d> RoutingProvider<'d> {
         self
     }
 
-    fn candidate_bounds(&self, usage: &TurnUsage) -> Result<(u64, u64), ProviderError> {
+    fn candidate_bounds(
+        &self,
+        usage: &TurnUsage,
+        call_max_output: u64,
+    ) -> Result<(u64, u64), ProviderError> {
         let Some(budget) = &self.session_budget else {
             return Ok((u64::MAX, u64::MAX));
         };
@@ -315,8 +316,10 @@ impl<'d> RoutingProvider<'d> {
             budget.abort.raise(AbortCause::BudgetExceeded);
             return Err(ProviderError::Aborted);
         }
+        // The caller already folded the turn's cap and the model ceiling into
+        // `call_max_output`; the Session remaining output tightens it further.
         Ok((
-            view.output_cap(&budget.limits),
+            view.output_cap(&budget.limits, call_max_output),
             view.remaining_wall(&budget.limits),
         ))
     }
@@ -489,7 +492,8 @@ impl RoutingProvider<'_> {
                 sink,
                 ctx,
             };
-            let bounds = self.candidate_bounds(&self.meter.usage(self.turn_id))?;
+            let bounds =
+                self.candidate_bounds(&self.meter.usage(self.turn_id), req.max_output_tokens)?;
             return self
                 .run_attempt(index, provider, slot, &call, bounds)
                 .await
@@ -543,7 +547,7 @@ impl RoutingProvider<'_> {
                 break;
             }
             let usage = self.meter.usage(self.turn_id);
-            let bounds = self.candidate_bounds(&usage)?;
+            let bounds = self.candidate_bounds(&usage, req.max_output_tokens)?;
             if exceeded_dimension(&self.limits, &usage.budget).is_some() {
                 break;
             }

@@ -1,7 +1,7 @@
 //! The p65 compaction adapter (spec 44.2 §3.3).
 
 use rsia_core::context::compaction::{CompactionError, TriggerPoint};
-use rsia_core::turn::{AbortCell, Clock, IdSource, Meter, SessionBudgetDimension, SessionMeter};
+use rsia_core::turn::{AbortCell, Clock, IdSource, Meter, SessionMeter};
 use rsia_extension::{Provider, SeamFuture};
 use rsia_protocol::{Budget, TurnId};
 use rsia_runtime::{
@@ -57,10 +57,7 @@ impl<'a> DaemonCompaction<'a> {
         limits: Budget,
         meter: &'a dyn SessionMeter,
     ) -> Self {
-        if SessionBudgetDimension::ALERTABLE
-            .iter()
-            .any(|dimension| dimension.limit(&limits) > 0)
-        {
+        if rsia_core::turn::session_limit_active(&limits) {
             self.session_budget = Some((limits, meter));
         }
         self

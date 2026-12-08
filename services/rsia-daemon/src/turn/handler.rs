@@ -19,7 +19,7 @@ use rsia_core::permissions::{OneShotRoot, RuleValidationError};
 use rsia_core::todo::is_kernel_producer;
 use rsia_core::tools::fs::FsRoots;
 use rsia_core::tools::goal::GoalToolFacts;
-use rsia_core::turn::{AbortCell, SessionBudgetDimension, SessionMeter};
+use rsia_core::turn::{AbortCell, SessionMeter, session_limit_active};
 use rsia_extension::{BacklogEntry, CredentialHandle, ToolId, ToolSpec};
 use rsia_protocol::attachment::{
     MAX_TURN_ATTACHMENT_BYTES, is_allowed_mime, is_image_mime, is_text_mime,
@@ -1175,9 +1175,7 @@ impl TurnStartHandler {
         let receipt_model = build.context.model().to_owned();
         // A spent Session can close through checkpoint a without resolving
         // credentials or setting up tools that cannot be called.
-        let spent = SessionBudgetDimension::ALERTABLE
-            .iter()
-            .any(|dimension| dimension.limit(&session_budget) > 0)
+        let spent = session_limit_active(&session_budget)
             && self
                 .runtime
                 .session_meter

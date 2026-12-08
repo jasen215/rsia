@@ -154,6 +154,17 @@ pub fn threshold_reached(used: u64, limit: u64) -> bool {
     limit > 0 && u128::from(used) * 100 >= u128::from(limit) * u128::from(WARNING_THRESHOLD_PERCENT)
 }
 
+/// Whether `limits` configures at least one Session dimension v1 enforces.
+///
+/// A dimension with no producer is never enforced (spec 59.1 §4.3 rule 2), so a
+/// `Budget` that only sets, say, `cost_micros` is not an active Session budget.
+#[must_use]
+pub fn session_limit_active(limits: &Budget) -> bool {
+    SessionBudgetDimension::ALERTABLE
+        .iter()
+        .any(|dimension| dimension.limit(limits) > 0)
+}
+
 impl SessionUsage {
     /// Returns the first enforced Session dimension at or above its positive limit.
     pub fn exceeded(&self, limits: &Budget) -> Option<SessionBudgetDimension> {
@@ -166,14 +177,19 @@ impl SessionUsage {
     }
 
     /// Remaining output for one request with a Session output limit.
-    pub fn output_cap(&self, limits: &Budget) -> u64 {
+    ///
+    /// `model_cap` is the ceiling the caller already derived from the turn's
+    /// remaining output and the model's own limit. The result never exceeds it,
+    /// so one call cannot pass both the Session ceiling and the model ceiling
+    /// (spec 59.1 §4.3 rule 4).
+    pub fn output_cap(&self, limits: &Budget, model_cap: u64) -> u64 {
         if limits.tokens_out == 0 {
-            u64::MAX
+            model_cap
         } else {
             limits
                 .tokens_out
                 .saturating_sub(self.budget.tokens_out)
-                .min(32_768)
+                .min(model_cap)
         }
     }
 

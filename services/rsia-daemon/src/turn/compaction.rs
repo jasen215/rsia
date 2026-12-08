@@ -650,7 +650,7 @@ impl CompactionService {
                     return Err(SelectionError::Fatal(CompactionError::Cancelled));
                 }
                 remaining_wall = remaining_wall.min(view.remaining_wall(&limits));
-                output_cap = output_cap.min(view.output_cap(&limits));
+                output_cap = view.output_cap(&limits, output_cap);
             }
             if remaining_wall == 0 || output_cap == 0 {
                 return Ok(ModelSummary::Fallback { attempts, usage });
