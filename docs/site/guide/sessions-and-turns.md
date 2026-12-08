@@ -87,6 +87,21 @@ is written as a tool message, and the model is asked again with that result. Too
 budgeted; a turn that exceeds the round limit ends with a budget error instead of looping
 forever.
 
+A turn budget (`budget`) bounds one turn. A session budget (`session_budget`) bounds the whole
+session: input tokens, output tokens, tool calls, and active model-call wall time accumulate
+across every turn, and a positive limit for any of them is enforced, not advisory. Reaching one
+ends the turn with `budget_exceeded`. Omit a dimension or set it to zero to leave it unlimited.
+
+The check runs at four points — before the turn builds its context, before each model call,
+before each tool dispatch, and after each call is accounted for — so the session stops at the
+next checkpoint rather than mid-stream. One call may therefore overshoot by up to its own
+output cap, after which no further call is made. A session's limits are lifetime totals: they
+do not reset daily or monthly, so raising the limit or starting a new session is how you
+continue. At 80% of any limit the daemon emits a `session.warning` notice before the hard stop.
+
+Because these limits used to warn only, an agent that already configured `session_budget`
+begins enforcing them at the next turn checkpoint after upgrading.
+
 Context is frozen for the duration of a turn. Editing configuration or memory mid-turn
 affects the next turn, not the one in flight. A context-build event records the hashes and
 segment metadata used for the request, so you can answer later why a prefix was or was not
