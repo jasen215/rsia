@@ -163,13 +163,25 @@ fn the_deny_set_covers_credentials_daemon_state_and_the_socket() {
     ));
 }
 
+/// A `~/.config/gh` tree holding a login token beside a plain config.
+fn gh_login_dir(env: &FakeEnv) -> PathBuf {
+    let gh = env.home.join(".config/gh");
+    std::fs::create_dir_all(&gh).unwrap();
+    std::fs::write(gh.join("hosts.yml"), b"github.com:\n").unwrap();
+    std::fs::write(gh.join("config.yml"), b"git_protocol: ssh\n").unwrap();
+    std::fs::canonicalize(&gh).unwrap()
+}
+
 #[test]
 fn extra_read_cannot_reopen_the_deny_set() {
     let (root, rw, _, env) = fixture();
-    let ssh = std::fs::canonicalize(env.home.join(".ssh")).unwrap();
+    let (gh, ssh) = (
+        gh_login_dir(&env),
+        std::fs::canonicalize(env.home.join(".ssh")).unwrap(),
+    );
     let config = SandboxConfig {
         network_egress: NetworkEgress::Deny,
-        extra_read_paths: vec![ssh.clone()],
+        extra_read_paths: vec![ssh.clone(), gh.clone()],
         ..SandboxConfig::default()
     };
     let roots = vec![WorkspaceRoot {
@@ -183,6 +195,38 @@ fn extra_read_cannot_reopen_the_deny_set() {
     };
     let set = RuleSet::build(&config, &roots, SandboxMode::WorkspaceWrite, &paths, &env).unwrap();
     assert_eq!(set.access(&ssh.join("id_rsa")), PathAccess::Denied);
+    assert_eq!(set.access(&gh.join("hosts.yml")), PathAccess::Denied);
+    // The sibling config is not a credential, so the grant still reaches it.
+    assert_eq!(set.access(&gh.join("config.yml")), PathAccess::Read);
+}
+
+#[test]
+fn an_external_rule_cannot_reopen_a_login_token_path() {
+    let (root, rw, _, env) = fixture();
+    let gh = gh_login_dir(&env);
+    // This is the allow shape spec 233 measured on the host: a `scope =
+    // project` read rule on `.config/gh`, which becomes an external root.
+    let external = vec![rsia_core::permissions::ExternalRoot {
+        path: gh.clone(),
+        mode: RootMode::Ro,
+        rule_id: rsia_protocol::PermissionRuleId::new(),
+    }];
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let set = RuleSet::build_with_external(
+        &SandboxConfig::default(),
+        &roots,
+        &external,
+        SandboxMode::WorkspaceWrite,
+        &paths_for(&root),
+        &env,
+    )
+    .unwrap();
+    assert_eq!(set.access(&gh.join("hosts.yml")), PathAccess::Denied);
+    assert_eq!(set.access(&gh.join("config.yml")), PathAccess::Read);
 }
 
 #[test]

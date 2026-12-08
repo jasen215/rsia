@@ -736,3 +736,53 @@ fn loaded_rules_under_a_symlinked_home_are_rejected() {
         stale.display()
     );
 }
+
+#[test]
+fn a_rule_may_not_cover_a_login_token_path_or_its_parent() {
+    // A private home: this test plants six credential trees plus siblings, and
+    // the shared `env()` home is visible to every other test in this binary.
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let home = fs::canonicalize(directory.path()).expect("a canonical temporary directory");
+    let data_root = home.join(".rsia");
+    fs::create_dir_all(&data_root).expect("a data root");
+    let env = RuleEnvironment {
+        data_root: &data_root,
+        home: Some(&home),
+        workspace_roots: &[],
+    };
+    // Every target must exist: a missing one fails canonicalization and reports
+    // `Invalid` before the credential check runs, which would hide the
+    // `Forbidden` this test is about.
+    for relative in [
+        ".config/gh",
+        ".config/git",
+        ".terraform.d",
+        ".gnupg",
+        ".docker",
+        ".kube",
+    ] {
+        fs::create_dir_all(home.join(relative)).expect("a token directory");
+        let target = home.join(relative);
+        let error = validate_rule(&path_rule(&target, PathAccess::Read), &env)
+            .expect_err("a rule covering a login token path");
+        assert!(
+            matches!(error, RuleValidationError::Forbidden { .. }),
+            "{relative}: {error:?}"
+        );
+    }
+
+    // The non-credential siblings named in spec 233 section 1.5 stay usable:
+    // only the credential file itself is refused, not its directory.
+    for (relative, body) in [
+        (".config/gh/config.yml", b"git_protocol: ssh\n".as_slice()),
+        (".config/git/config", b"[user]\n".as_slice()),
+        (".terraform.d/plugin-cache", b"cache\n".as_slice()),
+    ] {
+        let sibling = home.join(relative);
+        fs::write(&sibling, body).expect("a sibling config");
+        assert!(
+            validate_rule(&path_rule(&sibling, PathAccess::Read), &env).is_ok(),
+            "{relative} must stay rule-able"
+        );
+    }
+}

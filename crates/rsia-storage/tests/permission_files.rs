@@ -625,37 +625,36 @@ fn a_legacy_rtk_rule_is_dropped_and_the_rest_of_the_file_still_loads() {
     assert!(snapshot.warnings[0].message.contains("rtk"));
 }
 
-fn three_rule_body(cargo: &Path, allowed: &Path) -> String {
+/// A three-rule file: two rules that must be dropped, one that must survive.
+///
+/// `first` and `second` should both cover a credential path; `allowed` must not.
+fn three_rule_body(first: &Path, second: &Path, allowed: &Path) -> String {
     format!(
         "schema = \"rsia.permissions/v1\"\nrevision = 1\nupdated_at = 1\n\n\
          [[rules]]\nid = \"prm_01JB7Y8Z0K9V3Q2M4N6P8R0T2W\"\neffect = \"allow\"\n\
          scope = \"user\"\ncreated_at = 1\ncreated_by = \"user\"\n\n\
-         [rules.matcher]\ntype = \"path\"\npath = '{cargo}'\naccess = \"read\"\n\n\
+         [rules.matcher]\ntype = \"path\"\npath = '{first}'\naccess = \"read\"\n\n\
          [[rules]]\nid = \"prm_01JB7Y8Z0K9V3Q2M4N6P8R0T2X\"\neffect = \"allow\"\n\
          scope = \"user\"\ncreated_at = 1\ncreated_by = \"user\"\n\n\
-         [rules.matcher]\ntype = \"path\"\npath = '{cargo}/credentials.toml'\naccess = \"read\"\n\n\
+         [rules.matcher]\ntype = \"path\"\npath = '{second}'\naccess = \"read\"\n\n\
          [[rules]]\nid = \"prm_01JB7Y8Z0K9V3Q2M4N6P8R0T2Y\"\neffect = \"allow\"\n\
          scope = \"user\"\ncreated_at = 1\ncreated_by = \"user\"\n\n\
          [rules.matcher]\ntype = \"path\"\npath = '{allowed}'\naccess = \"read\"\n",
-        cargo = cargo.display(),
+        first = first.display(),
+        second = second.display(),
         allowed = allowed.display()
     )
 }
 
-#[test]
-fn a_loaded_cargo_rule_is_dropped_without_rejecting_the_file() {
-    let fixture = fixture();
-    let home = fixture.env.home.as_ref().unwrap().clone();
-    fs::create_dir_all(&home).unwrap();
-    let home = fs::canonicalize(&home).unwrap();
-    let cargo = home.join(".cargo");
-    fs::create_dir_all(&cargo).unwrap();
+/// Load a file whose first two rules cover `first` and `second`: both must be
+/// dropped with a warning, and the third rule must survive untouched.
+fn assert_two_rules_dropped(fixture: &Fixture, first: &Path, second: &Path) {
     let allowed_dir = fixture._root.path().join("allowed");
     fs::create_dir_all(&allowed_dir).unwrap();
     let allowed = fs::canonicalize(&allowed_dir).unwrap();
 
     let user = fixture.store.user_path();
-    write_file(&user, &three_rule_body(&cargo, &allowed));
+    write_file(&user, &three_rule_body(first, second, &allowed));
 
     let snapshot = fixture.store.load(None);
     assert!(snapshot.errors.is_empty(), "{:?}", snapshot.errors);
@@ -671,4 +670,25 @@ fn a_loaded_cargo_rule_is_dropped_without_rejecting_the_file() {
         PermissionMatcher::Path { path, .. } => assert_eq!(path, &allowed),
         other => panic!("expected a path matcher, got {other:?}"),
     }
+}
+
+#[test]
+fn a_loaded_cargo_rule_is_dropped_without_rejecting_the_file() {
+    let fixture = fixture();
+    let home = fixture.env.home.as_ref().unwrap().clone();
+    fs::create_dir_all(&home).unwrap();
+    let home = fs::canonicalize(&home).unwrap();
+    let cargo = home.join(".cargo");
+    fs::create_dir_all(&cargo).unwrap();
+    assert_two_rules_dropped(&fixture, &cargo, &cargo.join("credentials.toml"));
+}
+
+#[test]
+fn rules_covering_login_token_paths_are_dropped_and_the_rest_loads() {
+    let fixture = fixture();
+    let home = fixture.env.home.as_ref().unwrap().clone();
+    fs::create_dir_all(home.join(".config/git")).unwrap();
+    fs::create_dir_all(home.join(".kube")).unwrap();
+    let home = fs::canonicalize(&home).unwrap();
+    assert_two_rules_dropped(&fixture, &home.join(".config/git"), &home.join(".kube"));
 }
