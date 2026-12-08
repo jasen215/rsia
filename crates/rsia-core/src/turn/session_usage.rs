@@ -27,6 +27,8 @@ pub struct SessionUsage {
     pub cache_read_tokens: Option<u64>,
     /// Cache writes observed by 38/39; `None` means at least one turn was unknown.
     pub cache_write_tokens: Option<u64>,
+    /// Reported reasoning tokens across contributing turns.
+    pub reasoning_tokens: Option<u64>,
     /// Turns with a stored usage value.
     pub completed_turns: u32,
     /// Turns whose usage came from an estimate at least once.
@@ -152,7 +154,54 @@ pub fn threshold_reached(used: u64, limit: u64) -> bool {
     limit > 0 && u128::from(used) * 100 >= u128::from(limit) * u128::from(WARNING_THRESHOLD_PERCENT)
 }
 
+/// Whether `limits` configures at least one Session dimension v1 enforces.
+///
+/// A dimension with no producer is never enforced (spec 59.1 §4.3 rule 2), so a
+/// `Budget` that only sets, say, `cost_micros` is not an active Session budget.
+#[must_use]
+pub fn session_limit_active(limits: &Budget) -> bool {
+    SessionBudgetDimension::ALERTABLE
+        .iter()
+        .any(|dimension| dimension.limit(limits) > 0)
+}
+
 impl SessionUsage {
+    /// Returns the first enforced Session dimension at or above its positive limit.
+    pub fn exceeded(&self, limits: &Budget) -> Option<SessionBudgetDimension> {
+        SessionBudgetDimension::ALERTABLE
+            .into_iter()
+            .find(|dimension| {
+                let limit = dimension.limit(limits);
+                limit != 0 && dimension.used(self) >= limit
+            })
+    }
+
+    /// Remaining output for one request with a Session output limit.
+    ///
+    /// `model_cap` is the ceiling the caller already derived from the turn's
+    /// remaining output and the model's own limit. The result never exceeds it,
+    /// so one call cannot pass both the Session ceiling and the model ceiling
+    /// (spec 59.1 §4.3 rule 4).
+    pub fn output_cap(&self, limits: &Budget, model_cap: u64) -> u64 {
+        if limits.tokens_out == 0 {
+            model_cap
+        } else {
+            limits
+                .tokens_out
+                .saturating_sub(self.budget.tokens_out)
+                .min(model_cap)
+        }
+    }
+
+    /// Remaining active wall time, or unlimited when unset.
+    pub fn remaining_wall(&self, limits: &Budget) -> u64 {
+        if limits.wall_time_ms == 0 {
+            u64::MAX
+        } else {
+            limits.wall_time_ms.saturating_sub(self.budget.wall_time_ms)
+        }
+    }
+
     /// The view with one turn added, used at a turn checkpoint before the turn
     /// is committed. The current turn is added once, never per model call.
     ///
@@ -192,9 +241,11 @@ impl SessionUsage {
             .cost_micros
             .saturating_add(turn.budget.cost_micros);
         if total.completed_turns == 0 {
+            total.reasoning_tokens = turn.reasoning_tokens;
             total.cache_read_tokens = turn.cache_read_tokens;
             total.cache_write_tokens = turn.cache_write_tokens;
         } else {
+            total.reasoning_tokens = fold_cache(total.reasoning_tokens, turn.reasoning_tokens);
             total.cache_read_tokens = fold_cache(total.cache_read_tokens, turn.cache_read_tokens);
             total.cache_write_tokens =
                 fold_cache(total.cache_write_tokens, turn.cache_write_tokens);
@@ -247,9 +298,11 @@ impl SessionUsage {
             .cost_micros
             .saturating_add(other.budget.cost_micros);
         if total.completed_turns == 0 {
+            total.reasoning_tokens = other.reasoning_tokens;
             total.cache_read_tokens = other.cache_read_tokens;
             total.cache_write_tokens = other.cache_write_tokens;
         } else if other.completed_turns > 0 {
+            total.reasoning_tokens = fold_cache(total.reasoning_tokens, other.reasoning_tokens);
             total.cache_read_tokens = fold_cache(total.cache_read_tokens, other.cache_read_tokens);
             total.cache_write_tokens =
                 fold_cache(total.cache_write_tokens, other.cache_write_tokens);

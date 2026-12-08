@@ -1,4 +1,11 @@
 //! Shared helpers for the provider integration tests (spec 32.5).
+//!
+//! Each test file is its own binary, so a helper used by one file looks dead to
+//! the others. The allow keeps that split from turning into build warnings.
+
+#![allow(dead_code)]
+
+pub mod tracing_capture;
 
 /// The first header matching `name`, compared case-insensitively.
 pub fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {

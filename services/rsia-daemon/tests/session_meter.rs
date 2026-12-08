@@ -25,6 +25,8 @@ fn usage(tokens_in: u64, estimated: bool) -> TurnUsage {
         },
         cache_read_tokens: None,
         cache_write_tokens: None,
+        reasoning_tokens: None,
+        attempts: 0,
         estimated,
     }
 }

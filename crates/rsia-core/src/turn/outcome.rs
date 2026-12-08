@@ -124,6 +124,8 @@ pub fn turn_usage(provider: Usage, estimated: bool) -> TurnUsage {
         },
         cache_read_tokens: provider.cache_read_tokens,
         cache_write_tokens: provider.cache_write_tokens,
+        reasoning_tokens: provider.reasoning_tokens,
+        attempts: 1,
         estimated,
     }
 }

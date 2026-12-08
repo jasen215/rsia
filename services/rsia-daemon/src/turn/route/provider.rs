@@ -15,15 +15,16 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rsia_core::turn::{Clock, Meter, exceeded_dimension};
+use rsia_core::turn::{AbortCause, AbortCell, Clock, Meter, SessionMeter, exceeded_dimension};
 use rsia_extension::{
-    CallCtx, Completion, CompletionRequest, CredentialHandle, DeltaSink, Provider, ProviderError,
-    ProviderFailure, ProviderId, RetryFailure, SeamFuture, SinkClosed, ToolCallDelta,
+    CallCtx, Completion, CompletionRequest, CredentialHandle, DeltaSink, Limits, Provider,
+    ProviderError, ProviderFailure, ProviderId, RetryFailure, SeamFuture, SinkClosed,
+    ToolCallDelta,
 };
 use rsia_protocol::{
     Budget, CandidateRef, ErrorCode, ROUTE_ATTEMPT_KIND, ROUTE_DECISION_KIND, RouteAttemptOutcome,
     RouteAttemptPayload, RouteDecisionPayload, RouteEntry, RouteFailure, RoutePlan, RouteSkip,
-    SessionEvent, Timestamp, TurnId, TurnUsage,
+    SessionEvent, SessionId, Timestamp, TurnId, TurnUsage,
 };
 use rsia_runtime::request::request_token_estimate;
 use rsia_runtime::{TurnEventSink, TurnLog, completion_usage};
@@ -223,6 +224,8 @@ pub(crate) fn failed_usage(elapsed_ms: u64, input_tokens: u64) -> TurnUsage {
         },
         cache_read_tokens: None,
         cache_write_tokens: None,
+        reasoning_tokens: None,
+        attempts: 1,
         estimated: true,
     }
 }
@@ -235,9 +238,17 @@ pub(crate) struct RoutingProvider<'d> {
     meter: &'d dyn Meter,
     clock: &'d dyn Clock,
     limits: Budget,
+    session_budget: Option<Box<SessionRouteBudget<'d>>>,
     turn_id: TurnId,
     log: &'d dyn TurnLog,
     state: Arc<RouteState>,
+}
+
+struct SessionRouteBudget<'a> {
+    session: SessionId,
+    limits: Budget,
+    meter: &'a dyn SessionMeter,
+    abort: &'a AbortCell,
 }
 
 impl<'d> RoutingProvider<'d> {
@@ -262,10 +273,55 @@ impl<'d> RoutingProvider<'d> {
             meter,
             clock,
             limits,
+            session_budget: None,
             turn_id,
             log,
             state,
         }
+    }
+
+    pub(crate) fn with_session_budget(
+        mut self,
+        session: SessionId,
+        limits: Budget,
+        meter: &'d dyn SessionMeter,
+        abort: &'d AbortCell,
+    ) -> Self {
+        if rsia_core::turn::session_limit_active(&limits) {
+            self.session_budget = Some(Box::new(SessionRouteBudget {
+                session,
+                limits,
+                meter,
+                abort,
+            }));
+        }
+        self
+    }
+
+    fn candidate_bounds(
+        &self,
+        usage: &TurnUsage,
+        call_max_output: u64,
+    ) -> Result<(u64, u64), ProviderError> {
+        let Some(budget) = &self.session_budget else {
+            return Ok((u64::MAX, u64::MAX));
+        };
+        let view = budget.meter.usage(budget.session).plus_turn(usage);
+        if let Some(dimension) = view.exceeded(&budget.limits) {
+            self.log.line(&format!(
+                "turn.budget_exceeded checkpoint=b dimension={} turn={}",
+                dimension.as_str(),
+                self.turn_id,
+            ));
+            budget.abort.raise(AbortCause::BudgetExceeded);
+            return Err(ProviderError::Aborted);
+        }
+        // The caller already folded the turn's cap and the model ceiling into
+        // `call_max_output`; the Session remaining output tightens it further.
+        Ok((
+            view.output_cap(&budget.limits, call_max_output),
+            view.remaining_wall(&budget.limits),
+        ))
     }
 
     fn now_ms(&self) -> u64 {
@@ -320,6 +376,7 @@ impl<'d> RoutingProvider<'d> {
         provider: &dyn Provider,
         slot: &RouteSlot,
         call: &RoundCall<'_, '_>,
+        (output_cap, wall_ms): (u64, u64),
     ) -> Result<Completion, Attempted> {
         let candidate = &slot.candidate;
         let started = self.clock.now();
@@ -329,9 +386,17 @@ impl<'d> RoutingProvider<'d> {
             state: self.state.as_ref(),
             index,
         };
-        let result = provider
-            .complete(self.request_for(call.req, slot), &observed, call.ctx)
-            .await;
+        let mut request = self.request_for(call.req, slot);
+        request.max_output_tokens = request.max_output_tokens.min(output_cap);
+        let limits = call.ctx.limits.tighten(Limits::new(wall_ms, usize::MAX));
+        let mut ctx = CallCtx::new(
+            call.ctx.turn_id,
+            call.ctx.tool_call_id,
+            &limits,
+            call.ctx.cancel,
+        );
+        ctx.retries = call.ctx.retries;
+        let result = provider.complete(request, &observed, &ctx).await;
         let elapsed_ms = elapsed_ms(started, self.clock.now());
         let saw_delta = observed.saw_delta.load(Ordering::Acquire);
 
@@ -393,6 +458,10 @@ impl Provider for RoutingProvider<'_> {
         ProviderId::new(preferred).expect("a route plan has at least one candidate")
     }
 
+    fn meters_failed_attempts(&self) -> bool {
+        true
+    }
+
     fn complete<'a>(
         &'a self,
         req: CompletionRequest,
@@ -423,8 +492,10 @@ impl RoutingProvider<'_> {
                 sink,
                 ctx,
             };
+            let bounds =
+                self.candidate_bounds(&self.meter.usage(self.turn_id), req.max_output_tokens)?;
             return self
-                .run_attempt(index, provider, slot, &call)
+                .run_attempt(index, provider, slot, &call, bounds)
                 .await
                 .map_err(|attempted| attempted.error);
         }
@@ -475,7 +546,9 @@ impl RoutingProvider<'_> {
             if attempts >= max_attempts {
                 break;
             }
-            if exceeded_dimension(&self.limits, &self.meter.usage(self.turn_id).budget).is_some() {
+            let usage = self.meter.usage(self.turn_id);
+            let bounds = self.candidate_bounds(&usage, req.max_output_tokens)?;
+            if exceeded_dimension(&self.limits, &usage.budget).is_some() {
                 break;
             }
 
@@ -491,7 +564,7 @@ impl RoutingProvider<'_> {
             }
 
             attempts += 1;
-            match self.run_attempt(index, provider, slot, &call).await {
+            match self.run_attempt(index, provider, slot, &call, bounds).await {
                 Ok(completion) => return Ok(completion),
                 Err(attempted) => {
                     if attempted.saw_delta {
@@ -1064,6 +1137,8 @@ mod tests {
                 },
                 cache_read_tokens: None,
                 cache_write_tokens: None,
+                reasoning_tokens: None,
+                attempts: 0,
                 estimated: true,
             },
         );

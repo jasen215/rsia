@@ -207,7 +207,7 @@ impl StreamAssembler {
             return Err(stream_error(value));
         }
         if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
-            self.note_usage(usage, payload)?;
+            self.read_usage(usage);
         }
         let Some(choice) = value
             .get("choices")
@@ -217,7 +217,7 @@ impl StreamAssembler {
             return Ok(());
         };
         if let Some(usage) = choice.get("usage").filter(|usage| !usage.is_null()) {
-            self.note_usage(usage, payload)?;
+            self.read_usage(usage);
         }
         if let Some(reason) = choice
             .get("finish_reason")
@@ -363,16 +363,14 @@ impl StreamAssembler {
         }
     }
 
-    fn read_usage(&mut self, usage: &Value) -> Result<(), ProviderError> {
-        let parsed = crate::usage::normalize_usage(usage)?;
-        if parsed.input_tokens != 0 {
-            self.usage.input_tokens = parsed.input_tokens;
-        }
-        if parsed.output_tokens != 0 {
-            self.usage.output_tokens = parsed.output_tokens;
-        }
+    fn read_usage(&mut self, usage: &Value) {
+        let (parsed, has_output) = crate::usage::read_usage(usage);
         if parsed.prompt_tokens_total.is_some() {
+            self.usage.input_tokens = parsed.input_tokens;
             self.usage.prompt_tokens_total = parsed.prompt_tokens_total;
+        }
+        if has_output {
+            self.usage.output_tokens = parsed.output_tokens;
         }
         if parsed.cache_read_tokens.is_some() {
             self.usage.cache_read_tokens = parsed.cache_read_tokens;
@@ -380,16 +378,9 @@ impl StreamAssembler {
         if parsed.cache_write_tokens.is_some() {
             self.usage.cache_write_tokens = parsed.cache_write_tokens;
         }
-        Ok(())
-    }
-
-    /// Normalizes one usage object, keeping the frame as failure evidence.
-    fn note_usage(&mut self, usage: &Value, payload: &str) -> Result<(), ProviderError> {
-        if let Err(error) = self.read_usage(usage) {
-            self.note_frame(payload);
-            return Err(error);
+        if parsed.reasoning_tokens.is_some() {
+            self.usage.reasoning_tokens = parsed.reasoning_tokens;
         }
-        Ok(())
     }
 
     fn account_output(&mut self, deltas: &[Delta]) -> Result<(), ProviderError> {

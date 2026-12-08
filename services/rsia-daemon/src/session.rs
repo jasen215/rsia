@@ -592,6 +592,8 @@ mod tests {
                     budget: Default::default(),
                     cache_read_tokens: None,
                     cache_write_tokens: None,
+                    reasoning_tokens: None,
+                    attempts: 0,
                     estimated: false,
                 }),
                 error_code: None,

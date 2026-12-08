@@ -126,7 +126,9 @@ impl StreamAssembler {
             Timestamp::from_millis(now_millis()),
         )
         .map_err(|_| ProviderError::InternalError)?;
-        Ok(Completion::new(message, self.usage, reason))
+        let mut usage = self.usage;
+        crate::usage::reconcile_usage(&mut usage);
+        Ok(Completion::new(message, usage, reason))
     }
 
     /// Finalize a stream the consumer closed: keep whatever is valid, never
@@ -169,6 +171,8 @@ impl StreamAssembler {
             Timestamp::from_millis(now_millis()),
         )
         .expect("an assistant message without a tool call id is legal");
-        Completion::new(message, self.usage, FinishReason::Cancelled)
+        let mut usage = self.usage;
+        crate::usage::reconcile_usage(&mut usage);
+        Completion::new(message, usage, FinishReason::Cancelled)
     }
 }

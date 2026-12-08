@@ -29,6 +29,6 @@ pub use outcome::{
 pub use session_usage::{
     BUDGET_THRESHOLD_CODE, BudgetWarning, SessionBudgetDimension, SessionMeter, SessionUsage,
     TURN_USAGE_SCHEMA, TURN_USAGE_SCHEMA_V1, TurnUsageEnvelope, WARNING_THRESHOLD_PERCENT,
-    threshold_reached,
+    session_limit_active, threshold_reached,
 };
 pub use snapshot::{SnapshotDecision, SnapshotPlan, plan_snapshot};

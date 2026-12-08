@@ -722,6 +722,15 @@ async fn cancelling_during_a_batch_pairs_every_call() {
 
 #[tokio::test]
 async fn a_tool_calls_budget_stops_after_the_allowed_dispatch() {
+    assert_tool_calls_budget_stops_after_one(false).await;
+}
+
+#[tokio::test]
+async fn a_session_tool_budget_stops_a_parallel_batch_after_one_dispatch() {
+    assert_tool_calls_budget_stops_after_one(true).await;
+}
+
+async fn assert_tool_calls_budget_stops_after_one(session_limit: bool) {
     let first = tool_call("fs_read", json!({ "path": READ_CALL_ARGS }));
     let second = tool_call("fs_read", json!({ "path": READ_CALL_ARGS }));
     let ids = [first.id, second.id];
@@ -733,7 +742,11 @@ async fn a_tool_calls_budget_stops_after_the_allowed_dispatch() {
         },
     ]);
     write_hello(&fixture);
-    fixture.set_agent_budget("tool_calls: 1");
+    if session_limit {
+        fixture.set_agent_session_tool_calls(1);
+    } else {
+        fixture.set_agent_budget("tool_calls: 1");
+    }
 
     let turn_id = start_turn(&fixture, "two reads").await;
     read_to_finish(&mut fixture).await;

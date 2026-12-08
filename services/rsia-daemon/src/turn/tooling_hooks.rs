@@ -225,18 +225,30 @@ fn render_rule_ids(rule_ids: &[String]) -> String {
 /// A zero limit means unlimited. The check runs before the increment, so a
 /// refused call is never charged and the meter's `tool_calls` always equals
 /// the number of calls the gate dispatched.
-pub(crate) struct TurnDispatchBudget {
+pub(crate) struct TurnDispatchBudget<'a> {
     pub(crate) meter: Arc<dyn Meter>,
     pub(crate) turn_id: TurnId,
     pub(crate) limits: Budget,
+    pub(crate) session_budget: Option<(
+        rsia_protocol::SessionId,
+        &'a Budget,
+        &'a dyn rsia_core::turn::SessionMeter,
+    )>,
 }
 
-impl DispatchBudget for TurnDispatchBudget {
+impl DispatchBudget for TurnDispatchBudget<'_> {
     fn charge_tool_call(&self) -> Result<(), PolicyError> {
-        let used = self.meter.usage(self.turn_id).budget.tool_calls;
-        if self.limits.tool_calls != 0 && used.saturating_add(1) > self.limits.tool_calls {
+        let usage = self.meter.usage(self.turn_id);
+        if self.limits.tool_calls != 0 && usage.budget.tool_calls >= self.limits.tool_calls {
             return Err(PolicyError::BudgetExceeded {
                 message: "tool_calls budget exceeded".to_string(),
+            });
+        }
+        if let Some((session, limits, meter)) = self.session_budget
+            && let Some(dimension) = meter.usage(session).plus_turn(&usage).exceeded(limits)
+        {
+            return Err(PolicyError::BudgetExceeded {
+                message: format!("{} session budget exceeded", dimension.as_str()),
             });
         }
         self.meter.record(
@@ -248,6 +260,8 @@ impl DispatchBudget for TurnDispatchBudget {
                 },
                 cache_read_tokens: None,
                 cache_write_tokens: None,
+                reasoning_tokens: None,
+                attempts: 0,
                 estimated: false,
             },
         );

@@ -798,6 +798,7 @@ pub struct AgentConfig {
     pub max_tool_rounds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<BudgetOverride>,
+    /// Lifetime limits on input, output, tool calls, and active wall time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_budget: Option<BudgetOverride>,
     /// The complete git identity this agent uses inside the sandbox.

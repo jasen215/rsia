@@ -93,6 +93,17 @@ impl Meter for TurnMeter {
             .saturating_add(delta.budget.cost_micros);
         sample.cache_read = fold_cache(sample.cache_read, delta.cache_read_tokens);
         sample.cache_write = fold_cache(sample.cache_write, delta.cache_write_tokens);
+        if delta.attempts > 0 {
+            total.reasoning_tokens = if total.attempts == 0 {
+                delta.reasoning_tokens
+            } else {
+                total
+                    .reasoning_tokens
+                    .zip(delta.reasoning_tokens)
+                    .map(|(total, value)| total.saturating_add(value))
+            };
+            total.attempts = total.attempts.saturating_add(delta.attempts);
+        }
         total.estimated |= delta.estimated;
     }
 
@@ -116,6 +127,8 @@ fn default_usage() -> TurnUsage {
         budget: Budget::default(),
         cache_read_tokens: None,
         cache_write_tokens: None,
+        reasoning_tokens: None,
+        attempts: 0,
         estimated: false,
     }
 }

@@ -243,6 +243,32 @@ async fn parent_usage_includes_child_usage_without_reservations() {
 }
 
 #[tokio::test]
+async fn a_committed_child_exhausts_the_parent_before_its_next_model_call() {
+    let call = rsia_protocol::ToolCallId::new();
+    let provider = provider(vec![(call, args("ok:child"))]);
+    let mut fixture = Fixture::new_with_any_provider(provider);
+    fixture.set_agent_session_budget(14, 0);
+    start_turn(&fixture).await;
+    finish_turn(&mut fixture).await;
+
+    assert_eq!(tool_result(&fixture, call)["status"], "completed");
+    assert_eq!(turn_tokens(&fixture, fixture.session).0, 13);
+    let total = fixture.runtime.session_meter.usage(fixture.session);
+    assert!(total.budget.tokens_in >= 14);
+    assert!(
+        read_log(&fixture, fixture.session)
+            .iter()
+            .any(|event| matches!(
+                event.event,
+                SessionEvent::TurnEnd {
+                    reason: rsia_protocol::TurnEndReason::BudgetExceeded,
+                    ..
+                }
+            ))
+    );
+}
+
+#[tokio::test]
 async fn a_completed_result_equals_the_parent_tool_result() {
     let call = rsia_protocol::ToolCallId::new();
     let provider = provider(vec![(call, args("ok:the answer"))]);

@@ -78,6 +78,22 @@ fn usage(input_tokens: u64, output_tokens: u64) -> Usage {
 }
 
 #[test]
+fn reasoning_and_output_usage_can_arrive_in_separate_frames() {
+    let (_, assembler) = run(
+        Compat::default(),
+        1024,
+        &[
+            r#"{"usage":{"output_tokens_details":{"reasoning_tokens":50}}}"#,
+            r#"{"usage":{"output_tokens":40}}"#,
+            &finish("stop"),
+        ],
+    );
+    let completion = assembler.finish("p", true).unwrap();
+    assert_eq!(completion.usage.output_tokens, 40);
+    assert_eq!(completion.usage.reasoning_tokens, Some(40));
+}
+
+#[test]
 fn text_deltas_assemble_and_adjacent_text_blocks_merge() {
     let (deltas, assembler) = run(
         Compat::default(),

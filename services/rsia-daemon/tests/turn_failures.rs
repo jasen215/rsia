@@ -331,6 +331,8 @@ async fn a_zero_output_cap_skips_the_provider_and_context_build() {
             },
             cache_read_tokens: None,
             cache_write_tokens: None,
+            reasoning_tokens: None,
+            attempts: 0,
             estimated: false,
         },
     );
@@ -366,6 +368,8 @@ async fn a_zero_wall_clock_budget_ends_budget_exceeded_before_the_call() {
             },
             cache_read_tokens: None,
             cache_write_tokens: None,
+            reasoning_tokens: None,
+            attempts: 0,
             estimated: false,
         },
     );
@@ -829,6 +833,8 @@ async fn tool_calls_over_the_limit_closes_before_the_provider() {
             },
             cache_read_tokens: None,
             cache_write_tokens: None,
+            reasoning_tokens: None,
+            attempts: 0,
             estimated: false,
         },
     );
@@ -867,6 +873,8 @@ async fn zero_tool_and_wall_limits_do_not_bound_the_turn() {
             },
             cache_read_tokens: None,
             cache_write_tokens: None,
+            reasoning_tokens: None,
+            attempts: 0,
             estimated: false,
         },
     );
@@ -919,6 +927,8 @@ async fn cancel_and_budget_together_close_budget_exceeded() {
             },
             cache_read_tokens: None,
             cache_write_tokens: None,
+            reasoning_tokens: None,
+            attempts: 0,
             estimated: false,
         },
     );

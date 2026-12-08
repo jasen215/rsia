@@ -669,6 +669,8 @@ mod turn_end_attribution {
             },
             cache_read_tokens: Some(12),
             cache_write_tokens: Some(8),
+            reasoning_tokens: None,
+            attempts: 0,
             estimated: false,
         }
     }
@@ -709,6 +711,22 @@ mod turn_end_attribution {
             format!("{}\n", serde_json::to_string(&event).unwrap()),
             golden
         );
+    }
+
+    #[test]
+    fn usage_details_are_additive_on_the_wire() {
+        let mut expected = usage();
+        let old = serde_json::to_value(&expected).unwrap();
+        assert!(old.get("reasoning_tokens").is_none());
+        assert!(old.get("attempts").is_none());
+        assert_eq!(serde_json::from_value::<TurnUsage>(old).unwrap(), expected);
+
+        expected.reasoning_tokens = Some(0);
+        expected.attempts = 2;
+        let new = serde_json::to_value(&expected).unwrap();
+        assert_eq!(new["reasoning_tokens"], 0);
+        assert_eq!(new["attempts"], 2);
+        assert_eq!(serde_json::from_value::<TurnUsage>(new).unwrap(), expected);
     }
 
     #[test]

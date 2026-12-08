@@ -62,6 +62,8 @@ pub(crate) enum TurnProvider<'a> {
     Single(DaemonProvider<'a>),
     /// A turn that walks its frozen candidates before the first delta.
     Routed(RoutingProvider<'a>),
+    /// The Session already reached its budget at admission.
+    Stopped,
 }
 
 impl Provider for TurnProvider<'_> {
@@ -69,7 +71,12 @@ impl Provider for TurnProvider<'_> {
         match self {
             Self::Single(provider) => provider.id(),
             Self::Routed(provider) => provider.id(),
+            Self::Stopped => ProviderId::new("stopped").expect("static id"),
         }
+    }
+
+    fn meters_failed_attempts(&self) -> bool {
+        matches!(self, Self::Routed(_))
     }
 
     fn complete<'a>(
@@ -81,6 +88,7 @@ impl Provider for TurnProvider<'_> {
         match self {
             Self::Single(provider) => provider.complete(req, sink, ctx),
             Self::Routed(provider) => provider.complete(req, sink, ctx),
+            Self::Stopped => Box::pin(async { Err(ProviderError::Aborted) }),
         }
     }
 }

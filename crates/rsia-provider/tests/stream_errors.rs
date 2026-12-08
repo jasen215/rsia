@@ -341,14 +341,16 @@ fn an_oversized_pending_payload_keeps_its_prefix() {
 }
 
 #[test]
-fn a_usage_violation_keeps_the_frame() {
+fn usage_frames_with_inconsistent_cache_counts_are_accepted() {
     for frame in [
         r#"{"usage":{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":20}}}"#,
         r#"{"choices":[{"usage":{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":20}}}]}"#,
     ] {
         let mut stream = assembler(1024);
-        assert_eq!(stream.ingest(frame), Err(ProviderError::DecodeError));
-        assert_eq!(stream.last_relevant_frame(), Some(frame));
+        assert_eq!(stream.ingest(frame), Ok(Ingest::Ignored));
+        let completion = stream.finish("p", true).unwrap();
+        assert_eq!(completion.usage.input_tokens, 20);
+        assert_eq!(completion.usage.cache_read_tokens, Some(20));
     }
 }
 
@@ -436,7 +438,7 @@ async fn ac2_a_pending_payload_over_the_ceiling_keeps_its_prefix() {
 }
 
 #[tokio::test]
-async fn ac3_a_usage_violation_keeps_its_frame() {
+async fn a_usage_violation_does_not_fail_a_finished_sse_call() {
     for frame in [
         r#"{"usage":{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":20}}}"#,
         r#"{"choices":[{"usage":{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":20}}}]}"#,
@@ -446,16 +448,18 @@ async fn ac3_a_usage_violation_keeps_its_frame() {
             vec![ScriptedResponse::sse(
                 200,
                 vec![ScriptedChunk::Bytes(
-                    format!("data: {frame}\n\n").into_bytes(),
+                    format!("data: {frame}\n\ndata: [DONE]\n\n").into_bytes(),
                 )],
             )],
             &recorder,
         );
-        let error = provider_harness::call(&provider, provider_harness::request())
+        let completion = provider_harness::call(&provider, provider_harness::request())
             .await
-            .unwrap_err();
-        assert_eq!(error, ProviderError::DecodeError);
-        assert_eq!(recorder.events()[0].body_excerpt.as_deref(), Some(frame));
+            .unwrap();
+        assert_eq!(completion.usage.prompt_tokens_total(), 20);
+        let events = recorder.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].outcome, DiagnosticOutcome::Ok);
     }
 }
 
