@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use rsia_extension::{
-    CallCtx, CancelToken, Limits, Sandbox, SandboxError, SandboxRequest, SeamFuture,
+    CallCtx, CancelToken, GitAuthor, Limits, Sandbox, SandboxError, SandboxRequest, SeamFuture,
 };
 use rsia_protocol::{SandboxMode, SessionId, TurnId};
 use tokio::io::AsyncRead;
@@ -44,6 +44,9 @@ pub struct ExecRequest {
     pub plan: Plan,
     /// Per-stream capture ceiling.
     pub capture_max_bytes: usize,
+    /// The agent identity this execution must use, overriding repository and
+    /// host identity.
+    pub git_author: Option<GitAuthor>,
 }
 
 /// The status and bounded streams of one finished command.
@@ -183,6 +186,9 @@ async fn run(request: ExecRequest, cancel: CancelToken) -> Result<CommandCapture
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(author) = request.git_author.as_ref() {
+        command.envs(crate::sandbox::git::agent_env(author));
+    }
 
     let capture = exec::run(
         &mut command,
@@ -324,6 +330,7 @@ impl SandboxExecutor {
         let ExecRequest {
             plan,
             capture_max_bytes,
+            git_author,
         } = request;
         validate_env(&plan.env)?;
 
@@ -338,6 +345,7 @@ impl SandboxExecutor {
         let window_start = SystemClock.now();
         let mut sandbox_request = SandboxRequest::new(argv, plan.cwd.to_string_lossy());
         sandbox_request.env = plan.env;
+        sandbox_request.git_author = git_author;
         if self.network_egress == NetworkEgress::Proxy {
             sandbox_request.proxy = self.proxy.as_ref().map(|proxy| proxy.endpoint());
             if self.backend == SandboxBackend::Bubblewrap

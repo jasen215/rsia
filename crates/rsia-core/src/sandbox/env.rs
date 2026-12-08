@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::process::env::PASSTHROUGH;
-use rsia_extension::ProxyEndpoint;
+use rsia_extension::{GitAuthor, ProxyEndpoint};
 
 use super::roots::{TOOLCHAIN_HOME_VARS, toolchain_env_roots};
 
@@ -131,6 +131,21 @@ pub fn sanitize(
     sandbox_tmp: &Path,
     proxy: Option<ProxyEndpoint>,
 ) -> Vec<(String, String)> {
+    sanitize_with_author(env, sandbox_tmp, proxy, None)
+}
+
+/// [`sanitize`] with an optional agent identity.
+///
+/// The four `GIT_AUTHOR_*`/`GIT_COMMITTER_*` variables are added after the
+/// sanitized-prefix sweep, so an inherited `GIT_AUTHOR_*` can never survive:
+/// the agent value wins.
+#[must_use]
+pub fn sanitize_with_author(
+    env: &[(String, String)],
+    sandbox_tmp: &Path,
+    proxy: Option<ProxyEndpoint>,
+    git_author: Option<&GitAuthor>,
+) -> Vec<(String, String)> {
     let mut kept: Vec<(String, String)> = env
         .iter()
         .filter(|(key, _)| PASSTHROUGH.contains(&key.as_str()))
@@ -170,6 +185,13 @@ pub fn sanitize(
                 ]
             }),
     );
+    if let Some(author) = git_author {
+        kept.extend(
+            super::git::agent_env(author)
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value.to_owned())),
+        );
+    }
     kept.sort_by(|left, right| left.0.cmp(&right.0));
     let tmp = sandbox_tmp.to_string_lossy().into_owned();
     kept.extend(REDIRECTS.iter().map(|key| ((*key).to_owned(), tmp.clone())));

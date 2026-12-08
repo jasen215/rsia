@@ -59,6 +59,7 @@ fn agent(model: Option<serde_json::Value>) -> AgentConfig {
         max_tool_rounds: None,
         budget: None,
         session_budget: None,
+        git_author: None,
     }
 }
 

@@ -7,6 +7,7 @@ use rsia_core::config::{
     AgentConfig, MAX_TOOL_ROUNDS_CEILING, ModelBinding, ModelCatalog, WorkspaceMode,
     load_deployment, name_key, validate_agent_default, validate_agents,
 };
+use rsia_extension::GitAuthor;
 use rsia_protocol::AgentId;
 
 struct Catalog;
@@ -34,6 +35,7 @@ fn agent(name: &str) -> AgentConfig {
         max_tool_rounds: None,
         budget: None,
         session_budget: None,
+        git_author: None,
     }
 }
 
@@ -134,6 +136,81 @@ fn fixed_without_a_workspace_names_the_workspace_field() {
         error.field.as_deref(),
         Some("agents.scout.default_workspace_id")
     );
+}
+
+#[test]
+fn a_git_author_table_parses_both_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[agents.scout.git_author]\nname = \"Scout\"\nemail = \"scout@rsia.invalid\"\n",
+    )
+    .unwrap();
+    let deployment = load_deployment(dir.path()).unwrap();
+    let agent = &deployment.agents[&AgentId::parse("scout").unwrap()];
+    assert_eq!(
+        agent.git_author,
+        Some(GitAuthor {
+            name: "Scout".into(),
+            email: "scout@rsia.invalid".into(),
+        })
+    );
+}
+
+#[test]
+fn a_half_written_git_author_is_a_structural_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[agents.scout.git_author]\nname = \"Scout\"\n",
+    )
+    .unwrap();
+    let error = load_deployment(dir.path()).unwrap_err();
+    assert!(
+        error.message.starts_with("agents.scout:"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("email"), "{}", error.message);
+}
+
+#[test]
+fn invalid_git_author_config_is_rejected() {
+    let long = "a".repeat(257);
+    let cases = [
+        ("name", "  ", "agents.scout.git_author.name"),
+        ("name", "a\nb", "agents.scout.git_author.name"),
+        ("name", long.as_str(), "agents.scout.git_author.name"),
+        ("email", "", "agents.scout.git_author.email"),
+        ("email", "a\tb", "agents.scout.git_author.email"),
+    ];
+    for (field, value, expected) in cases {
+        let mut scout = agent("Scout");
+        let mut author = GitAuthor {
+            name: "Scout".into(),
+            email: "scout@rsia.invalid".into(),
+        };
+        match field {
+            "name" => author.name = value.to_owned(),
+            _ => author.email = value.to_owned(),
+        }
+        scout.git_author = Some(author);
+        let agents = BTreeMap::from([(AgentId::parse("scout").unwrap(), scout)]);
+        let error = validate_agents(&agents, &Catalog).unwrap_err();
+        assert_eq!(error.field.as_deref(), Some(expected), "{field} {value:?}");
+    }
+}
+
+#[test]
+fn an_unknown_git_author_key_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[agents.scout.git_author]\nname = \"Scout\"\nemail = \"s@example.com\"\nrole = \"x\"\n",
+    )
+    .unwrap();
+    let error = load_deployment(dir.path()).unwrap_err();
+    assert!(error.message.contains("role"), "{}", error.message);
 }
 
 #[test]

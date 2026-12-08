@@ -10,6 +10,7 @@ use serde_yaml_ng::Value;
 use super::ConfigError;
 use super::name::name_key;
 use super::schema::{AgentConfig, MAX_ROUTE_ATTEMPTS, MAX_ROUTE_CANDIDATES, ModelDefault};
+use rsia_extension::git_author_value_is_valid;
 use rsia_protocol::AgentId;
 
 /// Keys owned by feature 26. A save request may not carry them.
@@ -65,6 +66,7 @@ pub fn validate_agents(
                 ),
             ));
         }
+        validate_git_author(id, agent)?;
         if agent.workspace_mode == crate::domain::WorkspaceMode::Fixed
             && agent.default_workspace_id.is_none()
         {
@@ -122,6 +124,26 @@ pub fn validate_agents(
             ));
         }
         seen.insert(key, id);
+    }
+    Ok(())
+}
+
+/// Validate one agent's optional git identity.
+///
+/// # Errors
+///
+/// Returns `ConfigInvalid` naming `agents.<id>.git_author.<field>`.
+fn validate_git_author(id: &AgentId, agent: &AgentConfig) -> Result<(), ConfigError> {
+    let Some(author) = &agent.git_author else {
+        return Ok(());
+    };
+    for (field, value) in [("name", &author.name), ("email", &author.email)] {
+        if !git_author_value_is_valid(value) {
+            return Err(ConfigError::invalid(
+                format!("agents.{id}.git_author.{field}"),
+                format!("agent {id} has an invalid git_author.{field}"),
+            ));
+        }
     }
     Ok(())
 }

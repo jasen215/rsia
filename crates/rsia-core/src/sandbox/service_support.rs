@@ -13,6 +13,7 @@ use rsia_extension::{
 
 use super::backend::{CandidateBuilder, SystemCandidateBuilder};
 use super::bridge::locate_supervisor;
+use super::git::HostAuthorProbe;
 use super::launcher::{Launcher, LauncherKind, Locator, RejectReason};
 use super::platform::Platform;
 use super::{RuleSet, SandboxBackend, SandboxConfig, SandboxPaths};
@@ -24,7 +25,11 @@ use super::{RuleSet, SandboxBackend, SandboxConfig, SandboxPaths};
 /// sharing the process-wide seams.
 pub(super) trait BuilderFactory: Send + Sync {
     /// Build the candidate builder for `config`.
-    fn build(&self, config: &SandboxConfig) -> Arc<dyn CandidateBuilder>;
+    fn build(
+        &self,
+        config: &SandboxConfig,
+        host_author: Arc<dyn HostAuthorProbe>,
+    ) -> Arc<dyn CandidateBuilder>;
 }
 
 /// The production builder factory.
@@ -49,7 +54,11 @@ impl SystemBuilders {
 }
 
 impl BuilderFactory for SystemBuilders {
-    fn build(&self, config: &SandboxConfig) -> Arc<dyn CandidateBuilder> {
+    fn build(
+        &self,
+        config: &SandboxConfig,
+        host_author: Arc<dyn HostAuthorProbe>,
+    ) -> Arc<dyn CandidateBuilder> {
         let supervisor = if config.network_egress == super::NetworkEgress::Proxy {
             self.supervisor.clone()
         } else {
@@ -62,6 +71,7 @@ impl BuilderFactory for SystemBuilders {
             data_root: self.paths.data_root.clone(),
             probe_timeout_ms: config.probe_timeout_ms,
             supervisor,
+            host_author,
         })
     }
 }
@@ -70,7 +80,11 @@ impl BuilderFactory for SystemBuilders {
 pub(super) struct FixedBuilderFactory(pub(super) Arc<dyn CandidateBuilder>);
 
 impl BuilderFactory for FixedBuilderFactory {
-    fn build(&self, _config: &SandboxConfig) -> Arc<dyn CandidateBuilder> {
+    fn build(
+        &self,
+        _config: &SandboxConfig,
+        _host_author: Arc<dyn HostAuthorProbe>,
+    ) -> Arc<dyn CandidateBuilder> {
         Arc::clone(&self.0)
     }
 }

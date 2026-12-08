@@ -50,6 +50,7 @@ pub fn agent_config(id: AgentId, name: &str) -> AgentConfig {
         max_tool_rounds: None,
         budget: None,
         session_budget: None,
+        git_author: None,
     }
 }
 
@@ -61,8 +62,8 @@ pub fn agent_config(id: AgentId, name: &str) -> AgentConfig {
 /// so the helper replays the rows already there before adding this one.
 ///
 /// The replay can only restore what `agent.list` returns: `model`,
-/// `max_tool_rounds`, `budget`, and `session_budget` are dropped for every
-/// pre-existing row. A fixture that pins those fields must call
+/// `max_tool_rounds`, `budget`, `session_budget`, and `git_author` are dropped
+/// for every pre-existing row. A fixture that pins those fields must call
 /// [`seed_agents`] (or `project_agents`) with the complete map.
 pub fn seed_agent(
     registry: &dyn Registry,
@@ -77,8 +78,8 @@ pub fn seed_agent(
 /// Project a complete Agent map in one call.
 ///
 /// Use this when a fixture needs fields the projection does not expose back
-/// (`model`, `max_tool_rounds`, `budget`, `session_budget`); [`seed_agent`]
-/// would drop them on the next seed.
+/// (`model`, `max_tool_rounds`, `budget`, `session_budget`, `git_author`);
+/// [`seed_agent`] would drop them on the next seed.
 pub fn seed_agents(
     registry: &dyn Registry,
     agents: &BTreeMap<AgentId, AgentConfig>,
@@ -105,6 +106,7 @@ fn projected(registry: &dyn Registry) -> Result<BTreeMap<AgentId, AgentConfig>, 
                 max_tool_rounds: None,
                 budget: None,
                 session_budget: None,
+                git_author: None,
             };
             agents.insert(row.id, config);
         }

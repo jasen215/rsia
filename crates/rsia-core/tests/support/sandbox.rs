@@ -1,9 +1,14 @@
 //! Fixtures shared by the sandbox runtime acceptance tests.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rsia_core::domain::WorkspaceRoot;
-use rsia_core::sandbox::{Platform, PlatformInfo, SandboxConfig, SandboxPaths, SandboxService};
+use rsia_core::sandbox::{
+    HostAuthor, HostAuthorProbe, Platform, PlatformInfo, SandboxConfig, SandboxPaths,
+    SandboxService,
+};
+use rsia_extension::{GitAuthor, SeamFuture};
 use rsia_protocol::{RootMode, SandboxMode};
 
 /// One self-contained host tree: a writable workspace, a read-only root, and a
@@ -28,6 +33,27 @@ pub fn fixture(platform: Platform) -> Fixture {
 
 /// Build a fixture for a platform under test with an explicit config.
 pub fn fixture_with_config(platform: Platform, config: SandboxConfig) -> Fixture {
+    fixture_with_config_and_host_author(
+        platform,
+        config,
+        Arc::new(StaticHostAuthorProbe(HostAuthor::default())),
+    )
+}
+
+/// A fixture whose host identity is fixed instead of read from the test host.
+pub fn fixture_with_host_author(platform: Platform, author: HostAuthor) -> Fixture {
+    fixture_with_config_and_host_author(
+        platform,
+        SandboxConfig::default(),
+        Arc::new(StaticHostAuthorProbe(author)),
+    )
+}
+
+fn fixture_with_config_and_host_author(
+    platform: Platform,
+    config: SandboxConfig,
+    host_author: Arc<dyn HostAuthorProbe>,
+) -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("workspace");
     let read_only = root.path().join("readonly");
@@ -50,7 +76,8 @@ pub fn fixture_with_config(platform: Platform, config: SandboxConfig) -> Fixture
             container: None,
         },
         std::sync::Arc::new(rsia_core::sandbox::NoopAudit),
-    );
+    )
+    .with_test_host_author(host_author);
     Fixture {
         root,
         workspace,
@@ -122,6 +149,16 @@ pub async fn try_run_with_env(
     cwd: &Path,
     env: &[(&str, &str)],
 ) -> Result<rsia_extension::SandboxOutput, rsia_extension::SandboxError> {
+    try_run_with_env_and_author(session, argv, cwd, env, None).await
+}
+
+async fn try_run_with_env_and_author(
+    session: &rsia_core::sandbox::SandboxSession,
+    argv: &[&str],
+    cwd: &Path,
+    env: &[(&str, &str)],
+    git_author: Option<&GitAuthor>,
+) -> Result<rsia_extension::SandboxOutput, rsia_extension::SandboxError> {
     use rsia_extension::{CallCtx, CancelToken, Limits, SandboxRequest};
     let sandbox = session.sandbox.as_ref().expect("a selected backend");
     let limits = Limits::new(10_000, 64 * 1024);
@@ -135,6 +172,7 @@ pub async fn try_run_with_env(
         .iter()
         .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
         .collect();
+    request.git_author = git_author.cloned();
     sandbox.execute(request, &ctx).await
 }
 
@@ -159,6 +197,7 @@ pub async fn unsandboxed(argv: &[&str], cwd: &Path) -> i32 {
             ExecRequest {
                 plan,
                 capture_max_bytes: 64 * 1024,
+                git_author: None,
             },
             rsia_extension::CancelToken::new(),
         )
@@ -467,4 +506,207 @@ pub async fn git_author_ident(
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// The fixed host name the acceptance tests inject.
+pub const HOST_NAME: &str = "Host User";
+/// The fixed host email the acceptance tests inject.
+pub const HOST_EMAIL: &str = "host@example.com";
+
+/// The fixed host identity the acceptance tests inject.
+pub fn host_author() -> HostAuthor {
+    HostAuthor {
+        name: Some(HOST_NAME.to_owned()),
+        email: Some(HOST_EMAIL.to_owned()),
+    }
+}
+
+pub struct StaticHostAuthorProbe(pub HostAuthor);
+
+impl HostAuthorProbe for StaticHostAuthorProbe {
+    fn probe<'a>(&'a self, _cwd: &'a Path) -> SeamFuture<'a, HostAuthor> {
+        let author = self.0.clone();
+        Box::pin(async move { author })
+    }
+}
+
+/// Run `argv` with an explicit agent identity.
+pub async fn run_with_identity(
+    session: &rsia_core::sandbox::SandboxSession,
+    argv: &[&str],
+    cwd: &Path,
+    git_author: Option<&GitAuthor>,
+) -> rsia_extension::SandboxOutput {
+    try_run_with_env_and_author(session, argv, cwd, &[], git_author)
+        .await
+        .expect("execute")
+}
+
+pub async fn assert_host_identity_applies(
+    session: &rsia_core::sandbox::SandboxSession,
+    workspace: &Path,
+) {
+    let git = git_program();
+    let ident = git_author_ident(session, workspace).await;
+    assert!(
+        ident.starts_with(&format!("{HOST_NAME} <{HOST_EMAIL}> ")),
+        "{ident}"
+    );
+    let out = run(
+        session,
+        &[&git, "config", "--get-regexp", "^user\\.(name|email)$"],
+        workspace,
+    )
+    .await;
+    assert_eq!(out.status, 0, "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut name = None;
+    let mut email = None;
+    for line in text.lines() {
+        if let Some((key, value)) = line.split_once(' ') {
+            match key {
+                "user.name" => name = Some(value),
+                "user.email" => email = Some(value),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(name, Some(HOST_NAME));
+    assert_eq!(email, Some(HOST_EMAIL));
+}
+
+pub async fn assert_repository_identity_wins(
+    session: &rsia_core::sandbox::SandboxSession,
+    workspace: &Path,
+) {
+    let ident = git_author_ident(session, workspace).await;
+    assert!(
+        ident.starts_with("Repo User <repo@example.com> "),
+        "{ident}"
+    );
+}
+
+pub async fn assert_agent_identity_overrides(
+    session: &rsia_core::sandbox::SandboxSession,
+    workspace: &Path,
+    agent: &GitAuthor,
+) {
+    let git = git_program();
+    let out = run_with_identity(
+        session,
+        &[&git, "var", "GIT_AUTHOR_IDENT"],
+        workspace,
+        Some(agent),
+    )
+    .await;
+    assert_eq!(out.status, 0, "{}", String::from_utf8_lossy(&out.stderr));
+    let ident = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        ident.starts_with(&format!("{} <{}> ", agent.name, agent.email)),
+        "{ident}"
+    );
+
+    let absent = run_with_identity(
+        session,
+        &["/bin/sh", "-c", "test ! -e \"$HOME/.gitconfig\""],
+        workspace,
+        Some(agent),
+    )
+    .await;
+    assert_eq!(
+        absent.status, 0,
+        "the agent identity must not create a host gitconfig"
+    );
+
+    if cfg!(target_os = "macos") {
+        std::fs::write(workspace.join("agent.txt"), b"agent\n").unwrap();
+        let add =
+            run_with_identity(session, &[&git, "add", "agent.txt"], workspace, Some(agent)).await;
+        assert_eq!(add.status, 0, "{}", String::from_utf8_lossy(&add.stderr));
+        let commit = run_with_identity(
+            session,
+            &[&git, "commit", "-m", "agent"],
+            workspace,
+            Some(agent),
+        )
+        .await;
+        assert_eq!(
+            commit.status,
+            0,
+            "{}",
+            String::from_utf8_lossy(&commit.stderr)
+        );
+        let log = run_with_identity(
+            session,
+            &[&git, "log", "-1", "--format=%an <%ae>"],
+            workspace,
+            Some(agent),
+        )
+        .await;
+        assert_eq!(
+            String::from_utf8_lossy(&log.stdout).trim(),
+            format!("{} <{}>", agent.name, agent.email)
+        );
+    }
+}
+
+pub async fn assert_git_default_identity(
+    session: &rsia_core::sandbox::SandboxSession,
+    workspace: &Path,
+) {
+    let git = git_program();
+    let out = run(session, &[&git, "var", "GIT_AUTHOR_IDENT"], workspace).await;
+    let ident = String::from_utf8_lossy(&out.stdout);
+    if out.status == 0 {
+        assert!(!ident.contains("rsia"), "{ident}");
+        assert!(!ident.contains("agent@rsia.invalid"), "{ident}");
+    } else {
+        assert!(ident.trim().is_empty(), "{ident}");
+    }
+    let absent = run(
+        session,
+        &["/bin/sh", "-c", "test ! -e \"$HOME/.gitconfig\""],
+        workspace,
+    )
+    .await;
+    assert_eq!(absent.status, 0);
+}
+
+pub async fn assert_only_user_keys(session: &rsia_core::sandbox::SandboxSession, workspace: &Path) {
+    let content = run_with_env(
+        session,
+        &["/bin/sh", "-c", "cat \"$HOME/.gitconfig\""],
+        workspace,
+        &[("PATH", "/usr/bin:/bin")],
+    )
+    .await;
+    assert_eq!(
+        content.status,
+        0,
+        "{}",
+        String::from_utf8_lossy(&content.stderr)
+    );
+    let text = String::from_utf8_lossy(&content.stdout);
+    assert!(text.contains(&format!("name = \"{HOST_NAME}\"")), "{text}");
+    assert!(
+        text.contains(&format!("email = \"{HOST_EMAIL}\"")),
+        "{text}"
+    );
+    for forbidden in ["credential", "signingkey", "fsmonitor"] {
+        assert!(!text.contains(forbidden), "{forbidden} leaked: {text}");
+    }
+}
+
+pub async fn assert_special_characters_round_trip(
+    session: &rsia_core::sandbox::SandboxSession,
+    workspace: &Path,
+    name: &str,
+) {
+    let git = git_program();
+    let out = run(session, &[&git, "config", "--get", "user.name"], workspace).await;
+    assert_eq!(out.status, 0, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim_end_matches('\n'),
+        name
+    );
 }

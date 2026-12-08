@@ -121,6 +121,8 @@ pub async fn execute_user_shell(
             ExecRequest {
                 plan,
                 capture_max_bytes: MAX_CAPTURE_BYTES_PER_STREAM,
+                // A `!` command belongs to the human: agent identity never applies.
+                git_author: None,
             },
             cancel,
         )

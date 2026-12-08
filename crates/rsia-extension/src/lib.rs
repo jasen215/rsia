@@ -56,8 +56,8 @@ pub use registration::{
     AuditKind, DEGRADE_AFTER_PANICS, Registration, RegistrationAudit, RegistrationHost,
 };
 pub use sandbox::{
-    ProxyEndpoint, Sandbox, SandboxCaptureTotals, SandboxEnforcement, SandboxOrigin, SandboxOutput,
-    SandboxRequest,
+    GitAuthor, MAX_GIT_AUTHOR_VALUE_BYTES, ProxyEndpoint, Sandbox, SandboxCaptureTotals,
+    SandboxEnforcement, SandboxOrigin, SandboxOutput, SandboxRequest, git_author_value_is_valid,
 };
 pub use secret::SecretValue;
 pub use snapshot::{

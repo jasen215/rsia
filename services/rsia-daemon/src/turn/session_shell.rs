@@ -153,6 +153,7 @@ pub(crate) async fn session_shell_config(
         redaction,
         roots: generation.roots.clone(),
         rebind: Arc::new(UnavailableRebinder),
+        git_author: None,
     };
     Ok(SessionShell {
         config,

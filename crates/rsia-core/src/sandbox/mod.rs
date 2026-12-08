@@ -16,6 +16,7 @@ pub mod container;
 pub mod env;
 pub mod full_probe;
 pub mod gate;
+pub mod git;
 pub mod launcher;
 pub mod platform;
 pub mod preset;
@@ -31,10 +32,7 @@ pub mod text;
 pub mod types;
 
 pub use audit::{NoopAudit, SandboxAuditEvent, SandboxAuditKind, SandboxAuditSink};
-pub use backend::{
-    CandidateBuilder, FALLBACK_GIT_AUTHOR_EMAIL, FALLBACK_GIT_AUTHOR_NAME, SandboxHandle,
-    SystemCandidateBuilder,
-};
+pub use backend::{CandidateBuilder, SandboxHandle, SystemCandidateBuilder};
 pub use bridge::{
     AlwaysReadyBridge, BRIDGE_FAILURE_EXIT, BRIDGE_LISTEN, BRIDGE_PORT, BRIDGE_SOCKET_ENV,
     BRIDGE_STDERR_PREFIX, BRIDGE_SUBCOMMAND, BridgeFacts, BridgeProbe, BridgeProbeFailure,
@@ -53,6 +51,7 @@ pub use container::{
 pub use env::{EnvError, EnvView, MapEnv, SystemEnv};
 pub use full_probe::{ProbeContext, ProbeResult, full_probe};
 pub use gate::{GateOutcome, SANDBOX_UNAVAILABLE};
+pub use git::{HostAuthor, HostAuthorProbe, SystemHostAuthorProbe};
 pub use launcher::{
     LAUNCHER_MISSING, Launcher, LauncherKind, Locator, RejectReason, SystemLocator,
     UNSUPPORTED_PLATFORM,
