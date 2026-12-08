@@ -30,8 +30,18 @@ pub use suggest::{
 ///
 /// No permission rule, stale rule, or loaded rule may cover one of these
 /// paths; the sandbox denies each of them even when a read root (such as the
-/// `.cargo` toolchain root) also covers it. Entries are home-relative on every
-/// platform; the caller joins them to the user's home.
+/// `.cargo` toolchain root) also covers it.
+///
+/// A directory entry covers its whole subtree, which is the right shape only
+/// when the tree has no use independent of its credential: `~/.gnupg` holds
+/// keys under random keygrips, and `~/.docker`'s and `~/.kube`'s config,
+/// tokens, and TLS material are all credential material or useless without
+/// it. `~/.config/gh` and `~/.terraform.d` hold config that is usable on its
+/// own, so those stay file-level.
+///
+/// Every entry is joined to the user's home; a row absent there contributes
+/// nothing. On Windows `.gnupg`, `.config/*` and `.terraform.d` live under
+/// `%APPDATA%` instead, so those rows do not match there (spec 233 §8 item 7).
 pub const CREDENTIAL_PATHS: &[&str] = &[
     ".ssh",
     ".aws",
@@ -40,6 +50,14 @@ pub const CREDENTIAL_PATHS: &[&str] = &[
     ".git-credentials",
     ".cargo/credentials",
     ".cargo/credentials.toml",
+    ".gnupg",
+    ".docker",
+    ".kube",
+    ".config/gh/hosts.yml",
+    ".npmrc",
+    ".pypirc",
+    ".config/git/credentials",
+    ".terraform.d/credentials.tfrc.json",
 ];
 
 /// Whether `target` is inside a credential path or covers one.
