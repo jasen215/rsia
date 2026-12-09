@@ -4,12 +4,49 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rsia_core::domain::WorkspaceRoot;
+use rsia_core::sandbox::ssh_agent::HostSsh;
 use rsia_core::sandbox::{
     HostAuthor, HostAuthorProbe, Platform, PlatformInfo, SandboxConfig, SandboxPaths,
     SandboxService,
 };
 use rsia_extension::{GitAuthor, SeamFuture};
 use rsia_protocol::{RootMode, SandboxMode};
+
+/// The host platform these tests run on.
+#[must_use]
+pub fn platform() -> Platform {
+    if cfg!(target_os = "macos") {
+        Platform::MacOs
+    } else {
+        Platform::Linux
+    }
+}
+
+/// Require the host sandbox launcher this platform needs.
+pub fn require_launcher() {
+    if cfg!(target_os = "macos") {
+        assert!(
+            std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", "(version 1)(allow default)", "true"])
+                .output()
+                .is_ok_and(|output| output.status.success()),
+            "sandbox-exec is required"
+        );
+    } else {
+        let ok = std::process::Command::new("unshare")
+            .args(["-Ur", "true"])
+            .status()
+            .is_ok_and(|status| status.success());
+        assert!(ok, "unprivileged user namespaces are required");
+    }
+}
+
+/// The built `rsia` binary the hidden helpers live in.
+#[must_use]
+pub fn rsia_binary() -> Option<PathBuf> {
+    let path = rsia_core::sandbox::bridge::locate_supervisor()?;
+    Some(std::fs::canonicalize(&path).unwrap_or(path))
+}
 
 /// One self-contained host tree: a writable workspace, a read-only root, and a
 /// data root whose deny entries the probe and the runtime can observe.
@@ -84,7 +121,8 @@ fn fixture_with_config_and_host_author(
         std::sync::Arc::new(rsia_core::sandbox::NoopAudit),
     )
     .with_test_host_author(host_author)
-    .with_test_credential_gh(gh);
+    .with_test_credential_gh(gh)
+    .with_test_host_ssh(Arc::new(HostSsh::default()));
     Fixture {
         root,
         workspace,
@@ -109,6 +147,52 @@ pub fn fixture_with_forwarding(
     let service = fixture.service;
     fixture.service = service.with_test_cli(Some(cli)).with_test_credential_gh(gh);
     fixture
+}
+
+/// A fixture whose SSH seam uses `host_ssh` and whose helper is `cli`.
+pub fn fixture_with_ssh(
+    platform: Platform,
+    config: SandboxConfig,
+    cli: std::path::PathBuf,
+    host_ssh: HostSsh,
+) -> Fixture {
+    let mut fixture = fixture_with_config(platform, config);
+    let service = fixture.service;
+    fixture.service = service
+        .with_test_cli(Some(cli))
+        .with_test_host_ssh(Arc::new(host_ssh));
+    fixture
+}
+
+/// Run one request with the session's proxy endpoint and, for bubblewrap, the
+/// bridge socket the daemon normally injects.
+pub async fn run_with_proxy(
+    session: &rsia_core::sandbox::SandboxSession,
+    argv: &[&str],
+    cwd: &Path,
+    proxy: &rsia_core::sandbox::ProxySession,
+) -> rsia_extension::SandboxOutput {
+    use rsia_extension::{CallCtx, CancelToken, Limits, SandboxRequest};
+
+    let sandbox = session.sandbox.as_ref().expect("a selected backend");
+    let mut request = SandboxRequest::new(
+        argv.iter().map(|arg| (*arg).to_owned()).collect(),
+        cwd.display().to_string(),
+    );
+    request.proxy = Some(proxy.endpoint);
+    if let Some(socket) = &proxy.bridge_socket {
+        request.env.push((
+            rsia_core::sandbox::BRIDGE_SOCKET_ENV.to_owned(),
+            socket.display().to_string(),
+        ));
+    }
+    let limits = Limits::new(10_000, 64 * 1024);
+    let cancel = CancelToken::new();
+    let ctx = CallCtx::new(None, None, &limits, &cancel);
+    sandbox
+        .execute(request, &ctx)
+        .await
+        .expect("sandbox execution")
 }
 
 /// The primary writable root plus one read-only root.
@@ -395,6 +479,12 @@ pub async fn assert_hostile_git_config_is_neutralized(
         &format!("touch {:?}\nexit 1", workspace.join("gpg-ran")),
     );
 
+    let ssh = workspace.join("ssh.sh");
+    executable(
+        &ssh,
+        &format!("touch {:?}\nexit 1", workspace.join("ssh-ran")),
+    );
+
     init_git_repository(
         workspace,
         &[
@@ -413,6 +503,7 @@ pub async fn assert_hostile_git_config_is_neutralized(
             "credential.https://example.com.helper",
             format!("!{}", credential.display()),
         ),
+        ("core.sshCommand", ssh.display().to_string()),
         ("core.editor", editor.display().to_string()),
         ("commit.gpgsign", "true".to_owned()),
         ("gpg.program", gpg.display().to_string()),
@@ -426,7 +517,7 @@ pub async fn assert_hostile_git_config_is_neutralized(
     for (key, expected) in [
         ("core.fsmonitor", "false"),
         ("core.hooksPath", "/dev/null"),
-        ("core.sshCommand", ""),
+        ("core.sshCommand", "false"),
         ("core.editor", "true"),
         ("sequence.editor", "true"),
         ("commit.gpgsign", "false"),
@@ -462,6 +553,7 @@ pub async fn assert_hostile_git_config_is_neutralized(
         String::from_utf8_lossy(&status.stderr)
     );
     assert!(!workspace.join("fsmonitor-ran").exists());
+    assert!(!workspace.join("ssh-ran").exists());
 
     // `git hook run` consults `core.hooksPath` without writing the index, so
     // this check also works where the sandbox keeps `.git` read-only.

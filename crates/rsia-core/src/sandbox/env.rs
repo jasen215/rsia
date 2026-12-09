@@ -55,7 +55,7 @@ const GIT_CONFIG: &[(&str, &str)] = &[
     ("credential.helper", ""),
     ("core.fsmonitor", "false"),
     ("core.hooksPath", "/dev/null"),
-    ("core.sshCommand", ""),
+    ("core.sshCommand", "false"),
     ("core.editor", "true"),
     ("sequence.editor", "true"),
     ("commit.gpgsign", "false"),
@@ -131,7 +131,16 @@ pub fn sanitize(
     sandbox_tmp: &Path,
     proxy: Option<ProxyEndpoint>,
 ) -> Vec<(String, String)> {
-    sanitize_with_author(env, sandbox_tmp, proxy, None, None)
+    sanitize_with_author(env, sandbox_tmp, proxy, None, None, None)
+}
+
+/// The SSH values one execution injects when the relay is ready.
+#[derive(Debug, Clone, Copy)]
+pub struct SshEnv<'a> {
+    /// The finished `core.sshCommand` value.
+    pub command: &'a str,
+    /// The absolute sandbox path of the per-execution agent relay.
+    pub auth_sock: &'a str,
 }
 
 /// [`sanitize`] with an optional agent identity.
@@ -140,8 +149,10 @@ pub fn sanitize(
 /// sanitized-prefix sweep, so an inherited `GIT_AUTHOR_*` can never survive:
 /// the agent value wins. `credential_client` is the finished
 /// `credential.helper` value from `credential::helper_value`; when present it
-/// appends one pair at the tail of the command-scope block. This module never
-/// names the client subcommand or quotes the cli path itself.
+/// appends one pair at the tail of the command-scope block. `ssh` replaces the
+/// `core.sshCommand` value and injects `SSH_AUTH_SOCK`; it never adds a
+/// command-scope pair. This module never names the client subcommand or quotes
+/// the cli path itself.
 #[must_use]
 pub fn sanitize_with_author(
     env: &[(String, String)],
@@ -149,6 +160,7 @@ pub fn sanitize_with_author(
     proxy: Option<ProxyEndpoint>,
     git_author: Option<&GitAuthor>,
     credential_client: Option<&str>,
+    ssh: Option<SshEnv<'_>>,
 ) -> Vec<(String, String)> {
     let mut kept: Vec<(String, String)> = env
         .iter()
@@ -186,9 +198,14 @@ pub fn sanitize_with_author(
             .iter()
             .enumerate()
             .flat_map(|(index, (key, value))| {
+                let value = if *key == "core.sshCommand" {
+                    ssh.map_or(*value, |ssh| ssh.command)
+                } else {
+                    *value
+                };
                 [
                     (format!("GIT_CONFIG_KEY_{index}"), (*key).to_owned()),
-                    (format!("GIT_CONFIG_VALUE_{index}"), (*value).to_owned()),
+                    (format!("GIT_CONFIG_VALUE_{index}"), value.to_owned()),
                 ]
             }),
     );
@@ -199,6 +216,9 @@ pub fn sanitize_with_author(
             "credential.helper".to_owned(),
         ));
         kept.push((format!("GIT_CONFIG_VALUE_{index}"), client.to_owned()));
+    }
+    if let Some(ssh) = ssh {
+        kept.push(("SSH_AUTH_SOCK".to_owned(), ssh.auth_sock.to_owned()));
     }
     if let Some(author) = git_author {
         kept.extend(

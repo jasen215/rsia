@@ -1086,7 +1086,7 @@ fn the_git_block_is_fixed_and_complete() {
         ("GIT_CONFIG_KEY_2", "core.hooksPath"),
         ("GIT_CONFIG_VALUE_2", "/dev/null"),
         ("GIT_CONFIG_KEY_3", "core.sshCommand"),
-        ("GIT_CONFIG_VALUE_3", ""),
+        ("GIT_CONFIG_VALUE_3", "false"),
         ("GIT_CONFIG_KEY_4", "core.editor"),
         ("GIT_CONFIG_VALUE_4", "true"),
         ("GIT_CONFIG_KEY_5", "sequence.editor"),
@@ -1146,6 +1146,7 @@ fn the_git_block_is_unchanged_and_the_agent_identity_adds_four_variables() {
         None,
         Some(&author),
         None,
+        None,
     );
     assert_eq!(env_value(&with, "GIT_CONFIG_COUNT"), Some("8"));
     assert_eq!(env_value(&with, "GIT_AUTHOR_NAME"), Some("Scout"));
@@ -1175,6 +1176,7 @@ fn the_git_block_appends_the_credential_client_at_the_tail() {
         None,
         None,
         Some(&helper),
+        None,
     );
     assert_eq!(env_value(&output, "GIT_CONFIG_COUNT"), Some("9"));
     assert_eq!(
@@ -1203,6 +1205,7 @@ fn a_client_path_with_spaces_and_quotes_stays_one_word() {
         None,
         None,
         Some(&helper),
+        None,
     );
     assert_eq!(
         env_value(&output, "GIT_CONFIG_VALUE_8"),
@@ -1216,6 +1219,78 @@ fn without_a_client_the_git_block_is_unchanged() {
         rsia_core::sandbox::env::sanitize(&[], std::path::Path::new("/tmp/rsia-exec"), None);
     assert_eq!(env_value(&output, "GIT_CONFIG_COUNT"), Some("8"));
     assert_eq!(env_value(&output, "GIT_CONFIG_KEY_8"), None);
+}
+
+#[test]
+fn the_git_block_uses_the_ssh_command_when_enabled() {
+    let command =
+        rsia_core::sandbox::ssh_agent::command(std::path::Path::new("/opt/rsia")).unwrap();
+    let output = rsia_core::sandbox::env::sanitize_with_author(
+        &[("SSH_AUTH_SOCK".to_owned(), "/host/agent.sock".to_owned())],
+        std::path::Path::new("/tmp/rsia-exec"),
+        None,
+        None,
+        None,
+        Some(rsia_core::sandbox::env::SshEnv {
+            command: &command,
+            auth_sock: "/tmp/rsia-exec/.a",
+        }),
+    );
+    assert_eq!(env_value(&output, "GIT_CONFIG_COUNT"), Some("8"));
+    assert_eq!(
+        env_value(&output, "GIT_CONFIG_VALUE_3"),
+        Some(command.as_str())
+    );
+    assert_eq!(
+        env_value(&output, "SSH_AUTH_SOCK"),
+        Some("/tmp/rsia-exec/.a")
+    );
+}
+
+#[test]
+fn without_ssh_the_git_block_disables_the_ssh_command() {
+    let output = rsia_core::sandbox::env::sanitize(
+        &[("SSH_AUTH_SOCK".to_owned(), "/host/agent.sock".to_owned())],
+        std::path::Path::new("/tmp/rsia-exec"),
+        None,
+    );
+    assert_eq!(env_value(&output, "GIT_CONFIG_VALUE_3"), Some("false"));
+    assert_eq!(env_value(&output, "SSH_AUTH_SOCK"), None);
+}
+
+#[test]
+fn the_credential_client_and_ssh_share_the_block() {
+    let helper = rsia_core::sandbox::credential::helper_value(std::path::Path::new("/opt/rsia"));
+    let command =
+        rsia_core::sandbox::ssh_agent::command(std::path::Path::new("/opt/rsia")).unwrap();
+    let output = rsia_core::sandbox::env::sanitize_with_author(
+        &[],
+        std::path::Path::new("/tmp/rsia-exec"),
+        None,
+        None,
+        Some(&helper),
+        Some(rsia_core::sandbox::env::SshEnv {
+            command: &command,
+            auth_sock: "/tmp/rsia-exec/.a",
+        }),
+    );
+    assert_eq!(env_value(&output, "GIT_CONFIG_COUNT"), Some("9"));
+    assert_eq!(
+        env_value(&output, "GIT_CONFIG_KEY_3"),
+        Some("core.sshCommand")
+    );
+    assert_eq!(
+        env_value(&output, "GIT_CONFIG_VALUE_3"),
+        Some(command.as_str())
+    );
+    assert_eq!(
+        env_value(&output, "GIT_CONFIG_KEY_8"),
+        Some("credential.helper")
+    );
+    assert_eq!(
+        env_value(&output, "SSH_AUTH_SOCK"),
+        Some("/tmp/rsia-exec/.a")
+    );
 }
 
 #[test]
