@@ -105,8 +105,11 @@ function checkHtml() {
     '/Users/',
   ]
   const specPattern = /spec\s+\d+/
+  const approvedAnalyticsId = 'G-YWVWR57BH5'
+  const approvedAnalyticsUrl = `https://www.googletagmanager.com/gtag/js?id=${approvedAnalyticsId}`
+  const measurementUrlPattern = /https:\/\/www\.googletagmanager\.com\/gtag\/js\?id=([A-Z0-9-]+)/g
+  const tagManagerPattern = /GTM-[A-Z0-9]+/g
   const trackerPatterns = [
-    'googletagmanager',
     'adsbygoogle',
     'google-analytics',
     'plausible.io',
@@ -132,6 +135,21 @@ function checkHtml() {
       if (text.includes(pattern)) {
         fail('third-party-script', `dist/${rel}`, `contains ${pattern}`)
       }
+    }
+    if (!text.includes(approvedAnalyticsUrl)) {
+      fail('analytics', `dist/${rel}`, `missing approved analytics loader ${approvedAnalyticsUrl}`)
+    }
+    const idCount = text.split(approvedAnalyticsId).length - 1
+    if (idCount < 2) {
+      fail('analytics', `dist/${rel}`, `expected loader and config for ${approvedAnalyticsId}`)
+    }
+    for (const match of text.matchAll(measurementUrlPattern)) {
+      if (match[1] !== approvedAnalyticsId) {
+        fail('analytics', `dist/${rel}`, `contains unapproved measurement ID ${match[1]}`)
+      }
+    }
+    for (const match of text.matchAll(tagManagerPattern)) {
+      fail('analytics', `dist/${rel}`, `contains tag manager ${match[0]}`)
     }
     for (const pattern of placeholders) {
       if (text.includes(pattern)) {

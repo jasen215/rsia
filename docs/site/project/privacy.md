@@ -1,20 +1,25 @@
 ---
 title: Privacy
-description: What the rsia documentation site does and does not collect, how theme preference and search work locally, and how GitHub Pages handles hosting logs.
+description: What the rsia documentation site collects, how Google Tag Manager is used, how theme preference and search work locally, and how GitHub Pages handles hosting logs.
 ---
 
 # Privacy
 
 This site is a static documentation site. It is built ahead of time and served as plain files. There is no application server, no account system, and no form.
 
+## Analytics
+
+The site uses Google Analytics 4 (measurement ID `G-YWVWR57BH5`) to measure how the documentation is used. The measurement script is loaded from `googletagmanager.com`. Google Analytics may receive the page you visited, the referring page, an approximate location derived from your IP address, and interaction events, and may set or read cookies in your browser.
+
+The project controls the analytics configuration; Google controls how it processes the resulting data. See the [Google Privacy Policy](https://policies.google.com/privacy). To avoid this measurement, block `googletagmanager.com` or disable JavaScript for this site; pages are still delivered as static HTML.
+
 ## What the site does not use
 
-- No analytics or usage measurement of any kind.
 - No advertising.
-- No third-party scripts, fonts, or embeds.
-- No cookies.
+- No third-party fonts or embeds other than the analytics script described above.
+- No account system, form, or newsletter signup.
 
-No request from this site is made to a third-party domain in order to render a page.
+Apart from the Google Analytics request described above, rendering a page makes no third-party request.
 
 ## Local storage
 

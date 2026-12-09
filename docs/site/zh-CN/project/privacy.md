@@ -1,20 +1,25 @@
 ---
 title: 隐私
-description: rsia 文档站收集什么、不收集什么，主题偏好与搜索如何在本地工作，以及 GitHub Pages 如何处理托管访问日志。
+description: rsia 文档站收集什么、如何使用 Google Tag Manager、主题偏好与搜索如何在本地工作，以及 GitHub Pages 如何处理托管访问日志。
 ---
 
 # 隐私
 
 本站是静态文档站。页面在构建时预先生成，以普通文件形式提供，没有应用服务器、没有账号系统，也没有表单。
 
+## 分析统计
+
+本站使用 Google Analytics 4（测量 ID `G-YWVWR57BH5`）统计文档的使用情况。统计脚本从 `googletagmanager.com` 加载。Google Analytics 可能收到你访问的页面、来源页面、根据 IP 地址推算的大致位置以及交互事件，也可能在浏览器中写入或读取 cookie。
+
+统计配置由本项目决定，Google 如何处理由此产生的数据由 Google 决定。详情见 [Google 隐私政策](https://policies.google.com/privacy)。如果不希望被统计，可以拦截 `googletagmanager.com` 或为本站禁用 JavaScript；页面仍以静态 HTML 形式提供。
+
 ## 本站不使用的东西
 
-- 不使用任何分析或使用量统计。
 - 不做广告。
-- 不加载第三方脚本、字体或嵌入内容。
-- 不使用 cookie。
+- 除上述统计脚本外，不加载第三方字体或嵌入内容。
+- 没有账号系统、表单或邮件订阅。
 
-渲染页面时，本站不会为获取内容而向任何第三方域名发起请求。
+除上述 Google Analytics 请求外，渲染页面不会发起第三方请求。
 
 ## 本地存储
 
