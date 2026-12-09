@@ -450,15 +450,10 @@ impl SandboxHandle {
         {
             return Err(SandboxError::SandboxUnavailable);
         }
-        if let Classified::RunnerFault { marker } =
-            classify(self.backend, capture.status, &capture.stderr.tail)
-        {
-            eprintln!(
-                "DIAG runner fault marker={marker} status={} stderr={} profile={}",
-                capture.status,
-                String::from_utf8_lossy(&capture.stderr.tail),
-                std::fs::read_to_string(exec_dir.join("profile.sb")).unwrap_or_default()
-            );
+        if matches!(
+            classify(self.backend, capture.status, &capture.stderr.tail),
+            Classified::RunnerFault { .. }
+        ) {
             return Err(SandboxError::SandboxUnavailable);
         }
         let totals = exact_capture_totals(&capture.stdout, &capture.stderr);

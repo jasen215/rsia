@@ -461,11 +461,8 @@ async fn execute(
     sandbox
         .execute(request, &ctx)
         .await
-        .map_err(|error: SandboxError| {
-            eprintln!("DIAG selftest execute error: {error:?}");
-            SelfTestFailure::RunnerFault {
-                detail: error.to_string(),
-            }
+        .map_err(|error: SandboxError| SelfTestFailure::RunnerFault {
+            detail: error.to_string(),
         })
 }
 
