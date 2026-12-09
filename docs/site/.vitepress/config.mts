@@ -2,6 +2,7 @@ import { defineConfig } from 'vitepress'
 
 const repository = 'https://github.com/jasen215/rsia'
 const releases = 'https://github.com/jasen215/rsia/releases'
+const gaMeasurementId = 'G-YWVWR57BH5'
 
 const searchTranslations = {
   translations: {
@@ -32,6 +33,22 @@ export default defineConfig({
   sitemap: { hostname: 'https://jasen215.github.io/rsia/' },
   head: [
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/rsia/favicon.svg' }],
+    // Google Analytics 4. The dataLayer has to exist before gtag.js runs, so
+    // the inline setup stays ahead of the async loader.
+    [
+      'script',
+      {},
+      `
+        window.dataLayer = window.dataLayer || [];
+        function gtag(){dataLayer.push(arguments);}
+        gtag('js', new Date());
+        gtag('config', '${gaMeasurementId}');
+      `,
+    ],
+    [
+      'script',
+      { async: '', src: `https://www.googletagmanager.com/gtag/js?id=${gaMeasurementId}` },
+    ],
   ],
   themeConfig: {
     siteTitle: 'rsia',
