@@ -21,6 +21,14 @@ fn main() -> ExitCode {
     {
         return ExitCode::from(rsia_cli::commands::cred_client::run_blocking(&args[1..]));
     }
+    if args
+        .first()
+        .is_some_and(|first| first == rsia_cli::commands::sandbox_connect::SUBCOMMAND)
+    {
+        return ExitCode::from(rsia_cli::commands::sandbox_connect::run_blocking(
+            &args[1..],
+        ));
+    }
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => {

@@ -31,6 +31,7 @@ pub mod permissions;
 pub mod provider;
 pub(crate) mod provider_config;
 pub mod provider_manage;
+pub mod sandbox_connect;
 pub mod service;
 pub mod session;
 pub mod setup;

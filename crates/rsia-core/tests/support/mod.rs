@@ -226,6 +226,8 @@ pub mod fs;
 pub mod gate_fixtures;
 pub mod policy;
 pub mod policy_clock;
+pub mod proxy;
 pub mod sandbox;
 pub mod shell;
+pub mod ssh;
 pub mod tools;

@@ -28,6 +28,8 @@ pub mod ruleset;
 pub mod selftest;
 pub mod service;
 mod service_support;
+pub mod socket;
+pub mod ssh_agent;
 pub mod status;
 pub mod text;
 pub mod types;

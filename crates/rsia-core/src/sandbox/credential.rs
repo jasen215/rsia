@@ -22,8 +22,7 @@ pub const SUBCOMMAND: &str = "__cred-client";
 /// See [`SUBCOMMAND`] for the cross-crate pin.
 pub const SOCKET_NAME: &str = ".c";
 
-/// The libc `sun_path` bound, including the terminating NUL.
-pub const SUN_PATH_MAX: usize = 103;
+pub use super::socket::SUN_PATH_MAX;
 
 /// The host executable the listener asks for a token when none is configured.
 pub const DEFAULT_GH: &str = "gh";
@@ -67,18 +66,7 @@ pub fn helper_value(cli: &Path) -> String {
 
 /// One execution's credential listener.
 #[cfg(unix)]
-pub struct CredentialForwarder {
-    task: tokio::task::JoinHandle<()>,
-    socket: PathBuf,
-}
-
-#[cfg(unix)]
-impl Drop for CredentialForwarder {
-    fn drop(&mut self) {
-        self.task.abort();
-        let _ = std::fs::remove_file(&self.socket);
-    }
-}
+pub type CredentialForwarder = super::socket::ExecSocket;
 
 /// The non-Unix placeholder; no sandbox backend uses forwarding there.
 #[cfg(not(unix))]
@@ -104,15 +92,7 @@ pub async fn spawn_with_timeout(
     gh: PathBuf,
     timeout: Duration,
 ) -> std::io::Result<CredentialForwarder> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let listener = tokio::net::UnixListener::bind(socket)?;
-    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
-    let task = tokio::spawn(serve(listener, gh, timeout));
-    Ok(CredentialForwarder {
-        task,
-        socket: socket.to_path_buf(),
-    })
+    super::socket::ExecSocket::spawn(socket, move |listener| serve(listener, gh, timeout)).await
 }
 
 /// [`spawn`] on a platform with no sandbox socket transport.
