@@ -19,6 +19,7 @@ fn ruleset(write: PathBuf) -> RuleSet {
         deny: vec![],
         temp_root: PathBuf::from("/tmp"),
         mode: SandboxMode::WorkspaceWrite,
+        tool: None,
     }
 }
 
@@ -331,4 +332,128 @@ async fn the_sandbox_gitconfig_is_absent_for_an_agent_identity() {
         email: "scout@rsia.invalid".to_owned(),
     });
     assert_eq!(handle.execute(request, &ctx).await.unwrap().status, 0);
+}
+
+fn forwarding_ruleset(workspace: PathBuf, tool: Option<PathBuf>) -> RuleSet {
+    RuleSet {
+        read: vec![workspace.clone()],
+        write: vec![workspace],
+        deny: vec![],
+        temp_root: PathBuf::from("/tmp"),
+        mode: SandboxMode::WorkspaceWrite,
+        tool,
+    }
+}
+
+fn env_probe_launcher(root: &std::path::Path) -> Launcher {
+    launcher_script(
+        root,
+        "printf 'count=%s\\n' \"$GIT_CONFIG_COUNT\"; printf 'value=%s\\n' \"$GIT_CONFIG_VALUE_8\"; if [ -S \"$HOME/.c\" ]; then echo socket=present; else echo socket=absent; fi",
+    )
+}
+
+#[tokio::test]
+async fn workspace_write_with_a_tool_exposes_the_credential_helper() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("w");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let tool = root.path().join("rsia");
+    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Seatbelt,
+        env_probe_launcher(root.path()),
+        forwarding_ruleset(workspace, Some(tool)),
+        root.path().join("data"),
+        NetworkEgress::Deny,
+    );
+    let output = execute(&handle).await.unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("count=9"), "{text}");
+    assert!(text.contains("__cred-client"), "{text}");
+    assert!(text.contains("socket=present"), "{text}");
+}
+
+#[tokio::test]
+async fn read_only_creates_no_socket_and_no_client() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("w");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let tool = root.path().join("rsia");
+    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+    let mut set = forwarding_ruleset(workspace, Some(tool));
+    set.mode = SandboxMode::ReadOnly;
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Seatbelt,
+        env_probe_launcher(root.path()),
+        set,
+        root.path().join("data"),
+        NetworkEgress::Deny,
+    );
+    let text = String::from_utf8_lossy(&execute(&handle).await.unwrap().stdout).into_owned();
+    assert!(text.contains("count=8"), "{text}");
+    assert!(!text.contains("__cred-client"), "{text}");
+    assert!(text.contains("socket=absent"), "{text}");
+}
+
+#[tokio::test]
+async fn a_missing_tool_disables_forwarding() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("w");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Seatbelt,
+        env_probe_launcher(root.path()),
+        forwarding_ruleset(workspace, None),
+        root.path().join("data"),
+        NetworkEgress::Deny,
+    );
+    let text = String::from_utf8_lossy(&execute(&handle).await.unwrap().stdout).into_owned();
+    assert!(text.contains("count=8"), "{text}");
+}
+
+#[tokio::test]
+async fn an_over_long_socket_path_disables_forwarding() {
+    let root = tempfile::tempdir().unwrap();
+    let deep = root.path().join("d".repeat(100));
+    let workspace = deep.join("w");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let tool = root.path().join("rsia");
+    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Seatbelt,
+        env_probe_launcher(root.path()),
+        forwarding_ruleset(workspace, Some(tool)),
+        deep.join("data"),
+        NetworkEgress::Deny,
+    );
+    let text = String::from_utf8_lossy(&execute(&handle).await.unwrap().stdout).into_owned();
+    assert!(text.contains("count=8"), "{text}");
+    assert!(text.contains("socket=absent"), "{text}");
+}
+
+#[tokio::test]
+async fn the_socket_and_exec_directory_are_removed_after_execution() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("w");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let tool = root.path().join("rsia");
+    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+    let data = root.path().join("data");
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Seatbelt,
+        launcher_script(root.path(), "true"),
+        forwarding_ruleset(workspace, Some(tool)),
+        data.clone(),
+        NetworkEgress::Deny,
+    );
+    execute(&handle).await.unwrap();
+    let exec_root = data.join("tmp/exec");
+    assert!(
+        exec_root.exists(),
+        "the execution must have created the exec root"
+    );
+    let leftovers = std::fs::read_dir(&exec_root)
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert_eq!(leftovers, 0, "the exec directory must be removed");
 }

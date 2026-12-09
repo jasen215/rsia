@@ -224,6 +224,7 @@ fn an_external_rule_cannot_reopen_a_login_token_path() {
         SandboxMode::WorkspaceWrite,
         &paths_for(&root),
         &env,
+        None,
     )
     .unwrap();
     assert_eq!(set.access(&gh.join("hosts.yml")), PathAccess::Denied);
@@ -576,6 +577,7 @@ fn the_most_specific_root_decides_access() {
         SandboxMode::WorkspaceWrite,
         &paths,
         &env,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -670,6 +672,7 @@ fn a_nested_read_root_under_a_write_root_is_not_reported_writable() {
         SandboxMode::WorkspaceWrite,
         &paths,
         &env,
+        None,
     )
     .unwrap();
     assert!(!ruleset.is_writable(&std::fs::canonicalize(&secret).unwrap(), &ruleset.write));
@@ -703,6 +706,7 @@ fn a_missing_external_root_is_skipped_instead_of_failing_the_ruleset() {
         SandboxMode::WorkspaceWrite,
         &paths_for(&root),
         &env,
+        None,
     )
     .expect("one stale external root must not fail every shell call");
     assert!(
@@ -740,6 +744,7 @@ fn a_symlink_at_the_stored_external_path_is_skipped() {
         SandboxMode::WorkspaceWrite,
         &paths_for(&root),
         &env,
+        None,
     )
     .expect("a symlinked external root is skipped, not fatal");
     assert!(!ruleset.read.iter().any(|path| path == &stored));
@@ -772,6 +777,7 @@ fn an_escalated_tmp_root_folds_to_the_physical_path() {
             SandboxMode::WorkspaceWrite,
             &paths_for(&root),
             &env,
+            None,
         )
         .unwrap();
         assert!(
@@ -1139,6 +1145,7 @@ fn the_git_block_is_unchanged_and_the_agent_identity_adds_four_variables() {
         std::path::Path::new("/tmp/rsia-exec"),
         None,
         Some(&author),
+        None,
     );
     assert_eq!(env_value(&with, "GIT_CONFIG_COUNT"), Some("8"));
     assert_eq!(env_value(&with, "GIT_AUTHOR_NAME"), Some("Scout"));
@@ -1157,6 +1164,58 @@ fn the_git_block_is_unchanged_and_the_agent_identity_adds_four_variables() {
         .map(|(key, _)| key.as_str())
         .collect();
     assert_eq!(identity.len(), 4, "{identity:?}");
+}
+
+#[test]
+fn the_git_block_appends_the_credential_client_at_the_tail() {
+    let helper = rsia_core::sandbox::credential::helper_value(std::path::Path::new("/opt/rsia"));
+    let output = rsia_core::sandbox::env::sanitize_with_author(
+        &[],
+        std::path::Path::new("/tmp/rsia-exec"),
+        None,
+        None,
+        Some(&helper),
+    );
+    assert_eq!(env_value(&output, "GIT_CONFIG_COUNT"), Some("9"));
+    assert_eq!(
+        env_value(&output, "GIT_CONFIG_KEY_0"),
+        Some("credential.helper")
+    );
+    assert_eq!(env_value(&output, "GIT_CONFIG_VALUE_0"), Some(""));
+    assert_eq!(
+        env_value(&output, "GIT_CONFIG_KEY_8"),
+        Some("credential.helper")
+    );
+    assert_eq!(
+        env_value(&output, "GIT_CONFIG_VALUE_8"),
+        Some("!f() { exec '/opt/rsia' __cred-client \"$@\"; }; f")
+    );
+}
+
+#[test]
+fn a_client_path_with_spaces_and_quotes_stays_one_word() {
+    let helper = rsia_core::sandbox::credential::helper_value(std::path::Path::new(
+        "/opt/my tools/o'brien/rsia",
+    ));
+    let output = rsia_core::sandbox::env::sanitize_with_author(
+        &[],
+        std::path::Path::new("/tmp/rsia-exec"),
+        None,
+        None,
+        Some(&helper),
+    );
+    assert_eq!(
+        env_value(&output, "GIT_CONFIG_VALUE_8"),
+        Some("!f() { exec '/opt/my tools/o'\\''brien/rsia' __cred-client \"$@\"; }; f")
+    );
+}
+
+#[test]
+fn without_a_client_the_git_block_is_unchanged() {
+    let output =
+        rsia_core::sandbox::env::sanitize(&[], std::path::Path::new("/tmp/rsia-exec"), None);
+    assert_eq!(env_value(&output, "GIT_CONFIG_COUNT"), Some("8"));
+    assert_eq!(env_value(&output, "GIT_CONFIG_KEY_8"), None);
 }
 
 #[test]
@@ -1194,4 +1253,52 @@ fn an_inherited_git_variable_cannot_survive_sanitize() {
         rsia_core::sandbox::env::validate_passthrough(&["GIT_CONFIG_COUNT".to_owned()]).is_err()
     );
     assert_eq!(env_value(&output, "GIT_CONFIG_COUNT"), Some("8"));
+}
+
+#[test]
+fn a_tool_path_joins_the_read_set_and_is_recorded() {
+    let (root, rw, _, env) = fixture();
+    let tool = root.path().join("rsia");
+    std::fs::write(&tool, b"#!/bin/sh\n").unwrap();
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let set = RuleSet::build_with_external(
+        &SandboxConfig::default(),
+        &roots,
+        &[],
+        SandboxMode::WorkspaceWrite,
+        &paths_for(&root),
+        &env,
+        Some(&tool),
+    )
+    .unwrap();
+    let canonical = std::fs::canonicalize(&tool).unwrap();
+    assert_eq!(set.tool.as_deref(), Some(canonical.as_path()));
+    assert!(set.read.contains(&canonical));
+    assert_eq!(set.access(&canonical), PathAccess::Read);
+}
+
+#[test]
+fn a_missing_tool_path_leaves_the_tool_unset() {
+    let (root, rw, _, env) = fixture();
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let set = RuleSet::build_with_external(
+        &SandboxConfig::default(),
+        &roots,
+        &[],
+        SandboxMode::WorkspaceWrite,
+        &paths_for(&root),
+        &env,
+        Some(&root.path().join("missing-rsia")),
+    )
+    .unwrap();
+    assert!(set.tool.is_none());
+    assert!(!set.read.iter().any(|path| path.ends_with("missing-rsia")));
 }

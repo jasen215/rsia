@@ -14,6 +14,7 @@ pub mod channel;
 pub mod chat;
 pub mod client;
 pub mod config;
+pub mod cred_client;
 pub mod credential;
 pub mod cron;
 pub mod daemon;

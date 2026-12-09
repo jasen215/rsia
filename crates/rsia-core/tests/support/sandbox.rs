@@ -63,6 +63,12 @@ fn fixture_with_config_and_host_author(
     std::fs::create_dir_all(data.join("tmp")).unwrap();
     std::fs::create_dir_all(data.join("run")).unwrap();
     std::fs::write(data.join("run/daemon.sock"), b"").unwrap();
+    let gh = root.path().join("gh");
+    std::fs::write(&gh, "#!/bin/sh\nexit 1\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let service = SandboxService::new(
         config,
         SandboxPaths {
@@ -77,7 +83,8 @@ fn fixture_with_config_and_host_author(
         },
         std::sync::Arc::new(rsia_core::sandbox::NoopAudit),
     )
-    .with_test_host_author(host_author);
+    .with_test_host_author(host_author)
+    .with_test_credential_gh(gh);
     Fixture {
         root,
         workspace,
@@ -85,6 +92,23 @@ fn fixture_with_config_and_host_author(
         data,
         service,
     }
+}
+
+/// A fixture whose forwarding uses `cli` and a fake `gh` that prints `token`.
+pub fn fixture_with_forwarding(
+    platform: Platform,
+    config: SandboxConfig,
+    cli: std::path::PathBuf,
+    token: &str,
+) -> Fixture {
+    let mut fixture = fixture_with_config(platform, config);
+    let gh = fixture.root.path().join("gh-ok");
+    std::fs::write(&gh, format!("#!/bin/sh\nprintf '%s\\n' '{token}'\n")).unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let service = fixture.service;
+    fixture.service = service.with_test_cli(Some(cli)).with_test_credential_gh(gh);
+    fixture
 }
 
 /// The primary writable root plus one read-only root.
@@ -105,11 +129,17 @@ pub fn roots(fixture: &Fixture) -> Vec<WorkspaceRoot> {
 
 /// Probe the fixture and return the selected session.
 pub async fn session(fixture: &Fixture, mode: SandboxMode) -> rsia_core::sandbox::SandboxSession {
-    fixture
+    let session = fixture
         .service
         .prepare(&roots(fixture), mode)
         .await
-        .expect("probe")
+        .expect("probe");
+    assert!(
+        session.sandbox.is_some(),
+        "no backend selected; attempts: {:?}",
+        session.report.attempts
+    );
+    session
 }
 
 /// Run `argv` inside the session with no extra environment.
@@ -410,11 +440,18 @@ pub async fn assert_hostile_git_config_is_neutralized(
             "{key}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout).trim_end_matches('\n'),
-            expected,
-            "{key}"
-        );
+        let value = String::from_utf8_lossy(&output.stdout);
+        let value = value.trim_end_matches('\n');
+        if key == "credential.helper" {
+            // The reset stays at index 0; with forwarding enabled the last
+            // value is the rsia client, never the repository's helper.
+            assert!(
+                value.is_empty() || value.contains("__cred-client"),
+                "{value}"
+            );
+        } else {
+            assert_eq!(value, expected, "{key}");
+        }
     }
 
     let status = run(session, &[&git, "status", "--porcelain"], workspace).await;

@@ -21,6 +21,7 @@ use super::bridge::{AlwaysReadyBridge, BridgeProbe, SystemBridgeProbe, locate_su
 use super::cache::{ProbeCache, ProbeKey};
 use super::clock::{Clock, SystemClock};
 use super::config::{NetworkPolicy, SandboxConfig};
+use super::credential;
 use super::env::{EnvView, SystemEnv};
 use super::full_probe::{ProbeContext, ProbeResult, full_probe};
 use super::git::{HostAuthorProbe, SystemHostAuthorProbe};
@@ -60,9 +61,9 @@ impl SandboxSession {
 /// A missing supervisor resolves to the bare name so the spawn fails at
 /// preflight time with the fixed `supervisor` step, rather than silently
 /// skipping the bridge.
-fn system_bridge_probe() -> Arc<dyn BridgeProbe> {
+fn system_bridge_probe(supervisor: Option<PathBuf>) -> Arc<dyn BridgeProbe> {
     Arc::new(SystemBridgeProbe {
-        supervisor: locate_supervisor().unwrap_or_else(|| PathBuf::from("rsia")),
+        supervisor: supervisor.unwrap_or_else(|| PathBuf::from("rsia")),
     })
 }
 
@@ -99,6 +100,8 @@ pub struct SandboxService {
     audit: Arc<dyn SandboxAuditSink>,
     bridge: Arc<dyn BridgeProbe>,
     host_author: Arc<dyn HostAuthorProbe>,
+    cli: Option<PathBuf>,
+    credential_gh: PathBuf,
     cheap: Mutex<Option<Arc<ProbeReport>>>,
     cache: ProbeCache,
     children: Mutex<HashMap<BlobRef, Arc<SandboxService>>>,
@@ -114,6 +117,8 @@ struct Seams {
     audit: Arc<dyn SandboxAuditSink>,
     bridge: Arc<dyn BridgeProbe>,
     host_author: Arc<dyn HostAuthorProbe>,
+    cli: Option<PathBuf>,
+    credential_gh: PathBuf,
 }
 
 impl SandboxService {
@@ -131,6 +136,7 @@ impl SandboxService {
             Arc::clone(&locator),
             paths.clone(),
         ));
+        let cli = locate_supervisor();
         Self::with_parts(
             config,
             paths,
@@ -141,8 +147,10 @@ impl SandboxService {
                 env: Arc::new(SystemEnv),
                 clock: Arc::new(SystemClock),
                 audit,
-                bridge: system_bridge_probe(),
+                bridge: system_bridge_probe(cli.clone()),
                 host_author: Arc::new(SystemHostAuthorProbe::default()),
+                cli,
+                credential_gh: PathBuf::from(credential::DEFAULT_GH),
             },
         )
     }
@@ -164,6 +172,8 @@ impl SandboxService {
                 audit: Arc::new(NoopAudit),
                 bridge: Arc::new(AlwaysReadyBridge),
                 host_author: Arc::new(SystemHostAuthorProbe::default()),
+                cli: locate_supervisor(),
+                credential_gh: PathBuf::from(credential::DEFAULT_GH),
             },
         )
     }
@@ -194,6 +204,8 @@ impl SandboxService {
                 audit: Arc::new(NoopAudit),
                 bridge: Arc::new(AlwaysReadyBridge),
                 host_author: Arc::new(SystemHostAuthorProbe::default()),
+                cli: locate_supervisor(),
+                credential_gh: PathBuf::from(credential::DEFAULT_GH),
             },
         )
     }
@@ -224,6 +236,8 @@ impl SandboxService {
                 audit: Arc::new(NoopAudit),
                 bridge: Arc::new(AlwaysReadyBridge),
                 host_author: Arc::new(SystemHostAuthorProbe::default()),
+                cli: locate_supervisor(),
+                credential_gh: PathBuf::from(credential::DEFAULT_GH),
             },
         )
     }
@@ -258,6 +272,22 @@ impl SandboxService {
         self
     }
 
+    /// Replace the resolved `rsia` executable on a service this test built.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_test_cli(mut self, cli: Option<PathBuf>) -> Self {
+        self.cli = cli;
+        self
+    }
+
+    /// Replace the host `gh` executable on a service this test built.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_test_credential_gh(mut self, gh: PathBuf) -> Self {
+        self.credential_gh = gh;
+        self
+    }
+
     fn with_parts(
         config: SandboxConfig,
         paths: SandboxPaths,
@@ -275,6 +305,8 @@ impl SandboxService {
             audit: seams.audit,
             bridge: seams.bridge,
             host_author: seams.host_author,
+            cli: seams.cli,
+            credential_gh: seams.credential_gh,
             cheap: Mutex::new(None),
             cache: ProbeCache::new(),
             children: Mutex::new(HashMap::new()),
@@ -338,6 +370,8 @@ impl SandboxService {
                 audit: Arc::clone(&self.audit),
                 bridge: Arc::clone(&self.bridge),
                 host_author: Arc::clone(&self.host_author),
+                cli: self.cli.clone(),
+                credential_gh: self.credential_gh.clone(),
             },
         ));
         let mut children = self
@@ -484,10 +518,14 @@ impl SandboxService {
             mode,
             &self.paths,
             self.env.as_ref(),
+            self.cli.as_deref(),
         )?;
-        let builder = self
-            .builder
-            .build(&self.config, Arc::clone(&self.host_author));
+        let builder = self.builder.build(
+            &self.config,
+            Arc::clone(&self.host_author),
+            self.cli.as_deref(),
+            &self.credential_gh,
+        );
         let sandbox = builder
             .build(session.report.selected, &ruleset, &self.config)
             .map_err(|reason| ProbeError::Io {
@@ -537,9 +575,12 @@ impl SandboxService {
             Some(proxy) => (Some(proxy.endpoint), proxy.bridge_socket),
             None => (None, None),
         };
-        let builder = self
-            .builder
-            .build(&self.config, Arc::clone(&self.host_author));
+        let builder = self.builder.build(
+            &self.config,
+            Arc::clone(&self.host_author),
+            self.cli.as_deref(),
+            &self.credential_gh,
+        );
         let result = full_probe(
             &self.config,
             roots,
@@ -555,6 +596,7 @@ impl SandboxService {
                 proxy: endpoint,
                 bridge: self.bridge.as_ref(),
                 bridge_socket,
+                tool: self.cli.as_deref(),
             },
         )
         .await?;
@@ -571,12 +613,37 @@ impl SandboxService {
 
 #[cfg(test)]
 mod tests {
-    use super::egress_matches;
+    use std::path::{Path, PathBuf};
+
+    use super::{PlatformInfo, SandboxPaths, SandboxService, egress_matches};
     use crate::sandbox::{
-        BackendPreference, NetworkEgress, ProbeReport, SandboxBackend, SandboxConfig,
+        BackendPreference, NetworkEgress, Platform, ProbeReport, SandboxBackend, SandboxConfig,
         SandboxDimensions,
     };
     use rsia_extension::SandboxEnforcement;
+
+    #[test]
+    fn the_test_seams_store_the_cli_and_gh_paths() {
+        let service = SandboxService::for_test_with_launcher(
+            SandboxConfig::default(),
+            SandboxPaths {
+                data_root: PathBuf::from("/t/data"),
+                socket: PathBuf::from("/t/s.sock"),
+            },
+            PlatformInfo {
+                platform: Platform::Linux,
+                kernel: None,
+                os: "linux".into(),
+                container: None,
+            },
+            PathBuf::from("/t/fake-bwrap"),
+        )
+        .with_test_cli(Some(PathBuf::from("/opt/rsia")))
+        .with_test_credential_gh(PathBuf::from("/opt/gh"));
+
+        assert_eq!(service.cli.as_deref(), Some(Path::new("/opt/rsia")));
+        assert_eq!(service.credential_gh, PathBuf::from("/opt/gh"));
+    }
 
     fn probe_report(config: &SandboxConfig) -> ProbeReport {
         ProbeReport {

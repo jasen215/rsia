@@ -136,6 +136,9 @@ pub struct RuleSet {
     pub temp_root: PathBuf,
     /// The sandbox mode this ruleset was built for.
     pub mode: SandboxMode,
+    /// The canonical `rsia` executable that hosts the credential client,
+    /// when one was resolved.
+    pub tool: Option<PathBuf>,
 }
 
 impl RuleSet {
@@ -154,14 +157,15 @@ impl RuleSet {
         paths: &SandboxPaths,
         env: &dyn EnvView,
     ) -> Result<Self, ProbeError> {
-        Self::build_with_external(config, workspace_roots, &[], mode, paths, env)
+        Self::build_with_external(config, workspace_roots, &[], mode, paths, env, None)
     }
 
     /// Build the ruleset for one workspace, mode, and external root set.
     ///
     /// An `Ro` external root joins `read`; an `Rw` root joins `read` and, when
     /// the mode is writable, `write`. `ReadOnly` mode drops every write grant,
-    /// including an `Rw` rule.
+    /// including an `Rw` rule. A `tool` executable is canonicalized and joins
+    /// `read`; a path that is absent leaves [`RuleSet::tool`] empty.
     ///
     /// # Errors
     ///
@@ -176,6 +180,7 @@ impl RuleSet {
         mode: SandboxMode,
         paths: &SandboxPaths,
         env: &dyn EnvView,
+        tool: Option<&Path>,
     ) -> Result<Self, ProbeError> {
         let writable = !matches!(mode, SandboxMode::ReadOnly);
         let mut read = Vec::new();
@@ -228,6 +233,11 @@ impl RuleSet {
             }
         }
 
+        let tool = tool.and_then(canonical_if_present);
+        if let Some(path) = &tool {
+            read.push(path.clone());
+        }
+
         read.extend(optional_canonical(roots::system_baseline()));
         read.extend(optional_canonical(roots::version_manager_roots(env)));
         dedupe(&mut read);
@@ -239,6 +249,7 @@ impl RuleSet {
             deny: build_deny(env, paths),
             temp_root: paths.data_root.join("tmp"),
             mode,
+            tool,
         })
     }
 
