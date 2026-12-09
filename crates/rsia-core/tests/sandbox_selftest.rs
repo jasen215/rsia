@@ -377,6 +377,7 @@ async fn a_fake_backend_that_reads_the_denied_canary_is_reported_unavailable() {
             proxy: None,
             bridge: &rsia_core::sandbox::AlwaysReadyBridge,
             bridge_socket: None,
+            tool: None,
         },
     )
     .await

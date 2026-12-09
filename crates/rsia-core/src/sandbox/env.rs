@@ -131,20 +131,24 @@ pub fn sanitize(
     sandbox_tmp: &Path,
     proxy: Option<ProxyEndpoint>,
 ) -> Vec<(String, String)> {
-    sanitize_with_author(env, sandbox_tmp, proxy, None)
+    sanitize_with_author(env, sandbox_tmp, proxy, None, None)
 }
 
 /// [`sanitize`] with an optional agent identity.
 ///
 /// The four `GIT_AUTHOR_*`/`GIT_COMMITTER_*` variables are added after the
 /// sanitized-prefix sweep, so an inherited `GIT_AUTHOR_*` can never survive:
-/// the agent value wins.
+/// the agent value wins. `credential_client` is the finished
+/// `credential.helper` value from `credential::helper_value`; when present it
+/// appends one pair at the tail of the command-scope block. This module never
+/// names the client subcommand or quotes the cli path itself.
 #[must_use]
 pub fn sanitize_with_author(
     env: &[(String, String)],
     sandbox_tmp: &Path,
     proxy: Option<ProxyEndpoint>,
     git_author: Option<&GitAuthor>,
+    credential_client: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut kept: Vec<(String, String)> = env
         .iter()
@@ -173,7 +177,10 @@ pub fn sanitize_with_author(
             .iter()
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
     );
-    kept.push(("GIT_CONFIG_COUNT".to_owned(), GIT_CONFIG.len().to_string()));
+    kept.push((
+        "GIT_CONFIG_COUNT".to_owned(),
+        (GIT_CONFIG.len() + usize::from(credential_client.is_some())).to_string(),
+    ));
     kept.extend(
         GIT_CONFIG
             .iter()
@@ -185,6 +192,14 @@ pub fn sanitize_with_author(
                 ]
             }),
     );
+    if let Some(client) = credential_client {
+        let index = GIT_CONFIG.len();
+        kept.push((
+            format!("GIT_CONFIG_KEY_{index}"),
+            "credential.helper".to_owned(),
+        ));
+        kept.push((format!("GIT_CONFIG_VALUE_{index}"), client.to_owned()));
+    }
     if let Some(author) = git_author {
         kept.extend(
             super::git::agent_env(author)

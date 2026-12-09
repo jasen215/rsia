@@ -24,6 +24,7 @@ fn ruleset() -> RuleSet {
         ],
         temp_root: PathBuf::from("/data/tmp"),
         mode: SandboxMode::WorkspaceWrite,
+        tool: None,
     }
 }
 
@@ -265,6 +266,7 @@ fn bwrap_does_not_rebind_devices_the_private_dev_already_owns() {
         deny: Vec::new(),
         temp_root: PathBuf::from("/data/tmp"),
         mode: SandboxMode::WorkspaceWrite,
+        tool: None,
     };
     let args = bwrap::arguments(
         &launcher(Some("0.9.0")),
@@ -360,6 +362,7 @@ fn bwrap_reopens_a_read_only_parent_before_its_nested_write_root() {
         deny: Vec::new(),
         temp_root: PathBuf::from("/data/tmp"),
         mode: SandboxMode::WorkspaceWrite,
+        tool: None,
     };
     let args = bwrap::arguments(
         &launcher(Some("0.9.0")),
@@ -395,6 +398,7 @@ fn bwrap_read_only_binds_git_after_every_write_root() {
         deny: Vec::new(),
         temp_root: PathBuf::from("/data/tmp"),
         mode: SandboxMode::WorkspaceWrite,
+        tool: None,
     };
     let args = bwrap::arguments(
         &launcher(Some("0.9.0")),
@@ -417,6 +421,7 @@ fn nested(read: &[&str], write: &[&str]) -> RuleSet {
         deny: Vec::new(),
         temp_root: PathBuf::from("/data/tmp"),
         mode: SandboxMode::WorkspaceWrite,
+        tool: None,
     }
 }
 

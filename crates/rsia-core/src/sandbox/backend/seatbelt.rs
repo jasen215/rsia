@@ -440,6 +440,7 @@ mod tests {
             deny: Vec::new(),
             temp_root: std::path::PathBuf::from("/tmp"),
             mode: SandboxMode::WorkspaceWrite,
+            tool: None,
         }
     }
 
@@ -465,6 +466,7 @@ mod tests {
             deny: Vec::new(),
             temp_root: root.path().join("tmp"),
             mode: SandboxMode::ReadOnly,
+            tool: None,
         };
         let path = write_profile(
             root.path(),

@@ -15,6 +15,7 @@ use rsia_extension::{
     CallCtx, ProxyEndpoint, Sandbox, SandboxCaptureTotals, SandboxEnforcement, SandboxError,
     SandboxOutput, SandboxRequest, SeamFuture,
 };
+use rsia_protocol::SandboxMode;
 use tokio::process::Command;
 
 use crate::process::capture::CapturedStream;
@@ -25,6 +26,7 @@ use super::bridge::{
     stderr_has_bridge_prefix,
 };
 use super::classify::{Classified, classify};
+use super::credential;
 use super::env;
 use super::git::{self, HostAuthor, HostAuthorProbe};
 use super::launcher::{Launcher, Locator};
@@ -77,6 +79,8 @@ pub struct SystemCandidateBuilder {
     pub supervisor: Option<PathBuf>,
     /// The host identity probe every handle this builder creates uses.
     pub host_author: Arc<dyn HostAuthorProbe>,
+    /// The host `gh` executable the credential listener queries.
+    pub credential_gh: PathBuf,
 }
 
 impl CandidateBuilder for SystemCandidateBuilder {
@@ -111,6 +115,7 @@ impl CandidateBuilder for SystemCandidateBuilder {
             HandleSeams {
                 supervisor: self.supervisor.clone(),
                 host_author: self.host_author.clone(),
+                credential_gh: self.credential_gh.clone(),
             },
         )))
     }
@@ -164,13 +169,32 @@ pub struct SandboxHandle {
     supervisor: Option<PathBuf>,
     /// The host identity probe one execution uses.
     host_author: Arc<dyn HostAuthorProbe>,
+    /// The host `gh` executable the credential listener queries.
+    credential_gh: PathBuf,
 }
 
-/// The non-policy seams a handle carries: one optional supervisor executable
-/// and one host identity probe.
+/// The non-policy seams a handle carries: the supervisor executable, the host
+/// identity probe, and the host `gh` executable the credential listener queries.
 struct HandleSeams {
     supervisor: Option<PathBuf>,
     host_author: Arc<dyn HostAuthorProbe>,
+    credential_gh: PathBuf,
+}
+
+/// One execution's time and capture budget.
+#[derive(Clone, Copy)]
+struct ExecLimits {
+    timeout_ms: u64,
+    max_output_bytes: usize,
+    grace_ms: u64,
+}
+
+/// One execution's credential client and the listener that backs it.
+struct CredentialPlan {
+    /// The finished `credential.helper` value the child receives.
+    client: String,
+    /// Keeps the listener alive for the execution; dropping it aborts.
+    _forwarder: credential::CredentialForwarder,
 }
 
 /// One process the handle starts: a launcher directly, or the supervisor that
@@ -203,6 +227,7 @@ impl SandboxHandle {
         let HandleSeams {
             supervisor,
             host_author,
+            credential_gh,
         } = seams;
         Self {
             backend,
@@ -218,6 +243,7 @@ impl SandboxHandle {
             scratch_tmp: config.scratch_tmp,
             supervisor,
             host_author,
+            credential_gh,
         }
     }
 
@@ -267,6 +293,7 @@ impl SandboxHandle {
             HandleSeams {
                 supervisor: None,
                 host_author: Arc::new(git::NoHostAuthorProbe),
+                credential_gh: PathBuf::from(credential::DEFAULT_GH),
             },
         )
     }
@@ -290,6 +317,7 @@ impl SandboxHandle {
             HandleSeams {
                 supervisor: None,
                 host_author: Arc::new(git::NoHostAuthorProbe),
+                credential_gh: PathBuf::from(credential::DEFAULT_GH),
             },
         )
     }
@@ -324,15 +352,58 @@ impl SandboxHandle {
         write_host_gitconfig(&exec_dir, host_author.as_ref()).map_err(|error| {
             setup_failed(&exec_dir, &error, "could not write the sandbox gitconfig")
         })?;
-        self.launch(
-            &request,
-            &exec_dir,
+        let sandbox_tmp = self.sandbox_tmp(&exec_dir)?;
+        let credentials = self.credential_plan(&exec_dir).await;
+        let child_env = env::sanitize_with_author(
+            &request.env,
+            &sandbox_tmp,
+            self.child_proxy_endpoint(&request),
+            request.git_author.as_ref(),
+            credentials.as_ref().map(|plan| plan.client.as_str()),
+        );
+        let limits = ExecLimits {
             timeout_ms,
             max_output_bytes,
             grace_ms,
-            cancel,
-        )
-        .await
+        };
+        self.launch(&request, &exec_dir, child_env, limits, cancel)
+            .await
+    }
+
+    /// The credential client this execution exposes, or `None`.
+    ///
+    /// Forwarding is derived, never configured: it requires `workspace_write`,
+    /// a resolved `rsia` executable, and a socket path that fits
+    /// `sun_path`. Every refusal logs one fixed reason and leaves the
+    /// execution running with the plain git block.
+    async fn credential_plan(&self, exec_dir: &Path) -> Option<CredentialPlan> {
+        if self.ruleset.mode != SandboxMode::WorkspaceWrite {
+            return None;
+        }
+        let Some(tool) = self.ruleset.tool.as_deref() else {
+            tracing::info!(reason = "cli_missing", "git.credential.forward_disabled");
+            return None;
+        };
+        if !tool.is_file() {
+            tracing::info!(reason = "not_readable", "git.credential.forward_disabled");
+            return None;
+        }
+        let socket = exec_dir.join(credential::SOCKET_NAME);
+        if socket.as_os_str().len() + 1 > credential::SUN_PATH_MAX {
+            tracing::info!(reason = "path_too_long", "git.credential.forward_disabled");
+            return None;
+        }
+        let forwarder = match credential::spawn(&socket, self.credential_gh.clone()).await {
+            Ok(forwarder) => forwarder,
+            Err(error) => {
+                tracing::warn!(%error, "could not bind the credential socket");
+                return None;
+            }
+        };
+        Some(CredentialPlan {
+            client: credential::helper_value(tool),
+            _forwarder: forwarder,
+        })
     }
 
     /// Run one launcher invocation and map its outcome.
@@ -340,18 +411,15 @@ impl SandboxHandle {
         &self,
         request: &SandboxRequest,
         exec_dir: &Path,
-        timeout_ms: u64,
-        max_output_bytes: usize,
-        grace_ms: u64,
+        child_env: Vec<(String, String)>,
+        limits: ExecLimits,
         cancel: rsia_extension::CancelToken,
     ) -> Result<SandboxOutput, SandboxError> {
-        let sandbox_tmp = self.sandbox_tmp(exec_dir)?;
-        let child_env = env::sanitize_with_author(
-            &request.env,
-            &sandbox_tmp,
-            self.child_proxy_endpoint(request),
-            request.git_author.as_ref(),
-        );
+        let ExecLimits {
+            timeout_ms,
+            max_output_bytes,
+            grace_ms,
+        } = limits;
         let parts = self.command_parts(request, exec_dir, &child_env)?;
         let mut command = Command::new(&parts.program);
         command
@@ -707,6 +775,7 @@ mod tests {
             deny: Vec::new(),
             temp_root: PathBuf::from("/tmp"),
             mode: SandboxMode::WorkspaceWrite,
+            tool: None,
         }
     }
 

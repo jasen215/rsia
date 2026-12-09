@@ -13,6 +13,7 @@ pub mod classify;
 pub mod clock;
 pub mod config;
 pub mod container;
+pub mod credential;
 pub mod env;
 pub mod full_probe;
 pub mod gate;

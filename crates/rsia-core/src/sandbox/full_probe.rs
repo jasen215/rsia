@@ -64,6 +64,8 @@ pub struct ProbeContext<'a> {
     pub bridge: &'a dyn BridgeProbe,
     /// The host proxy's unix socket the bridge supervisor connects to.
     pub bridge_socket: Option<PathBuf>,
+    /// The resolved `rsia` executable the credential client forwards through.
+    pub tool: Option<&'a Path>,
 }
 
 /// The detail a selected candidate carries.
@@ -99,6 +101,7 @@ pub async fn full_probe(
         proxy,
         bridge,
         bridge_socket: _,
+        tool,
     } = *context;
     let bridge_socket = context.bridge_socket.as_deref();
     let cwd = workspace_roots
@@ -129,7 +132,7 @@ pub async fn full_probe(
         });
     }
 
-    let base = RuleSet::build(config, workspace_roots, mode, paths, env)?;
+    let base = RuleSet::build_with_external(config, workspace_roots, &[], mode, paths, env, tool)?;
     let (_canary_dir, canaries) = write_canaries(paths)?;
     let probe_ruleset = base.with_probe_canaries(&canaries);
 

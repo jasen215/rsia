@@ -4,7 +4,7 @@
 //! never touch the host file system, so the cache and probe-order tests do not
 //! depend on an installed backend.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rsia_extension::{
@@ -12,7 +12,6 @@ use rsia_extension::{
 };
 
 use super::backend::{CandidateBuilder, SystemCandidateBuilder};
-use super::bridge::locate_supervisor;
 use super::git::HostAuthorProbe;
 use super::launcher::{Launcher, LauncherKind, Locator, RejectReason};
 use super::platform::Platform;
@@ -29,6 +28,8 @@ pub(super) trait BuilderFactory: Send + Sync {
         &self,
         config: &SandboxConfig,
         host_author: Arc<dyn HostAuthorProbe>,
+        cli: Option<&Path>,
+        credential_gh: &Path,
     ) -> Arc<dyn CandidateBuilder>;
 }
 
@@ -38,7 +39,6 @@ pub(super) struct SystemBuilders {
     pub(super) locator: Arc<dyn Locator>,
     pub(super) paths: SandboxPaths,
     pub(super) workspace_cwd: PathBuf,
-    pub(super) supervisor: Option<PathBuf>,
 }
 
 impl SystemBuilders {
@@ -48,7 +48,6 @@ impl SystemBuilders {
             locator,
             paths,
             workspace_cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
-            supervisor: locate_supervisor(),
         }
     }
 }
@@ -58,11 +57,12 @@ impl BuilderFactory for SystemBuilders {
         &self,
         config: &SandboxConfig,
         host_author: Arc<dyn HostAuthorProbe>,
+        cli: Option<&Path>,
+        credential_gh: &Path,
     ) -> Arc<dyn CandidateBuilder> {
-        let supervisor = if config.network_egress == super::NetworkEgress::Proxy {
-            self.supervisor.clone()
-        } else {
-            None
+        let supervisor = match config.network_egress {
+            super::NetworkEgress::Proxy => cli.map(Path::to_path_buf),
+            _ => None,
         };
         Arc::new(SystemCandidateBuilder {
             platform: self.platform,
@@ -72,6 +72,7 @@ impl BuilderFactory for SystemBuilders {
             probe_timeout_ms: config.probe_timeout_ms,
             supervisor,
             host_author,
+            credential_gh: credential_gh.to_path_buf(),
         })
     }
 }
@@ -84,6 +85,8 @@ impl BuilderFactory for FixedBuilderFactory {
         &self,
         _config: &SandboxConfig,
         _host_author: Arc<dyn HostAuthorProbe>,
+        _cli: Option<&Path>,
+        _credential_gh: &Path,
     ) -> Arc<dyn CandidateBuilder> {
         Arc::clone(&self.0)
     }
