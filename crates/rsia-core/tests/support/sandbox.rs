@@ -129,11 +129,17 @@ pub fn roots(fixture: &Fixture) -> Vec<WorkspaceRoot> {
 
 /// Probe the fixture and return the selected session.
 pub async fn session(fixture: &Fixture, mode: SandboxMode) -> rsia_core::sandbox::SandboxSession {
-    fixture
+    let session = fixture
         .service
         .prepare(&roots(fixture), mode)
         .await
-        .expect("probe")
+        .expect("probe");
+    assert!(
+        session.sandbox.is_some(),
+        "no backend selected; attempts: {:?}",
+        session.report.attempts
+    );
+    session
 }
 
 /// Run `argv` inside the session with no extra environment.
