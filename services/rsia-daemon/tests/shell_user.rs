@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rsia_core::sandbox::NetworkOnDenied;
 use rsia_daemon::shell_user::{UserShellCancelHandler, UserShellExecHandler};
 use rsia_daemon::{ConnectionContext, Handler, NotificationQueue, RequestMeta};
 use rsia_protocol::{
@@ -18,7 +19,7 @@ use rsia_testkit::ScriptedTurn;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
-use support::method_fixture::{Fixture, danger_full_access_sandbox};
+use support::method_fixture::{Fixture, danger_full_access_sandbox, proxy_sandbox};
 
 fn danger_fixture() -> Fixture {
     let fixture = Fixture::new_with_sandbox_config(Vec::new(), danger_full_access_sandbox());
@@ -463,4 +464,25 @@ fn table_names(fixture: &Fixture) -> Vec<String> {
             .collect::<Result<Vec<_>, _>>()
             .expect("the table names decode")
     })
+}
+
+#[tokio::test]
+async fn ac3_a_user_shell_run_never_installs_a_network_approver() {
+    let mut config = proxy_sandbox();
+    config
+        .policy
+        .as_mut()
+        .expect("proxy_sandbox sets a policy")
+        .on_denied = NetworkOnDenied::Ask;
+    let mut fixture = Fixture::new_with_sandbox_config(Vec::new(), config);
+    let session = fixture.session;
+    let conn = fixture.conn();
+    let handler = exec_handler(&fixture);
+    let _run = start_run(&conn, &handler, "printf ok").await;
+    let _ = fixture.notification("shell.user_finished").await;
+    let handle = fixture
+        .sandbox_proxy
+        .get(session)
+        .expect("the proxy was prepared");
+    assert!(!handle.has_approver());
 }
