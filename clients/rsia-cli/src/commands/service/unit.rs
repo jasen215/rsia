@@ -52,14 +52,20 @@ impl ServiceManager {
     }
 }
 
-/// Everything a unit needs: the manager, the `rsia` binary, and the data root.
+/// Everything a unit needs: the manager, the `rsia` binary, the data root, and
+/// the install process's cleaned `PATH` snapshot.
 ///
-/// Both paths must be absolute; callers resolve a relative `--root` first.
+/// `binary` and `root` must be absolute; callers resolve a relative `--root`
+/// first. `path` is empty only for a spec built by a verb that never renders a
+/// unit, which must not pass it to a renderer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceSpec {
     pub manager: ServiceManager,
     pub binary: PathBuf,
     pub root: PathBuf,
+    /// The PATH snapshot the install process cleaned (spec 243); empty when
+    /// the spec is built for a verb that does not write a unit.
+    pub path: String,
 }
 
 impl ServiceSpec {
@@ -181,6 +187,7 @@ pub enum UnitScope {
 pub fn launchd_plist(spec: &ServiceSpec) -> String {
     let binary = xml_escape(&spec.binary.to_string_lossy());
     let root = launchd_root_declaration(spec);
+    let path = launchd_path_declaration(spec);
     let stderr = xml_escape(&spec.stderr_path().to_string_lossy());
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -198,6 +205,7 @@ pub fn launchd_plist(spec: &ServiceSpec) -> String {
 \t<key>EnvironmentVariables</key>\n\
 \t<dict>\n\
 \t\t{root}\n\
+\t\t{path}\n\
 \t</dict>\n\
 \t<key>RunAtLoad</key><true/>\n\
 \t<key>KeepAlive</key>\n\
@@ -213,6 +221,7 @@ pub fn launchd_plist(spec: &ServiceSpec) -> String {
 pub fn systemd_unit(spec: &ServiceSpec, scope: UnitScope) -> String {
     let binary = systemd_quote(&spec.binary.to_string_lossy());
     let root = systemd_root_declaration(spec);
+    let path = systemd_path_declaration(spec);
     let wanted_by = match scope {
         UnitScope::User => "default.target",
         UnitScope::System => "multi-user.target",
@@ -225,6 +234,7 @@ Description=rsia agent daemon\n\
 Type=simple\n\
 ExecStart={binary} daemon run --foreground\n\
 {root}\n\
+{path}\n\
 Restart=on-failure\n\
 RestartSec=5\n\
 StandardOutput=journal\n\
@@ -248,6 +258,19 @@ fn systemd_root_declaration(spec: &ServiceSpec) -> String {
     format!(
         "Environment={}",
         systemd_quote(&format!("RSIA_HOME={}", spec.root.display()))
+    )
+}
+
+/// The launchd `PATH` key/value pair.
+fn launchd_path_declaration(spec: &ServiceSpec) -> String {
+    format!("<key>PATH</key><string>{}</string>", xml_escape(&spec.path))
+}
+
+/// The systemd `Environment=` assignment for `PATH`.
+fn systemd_path_declaration(spec: &ServiceSpec) -> String {
+    format!(
+        "Environment={}",
+        systemd_quote(&format!("PATH={}", spec.path))
     )
 }
 

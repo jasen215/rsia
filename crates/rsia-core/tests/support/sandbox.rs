@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rsia_core::domain::WorkspaceRoot;
 use rsia_core::sandbox::ssh_agent::HostSsh;
 use rsia_core::sandbox::{
-    HostAuthor, HostAuthorProbe, Platform, PlatformInfo, SandboxConfig, SandboxPaths,
+    HostAuthor, HostAuthorProbe, HostTools, Platform, PlatformInfo, SandboxConfig, SandboxPaths,
     SandboxService,
 };
 use rsia_extension::{GitAuthor, SeamFuture};
@@ -119,6 +119,7 @@ fn fixture_with_config_and_host_author(
             container: None,
         },
         std::sync::Arc::new(rsia_core::sandbox::NoopAudit),
+        HostTools::default(),
     )
     .with_test_host_author(host_author)
     .with_test_credential_gh(gh)

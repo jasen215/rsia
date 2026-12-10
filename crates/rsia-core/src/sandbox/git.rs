@@ -44,25 +44,34 @@ pub trait HostAuthorProbe: Send + Sync {
 }
 
 /// The production probe: two `git config --get` calls.
+///
+/// The probe only runs when the daemon resolved a host `git` from its startup
+/// `PATH`. Without one it reports the empty identity and warns on each probe,
+/// so an execution keeps the plain git block instead of searching for a bare
+/// `git`.
 #[derive(Debug, Clone)]
 pub struct SystemHostAuthorProbe {
-    git: PathBuf,
+    git: Option<PathBuf>,
 }
 
-impl Default for SystemHostAuthorProbe {
-    fn default() -> Self {
-        Self {
-            git: PathBuf::from("git"),
-        }
+impl SystemHostAuthorProbe {
+    /// A probe over the resolved host `git`, when one was found.
+    #[must_use]
+    pub fn new(git: Option<PathBuf>) -> Self {
+        Self { git }
     }
 }
 
 impl HostAuthorProbe for SystemHostAuthorProbe {
     fn probe<'a>(&'a self, cwd: &'a Path) -> SeamFuture<'a, HostAuthor> {
         Box::pin(async move {
+            let Some(git) = self.git.as_deref() else {
+                tracing::warn!(reason = "git_missing", "git.host_identity.unavailable");
+                return HostAuthor::default();
+            };
             let (name, email) = tokio::join!(
-                read_value(&self.git, cwd, "user.name"),
-                read_value(&self.git, cwd, "user.email"),
+                read_value(git, cwd, "user.name"),
+                read_value(git, cwd, "user.email"),
             );
             HostAuthor { name, email }
         })
@@ -215,9 +224,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_git_binary_yields_an_empty_host_author() {
-        let probe = SystemHostAuthorProbe {
-            git: PathBuf::from("/nonexistent/rsia-test-git"),
-        };
+        let probe = SystemHostAuthorProbe::new(Some(PathBuf::from("/nonexistent/rsia-test-git")));
+        assert_eq!(probe.probe(Path::new("/")).await, HostAuthor::default());
+    }
+
+    #[tokio::test]
+    async fn a_missing_git_tool_yields_an_empty_host_author() {
+        let probe = SystemHostAuthorProbe::new(None);
         assert_eq!(probe.probe(Path::new("/")).await, HostAuthor::default());
     }
 
@@ -243,18 +256,24 @@ mod tests {
 
     async fn probe_repo(name: &str, email: &str) -> HostAuthor {
         let dir = tempfile::tempdir().unwrap();
+        let git = crate::sandbox::HostTools::from_process_env()
+            .0
+            .git
+            .expect("a host git for the probe test");
         for args in [
             vec!["init", "-q"],
             vec!["config", "user.name", name],
             vec!["config", "user.email", email],
         ] {
-            let status = std::process::Command::new("git")
+            let status = std::process::Command::new(&git)
                 .args(&args)
                 .current_dir(dir.path())
                 .status()
                 .unwrap();
             assert!(status.success(), "{args:?}");
         }
-        SystemHostAuthorProbe::default().probe(dir.path()).await
+        SystemHostAuthorProbe::new(Some(git))
+            .probe(dir.path())
+            .await
     }
 }

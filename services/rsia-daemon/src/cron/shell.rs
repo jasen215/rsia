@@ -280,14 +280,31 @@ impl ShellExecutor for SandboxShellExecutor {
     }
 }
 
-/// The request every cron shell run builds: `sh -c` and the command verbatim.
+/// The request every cron shell run builds: `sh -c`, the command verbatim,
+/// and the process-wide passthrough environment.
 #[must_use]
 pub fn shell_sandbox_request(command: &str, cwd: &Path) -> SandboxRequest {
-    SandboxRequest::new(
+    shell_sandbox_request_with_env(command, cwd, |key| std::env::var(key).ok())
+}
+
+/// Build the cron request, projecting the existing `PASSTHROUGH` keys through
+/// `source`. Keys outside the list are never requested.
+#[must_use]
+pub fn shell_sandbox_request_with_env(
+    command: &str,
+    cwd: &Path,
+    source: impl Fn(&str) -> Option<String>,
+) -> SandboxRequest {
+    let mut request = SandboxRequest::new(
         vec!["/bin/sh".to_owned(), "-c".to_owned(), command.to_owned()],
         cwd.to_string_lossy(),
     )
-    .with_origin(SandboxOrigin::Cron)
+    .with_origin(SandboxOrigin::Cron);
+    request.env = rsia_core::process::env::PASSTHROUGH
+        .iter()
+        .filter_map(|key| source(key).map(|value| ((*key).to_owned(), value)))
+        .collect();
+    request
 }
 
 fn outcome_from_output(
@@ -481,6 +498,29 @@ mod tests {
         let request = shell_sandbox_request("git commit -m x", Path::new("/data"));
         assert_eq!(request.origin, SandboxOrigin::Cron);
         assert_eq!(request.git_author, None);
+    }
+
+    #[test]
+    fn the_cron_request_projects_the_existing_passthrough_list() {
+        let request =
+            shell_sandbox_request_with_env("echo hi", Path::new("/data"), |key| match key {
+                "PATH" => Some("/fake/bin:/usr/bin".to_owned()),
+                "HOME" => Some("/home/u".to_owned()),
+                "SECRET_TOKEN" => Some("nope".to_owned()),
+                _ => None,
+            });
+        assert!(
+            request
+                .env
+                .contains(&("PATH".to_owned(), "/fake/bin:/usr/bin".to_owned()))
+        );
+        assert!(
+            request
+                .env
+                .contains(&("HOME".to_owned(), "/home/u".to_owned()))
+        );
+        assert!(!request.env.iter().any(|(key, _)| key == "SECRET_TOKEN"));
+        assert_eq!(request.origin, SandboxOrigin::Cron);
     }
 
     #[tokio::test]

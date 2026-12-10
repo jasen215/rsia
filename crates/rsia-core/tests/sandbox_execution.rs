@@ -366,7 +366,8 @@ async fn workspace_write_with_a_tool_exposes_the_credential_helper() {
         forwarding_ruleset(workspace, Some(tool)),
         root.path().join("data"),
         NetworkEgress::Deny,
-    );
+    )
+    .with_credential_gh(Some(root.path().join("gh")));
     let output = execute(&handle).await.unwrap();
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("count=9"), "{text}");

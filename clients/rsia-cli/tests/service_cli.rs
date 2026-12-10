@@ -62,6 +62,41 @@ fn service_install_reports_the_manager_error_and_the_log_paths() {
 }
 
 #[test]
+fn service_install_snapshots_path_and_does_not_read_a_shell_rc() {
+    let home = temp_home();
+    let marker = home.path().join("rc-ran");
+    for rc in [".zshrc", ".bashrc", ".zprofile"] {
+        std::fs::write(
+            home.path().join(rc),
+            format!("touch '{}'\n", marker.display()),
+        )
+        .unwrap();
+    }
+    let root = tempfile::tempdir().unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = home.path().join("manager.log");
+    fake_manager(&bin, manager_name(), &log);
+
+    let output = Command::new(BIN)
+        .args(["service", "install", "--root"])
+        .arg(root.path())
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let unit = std::fs::read_to_string(unit_path(home.path())).unwrap();
+    assert!(
+        unit.contains(&format!("{}:/usr/bin:/bin", bin.display())),
+        "{unit}"
+    );
+    assert!(!marker.exists(), "a shell rc must not run during install");
+}
+
+#[test]
 fn a_different_unit_is_not_overwritten_without_force_or_a_tty() {
     let home = temp_home();
     let root = tempfile::tempdir().unwrap();

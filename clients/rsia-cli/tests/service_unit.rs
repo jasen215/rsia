@@ -14,6 +14,7 @@ fn spec(manager: ServiceManager, root: &str) -> ServiceSpec {
         manager,
         binary: "/opt/rsia/rsia".into(),
         root: root.into(),
+        path: "/usr/bin:/bin".into(),
     }
 }
 
@@ -57,6 +58,65 @@ fn the_plist_escapes_xml_metacharacters() {
     assert!(text.contains("&amp;"), "{text}");
     assert!(text.contains("&lt;"), "{text}");
     assert!(!text.contains("/tmp/a&b"), "{text}");
+}
+
+#[test]
+fn the_plist_writes_rsia_home_then_path() {
+    let spec = spec(ServiceManager::Launchd, "/Users/u/.rsia");
+    let text = launchd_plist(&spec);
+    let home = text.find("<key>RSIA_HOME</key>").expect("RSIA_HOME");
+    let path = text.find("<key>PATH</key>").expect("PATH");
+    assert!(home < path, "{text}");
+    assert!(text.contains("<string>/usr/bin:/bin</string>"), "{text}");
+}
+
+#[test]
+fn the_plist_does_not_write_toolchain_home_vars() {
+    let text = launchd_plist(&spec(ServiceManager::Launchd, "/Users/u/.rsia"));
+    for key in [
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+        "MISE_DATA_DIR",
+        "ASDF_DATA_DIR",
+        "PYENV_ROOT",
+        "NVM_DIR",
+        "RBENV_ROOT",
+        "GOENV_ROOT",
+    ] {
+        assert!(!text.contains(key), "{key} leaked: {text}");
+    }
+}
+
+#[test]
+fn the_plist_escapes_path_metacharacters() {
+    let mut spec = spec(ServiceManager::Launchd, "/Users/u/.rsia");
+    spec.path = "/tmp/a&b<c>\"d".into();
+    let text = launchd_plist(&spec);
+    assert!(
+        text.contains("<string>/tmp/a&amp;b&lt;c&gt;&quot;d</string>"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_systemd_unit_writes_rsia_home_then_path() {
+    let spec = spec(ServiceManager::Systemd, "/home/u/.rsia");
+    let text = systemd_unit(&spec, UnitScope::User);
+    let home = text.find("Environment=\"RSIA_HOME=").expect("RSIA_HOME");
+    let path = text.find("Environment=\"PATH=").expect("PATH");
+    assert!(home < path, "{text}");
+    assert!(
+        text.contains("Environment=\"PATH=/usr/bin:/bin\""),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_systemd_path_value_is_quoted() {
+    let mut spec = spec(ServiceManager::Systemd, "/home/u/.rsia");
+    spec.path = "/tmp/a b%c".into();
+    let text = systemd_unit(&spec, UnitScope::User);
+    assert!(text.contains("Environment=\"PATH=/tmp/a b%%c\""), "{text}");
 }
 
 #[test]

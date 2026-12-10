@@ -18,6 +18,7 @@ use rsia_core::StorageError;
 use rsia_core::config::ConfigError;
 use rsia_core::context::model_limits::ModelLimitsObserver;
 use rsia_core::context::turn_context::TurnContextStore;
+use rsia_core::sandbox::HostTools;
 use rsia_core::sandbox::{NoopAudit, PlatformFacts, SandboxPaths, SandboxService, detect_platform};
 use rsia_core::tools::policy::{ApprovalRouter, ApprovalSender, ChannelApprovalDelivery};
 use rsia_core::turn::{SystemClock, TurnMeter, UlidIdSource};
@@ -524,6 +525,12 @@ pub async fn prepare_with_secrets(
             published.deployment.sandbox.clone().unwrap_or_default(),
         )));
     }
+    // The host tools are resolved once from the startup PATH (spec 243); a
+    // session PATH never changes them.
+    let (host_tools, host_path_entries) = HostTools::from_process_env();
+    for line in host_tool_lines(&host_tools, host_path_entries) {
+        log.line(&line);
+    }
     let sandbox = Arc::new(SandboxService::new(
         sandbox_config.clone(),
         SandboxPaths {
@@ -532,6 +539,7 @@ pub async fn prepare_with_secrets(
         },
         detect_platform(&PlatformFacts::system()),
         Arc::new(NoopAudit),
+        host_tools,
     ));
     sandbox.cheap_probe();
     // Only the Linux bridge needs a unix socket, and only it pays for one: a
@@ -1031,13 +1039,29 @@ fn budget_total_defaulted(deployment: &rsia_core::config::DeploymentConfig) -> b
         .is_none()
 }
 
+/// The log lines that report the resolved host tools (spec 243): how many PATH
+/// entries were searched, then each tool's absolute path or `missing`.
+fn host_tool_lines(tools: &HostTools, entries: usize) -> [String; 3] {
+    let show = |path: &Option<PathBuf>| {
+        path.as_ref()
+            .map_or_else(|| "missing".to_owned(), |path| path.display().to_string())
+    };
+    [
+        format!("host.path entries={entries}"),
+        format!("host.tool name=gh path={}", show(&tools.gh)),
+        format!("host.tool name=git path={}", show(&tools.git)),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::path::PathBuf;
 
     use super::SocketIdentity;
     use super::bridge_socket_root;
     use super::budget_total_defaulted;
+    use super::host_tool_lines;
 
     /// The bridge socket exists only where a bridge does: macOS binds nothing
     /// under the data root and reports no socket.
@@ -1109,5 +1133,21 @@ mod tests {
         std::fs::write(&first, b"replacement").expect("replacement file");
         assert!(!identity.remove_if_ours(&first));
         assert!(first.exists());
+    }
+
+    #[test]
+    fn the_host_tool_lines_name_the_path_and_both_tools() {
+        let tools = rsia_core::sandbox::HostTools {
+            gh: Some(PathBuf::from("/opt/gh")),
+            git: None,
+        };
+        assert_eq!(
+            host_tool_lines(&tools, 3),
+            [
+                "host.path entries=3".to_owned(),
+                "host.tool name=gh path=/opt/gh".to_owned(),
+                "host.tool name=git path=missing".to_owned(),
+            ]
+        );
     }
 }

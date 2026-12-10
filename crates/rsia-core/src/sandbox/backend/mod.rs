@@ -80,8 +80,9 @@ pub struct SystemCandidateBuilder {
     pub supervisor: Option<PathBuf>,
     /// The host identity probe every handle this builder creates uses.
     pub host_author: Arc<dyn HostAuthorProbe>,
-    /// The host `gh` executable the credential listener queries.
-    pub credential_gh: PathBuf,
+    /// The host `gh` executable the credential listener queries, when one was
+    /// resolved from the daemon's startup `PATH`.
+    pub credential_gh: Option<PathBuf>,
     /// The host SSH paths one execution may forward.
     pub host_ssh: Arc<dyn HostSshProbe>,
 }
@@ -173,8 +174,9 @@ pub struct SandboxHandle {
     supervisor: Option<PathBuf>,
     /// The host identity probe one execution uses.
     host_author: Arc<dyn HostAuthorProbe>,
-    /// The host `gh` executable the credential listener queries.
-    credential_gh: PathBuf,
+    /// The host `gh` executable the credential listener queries, when one was
+    /// resolved.
+    credential_gh: Option<PathBuf>,
     /// The host SSH paths one execution may forward.
     host_ssh: Arc<dyn HostSshProbe>,
 }
@@ -184,7 +186,7 @@ pub struct SandboxHandle {
 struct HandleSeams {
     supervisor: Option<PathBuf>,
     host_author: Arc<dyn HostAuthorProbe>,
-    credential_gh: PathBuf,
+    credential_gh: Option<PathBuf>,
     host_ssh: Arc<dyn HostSshProbe>,
 }
 
@@ -292,6 +294,15 @@ impl SandboxHandle {
         self
     }
 
+    /// Attach the host `gh` executable. A test hook; production uses the
+    /// daemon-resolved path.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_credential_gh(mut self, gh: Option<PathBuf>) -> Self {
+        self.credential_gh = gh;
+        self
+    }
+
     /// Build a handle for a test against an explicit launcher and ruleset.
     ///
     /// The dimensions row is derived from `network_egress`, so a test that
@@ -320,7 +331,7 @@ impl SandboxHandle {
             HandleSeams {
                 supervisor: None,
                 host_author: Arc::new(git::NoHostAuthorProbe),
-                credential_gh: PathBuf::from(credential::DEFAULT_GH),
+                credential_gh: None,
                 host_ssh: Arc::new(HostSsh::default()),
             },
         )
@@ -345,7 +356,7 @@ impl SandboxHandle {
             HandleSeams {
                 supervisor: None,
                 host_author: Arc::new(git::NoHostAuthorProbe),
-                credential_gh: PathBuf::from(credential::DEFAULT_GH),
+                credential_gh: None,
                 host_ssh: Arc::new(HostSsh::default()),
             },
         )
@@ -427,7 +438,11 @@ impl SandboxHandle {
             tracing::info!(reason = "path_too_long", "git.credential.forward_disabled");
             return None;
         }
-        let forwarder = match credential::spawn(&socket, self.credential_gh.clone()).await {
+        let Some(gh) = self.credential_gh.clone() else {
+            tracing::info!(reason = "gh_missing", "git.credential.forward_disabled");
+            return None;
+        };
+        let forwarder = match credential::spawn(&socket, gh).await {
             Ok(forwarder) => forwarder,
             Err(error) => {
                 tracing::warn!(%error, "could not bind the credential socket");
@@ -907,6 +922,25 @@ mod tests {
             mode: SandboxMode::WorkspaceWrite,
             tool: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_missing_gh_disables_forwarding() {
+        let mut set = ruleset();
+        set.tool = Some(PathBuf::from("/bin/sh"));
+        let handle = SandboxHandle::for_test(
+            SandboxBackend::Bubblewrap,
+            Launcher {
+                path: PathBuf::from("/usr/bin/bwrap"),
+                kind: LauncherKind::Bubblewrap,
+                version: Some("0.9.0".to_owned()),
+            },
+            set,
+            PathBuf::from("/data"),
+            NetworkEgress::Deny,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        assert!(handle.credential_plan(dir.path()).await.is_none());
     }
 
     #[test]

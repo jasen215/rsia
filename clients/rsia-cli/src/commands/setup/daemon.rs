@@ -10,7 +10,7 @@ use rsia_client::Client;
 
 use crate::cli::GlobalArgs;
 use crate::commands::service::{
-    POLL_INTERVAL, START_TIMEOUT, ServiceControl, ServiceError, UnitConflict, service_for,
+    POLL_INTERVAL, START_TIMEOUT, ServiceControl, ServiceError, UnitConflict, service_to_install,
 };
 use crate::commands::{CliError, connect_one_shot};
 
@@ -21,7 +21,7 @@ use crate::commands::{CliError, connect_one_shot};
 /// [`CliError::Unavailable`] for every service failure; init reports the
 /// message and exits 3.
 pub async fn start(root: &Path, connection: &GlobalArgs) -> Result<Client, CliError> {
-    let service = service_for(root).map_err(service_cli_error)?;
+    let service = service_to_install(root).map_err(service_cli_error)?;
     if matches!(
         service.unit_conflict().map_err(service_cli_error)?,
         UnitConflict::Differs
