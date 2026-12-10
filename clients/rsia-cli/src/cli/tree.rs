@@ -346,7 +346,7 @@ pub(crate) struct WorkspaceListArgs {
     pub(crate) words: Vec<String>,
 }
 
-/// `workspace add <path> [--to <handle>|--id <id>] [--name <n>] [--mode <m>]`.
+/// `workspace add <path> [--to <handle>|--id <id>] [--name <n>] [--mode <m>] [--trust <t>]`.
 // Every value flag keeps a leading hyphen in its value, as the legacy parser did.
 #[derive(Debug, clap::Args)]
 pub(crate) struct WorkspaceAddArgs {
@@ -362,13 +362,16 @@ pub(crate) struct WorkspaceAddArgs {
     /// root mode: ro or rw
     #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "ro|rw")]
     pub(crate) mode: Vec<String>,
+    /// workspace trust: trusted or untrusted
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "trusted|untrusted")]
+    pub(crate) trust: Vec<String>,
     /// directory to register
     #[arg(value_name = "path", num_args = 0..)]
     pub(crate) words: Vec<String>,
 }
 
 /// `workspace update <handle> [--workspace-root <path>] [--mode <m>]
-/// [--default-agent <id>]`.
+/// [--default-agent <id>] [--trust <t>]`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct WorkspaceUpdateArgs {
     /// new workspace root
@@ -380,6 +383,9 @@ pub(crate) struct WorkspaceUpdateArgs {
     /// default agent id
     #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "id")]
     pub(crate) default_agent: Vec<String>,
+    /// workspace trust: trusted or untrusted
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "trusted|untrusted")]
+    pub(crate) trust: Vec<String>,
     /// workspace handle
     #[arg(value_name = "handle", num_args = 0..)]
     pub(crate) words: Vec<String>,

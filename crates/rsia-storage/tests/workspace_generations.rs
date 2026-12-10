@@ -49,6 +49,7 @@ fn a_root_mode_change_writes_a_new_generation_and_keeps_the_old_one() {
                 true,
             )]),
             default_agent_id: None,
+            trust: None,
         })
         .expect("update");
     assert_eq!(updated.generation, 2);

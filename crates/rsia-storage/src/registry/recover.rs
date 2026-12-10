@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use rsia_core::domain::{Workspace, WorkspaceRoot};
-use rsia_protocol::{RootMode, Timestamp, WorkspaceId, WorkspaceListFile};
+use rsia_protocol::{RootMode, Timestamp, WorkspaceId, WorkspaceListFile, WorkspaceTrust};
 
 use super::generation::WorkspaceGenerationFile;
 use super::paths::path_leaf;
@@ -248,6 +248,8 @@ impl RegistryService {
                 roots,
                 default_agent_id: None,
                 generation,
+                // A rebuilt entry has no trust basis, so it fails closed.
+                trust: WorkspaceTrust::Untrusted,
                 created_at,
                 missing: false,
             };

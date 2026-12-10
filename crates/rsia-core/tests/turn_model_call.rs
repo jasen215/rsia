@@ -82,6 +82,7 @@ fn input_with_limits_and_schema(
         prefix_route: "test|model".into(),
         wire_format: rsia_core::config::ReasoningFormat::OpenRouter,
         sandbox_mode: SandboxMode::WorkspaceWrite,
+        workspace_trust: rsia_protocol::WorkspaceTrust::Trusted,
         sandbox_facts: None,
         approval_policy: ApprovalPolicy::Ask,
         permission_preset: "standard".to_string(),

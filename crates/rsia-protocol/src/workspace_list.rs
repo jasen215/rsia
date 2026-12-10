@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentId, RootMode, Timestamp, WorkspaceId};
+use crate::{AgentId, RootMode, Timestamp, WorkspaceId, WorkspaceTrust};
 
 /// The only `workspace_list.json` layout this build reads.
 pub const WORKSPACE_LIST_VERSION: u32 = 1;
@@ -58,6 +58,9 @@ pub struct WorkspaceEntry {
     pub default_agent_id: Option<AgentId>,
     /// Bumped whenever the entry's meaning changes.
     pub generation: u64,
+    /// Missing values from older files are fail-closed as `Untrusted`.
+    #[serde(default)]
+    pub trust: WorkspaceTrust,
     /// When the workspace was created, in Unix milliseconds.
     pub created_at: Timestamp,
 }
@@ -310,6 +313,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::WorkspaceTrust;
 
     fn entry(id: &str, root: &str, name: &str, generation: u64) -> WorkspaceEntry {
         WorkspaceEntry {
@@ -324,6 +328,7 @@ mod tests {
             default_agent_id: None,
             generation,
             created_at: Timestamp::from_millis(0),
+            trust: WorkspaceTrust::Untrusted,
         }
     }
 
@@ -470,5 +475,60 @@ mod tests {
             file.validate(),
             Err(WorkspaceListError::Invalid { .. })
         ));
+    }
+
+    #[test]
+    fn workspace_trust_spells_its_two_values() {
+        assert_eq!(
+            WorkspaceTrust::parse("trusted"),
+            Some(WorkspaceTrust::Trusted)
+        );
+        assert_eq!(
+            WorkspaceTrust::parse("untrusted"),
+            Some(WorkspaceTrust::Untrusted)
+        );
+        assert_eq!(WorkspaceTrust::parse("yes"), None);
+        assert_eq!(WorkspaceTrust::default(), WorkspaceTrust::Untrusted);
+        assert_eq!(WorkspaceTrust::Trusted.as_str(), "trusted");
+        assert_eq!(WorkspaceTrust::Untrusted.as_str(), "untrusted");
+    }
+
+    #[test]
+    fn an_entry_without_a_trust_field_reads_untrusted() {
+        let path = write_temp(&format!(
+            r#"{{"version":1,"revision":0,"workspaces":[{}]}}"#,
+            entry_json("kept", "/kept")
+        ));
+        let file = WorkspaceListFile::read(&path).expect("read");
+        std::fs::remove_file(path).expect("cleanup");
+        assert_eq!(file.workspaces[0].trust, WorkspaceTrust::Untrusted);
+    }
+
+    #[test]
+    fn trust_is_always_serialized_even_when_untrusted() {
+        let file = WorkspaceListFile {
+            workspaces: vec![entry("kept", "/kept", "kept", 1)],
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&file).expect("serialize");
+        assert!(text.contains(r#""trust":"untrusted""#), "{text}");
+        assert_eq!(
+            serde_json::from_str::<WorkspaceListFile>(&text).expect("round trip"),
+            file
+        );
+    }
+
+    #[test]
+    fn an_unknown_trust_value_fails_the_file_parse() {
+        let path = write_temp(&format!(
+            r#"{{"version":1,"revision":0,"workspaces":[{}]}}"#,
+            entry_json("kept", "/kept")
+                .replace(r#""generation""#, r#""trust":"maybe","generation""#)
+        ));
+        assert!(matches!(
+            WorkspaceListFile::read(&path),
+            Err(WorkspaceListError::Parse { .. })
+        ));
+        std::fs::remove_file(path).expect("cleanup");
     }
 }

@@ -7,7 +7,7 @@ mod support;
 use std::path::{Path, PathBuf};
 
 use rsia_core::domain::{WorkspaceHandle, WorkspaceRoot};
-use rsia_protocol::{RootMode, Timestamp, WorkspaceId, WorkspaceListFile};
+use rsia_protocol::{RootMode, Timestamp, WorkspaceId, WorkspaceListFile, WorkspaceTrust};
 use rsia_storage::registry::{
     RegisterWorkspace, Registry, RegistryError, RegistryService, ReorderWorkspaces, UpdateWorkspace,
 };
@@ -36,6 +36,7 @@ fn request(path: &Path) -> RegisterWorkspace {
         id: None,
         name: None,
         mode: None,
+        trust: None,
     }
 }
 
@@ -173,6 +174,7 @@ fn update_cannot_move_the_primary_root() {
                 primary: true,
             }]),
             default_agent_id: None,
+            trust: None,
         })
         .expect_err("primary root change");
     assert!(matches!(
@@ -396,6 +398,7 @@ fn id_and_to_are_mutually_exclusive() {
             id: Some("extra".into()),
             name: None,
             mode: None,
+            trust: None,
         })
         .expect_err("exclusive");
     assert!(matches!(
@@ -420,6 +423,7 @@ fn updating_roots_bumps_generation_but_renaming_does_not() {
             name: Some("Renamed".into()),
             roots: None,
             default_agent_id: None,
+            trust: None,
         })
         .expect("rename");
     assert_eq!(renamed.generation, 1);
@@ -438,6 +442,7 @@ fn updating_roots_bumps_generation_but_renaming_does_not() {
             name: None,
             roots: Some(roots),
             default_agent_id: None,
+            trust: None,
         })
         .expect("roots");
     assert_eq!(updated.generation, 2);
@@ -450,6 +455,7 @@ fn updating_roots_bumps_generation_but_renaming_does_not() {
             name: None,
             roots: None,
             default_agent_id: None,
+            trust: None,
         })
         .expect_err("stale generation");
     assert!(matches!(
@@ -678,4 +684,70 @@ fn membership_follows_an_alias_to_its_current_entry() {
         r.is_workspace_listed(WorkspaceId::parse("old-id").unwrap())
             .unwrap()
     );
+}
+
+#[test]
+fn ac1_trust_round_trips_and_update_changes_only_the_field() {
+    let (_dir, r) = service();
+    let project = tempdir();
+    let workspace = r
+        .register_workspace(RegisterWorkspace {
+            trust: Some(WorkspaceTrust::Trusted),
+            ..request(project.path())
+        })
+        .expect("register");
+    assert_eq!(workspace.trust, WorkspaceTrust::Trusted);
+    assert_eq!(
+        r.get_workspace(workspace.id.clone()).expect("get").trust,
+        WorkspaceTrust::Trusted
+    );
+
+    let updated = r
+        .update_workspace(UpdateWorkspace {
+            id: workspace.id.clone(),
+            expected_generation: Some(workspace.generation),
+            name: None,
+            roots: None,
+            default_agent_id: None,
+            trust: Some(WorkspaceTrust::Untrusted),
+        })
+        .expect("update");
+    assert_eq!(updated.trust, WorkspaceTrust::Untrusted);
+    assert_eq!(
+        updated.generation, workspace.generation,
+        "trust keeps the generation"
+    );
+
+    let file = WorkspaceListFile::read(&r.paths().workspace_list()).expect("list");
+    assert_eq!(file.workspaces[0].trust, WorkspaceTrust::Untrusted);
+}
+
+#[test]
+fn ac1_add_without_trust_registers_untrusted() {
+    let (_dir, r) = service();
+    let project = tempdir();
+    let workspace = r
+        .register_workspace(request(project.path()))
+        .expect("register");
+    assert_eq!(workspace.trust, WorkspaceTrust::Untrusted);
+}
+
+#[test]
+fn ac1_a_list_entry_without_trust_reads_untrusted() {
+    let (_dir, r) = service();
+    let project = tempdir();
+    let root = canonical(project.path());
+    let path = r.paths().workspace_list();
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"version":1,"revision":1,"workspaces":[{{"workspace_id":"kept","name":"kept","primary_root":"{root}","roots":[{{"path":"{root}","mode":"rw","primary":true}}],"generation":1,"created_at":0}}]}}"#
+        ),
+    )
+    .expect("write");
+    let workspace = r
+        .get_workspace(WorkspaceId::parse("kept").expect("id"))
+        .expect("get");
+    assert_eq!(workspace.trust, WorkspaceTrust::Untrusted);
 }

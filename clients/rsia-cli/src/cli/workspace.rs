@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use rsia_protocol::{AgentId, RootMode};
+use rsia_protocol::{AgentId, RootMode, WorkspaceTrust};
 
 use super::UsageError;
 use super::connection::{GlobalArgs, parse_mode};
@@ -24,6 +24,7 @@ pub enum WorkspaceCommand {
         id: Option<String>,
         name: Option<String>,
         mode: Option<RootMode>,
+        trust: Option<WorkspaceTrust>,
         json: bool,
         connection: GlobalArgs,
     },
@@ -32,6 +33,7 @@ pub enum WorkspaceCommand {
         workspace_root: Option<PathBuf>,
         mode: Option<RootMode>,
         default_agent: Option<AgentId>,
+        trust: Option<WorkspaceTrust>,
         json: bool,
         connection: GlobalArgs,
     },
@@ -94,6 +96,7 @@ pub(crate) fn from_tree(
             let id = one(args.id, "--id")?;
             let name = one(args.name, "--name")?;
             let mode = one_mode(args.mode)?;
+            let trust = one_trust(args.trust)?;
             if id.is_some() && to.is_some() {
                 return Err(UsageError::new("--id and --to are mutually exclusive"));
             }
@@ -111,6 +114,7 @@ pub(crate) fn from_tree(
                 id,
                 name,
                 mode,
+                trust,
                 json,
                 connection,
             })
@@ -120,6 +124,7 @@ pub(crate) fn from_tree(
             let workspace_root = one(args.workspace_root, "--workspace-root")?.map(PathBuf::from);
             let mode = one_mode(args.mode)?;
             let default_agent = one_agent(args.default_agent)?;
+            let trust = one_trust(args.trust)?;
             let mut words = args.words.into_iter();
             let Some(handle) = words.next() else {
                 return Err(UsageError::new("missing <handle>"));
@@ -133,6 +138,7 @@ pub(crate) fn from_tree(
                 workspace_root,
                 mode,
                 default_agent,
+                trust,
                 json,
                 connection,
             })
@@ -217,6 +223,23 @@ fn one_agent(values: Vec<String>) -> Result<Option<AgentId>, UsageError> {
     }
     if parsed.len() > 1 {
         return Err(duplicate("--default-agent"));
+    }
+    Ok(parsed.into_iter().next())
+}
+
+/// One repeatable `--trust` value.
+fn one_trust(values: Vec<String>) -> Result<Option<WorkspaceTrust>, UsageError> {
+    let mut parsed = Vec::with_capacity(values.len());
+    for text in values {
+        let trust = WorkspaceTrust::parse(&text).ok_or_else(|| {
+            UsageError::new(format!(
+                "invalid trust: {text} (expected trusted or untrusted)"
+            ))
+        })?;
+        parsed.push(trust);
+    }
+    if parsed.len() > 1 {
+        return Err(duplicate("--trust"));
     }
     Ok(parsed.into_iter().next())
 }

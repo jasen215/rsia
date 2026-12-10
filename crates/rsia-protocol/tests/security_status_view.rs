@@ -4,7 +4,7 @@ use rsia_protocol::methods::views::{
     SandboxStatusView, ScratchTmpView,
 };
 use rsia_protocol::{
-    ApprovalPolicy, SandboxMode, SecurityStatusView, SessionPostureView, Timestamp,
+    ApprovalPolicy, SandboxMode, SecurityStatusView, SessionPostureView, Timestamp, WorkspaceTrust,
 };
 
 #[test]
@@ -220,6 +220,7 @@ fn posture_roundtrips_the_frozen_values() {
             profile: "workspace-write".into(),
             sandbox: SandboxMode::WorkspaceWrite,
             approval: ApprovalPolicy::Ask,
+            trust: WorkspaceTrust::Untrusted,
         }),
     };
     let json = serde_json::to_value(&view).unwrap();
@@ -230,6 +231,35 @@ fn posture_roundtrips_the_frozen_values() {
         serde_json::from_value::<SecurityStatusView>(json).unwrap(),
         view
     );
+}
+
+#[test]
+fn posture_reports_the_frozen_trust_and_old_payloads_default_untrusted() {
+    let view = SecurityStatusView {
+        engaged: false,
+        scope: rsia_protocol::EstopScope::Global,
+        since: None,
+        reason: None,
+        sandbox: None,
+        mcp: None,
+        permissions: None,
+        posture: Some(SessionPostureView {
+            profile: "read-only".into(),
+            sandbox: SandboxMode::ReadOnly,
+            approval: ApprovalPolicy::Ask,
+            trust: WorkspaceTrust::Untrusted,
+        }),
+    };
+    let json = serde_json::to_value(&view).unwrap();
+    assert_eq!(json["posture"]["trust"], "untrusted");
+
+    let json = serde_json::json!({"engaged": false, "scope": "global", "posture": {
+        "profile": "workspace-write",
+        "sandbox": "workspace_write",
+        "approval": "ask"
+    }});
+    let old: SecurityStatusView = serde_json::from_value(json).unwrap();
+    assert_eq!(old.posture.unwrap().trust, WorkspaceTrust::Untrusted);
 }
 
 #[test]

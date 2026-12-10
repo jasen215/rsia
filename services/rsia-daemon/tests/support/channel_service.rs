@@ -770,6 +770,7 @@ impl LifecycleHarness {
                 id: None,
                 name: None,
                 mode: Some(rsia_protocol::RootMode::Rw),
+                trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
             })
             .expect("the second workspace")
             .id;
@@ -781,6 +782,7 @@ impl LifecycleHarness {
                 id: None,
                 name: None,
                 mode: Some(rsia_protocol::RootMode::Rw),
+                trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
             })
             .expect("the third workspace")
             .id;

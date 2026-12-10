@@ -51,7 +51,7 @@ use rsia_extension::{BacklogEntry, CredentialHandle, GroupPathDisplay, ToolId, T
 use rsia_protocol::{
     AgentId, ApprovalPolicy, BlobRef, Budget, ErrorCode, ErrorObject, PeerId, PresetRef,
     PromptMode, PromptRole, RootMode, RoutePlan, SandboxMode, SessionId, SessionPostureView,
-    Timestamp, TurnContextId, TurnId, WorkspaceId,
+    Timestamp, TurnContextId, TurnId, WorkspaceId, WorkspaceTrust,
 };
 use rsia_provider::config::resolve_credential;
 use rsia_provider::oauth::OAuthTokenManager;
@@ -758,10 +758,17 @@ impl TurnContextService {
         let lease = self.gate.begin(session)?;
 
         let binding = self.registry.session_binding(session)?;
+        // Trust is read once, before anything resolves a posture. A read failure
+        // reads as untrusted (spec 240.3 §3.5).
+        let workspace_trust =
+            crate::workspace_trust::read(self.registry.as_ref(), &binding.workspace_id);
         // One listing read serves both gates below: memory keys off it, and the
         // skill roots key off it (spec 37.2, spec 34.3 §3.1 rule 4).
         let listed = self.listed_workspace(&binding.workspace_id)?;
-        let memory_scope = listed.then(|| binding.workspace_id.clone());
+        // An untrusted workspace contributes no memory either: trust is a
+        // separate gate from being listed (spec 240.3 §3.4).
+        let memory_scope = (workspace_trust == WorkspaceTrust::Trusted && listed)
+            .then(|| binding.workspace_id.clone());
         let generation = self.registry.resolve_workspace_generation(
             binding.workspace_id.clone(),
             binding.workspace_generation,
@@ -855,6 +862,16 @@ impl TurnContextService {
             ),
             None => (cwd.clone(), generation.roots.clone()),
         };
+        // An untrusted turn keeps only what the read-only posture allows. The
+        // narrowing runs after normal resolution, so no session request or
+        // agent default can widen it (spec 240.3 §3.3).
+        if workspace_trust == WorkspaceTrust::Untrusted {
+            scope = Some(crate::workspace_trust::narrow_to_read_only(
+                scope,
+                &preset_capabilities,
+                generation.roots.clone(),
+            ));
+        }
         let (config, published_generation) =
             self.load_config(binding.agent_id.clone(), binding.workspace_id.clone())?;
         let ((provider_id, model_name), route_plan) = match options.provider_override.clone() {
@@ -943,13 +960,17 @@ impl TurnContextService {
         };
         let non_local =
             options.cron_origin || options.approval_key.is_some() || options.group_origin;
-        let profile = crate::security_profile::select_profile(
-            requested,
-            inherited,
-            &config.agent,
-            &binding.agent_id,
-            non_local,
-        )?;
+        let profile = if workspace_trust == WorkspaceTrust::Untrusted {
+            SecurityProfile::ReadOnly
+        } else {
+            crate::security_profile::select_profile(
+                requested,
+                inherited,
+                &config.agent,
+                &binding.agent_id,
+                non_local,
+            )?
+        };
         let preset =
             self.index
                 .permission_preset(profile.as_str())?
@@ -981,6 +1002,7 @@ impl TurnContextService {
         );
         let budget_limits = options.budget_limits.unwrap_or(configured_budget);
         let session_budget = budget_from_override(config.agent.session_budget.as_ref(), None);
+        let include_workspace_context = workspace_trust == WorkspaceTrust::Trusted;
         let instruction_snapshot = scan_instructions(&InstructionBinding {
             home: &self.paths.root,
             workspace: Some(WorkspaceInstructionBinding {
@@ -988,11 +1010,16 @@ impl TurnContextService {
                 primary_root: Some(primary_root),
             }),
             cwd: Path::new(&cwd),
+            include_workspace_context,
         });
         // The listed fact gates the central root only: an ephemeral or
-        // unlisted workspace has no central skills, but its project root's
-        // third source is scanned either way (spec 34.3 §3.1 rule 4, v2.1).
+        // unlisted workspace has no central skills (spec 34.3 §3.1 rule 4,
+        // v2.1). The project root's third source is scanned only for a trusted
+        // workspace (spec 240.3 §3.4).
         let skill_workspace = listed.then(|| binding.workspace_id.clone());
+        // An untrusted checkout contributes no project skills (spec 240.3
+        // §3.4). The global and central sources stay.
+        let skill_project_root = include_workspace_context.then_some(primary_root);
         // Every known workspace is recorded with its primary root so
         // `skills.list` can enumerate the same third source a turn reads. The
         // `primary_root` lookup above already rejected a generation with no
@@ -1009,7 +1036,7 @@ impl TurnContextService {
         let skill_snapshot = self.skills.snapshot(&crate::skill_cache::skill_roots(
             &self.paths,
             skill_workspace.clone(),
-            Some(primary_root),
+            skill_project_root,
         ));
 
         // A group binding that turned memory off gets an empty snapshot for
@@ -1202,6 +1229,7 @@ impl TurnContextService {
             prefix_route: route.key(),
             wire_format: provider.compat.reasoning_format,
             sandbox_mode,
+            workspace_trust,
             sandbox_facts,
             approval_policy,
             permission_preset: preset.name,
@@ -1283,6 +1311,7 @@ impl TurnContextService {
             profile: context.permission_preset().to_owned(),
             sandbox: context.sandbox_mode(),
             approval: context.approval_policy(),
+            trust: context.workspace_trust(),
         }))
     }
 

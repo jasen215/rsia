@@ -44,6 +44,7 @@ impl Fixture {
             .enumerate()
             .map(
                 |(entry_index, (workspace_id, name, roots))| WorkspaceEntry {
+                    trust: rsia_protocol::WorkspaceTrust::Untrusted,
                     workspace_id: id(workspace_id),
                     name: (*name).to_string(),
                     primary_root: roots[0].display().to_string(),
@@ -225,6 +226,7 @@ fn root_mode_is_not_part_of_the_handle() {
         version: 1,
         revision: 1,
         workspaces: vec![WorkspaceEntry {
+            trust: rsia_protocol::WorkspaceTrust::Untrusted,
             workspace_id: id(PROJ),
             name: "Ro".into(),
             primary_root: root.display().to_string(),

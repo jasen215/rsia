@@ -1005,6 +1005,7 @@ impl CronHarness {
                 id: None,
                 name: None,
                 mode: None,
+                trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
             })
             .expect("workspace");
         let created = registry

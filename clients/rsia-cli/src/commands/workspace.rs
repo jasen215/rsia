@@ -44,6 +44,7 @@ async fn execute(command: WorkspaceCommand) -> Result<(), CliError> {
             id,
             name,
             mode,
+            trust,
             json,
             connection,
         } => {
@@ -56,6 +57,11 @@ async fn execute(command: WorkspaceCommand) -> Result<(), CliError> {
             set(&mut params, "id", id.map(Value::from));
             set(&mut params, "name", name.map(Value::from));
             set(&mut params, "mode", mode.map(|mode| json!(mode)));
+            set(
+                &mut params,
+                "trust",
+                trust.map(|trust| json!(trust.as_str())),
+            );
             let view = view_of(request(&client, "workspace.add", params).await?)?;
             print_view(&view, json);
             close(&client).await;
@@ -66,6 +72,7 @@ async fn execute(command: WorkspaceCommand) -> Result<(), CliError> {
             workspace_root,
             mode,
             default_agent,
+            trust,
             json,
             connection,
         } => {
@@ -77,6 +84,7 @@ async fn execute(command: WorkspaceCommand) -> Result<(), CliError> {
                 workspace_root.as_deref(),
                 mode,
                 default_agent,
+                trust,
             )?)
             .map_err(|error| CliError::Io(error.to_string()))?;
             params["idempotency_key"] = json!(new_key());

@@ -202,6 +202,7 @@ pub(crate) fn workspace_from_entry(entry: &WorkspaceEntry) -> Workspace {
         roots: roots_from_records(&entry.roots),
         default_agent_id: entry.default_agent_id.clone(),
         generation: entry.generation,
+        trust: entry.trust,
         created_at: entry.created_at,
         missing: false,
     }
@@ -210,7 +211,7 @@ pub(crate) fn workspace_from_entry(entry: &WorkspaceEntry) -> Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rsia_protocol::{RootMode, Timestamp};
+    use rsia_protocol::{RootMode, Timestamp, WorkspaceTrust};
 
     fn service() -> (tempfile::TempDir, RegistryService) {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -233,6 +234,7 @@ mod tests {
             }],
             default_agent_id: None,
             generation: 1,
+            trust: WorkspaceTrust::Untrusted,
             created_at: Timestamp::from_millis(1),
         }
     }

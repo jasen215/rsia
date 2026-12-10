@@ -12,6 +12,35 @@ use crate::{
 use super::common::{Capability, Disposition, EstopScope, Page};
 use super::secret_state::SecretStateView;
 
+/// Whether a workspace's checkout content may enter a turn automatically
+/// (spec 240.3 §3.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceTrust {
+    Trusted,
+    #[default]
+    Untrusted,
+}
+
+impl WorkspaceTrust {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "trusted" => Some(Self::Trusted),
+            "untrusted" => Some(Self::Untrusted),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Trusted => "trusted",
+            Self::Untrusted => "untrusted",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSummary {
     pub agent_id: AgentId,
@@ -35,6 +64,9 @@ pub struct WorkspaceSummary {
     pub handle: String,
     pub name: String,
     pub roots: Vec<WorkspaceRootView>,
+    /// The persisted trust; an old payload decodes as `Untrusted`.
+    #[serde(default)]
+    pub trust: WorkspaceTrust,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +77,9 @@ pub struct WorkspaceView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_agent_id: Option<AgentId>,
     pub generation: u64,
+    /// The persisted trust; an old payload decodes as `Untrusted`.
+    #[serde(default)]
+    pub trust: WorkspaceTrust,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,6 +448,9 @@ pub struct SessionPostureView {
     pub profile: String,
     pub sandbox: SandboxMode,
     pub approval: ApprovalPolicy,
+    /// The workspace trust the turn froze.
+    #[serde(default)]
+    pub trust: WorkspaceTrust,
 }
 
 /// The lifecycle state a configured MCP server reports.

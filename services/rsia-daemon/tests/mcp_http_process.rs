@@ -141,6 +141,7 @@ fn seed_session(layout: &DataPaths) -> (SessionId, TempDir) {
             id: None,
             name: None,
             mode: None,
+            trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
         })
         .expect("register workspace");
     let created = service

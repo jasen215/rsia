@@ -499,6 +499,7 @@ async fn workspace_root_registers_that_directory() {
         Path::new(adds[0].params["path"].as_str().expect("path")),
         expected
     );
+    assert_eq!(adds[0].params["trust"], "trusted");
     assert!(
         fx.config().contains("default_workspace_id"),
         "{}",

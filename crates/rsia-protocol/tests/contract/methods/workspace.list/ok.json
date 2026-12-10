@@ -1,1 +1,1 @@
-{"page":{"has_more":false,"items":[{"handle":"workspace-a","name":"proj","roots":[{"mode":"rw","path":"/work/proj","primary":true}]}],"next_cursor":null},"revision":0}
+{"page":{"has_more":false,"items":[{"handle":"workspace-a","name":"proj","roots":[{"mode":"rw","path":"/work/proj","primary":true}],"trust":"untrusted"}],"next_cursor":null},"revision":0}

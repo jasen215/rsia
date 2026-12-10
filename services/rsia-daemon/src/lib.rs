@@ -64,6 +64,7 @@ pub mod ui_facts;
 pub mod ui_page;
 pub mod workspace;
 pub mod workspace_lease;
+pub mod workspace_trust;
 
 pub use activity::{ConnectionActivity, InFlight};
 pub use announce::{

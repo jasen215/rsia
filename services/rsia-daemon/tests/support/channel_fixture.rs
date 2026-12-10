@@ -553,6 +553,7 @@ fn create_target(
             id: None,
             name: None,
             mode: Some(rsia_protocol::RootMode::Rw),
+            trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
         })
         .expect("the fixture workspace");
     ((agent, workspace.id), root)
@@ -572,6 +573,7 @@ fn create_workspace(base: &Fixture) -> (WorkspaceId, tempfile::TempDir) {
             id: None,
             name: None,
             mode: Some(rsia_protocol::RootMode::Rw),
+            trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
         })
         .expect("the second workspace");
     (workspace.id, root)

@@ -238,6 +238,7 @@ impl Fixture {
                 id: None,
                 name: None,
                 mode: Some(RootMode::Rw),
+                trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
             })
             .expect("workspace");
         let project_root = workspace.roots[0].path.clone();
@@ -353,6 +354,7 @@ impl Fixture {
                 name: None,
                 roots: Some(roots),
                 default_agent_id: None,
+                trust: None,
             })
             .expect("bump workspace generation");
     }
@@ -377,6 +379,7 @@ impl Fixture {
                 name: None,
                 roots: Some(roots),
                 default_agent_id: None,
+                trust: None,
             })
             .expect("add auxiliary root");
     }

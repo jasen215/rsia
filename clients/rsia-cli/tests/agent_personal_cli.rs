@@ -153,6 +153,7 @@ fn workspace_entry(name: &str, path: &Path) -> WorkspaceEntry {
     // does not exist yet (name-conflict fixtures) keeps its written form.
     let stored = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     WorkspaceEntry {
+        trust: rsia_protocol::WorkspaceTrust::Untrusted,
         workspace_id: WorkspaceId::parse(name).expect("workspace id"),
         name: name.to_string(),
         primary_root: stored.display().to_string(),
