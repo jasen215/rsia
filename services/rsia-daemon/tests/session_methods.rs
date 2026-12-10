@@ -263,7 +263,7 @@ async fn an_invalid_workspace_id_is_invalid_params() {
         .handle(
             json!({
                 "agent_id": fixture.agent,
-                "workspace_id": "not-a-ulid",
+                "workspace_id": "not a workspace id",
                 "client_id": ClientId::new(),
             }),
             &RequestMeta::default(),
@@ -271,9 +271,9 @@ async fn an_invalid_workspace_id_is_invalid_params() {
         )
         .await
         .expect_err("an invalid workspace id is rejected");
-    // The workspace id is a slug, so an arbitrary string is a validation
-    // error before the handler runs.
-    assert_eq!(error.code_enum(), ErrorCode::Validation_);
+    // The workspace id is a slug, so a malformed string fails deserialization
+    // before the handler runs.
+    assert_eq!(error.code_enum(), ErrorCode::InvalidParams);
 }
 
 #[tokio::test]

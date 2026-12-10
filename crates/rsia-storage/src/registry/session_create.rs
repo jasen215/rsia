@@ -79,6 +79,15 @@ impl RegistryService {
         let created_now = self.now();
         let (workspace_id, generation, cwd) = self.resolve_session_target(&req, created_now)?;
         let resolved = self.resolve_workspace_generation(workspace_id.clone(), generation)?;
+        let cwd = match cwd {
+            Some(cwd) => cwd,
+            None => resolved.primary_root().map(PathBuf::from).ok_or_else(|| {
+                RegistryError::Validation {
+                    field: "cwd",
+                    detail: "workspace_generation_has_no_roots".into(),
+                }
+            })?,
+        };
         if !resolved
             .roots
             .iter()
@@ -247,14 +256,16 @@ impl RegistryService {
 
     /// Resolve `(workspace_id, generation, cwd)` for a create request.
     ///
-    /// A listed id uses its own generation; an id that left the list reuses
-    /// its latest definition and requires `cwd`; a bare `cwd` resolves an
+    /// A listed id uses its own generation and defaults to the list entry's
+    /// primary root when `cwd` is omitted; an unlisted id resolves its alias
+    /// and generation and returns `None` for an omitted `cwd`, so the caller
+    /// can take the generation's primary root; a bare `cwd` resolves an
     /// identity and writes an ephemeral generation only when one is needed.
     fn resolve_session_target(
         &self,
         req: &CreateSession,
         created_at: rsia_protocol::Timestamp,
-    ) -> Result<(WorkspaceId, u64, PathBuf), RegistryError> {
+    ) -> Result<(WorkspaceId, u64, Option<PathBuf>), RegistryError> {
         match (req.workspace_id.clone(), req.cwd.as_deref()) {
             (None, None) => Err(RegistryError::Validation {
                 field: "workspace_id",
@@ -262,19 +273,12 @@ impl RegistryService {
             }),
             (Some(id), cwd) => {
                 let file = self.load_workspace_list()?;
+                let cwd = cwd.map(canonical_cwd).transpose()?;
                 if let Some(entry) = file.find(&id) {
                     let generation = req.workspace_generation.unwrap_or(entry.generation);
-                    let cwd = match cwd {
-                        Some(cwd) => canonical_cwd(cwd)?,
-                        None => PathBuf::from(&entry.primary_root),
-                    };
-                    return Ok((id, generation, cwd));
+                    let cwd = cwd.unwrap_or_else(|| PathBuf::from(&entry.primary_root));
+                    return Ok((id, generation, Some(cwd)));
                 }
-                let cwd = cwd.ok_or_else(|| RegistryError::Validation {
-                    field: "cwd",
-                    detail: "cwd is required for a workspace that left the list".into(),
-                })?;
-                let cwd = canonical_cwd(cwd)?;
                 let id = file.resolve_alias(id);
                 let generation = match req.workspace_generation {
                     Some(generation) => generation,
@@ -292,13 +296,13 @@ impl RegistryService {
                 match self.resolve_identity(&cwd, Some(req.agent_id.clone()))? {
                     WorkspaceIdentity::Listed(workspace) => {
                         let generation = req.workspace_generation.unwrap_or(workspace.generation);
-                        Ok((workspace.id, generation, cwd))
+                        Ok((workspace.id, generation, Some(cwd)))
                     }
                     WorkspaceIdentity::Ephemeral(ephemeral) => {
                         let id = ephemeral.id.clone();
                         let generation =
                             self.ensure_generation_for(id.clone(), &ephemeral.roots, created_at)?;
-                        Ok((id, generation, ephemeral.canonical_cwd))
+                        Ok((id, generation, Some(ephemeral.canonical_cwd)))
                     }
                 }
             }
