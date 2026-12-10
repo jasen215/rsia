@@ -5,8 +5,53 @@ mod support;
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyModifiers};
-use rsia_protocol::{SessionId, SessionSummary, Timestamp, WorkspaceId};
+use rsia_protocol::{AgentId, SessionId, SessionSummary, Timestamp, WorkspaceId};
 use rsia_tui::ResumeStatus;
+
+fn alternating_sessions(
+    agent_id: &AgentId,
+    current: SessionId,
+    current_workspace: &WorkspaceId,
+    alternate: SessionId,
+    alternate_workspace: &WorkspaceId,
+) -> Vec<SessionSummary> {
+    let summary = |session_id, workspace: &WorkspaceId, turn_count| SessionSummary {
+        session_id,
+        agent_id: agent_id.clone(),
+        workspace_id: workspace.to_string(),
+        created_at: Timestamp::from_millis(0),
+        last_seq: 0,
+        turn_count,
+        archived: false,
+        origin: None,
+        security_profile: None,
+    };
+    vec![
+        summary(current, current_workspace, 2),
+        summary(alternate, alternate_workspace, 5),
+    ]
+}
+
+async fn resume_to_alternate(harness: &mut support::harness::Harness, alternate: SessionId) {
+    harness.type_text("/resume").await;
+    harness.enter().await;
+    harness
+        .wait_until("the picker", |frames, _| {
+            frames.last().is_some_and(|frame| {
+                frame.text.contains("2 turns") && frame.text.contains("5 turns")
+            })
+        })
+        .await;
+    harness.press(KeyCode::Down, KeyModifiers::NONE).await;
+    harness.enter().await;
+    harness
+        .wait_until("the switched session", |frames, _| {
+            frames
+                .last()
+                .is_some_and(|frame| frame.page.session_id == alternate)
+        })
+        .await;
+}
 
 #[tokio::test(start_paused = true)]
 async fn ac5_new_creates_once_with_the_current_agent_and_workspace() {
@@ -46,6 +91,48 @@ async fn ac5_new_creates_once_with_the_current_agent_and_workspace() {
         Some(workspace_id.to_string().as_str())
     );
     assert_eq!(harness.daemon.attach_requests(), 2); // startup attach plus the switch attach
+    harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
+async fn ac6_new_after_a_cross_workspace_resume_uses_the_session_workspace_and_no_cwd() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let current = daemon.session_id();
+    let agent_id = daemon.agent_id();
+    let current_workspace = daemon.workspace_id();
+    let alternate = SessionId::parse("01JCE7Y8Z6QK4M2N8V3T5B9X1G").expect("fixture session id");
+    let alternate_workspace = WorkspaceId::parse("workspace-b").expect("fixture workspace id");
+    let daemon = daemon
+        .with_sessions(alternating_sessions(
+            &agent_id,
+            current,
+            &current_workspace,
+            alternate,
+            &alternate_workspace,
+        ))
+        .with_created_session();
+    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 30);
+    harness.run_until_quiet().await;
+
+    resume_to_alternate(&mut harness, alternate).await;
+
+    harness.type_text("/new").await;
+    harness.enter().await;
+    harness
+        .wait_until("the new session create", |_, daemon| {
+            daemon.create_requests().len() == 1
+        })
+        .await;
+
+    let creates = harness.daemon.create_requests();
+    assert_eq!(creates.len(), 1);
+    assert!(creates[0].get("cwd").is_none());
+    assert_eq!(
+        creates[0]
+            .get("workspace_id")
+            .and_then(serde_json::Value::as_str),
+        Some(alternate_workspace.to_string().as_str())
+    );
     harness.close_input();
 }
 
@@ -239,41 +326,16 @@ async fn ac8_accepting_the_picker_switches_to_the_listed_session() {
     let current_workspace = daemon.workspace_id();
     let alternate = SessionId::parse("01JCE7Y8Z6QK4M2N8V3T5B9X1G").expect("fixture session id");
     let alternate_workspace = WorkspaceId::parse("workspace-b").expect("fixture workspace id");
-    let summary = |session_id, workspace: String, turn_count| SessionSummary {
-        session_id,
-        agent_id: agent_id.clone(),
-        workspace_id: workspace,
-        created_at: Timestamp::from_millis(0),
-        last_seq: 0,
-        turn_count,
-        archived: false,
-        origin: None,
-        security_profile: None,
-    };
-    let daemon = daemon.with_sessions(vec![
-        summary(current, current_workspace.to_string(), 2),
-        summary(alternate, alternate_workspace.to_string(), 5),
-    ]);
+    let daemon = daemon.with_sessions(alternating_sessions(
+        &agent_id,
+        current,
+        &current_workspace,
+        alternate,
+        &alternate_workspace,
+    ));
     let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 30);
     harness.run_until_quiet().await;
-    harness.type_text("/resume").await;
-    harness.enter().await;
-    harness
-        .wait_until("the picker", |frames, _| {
-            frames.last().is_some_and(|frame| {
-                frame.text.contains("2 turns") && frame.text.contains("5 turns")
-            })
-        })
-        .await;
-    harness.press(KeyCode::Down, KeyModifiers::NONE).await;
-    harness.enter().await;
-    harness
-        .wait_until("the switched session", |frames, _| {
-            frames
-                .last()
-                .is_some_and(|frame| frame.page.session_id == alternate)
-        })
-        .await;
+    resume_to_alternate(&mut harness, alternate).await;
     let frame = harness.snapshot().last().unwrap().clone();
     assert_eq!(frame.page.workspace_id, alternate_workspace);
     assert_eq!(harness.daemon.attach_requests(), 2);

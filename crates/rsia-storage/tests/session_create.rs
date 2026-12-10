@@ -5,8 +5,10 @@ mod support;
 
 use std::path::Path;
 
-use rsia_core::domain::Workspace;
-use rsia_protocol::{AgentId, ClientId, SessionEvent, SessionHeader, SessionId, WorkspaceId};
+use rsia_core::domain::{Workspace, WorkspaceRoot};
+use rsia_protocol::{
+    AgentId, ClientId, RootMode, SessionEvent, SessionHeader, SessionId, WorkspaceId,
+};
 use rsia_storage::registry::{
     CreateSession, EMPTY_SHA256, RegisterWorkspace, Registry, RegistryError, RegistryService,
     builtin_preset_id, minimal_preset_id,
@@ -152,6 +154,56 @@ fn read_header(service: &RegistryService, id: SessionId) -> SessionHeader {
     }
 }
 
+fn write_generation(
+    service: &RegistryService,
+    id: &WorkspaceId,
+    generation: u64,
+    roots: &[WorkspaceRoot],
+) {
+    let dir = service
+        .paths()
+        .workspaces
+        .join(id.as_str())
+        .join("generations");
+    std::fs::create_dir_all(&dir).expect("generations");
+    let file = serde_json::json!({
+        "schema": "rsia.workspace-generation/v1",
+        "workspace_id": id.to_string(),
+        "generation": generation,
+        "roots": roots,
+        "created_at": 0,
+    });
+    std::fs::write(
+        dir.join(format!("{generation}.json")),
+        serde_json::to_vec(&file).expect("serialize generation"),
+    )
+    .expect("write generation");
+}
+
+fn generation_root(path: &Path) -> WorkspaceRoot {
+    WorkspaceRoot {
+        path: path.to_path_buf(),
+        mode: RootMode::Rw,
+        primary: true,
+    }
+}
+
+fn write_alias(service: &RegistryService, from: &WorkspaceId, to: &WorkspaceId) {
+    let path = service.paths().workspace_list();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("workspace list dir");
+    }
+    let mut file = rsia_protocol::WorkspaceListFile::read(&path).unwrap_or_default();
+    file.aliases
+        .get_or_insert_with(Default::default)
+        .insert(from.to_string(), to.to_string());
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&file).expect("serialize list"),
+    )
+    .expect("write list");
+}
+
 #[test]
 fn create_from_cwd_uses_the_ephemeral_workspace_and_writes_generation_one() {
     let (_dir, r, agent) = agent_service();
@@ -238,6 +290,188 @@ fn create_in_a_listed_subdirectory_keeps_cwd_separate_from_the_primary_root() {
         workspace.primary_root,
         std::path::PathBuf::from(canonical(repo.path()))
     );
+}
+
+#[test]
+fn a_new_session_in_an_ephemeral_workspace_defaults_to_the_generation_root() {
+    let (_dir, r, agent) = agent_service();
+    let repo = support::temp_dir();
+    std::fs::create_dir_all(repo.path().join(".git")).expect("git");
+    std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    std::fs::create_dir_all(repo.path().join("sub")).expect("sub");
+    let sub = canonical(&repo.path().join("sub"));
+    let first = r
+        .create_session(session_request(agent.clone(), None, Some(sub.clone())))
+        .expect("create from the subdirectory");
+    assert!(first.workspace_id.is_ephemeral());
+    assert!(
+        r.list_workspaces(None, 10)
+            .expect("list")
+            .page
+            .items
+            .is_empty()
+    );
+
+    let handle = r
+        .create_session(session_request(
+            agent,
+            Some(first.workspace_id.clone()),
+            None,
+        ))
+        .expect("create by the ephemeral id");
+    assert_eq!(handle.workspace_id, first.workspace_id);
+    assert_eq!(handle.workspace_generation, 1);
+    let header = read_header(&r, handle.session_id);
+    assert_eq!(header.cwd.as_deref(), Some(canonical(repo.path()).as_str()));
+    assert_ne!(header.cwd.as_deref(), Some(sub.as_str()));
+}
+
+#[test]
+fn an_explicit_older_generation_supplies_the_default_cwd() {
+    let (_dir, r, agent) = agent_service();
+    let older = support::temp_dir();
+    let newer = support::temp_dir();
+    let older_root = canonical(older.path());
+    let newer_root = canonical(newer.path());
+    let id = WorkspaceId::ephemeral(&older_root);
+    write_generation(&r, &id, 1, &[generation_root(Path::new(&older_root))]);
+    write_generation(&r, &id, 2, &[generation_root(Path::new(&newer_root))]);
+    let mut request = session_request(agent, Some(id.clone()), None);
+    request.workspace_generation = Some(1);
+    let handle = r.create_session(request).expect("create");
+    assert_eq!(handle.workspace_id, id);
+    assert_eq!(handle.workspace_generation, 1);
+    let header = read_header(&r, handle.session_id);
+    assert_eq!(header.cwd.as_deref(), Some(older_root.as_str()));
+    assert_ne!(header.cwd.as_deref(), Some(newer_root.as_str()));
+}
+
+#[test]
+fn an_unlisted_workspace_without_a_generation_does_not_create_a_session() {
+    let (_dir, r, agent) = agent_service();
+    let id = WorkspaceId::parse("unlisted-workspace").expect("workspace id");
+    let error = r
+        .create_session(session_request(agent, Some(id), None))
+        .expect_err("missing generation");
+    assert!(matches!(
+        error,
+        RegistryError::NotFound {
+            what: "workspace_generation",
+            ..
+        }
+    ));
+    assert!(r.store().sessions_on_disk().expect("sessions").is_empty());
+}
+
+#[test]
+fn a_generation_without_roots_reports_a_validation_error() {
+    let (_dir, r, agent) = agent_service();
+    let id = WorkspaceId::parse("rootless-workspace").expect("workspace id");
+    write_generation(&r, &id, 1, &[]);
+    let error = r
+        .create_session(session_request(agent, Some(id), None))
+        .expect_err("no roots");
+    assert_eq!(
+        error,
+        RegistryError::Validation {
+            field: "cwd",
+            detail: "workspace_generation_has_no_roots".into(),
+        }
+    );
+    assert!(r.store().sessions_on_disk().expect("sessions").is_empty());
+}
+
+#[test]
+fn an_explicit_cwd_outside_an_unlisted_generation_is_still_rejected() {
+    let (_dir, r, agent) = agent_service();
+    let root = support::temp_dir();
+    let outside = support::temp_dir();
+    let id = WorkspaceId::parse("outside-workspace").expect("workspace id");
+    write_generation(&r, &id, 1, &[generation_root(root.path())]);
+    let error = r
+        .create_session(session_request(
+            agent,
+            Some(id),
+            Some(canonical(outside.path())),
+        ))
+        .expect_err("outside");
+    assert_eq!(
+        error,
+        RegistryError::Validation {
+            field: "cwd",
+            detail: "cwd_outside_workspace".into(),
+        }
+    );
+    assert!(r.store().sessions_on_disk().expect("sessions").is_empty());
+}
+
+#[test]
+fn an_explicit_cwd_inside_an_unlisted_generation_is_kept() {
+    let (_dir, r, agent) = agent_service();
+    let root = support::temp_dir();
+    std::fs::create_dir_all(root.path().join("sub")).expect("sub");
+    let root_text = canonical(root.path());
+    let sub_text = canonical(&root.path().join("sub"));
+    let id = WorkspaceId::parse("inside-workspace").expect("workspace id");
+    write_generation(&r, &id, 1, &[generation_root(Path::new(&root_text))]);
+    let handle = r
+        .create_session(session_request(agent, Some(id), Some(sub_text.clone())))
+        .expect("create");
+    assert_eq!(handle.workspace_generation, 1);
+    let header = read_header(&r, handle.session_id);
+    assert_eq!(header.cwd.as_deref(), Some(sub_text.as_str()));
+}
+
+#[test]
+fn an_explicit_generation_without_a_definition_does_not_create_a_session() {
+    let (_dir, r, agent) = agent_service();
+    let id = WorkspaceId::parse("missing-generation-workspace").expect("workspace id");
+    let mut request = session_request(agent, Some(id), None);
+    request.workspace_generation = Some(7);
+    let error = r.create_session(request).expect_err("missing definition");
+    assert!(matches!(
+        error,
+        RegistryError::NotFound {
+            what: "workspace_generation",
+            ..
+        }
+    ));
+    assert!(r.store().sessions_on_disk().expect("sessions").is_empty());
+}
+
+#[test]
+fn a_missing_generation_root_is_recorded_without_a_create_time_check() {
+    let (_dir, r, agent) = agent_service();
+    let base = support::temp_dir();
+    let missing = base.path().join("not-created-yet");
+    let id = WorkspaceId::parse("missing-root-workspace").expect("workspace id");
+    write_generation(&r, &id, 1, &[generation_root(&missing)]);
+    let handle = r
+        .create_session(session_request(agent, Some(id), None))
+        .expect("create");
+    let header = read_header(&r, handle.session_id);
+    assert_eq!(
+        header.cwd.as_deref(),
+        Some(missing.to_string_lossy().as_ref())
+    );
+}
+
+#[test]
+fn an_unlisted_alias_resolves_to_the_current_workspace_and_generation() {
+    let (_dir, r, agent) = agent_service();
+    let root = support::temp_dir();
+    let root_text = canonical(root.path());
+    let old = WorkspaceId::parse("old-workspace").expect("old id");
+    let new = WorkspaceId::parse("new-workspace").expect("new id");
+    write_alias(&r, &old, &new);
+    write_generation(&r, &new, 1, &[generation_root(Path::new(&root_text))]);
+    let handle = r
+        .create_session(session_request(agent, Some(old), None))
+        .expect("create");
+    assert_eq!(handle.workspace_id, new);
+    assert_eq!(handle.workspace_generation, 1);
+    let header = read_header(&r, handle.session_id);
+    assert_eq!(header.cwd.as_deref(), Some(root_text.as_str()));
 }
 
 #[test]
