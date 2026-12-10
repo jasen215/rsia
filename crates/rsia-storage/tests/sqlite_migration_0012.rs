@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 #[test]
 fn migration_0012_adds_the_four_shell_columns_with_defaults() {
-    assert_eq!(SCHEMA_VERSION, 14);
+    assert_eq!(SCHEMA_VERSION, 15);
     let conn = Connection::open_in_memory().unwrap();
     Migrator::new(&conn).run().unwrap();
     let columns: Vec<(String, Option<String>)> = conn

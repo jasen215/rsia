@@ -138,6 +138,7 @@ fn session_request(
         parent_session_id: None,
         delegation_depth: 0,
         origin: "registry".into(),
+        security_profile: None,
     }
 }
 
@@ -282,4 +283,31 @@ fn a_renamed_root_is_ephemeral_not_the_registered_workspace() {
         .expect("create");
     assert_eq!(handle.workspace_id, WorkspaceId::ephemeral(&cwd));
     assert_ne!(handle.workspace_id, workspace.id);
+}
+
+#[test]
+fn a_security_profile_request_is_stored_and_echoed() {
+    let f = fixture();
+    let mut request = f.request();
+    request.security_profile = Some("read-only".into());
+    let handle = f.service.create_session(request).expect("create");
+    assert_eq!(handle.security_profile.as_deref(), Some("read-only"));
+    let row = f.service.get_session(handle.session_id).expect("row");
+    assert_eq!(row.security_profile.as_deref(), Some("read-only"));
+    assert_eq!(
+        read_header(&f.service, handle.session_id)
+            .security_profile
+            .as_deref(),
+        Some("read-only")
+    );
+    let summary = f
+        .service
+        .list_sessions(f.agent.clone(), true, None, 50)
+        .expect("list");
+    let listed = summary
+        .items
+        .iter()
+        .find(|item| item.session_id == handle.session_id)
+        .expect("the created session is listed");
+    assert_eq!(listed.security_profile.as_deref(), Some("read-only"));
 }

@@ -183,6 +183,7 @@ fn bound_header(f: &Fixture, id: SessionId, cwd: Option<String>) -> SessionHeade
         workspace_generation: Some(f.workspace_generation),
         preset_id: Some(builtin_preset_id()),
         preset_generation: Some(1),
+        security_profile: None,
     }
 }
 
@@ -231,6 +232,8 @@ fn seed_ephemeral_session(f: &Fixture) -> SessionId {
             parent_session_id: None,
             delegation_depth: 0,
             origin: "registry".into(),
+
+            security_profile: None,
         })
         .expect("create ephemeral session");
     f.service

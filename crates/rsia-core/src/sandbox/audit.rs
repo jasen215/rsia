@@ -9,6 +9,7 @@
 use rsia_protocol::{SessionId, TurnId};
 
 use super::{BackendPreference, SandboxBackend};
+use crate::config::SecurityProfile;
 
 /// What kind of high-risk sandbox event happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +61,8 @@ pub struct SandboxAuditEvent {
     pub turn_id: Option<TurnId>,
     /// The session this event belongs to, when known.
     pub session_id: Option<SessionId>,
+    /// The security profile the turn ran under, when known.
+    pub profile: Option<SecurityProfile>,
 }
 
 /// Where sandbox audit events go.

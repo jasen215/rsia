@@ -144,6 +144,7 @@ fn session_row(last_seq: u64) -> Session {
         last_seq,
         created_at: Timestamp::from_millis(1),
         last_active_at: Timestamp::from_millis(1),
+        security_profile: None,
     }
 }
 

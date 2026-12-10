@@ -236,6 +236,7 @@ impl ProxyHandle {
             reasons: Vec::new(),
             turn_id: None,
             session_id: self.owner.session(),
+            profile: None,
         });
     }
 

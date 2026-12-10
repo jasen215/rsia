@@ -27,6 +27,12 @@ pub enum ShellError {
         /// The complete verdict and every finding.
         verdict: RiskVerdict,
     },
+    /// A request the current security profile forbids; approval cannot unlock
+    /// it.
+    Forbidden {
+        /// Why the profile refuses it.
+        message: String,
+    },
     /// An approval was required and denied.
     ApprovalDenied,
     /// No sandbox backend could enforce isolation.
@@ -66,6 +72,7 @@ impl ShellError {
         match self {
             Self::InvalidParams { .. } => ErrorCode::InvalidParams,
             Self::Blocked { .. } => ErrorCode::CommandBlocked,
+            Self::Forbidden { .. } => ErrorCode::Forbidden,
             Self::ApprovalDenied => ErrorCode::ApprovalDenied,
             Self::SandboxUnavailable => ErrorCode::SandboxUnavailable,
             Self::SandboxProxyUnavailable | Self::SandboxProxyFailure => {
@@ -90,6 +97,7 @@ impl ShellError {
                 "rule_ids": verdict.rule_ids(),
                 "findings": verdict.findings,
             }),
+            Self::Forbidden { message } => json!({ "message": message }),
             Self::ToolTimeout { timeout_ms } => json!({ "timeout_ms": timeout_ms }),
             Self::Spawn { detail } | Self::Io { detail } | Self::Internal { detail } => {
                 json!({ "detail": detail })
@@ -110,6 +118,7 @@ impl ShellError {
                 || "command blocked".to_owned(),
                 |finding| format!("command blocked: {}", finding.reason),
             ),
+            Self::Forbidden { message } => message.clone(),
             Self::Spawn { detail } => format!("failed to start the command: {detail}"),
             Self::Io { detail } => format!("command I/O failed: {detail}"),
             Self::Internal { detail } => format!("internal error: {detail}"),

@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use rsia_core::config::ProviderConfig;
+use rsia_core::config::{ProviderConfig, SecurityProfile};
 use rsia_core::delegation::{
     Evidence, EvidenceKind, ResultEnvelope, TaskBudget, TaskEnvelope, TaskStatus,
 };
@@ -69,6 +69,8 @@ pub struct JobPlan {
     pub inherited_group_scope: Option<rsia_core::tools::policy::GroupToolScope>,
     /// The parent turn's audit facts, inherited by the child.
     pub inherited_group_audit: Option<crate::turn::GroupAuditFacts>,
+    /// The parent turn's frozen profile, inherited by the child.
+    pub parent_security_profile: Option<SecurityProfile>,
     /// The parent turn's channel conversation, inherited by the child so a
     /// delegated approval reaches the same Owner.
     pub parent_approval_key: Option<rsia_channel::ConversationKey>,
@@ -154,6 +156,7 @@ pub async fn run_job(runtime: Arc<TurnRuntime>, plan: JobPlan) -> JobOutcome {
             model_limits: prefetched.limits,
             inherited_group_scope: plan.inherited_group_scope.clone(),
             inherited_group_audit: plan.inherited_group_audit.clone(),
+            inherited_security_profile: plan.parent_security_profile,
             approval_key: plan.parent_approval_key.clone(),
             provider_override: Some((plan.provider_config.provider_id.clone(), plan.model.clone())),
             ..TurnStartOptions::default()
@@ -209,6 +212,7 @@ pub async fn run_job(runtime: Arc<TurnRuntime>, plan: JobPlan) -> JobOutcome {
         parent_tool_policy_hash: plan.parent_tool_policy_hash.clone(),
         group_scope: parts.group_scope.clone(),
         group_audit: parts.group_audit.clone(),
+        security_profile: SecurityProfile::parse(parts.build.context.permission_preset()),
         approval_key: parts.approval_key.clone(),
         completion: Some(Arc::clone(&sink)),
         delegate: None,

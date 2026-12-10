@@ -44,6 +44,7 @@ fn header(
         workspace_generation: Some(generation),
         preset_id: None,
         preset_generation: None,
+        security_profile: None,
     }
 }
 

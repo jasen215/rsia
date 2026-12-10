@@ -226,6 +226,20 @@ impl Params for ConfigApplyParams {
     ];
 }
 
+/// `security.status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityStatusParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+}
+
+impl Params for SecurityStatusParams {
+    const FIELDS: &'static [Field] = &[Field {
+        name: "session_id",
+        required: false,
+    }];
+}
+
 /// `security.estop`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecurityEstopParams {

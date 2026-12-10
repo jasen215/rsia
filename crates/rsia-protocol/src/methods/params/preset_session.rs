@@ -87,6 +87,10 @@ pub struct SessionCreateParams {
     pub preset_id: Option<PresetId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset_generation: Option<u64>,
+    /// The security profile this session requests (spec 240.1); the daemon
+    /// validates it against the agent's ceiling before persisting it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_profile: Option<String>,
 }
 
 impl Params for SessionCreateParams {
@@ -117,6 +121,10 @@ impl Params for SessionCreateParams {
         },
         Field {
             name: "preset_generation",
+            required: false,
+        },
+        Field {
+            name: "security_profile",
             required: false,
         },
     ];

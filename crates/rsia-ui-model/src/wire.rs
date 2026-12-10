@@ -54,6 +54,7 @@ pub fn from_wire(page: UiPageWire) -> Result<UiPage, UiDecodeError> {
         agent_id: page.agent_id,
         workspace_id: page.workspace_id,
         title: page.title,
+        security_profile: page.security_profile,
         last_seq: page.last_seq,
         nodes,
         facts: page.facts.into(),

@@ -47,6 +47,7 @@ fn view_with_blocks(blocks: Vec<UiBlock>) -> TuiView {
         agent_id: AgentId::parse("agent-a").unwrap(),
         workspace_id: WorkspaceId::parse("workspace-a").unwrap(),
         title: "copy selection".to_string(),
+        security_profile: None,
         last_seq: 1,
         nodes: vec![UiNode {
             id: UiNodeId(format!("assistant:{serial}")),

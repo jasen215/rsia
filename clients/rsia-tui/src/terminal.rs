@@ -547,6 +547,7 @@ mod tests {
             agent_id: AgentId::parse("agent-a").unwrap(),
             workspace_id: WorkspaceId::parse("workspace-a").unwrap(),
             title: "fixture".to_string(),
+            security_profile: None,
             last_seq: 0,
             nodes: Vec::new(),
             facts: UiFacts::default(),
@@ -615,6 +616,7 @@ mod tests {
             turn_count: 2,
             archived: false,
             origin: None,
+            security_profile: None,
         }
     }
 

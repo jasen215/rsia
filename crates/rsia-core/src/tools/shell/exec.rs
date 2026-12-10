@@ -22,6 +22,7 @@ use tokio::process::Command;
 use super::capture::CapturedStream;
 use super::error::ShellError;
 use super::types::{Launch, Plan};
+use crate::config::SecurityProfile;
 use crate::domain::WorkspaceRoot;
 use crate::permissions::ExternalRoot;
 use crate::process::exec::{self, ProcessError};
@@ -240,6 +241,8 @@ pub struct ExecutorAudit {
     pub turn_id: Option<TurnId>,
     /// The session this turn belongs to.
     pub session_id: SessionId,
+    /// The security profile the turn runs under, when known.
+    pub profile: Option<SecurityProfile>,
     /// Whether the turn has already recorded its network egress event.
     pub network_egress_notified: Arc<AtomicBool>,
     /// Whether the turn has already recorded its proxy denial event.
@@ -276,6 +279,7 @@ impl SandboxExecutor {
                     reasons: unavailable_reasons(&report),
                     turn_id: None,
                     session_id: None,
+                    profile: context.profile,
                 });
                 Ok(Self {
                     sandbox: None,
@@ -451,6 +455,7 @@ fn emit_network_egress_audit(
         reasons: vec![SandboxAuditKind::NetworkEgressAllowed.as_str().to_owned()],
         turn_id: context.turn_id,
         session_id: Some(context.session_id),
+        profile: context.profile,
     });
 }
 
@@ -488,6 +493,7 @@ fn emit_proxy_denied_audit(
         reasons,
         turn_id: context.turn_id,
         session_id: Some(context.session_id),
+        profile: context.profile,
     });
 }
 

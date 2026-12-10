@@ -6,7 +6,9 @@
 
 mod support;
 
+use rsia_protocol::TurnId;
 use serde_json::{Value, json};
+use support::method_fixture::Fixture;
 use support::{call, spawn_ready, temp_root};
 
 #[test]
@@ -69,4 +71,61 @@ enabled = false
     assert_eq!(mcp[0]["state"], json!("disabled"));
     assert_eq!(mcp[0]["tool_count"], json!(0));
     let _ = daemon;
+}
+
+#[tokio::test]
+async fn ac5_a_session_id_reports_the_last_frozen_posture() {
+    let fixture = Fixture::new(vec![]);
+    fixture
+        .runtime
+        .context
+        .start(fixture.session, TurnId::new())
+        .expect("start");
+    let router = rsia_daemon::Router::from_catalog(fixture.shared(true));
+    let value = router
+        .dispatch(
+            "security.status",
+            serde_json::json!({"session_id": fixture.session.to_string()}),
+            &fixture.conn(),
+        )
+        .await
+        .expect("status");
+    assert_eq!(value["posture"]["profile"], "workspace-write");
+    assert_eq!(value["posture"]["sandbox"], "workspace_write");
+    assert_eq!(value["posture"]["approval"], "ask");
+}
+
+#[tokio::test]
+async fn ac5_no_session_id_omits_posture() {
+    let fixture = Fixture::new(vec![]);
+    let router = rsia_daemon::Router::from_catalog(fixture.shared(true));
+    let value = router
+        .dispatch("security.status", serde_json::json!({}), &fixture.conn())
+        .await
+        .expect("status");
+    assert!(value.get("posture").is_none());
+}
+
+#[tokio::test]
+async fn ac5_a_session_without_a_turn_omits_posture() {
+    let fixture = Fixture::new(vec![]);
+    let router = rsia_daemon::Router::from_catalog(fixture.shared(true));
+    let global = router
+        .dispatch("security.status", serde_json::json!({}), &fixture.conn())
+        .await
+        .expect("status");
+    let with_session = router
+        .dispatch(
+            "security.status",
+            serde_json::json!({"session_id": fixture.session.to_string()}),
+            &fixture.conn(),
+        )
+        .await
+        .expect("status");
+    assert!(with_session.get("posture").is_none());
+    assert_eq!(
+        with_session.get("sandbox"),
+        global.get("sandbox"),
+        "the probe view is not polluted by the session profile"
+    );
 }

@@ -86,6 +86,7 @@ fn executor_audit() -> ExecutorAudit {
     ExecutorAudit {
         turn_id: Some(TurnId::new()),
         session_id: SessionId::new(),
+        profile: None,
         network_egress_notified: Arc::new(AtomicBool::new(false)),
         proxy_denied_notified: Arc::new(AtomicBool::new(false)),
     }
@@ -431,6 +432,7 @@ fn one_network_egress_audit_per_turn() {
     let context = || ExecutorAudit {
         turn_id: Some(turn_id),
         session_id,
+        profile: None,
         network_egress_notified: Arc::clone(&notified),
         proxy_denied_notified: Arc::new(AtomicBool::new(false)),
     };
@@ -789,6 +791,7 @@ async fn proxy_denials_audit_once_per_turn() {
     let context = || ExecutorAudit {
         turn_id: Some(turn_id),
         session_id,
+        profile: None,
         network_egress_notified: Arc::clone(&notified),
         proxy_denied_notified: Arc::clone(&notified_denials),
     };

@@ -424,3 +424,25 @@ async fn a_child_takes_its_budget_and_round_limit_from_the_agent() {
         "the child takes the default wall limit"
     );
 }
+
+#[tokio::test]
+async fn ac3_a_delegated_child_runs_the_parent_danger_profile() {
+    let call = rsia_protocol::ToolCallId::new();
+    let provider = provider(vec![(call, args("ok:done"))]);
+    let mut fixture = Fixture::new_with_any_provider(provider);
+    fixture.set_agent_security_profile("workspace-write", "danger-full-access");
+    fixture.set_session_security_profile("danger-full-access");
+    start_turn(&fixture).await;
+    finish_turn(&mut fixture).await;
+    let child = child_of(&fixture);
+    let store = SqliteTurnContextStore::new(fixture.paths.clone(), Arc::clone(&fixture.index));
+    let stored = store
+        .latest(child)
+        .expect("the context store reads")
+        .expect("the child has a stored context");
+    assert_eq!(stored.context.permission_preset(), "danger-full-access");
+    assert_eq!(
+        stored.context.sandbox_mode(),
+        rsia_protocol::SandboxMode::DangerFullAccess
+    );
+}

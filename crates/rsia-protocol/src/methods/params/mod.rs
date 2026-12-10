@@ -185,6 +185,7 @@ mod tests {
         check::<TurnCancelParams>();
         check::<ConfigGetParams>();
         check::<ConfigApplyParams>();
+        check::<SecurityStatusParams>();
         check::<SecurityEstopParams>();
         check::<SecurityResumeParams>();
         check::<ApprovalRespondParams>();

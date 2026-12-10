@@ -156,6 +156,7 @@ fn session_handle_carries_workspace_id() {
         preset_prompt_hash: BlobRef::parse(&"0".repeat(64)).unwrap(),
         workspace_generation: 1,
         last_seq: 0,
+        security_profile: None,
     };
     let value = serde_json::to_value(&handle).unwrap();
     assert_eq!(value["workspace_id"], "workspace-a");
@@ -683,4 +684,23 @@ fn workspace_add_rejects_the_removed_marker_key() {
     let parsed: WorkspaceAddParams =
         validate_params(&json!({"path": "/tmp/x"})).expect("omitting marker is the new shape");
     assert_eq!(parsed.path, "/tmp/x");
+}
+
+#[test]
+fn session_create_accepts_a_security_profile() {
+    let parsed = validate_params::<SessionCreateParams>(&json!({
+        "agent_id": "agent-a",
+        "client_id": "01JCE7Y8Z6QK4M2N8V3T5B9X1X",
+        "security_profile": "read-only"
+    }))
+    .unwrap();
+    assert_eq!(parsed.security_profile.as_deref(), Some("read-only"));
+}
+
+#[test]
+fn security_status_accepts_an_optional_session_id() {
+    let method = Method::find("security.status").unwrap();
+    assert_eq!(method.params_type, "SecurityStatusParams");
+    let parsed = validate_params::<SecurityStatusParams>(&json!({})).unwrap();
+    assert_eq!(parsed.session_id, None);
 }

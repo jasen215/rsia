@@ -153,6 +153,7 @@ mod tests {
             agent_id: AgentId::parse("agent-a").unwrap(),
             workspace_id: WorkspaceId::parse("workspace-a").unwrap(),
             title: "highlight".to_string(),
+            security_profile: None,
             last_seq: 0,
             nodes: vec![UiNode {
                 id: UiNodeId(id.to_string()),

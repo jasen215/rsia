@@ -27,8 +27,8 @@ use rsia_daemon::{DaemonLog, SkillCache};
 use rsia_extension::ProxyEndpoint;
 use rsia_extension::SegmentKind;
 use rsia_protocol::{
-    AgentId, CandidateRef, ClientId, ErrorCode, PromptMode, RootMode, SandboxMode, SessionId,
-    Timestamp, TurnId, WorkspaceId,
+    AgentId, ApprovalPolicy, CandidateRef, ClientId, ErrorCode, PromptMode, RootMode, SandboxMode,
+    SessionId, Timestamp, TurnId, WorkspaceId,
 };
 use rsia_storage::registry::{
     CreateSession, PresetFileSandboxSource, RegisterWorkspace, Registry, RegistryService,
@@ -132,6 +132,8 @@ impl Fixture {
                 parent_session_id: None,
                 delegation_depth: 0,
                 origin: "registry".into(),
+
+                security_profile: None,
             })
             .expect("session");
 
@@ -233,6 +235,8 @@ impl Fixture {
                 parent_session_id: None,
                 delegation_depth: 0,
                 origin: "registry".into(),
+
+                security_profile: None,
             })
             .expect("session")
             .session_id
@@ -265,6 +269,44 @@ impl Fixture {
                 parent_session_id: None,
                 delegation_depth: 0,
                 origin: "registry".into(),
+
+                security_profile: None,
+            })
+            .expect("session")
+            .session_id
+    }
+
+    /// Raise this fixture's agent ceiling to `danger-full-access`.
+    fn allow_danger(&self) {
+        let path = self.paths.root.join("config.toml");
+        let text = std::fs::read_to_string(&path).expect("config.toml");
+        std::fs::write(
+            &path,
+            text.replace(
+                "[agents.agent-a]\nname = \"Scout\"\nworkspace_mode = \"follow\"",
+                "[agents.agent-a]\nname = \"Scout\"\nworkspace_mode = \"follow\"\n\
+                 max_security_profile = \"danger-full-access\"",
+            ),
+        )
+        .expect("raise the ceiling");
+    }
+
+    /// One session whose row requests `profile`.
+    fn create_profile_session(&self, profile: &str) -> SessionId {
+        self.registry
+            .create_session(CreateSession {
+                agent_id: self.agent.clone(),
+                workspace_id: Some(self.workspace.clone()),
+                cwd: None,
+                workspace_generation: Some(self.workspace_generation),
+                client_id: ClientId::new(),
+                preset_id: None,
+                preset_generation: None,
+                idempotency_key: None,
+                parent_session_id: None,
+                delegation_depth: 0,
+                origin: "registry".into(),
+                security_profile: Some(profile.into()),
             })
             .expect("session")
             .session_id
@@ -1085,6 +1127,8 @@ fn an_ephemeral_workspace_scans_the_global_and_project_roots() {
             parent_session_id: None,
             delegation_depth: 0,
             origin: "registry".into(),
+
+            security_profile: None,
         })
         .expect("ephemeral session");
     assert!(created.workspace_id.is_ephemeral());
@@ -1146,6 +1190,8 @@ fn an_internal_workspace_scans_its_central_and_global_roots() {
             parent_session_id: None,
             delegation_depth: 0,
             origin: "registry".into(),
+
+            security_profile: None,
         })
         .expect("internal session");
 
@@ -1281,6 +1327,8 @@ fn an_ephemeral_workspace_gets_no_memory_segment_and_refuses_the_write() {
             parent_session_id: None,
             delegation_depth: 0,
             origin: "registry".into(),
+
+            security_profile: None,
         })
         .expect("ephemeral session");
     assert!(created.workspace_id.is_ephemeral());
@@ -1418,4 +1466,150 @@ async fn a_corrupt_sandbox_snapshot_fails_the_turn_closed() {
         ErrorCode::InternalError.number(),
         "a corrupt row must not fall back to the global policy"
     );
+}
+
+fn assert_profile(
+    start: &rsia_daemon::turn_context::TurnStart,
+    profile: &str,
+    sandbox: SandboxMode,
+    approval: ApprovalPolicy,
+) {
+    assert_eq!(start.build.context.permission_preset(), profile);
+    assert_eq!(start.build.context.sandbox_mode(), sandbox);
+    assert_eq!(start.build.context.approval_policy(), approval);
+}
+
+#[test]
+fn ac3_a_read_only_request_freezes_read_only() {
+    let fixture = Fixture::new();
+    let session = fixture.create_profile_session("read-only");
+    let start = fixture
+        .service
+        .start(session, TurnId::new())
+        .expect("start");
+    assert_profile(
+        &start,
+        "read-only",
+        SandboxMode::ReadOnly,
+        ApprovalPolicy::Ask,
+    );
+}
+
+#[test]
+fn ac3_a_local_danger_request_freezes_danger() {
+    let fixture = Fixture::new();
+    fixture.allow_danger();
+    let session = fixture.create_profile_session("danger-full-access");
+    let start = fixture
+        .service
+        .start(session, TurnId::new())
+        .expect("start");
+    assert_profile(
+        &start,
+        "danger-full-access",
+        SandboxMode::DangerFullAccess,
+        ApprovalPolicy::Never,
+    );
+}
+
+#[test]
+fn ac3_a_cron_turn_clamps_danger_to_workspace_write() {
+    let fixture = Fixture::new();
+    fixture.allow_danger();
+    let session = fixture.create_profile_session("danger-full-access");
+    let start = fixture
+        .service
+        .start_with_options(
+            session,
+            TurnId::new(),
+            TurnStartOptions {
+                cron_origin: true,
+                ..TurnStartOptions::default()
+            },
+        )
+        .expect("start");
+    assert_profile(
+        &start,
+        "workspace-write",
+        SandboxMode::WorkspaceWrite,
+        ApprovalPolicy::Ask,
+    );
+}
+
+#[test]
+fn ac3_a_group_turn_clamps_danger_to_workspace_write() {
+    let fixture = Fixture::new();
+    fixture.allow_danger();
+    let session = fixture.create_profile_session("danger-full-access");
+    let start = fixture
+        .service
+        .start_with_options(
+            session,
+            TurnId::new(),
+            TurnStartOptions {
+                group_origin: true,
+                ..TurnStartOptions::default()
+            },
+        )
+        .expect("start");
+    assert_profile(
+        &start,
+        "workspace-write",
+        SandboxMode::WorkspaceWrite,
+        ApprovalPolicy::Ask,
+    );
+}
+
+#[test]
+fn ac3_a_narrowed_ceiling_clamps_the_session_request() {
+    let fixture = Fixture::new(); // ceiling defaults to workspace-write
+    let session = fixture.create_profile_session("danger-full-access");
+    let start = fixture
+        .service
+        .start(session, TurnId::new())
+        .expect("start");
+    assert_profile(
+        &start,
+        "workspace-write",
+        SandboxMode::WorkspaceWrite,
+        ApprovalPolicy::Ask,
+    );
+}
+
+#[test]
+fn ac5_a_corrupt_profile_name_fails_the_turn_closed() {
+    let fixture = Fixture::new();
+    let session = fixture.create_profile_session("read-only");
+    fixture.registry.with_connection(|conn| {
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON;")
+            .unwrap();
+        conn.execute(
+            "UPDATE sessions SET security_profile = 'root' WHERE id = ?1",
+            rusqlite::params![session.to_string()],
+        )
+        .unwrap();
+    });
+    let error = fixture
+        .service
+        .start(session, TurnId::new())
+        .expect_err("a damaged row is not a default");
+    assert!(matches!(error, TurnContextError::Storage(_)), "{error:?}");
+}
+
+#[test]
+fn ac5_the_latest_posture_reports_the_frozen_values() {
+    let fixture = Fixture::new();
+    let start = fixture
+        .service
+        .start(fixture.session, TurnId::new())
+        .expect("start");
+    let posture = fixture
+        .service
+        .latest_posture(fixture.session)
+        .expect("read")
+        .expect("a frozen turn");
+    assert_eq!(posture.profile, "workspace-write");
+    assert_eq!(posture.sandbox, SandboxMode::WorkspaceWrite);
+    assert_eq!(posture.approval, rsia_protocol::ApprovalPolicy::Ask);
+    assert_eq!(start.build.context.sandbox_mode(), posture.sandbox);
 }

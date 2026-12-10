@@ -68,6 +68,7 @@ fn build(session: SessionId, turn: TurnId) -> TurnBuild {
             preset_id: PresetId::new(),
             preset_generation: 2,
             preset_prompt_hash: blob(OTHER_SHA256),
+            security_profile: None,
         },
         cwd: "/work".to_string(),
         provider: "openai".to_string(),

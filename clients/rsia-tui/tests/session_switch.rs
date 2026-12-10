@@ -248,6 +248,7 @@ async fn ac8_accepting_the_picker_switches_to_the_listed_session() {
         turn_count,
         archived: false,
         origin: None,
+        security_profile: None,
     };
     let daemon = daemon.with_sessions(vec![
         summary(current, current_workspace.to_string(), 2),
@@ -301,6 +302,7 @@ async fn ac8_a_failed_picker_switch_names_the_failure_without_creating() {
         turn_count,
         archived: false,
         origin: None,
+        security_profile: None,
     };
     let daemon = daemon
         .with_sessions(vec![summary(current, 2), summary(alternate, 5)])
@@ -351,6 +353,7 @@ async fn ac8_a_switch_takes_the_workspace_from_the_page() {
         turn_count,
         archived: false,
         origin: None,
+        security_profile: None,
     };
     let daemon = daemon.with_sessions(vec![summary(current, 2), summary(alternate, 5)]);
     let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 30);
@@ -393,6 +396,7 @@ async fn the_resume_panel_has_a_rule_title_and_hint() {
         turn_count,
         archived: false,
         origin: None,
+        security_profile: None,
     };
     let daemon = daemon.with_sessions(vec![summary(current, 2), summary(SessionId::new(), 5)]);
     let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 30);
@@ -430,4 +434,28 @@ async fn ac13_quit_is_refused_during_an_active_turn() {
         .await;
     assert!(!harness.is_finished());
     harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
+async fn ac3_new_carries_the_current_session_security_profile() {
+    let (factory, daemon) = support::fake_daemon::fake_with_security_profile("read-only");
+    let daemon = daemon.with_created_session();
+    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
+    harness.run_until_quiet().await;
+    harness.type_text("/new").await;
+    harness.enter().await;
+    let created = harness
+        .daemon
+        .created_session_id()
+        .expect("the created session id");
+    harness
+        .wait_until("the switched session", |frames, _| {
+            frames.last().is_some_and(|frame| {
+                frame.page.session_id == created && frame.status_note.is_none()
+            })
+        })
+        .await;
+    let creates = harness.daemon.create_requests();
+    assert_eq!(creates.len(), 1);
+    assert_eq!(creates[0]["security_profile"], "read-only");
 }

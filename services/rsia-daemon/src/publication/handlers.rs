@@ -3,12 +3,15 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
+use rsia_core::turn::{Clock as _, SystemClock};
 use rsia_protocol::{
     ConfigApplyParams, ConfigApplyView, ConfigGetParams, ConfigGetView, ConfigStatusView,
-    ErrorCode, ErrorObject, NoParams, TuiKeybindingsView,
+    ErrorCode, ErrorObject, EventId, NoParams, NotificationEnvelope, TuiKeybindingsView,
 };
 use serde_json::Value;
 
+use crate::DaemonLog;
+use crate::connection::ConnectionSenders;
 use crate::permissions::PermissionService;
 use crate::publication::{ConfigApplyRequest, ConfigService};
 use crate::router::{ConnectionContext, DaemonShared, Handler, HandlerFuture, RequestMeta};
@@ -115,6 +118,8 @@ impl Handler for ConfigGetHandler {
 pub struct ConfigApplyHandler {
     config: Arc<ConfigService>,
     permissions: Option<Arc<PermissionService>>,
+    connections: Arc<ConnectionSenders>,
+    log: Arc<DaemonLog>,
 }
 
 impl ConfigApplyHandler {
@@ -126,6 +131,8 @@ impl ConfigApplyHandler {
                 .turn
                 .as_ref()
                 .map(|turn| Arc::clone(&turn.permissions)),
+            connections: Arc::clone(&shared.connections),
+            log: Arc::clone(&shared.log),
         }
     }
 }
@@ -158,16 +165,37 @@ impl Handler for ConfigApplyHandler {
                 content: params.content,
                 expected_version: params.expected_version,
             };
+            let dry_run = request.dry_run;
+            let before = self.config.snapshot().0;
             // Every failure message reaches the wire redacted: the stored
             // `status.error` is already redacted where it is recorded.
             let outcome = self
                 .config
                 .apply(request)
                 .map_err(|error| redacted_error_object(&error))?;
-            if !params.dry_run.unwrap_or(false)
-                && let Some(permissions) = self.permissions.as_ref()
-            {
-                permissions.clear_session_grants(None);
+            if !dry_run {
+                if let Some(permissions) = self.permissions.as_ref() {
+                    permissions.clear_session_grants(None);
+                }
+                let after = self.config.snapshot().0;
+                if profiles_changed(&before, &after) {
+                    self.log.warn("security.state_changed area=profile");
+                    self.connections.broadcast(
+                        NotificationEnvelope::daemon(
+                            "security.state_changed",
+                            crate::config::DAEMON_PROTOCOL_VERSION.to_string(),
+                            EventId::new(),
+                            SystemClock.now(),
+                            serde_json::json!({
+                                "engaged": false,
+                                "scope": "global",
+                                "reason": "security profile configuration changed",
+                                "area": "profile",
+                            }),
+                        )
+                        .to_notification(),
+                    );
+                }
             }
             let view = ConfigApplyView {
                 generation: outcome.generation.to_string(),
@@ -183,6 +211,29 @@ impl Handler for ConfigApplyHandler {
             })
         })
     }
+}
+
+/// Whether any agent's default or ceiling profile changed between snapshots.
+fn profiles_changed(
+    before: &rsia_core::config::publication::PublicationSnapshot,
+    after: &rsia_core::config::publication::PublicationSnapshot,
+) -> bool {
+    let pair = |snapshot: &rsia_core::config::publication::PublicationSnapshot| {
+        snapshot
+            .agents()
+            .iter()
+            .map(|(id, agent)| {
+                (
+                    id.clone(),
+                    (
+                        agent.security_profile.clone(),
+                        agent.max_security_profile.clone(),
+                    ),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    pair(before) != pair(after)
 }
 
 /// Build the wire error for a service failure, redacting its message.

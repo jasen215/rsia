@@ -276,6 +276,7 @@ async fn a_repeated_idempotency_key_returns_a_replayed_receipt() {
     let (params, _) = user_message("hello");
     let meta = RequestMeta {
         idempotency_key: Some("idem-1".into()),
+        ..RequestMeta::default()
     };
 
     let first = handler
@@ -323,6 +324,7 @@ async fn an_idempotency_write_failure_does_not_strand_the_accepted_turn() {
     let (params, message_id) = user_message("hello");
     let meta = RequestMeta {
         idempotency_key: Some("idem-fail-write".into()),
+        ..RequestMeta::default()
     };
 
     let error = handler
@@ -510,6 +512,7 @@ async fn a_malformed_idempotency_key_is_invalid_params_before_the_estop_gate() {
     let (params, _) = user_message("hello");
     let meta = RequestMeta {
         idempotency_key: Some("not a valid key".into()),
+        ..RequestMeta::default()
     };
 
     let error = handler
@@ -557,6 +560,7 @@ async fn the_same_key_on_another_session_is_a_version_conflict() {
     let (params, _) = user_message("hello");
     let meta = RequestMeta {
         idempotency_key: Some("idem-1".into()),
+        ..RequestMeta::default()
     };
 
     handler
@@ -905,6 +909,7 @@ async fn a_replayed_steer_key_does_not_enqueue_twice() {
 
     let meta = RequestMeta {
         idempotency_key: Some("steer-1".into()),
+        ..RequestMeta::default()
     };
     let (params, _) = steer_params("two");
     let retry_params = params.clone();

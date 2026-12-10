@@ -73,6 +73,7 @@ async fn call(fixture: &Fixture, effort: &str, key: Option<&str>) -> Result<Valu
             params,
             &RequestMeta {
                 idempotency_key: key.map(str::to_string),
+                ..RequestMeta::default()
             },
             &fixture.conn(),
         )

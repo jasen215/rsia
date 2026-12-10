@@ -126,7 +126,7 @@ impl RegistryService {
             conn.query_row(
                 "SELECT id, agent_id, workspace_id, workspace_generation, client_id, preset_id, \
                  preset_generation, preset_prompt_hash, format_version, parent_session_id, status, \
-                 last_seq, created_at, last_active_at, origin FROM sessions WHERE id = ?1",
+                 last_seq, created_at, last_active_at, origin, security_profile FROM sessions WHERE id = ?1",
                 [id.to_string()],
                 session_from_row,
             )
@@ -229,5 +229,6 @@ fn summary_with_count(session: &Session, turn_count: u32) -> SessionSummary {
         turn_count,
         archived: session.status == SessionStatus::Archived,
         origin: session.origin.clone(),
+        security_profile: session.security_profile.clone(),
     }
 }

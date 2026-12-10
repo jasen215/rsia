@@ -12,6 +12,7 @@ use rsia_protocol::{RootMode, SandboxMode};
 /// The shell command policy derived from the frozen roots.
 pub(super) fn command_policy(
     roots: &[WorkspaceRoot],
+    mode: SandboxMode,
     capabilities: SandboxCapabilities,
     workspace_write: WorkspaceWriteDefault,
 ) -> CommandPolicy {
@@ -28,6 +29,7 @@ pub(super) fn command_policy(
         .collect();
     let mut policy = CommandPolicy::new(read, write, read_only);
     policy.capabilities = capabilities;
+    policy.sandbox_mode = mode;
     policy.write_approval = match workspace_write {
         WorkspaceWriteDefault::Ask => WriteApproval::All,
         WorkspaceWriteDefault::Auto => WriteApproval::Bounded,
@@ -212,12 +214,14 @@ mod tests {
     fn workspace_write_ask_sets_the_shell_write_approval() {
         let policy = command_policy(
             &[],
+            SandboxMode::WorkspaceWrite,
             SandboxCapabilities::enforced(),
             WorkspaceWriteDefault::Ask,
         );
         assert_eq!(policy.write_approval, WriteApproval::All);
         let policy = command_policy(
             &[],
+            SandboxMode::WorkspaceWrite,
             SandboxCapabilities::enforced(),
             WorkspaceWriteDefault::Auto,
         );

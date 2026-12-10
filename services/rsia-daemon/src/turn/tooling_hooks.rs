@@ -421,6 +421,20 @@ fn turn_fields(turn_id: Option<TurnId>, run_id: Option<UserShellRunId>) -> Strin
     }
 }
 
+/// The session field shared by both audit sinks.
+fn session_field(session: Option<SessionId>) -> String {
+    session
+        .map(|session| session.to_string())
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+/// The profile suffix shared by both audit sinks; omitted when unknown.
+fn profile_suffix(profile: Option<&str>) -> String {
+    profile
+        .map(|profile| format!(" profile={profile}"))
+        .unwrap_or_default()
+}
+
 /// The daemon log a session proxy's lifecycle events go to.
 pub(crate) struct ProxyAuditLog {
     pub(crate) log: Arc<DaemonLog>,
@@ -429,30 +443,52 @@ pub(crate) struct ProxyAuditLog {
 impl SandboxAuditSink for ProxyAuditLog {
     fn record(&self, event: SandboxAuditEvent) {
         self.log.line(&format!(
-            "sandbox.audit kind={} session={} requested={} selected={} reasons={}",
+            "sandbox.audit kind={} session={} requested={} selected={} reasons={}{}",
             event.kind.as_str(),
-            event
-                .session_id
-                .map(|session| session.to_string())
-                .unwrap_or_else(|| "-".to_owned()),
+            session_field(event.session_id),
             event.requested.as_str(),
             event.selected.as_str(),
-            event.reasons.join(",")
+            event.reasons.join(","),
+            profile_suffix(
+                event
+                    .profile
+                    .map(rsia_core::config::SecurityProfile::as_str)
+            )
         ));
     }
 }
 
+/// The one `sandbox.audit` line a sandbox event produces.
+///
+/// The turn fields and session id are the caller's scope; the profile is
+/// appended only when the event carries one, so a probe or proxy event keeps
+/// its existing line.
+fn sandbox_audit_line(
+    event: &SandboxAuditEvent,
+    turn_id: Option<TurnId>,
+    run_id: Option<UserShellRunId>,
+    session_id: Option<SessionId>,
+) -> String {
+    format!(
+        "sandbox.audit kind={} {} session={} requested={} selected={} reasons={}{}",
+        event.kind.as_str(),
+        turn_fields(turn_id, run_id),
+        session_field(session_id),
+        event.requested.as_str(),
+        event.selected.as_str(),
+        event.reasons.join(","),
+        profile_suffix(
+            event
+                .profile
+                .map(rsia_core::config::SecurityProfile::as_str)
+        )
+    )
+}
+
 impl SandboxAuditSink for DaemonSandboxAudit {
     fn record(&self, event: SandboxAuditEvent) {
-        self.log.line(&format!(
-            "sandbox.audit kind={} {} session={} requested={} selected={} reasons={}",
-            event.kind.as_str(),
-            turn_fields(self.turn_id, self.run_id),
-            self.session_id,
-            event.requested.as_str(),
-            event.selected.as_str(),
-            event.reasons.join(",")
-        ));
+        let line = sandbox_audit_line(&event, self.turn_id, self.run_id, Some(self.session_id));
+        self.log.line(&line);
     }
 }
 
@@ -475,12 +511,17 @@ impl ShellAuditSink for DaemonSandboxAudit {
 mod tests {
     use std::sync::Mutex;
 
+    use rsia_core::sandbox::{
+        BackendPreference, SandboxAuditEvent, SandboxAuditKind, SandboxBackend,
+    };
     use rsia_core::tools::policy::{ApprovalDeniedFacts, ApprovalRequestFacts, PolicyObserver};
     use rsia_core::turn::Clock;
     use rsia_core::{EventStore, StorageError};
-    use rsia_protocol::{ApprovalId, ApprovalStatus, Event, SessionEvent, SessionId, Timestamp};
+    use rsia_protocol::{
+        ApprovalId, ApprovalStatus, Event, SessionEvent, SessionId, Timestamp, TurnId,
+    };
 
-    use super::DaemonPolicyObserver;
+    use super::{DaemonPolicyObserver, sandbox_audit_line};
     use crate::log::DaemonLog;
     use crate::permissions::ApprovalMetrics;
     use crate::session_events::SessionEventWriter;
@@ -654,5 +695,36 @@ mod tests {
             panic!("a denied approval event");
         };
         assert_eq!(reason.as_deref(), Some("cancelled"));
+    }
+
+    #[test]
+    fn the_sandbox_audit_line_appends_the_profile_only_when_known() {
+        let event = SandboxAuditEvent {
+            kind: SandboxAuditKind::AllowUnavailable,
+            requested: BackendPreference::Auto,
+            selected: SandboxBackend::None,
+            reasons: vec!["launcher_missing".to_owned()],
+            turn_id: Some(TurnId::new()),
+            session_id: Some(SessionId::new()),
+            profile: Some(rsia_core::config::SecurityProfile::ReadOnly),
+        };
+        let line = sandbox_audit_line(&event, Some(TurnId::new()), None, Some(SessionId::new()));
+        assert!(line.ends_with("profile=read-only"), "{line}");
+    }
+
+    #[test]
+    fn the_sandbox_audit_line_omits_an_unknown_profile() {
+        let event = SandboxAuditEvent {
+            kind: SandboxAuditKind::AllowUnavailable,
+            requested: BackendPreference::Auto,
+            selected: SandboxBackend::None,
+            reasons: Vec::new(),
+            turn_id: None,
+            session_id: None,
+            profile: None,
+        };
+        assert!(
+            !sandbox_audit_line(&event, None, None, Some(SessionId::new())).contains("profile=")
+        );
     }
 }

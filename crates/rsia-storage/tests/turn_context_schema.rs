@@ -143,6 +143,7 @@ fn fixture_build_with_limits(model_limits: ModelLimits) -> TurnBuild {
             preset_id: PresetId::new(),
             preset_generation: 1,
             preset_prompt_hash: blob(),
+            security_profile: None,
         },
         cwd: "/work".to_string(),
         provider: "test".to_string(),

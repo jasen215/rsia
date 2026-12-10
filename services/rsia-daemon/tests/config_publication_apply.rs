@@ -2198,3 +2198,73 @@ fn a_power_change_is_restart_required() {
         status.cold_paths
     );
 }
+
+/// A deployment whose one agent declares a security profile.
+const PROFILED: &str = r#"
+[model]
+default_provider = "test"
+default_model = "test-model"
+
+[context]
+agent_instructions = 4000
+
+[agents.agent-a]
+name = "Scout"
+workspace_mode = "follow"
+security_profile = "read-only"
+
+[[providers]]
+provider_id = "test"
+kind = "openai_compatible"
+base_url = "https://example.test/v1"
+
+[[providers.models]]
+model = "test-model"
+context_window = 200000
+max_output_tokens = 8192
+"#;
+
+#[tokio::test]
+async fn a_profile_change_broadcasts_security_state_changed_area_profile() {
+    let harness = Harness::new();
+    let service = harness.reconciled();
+    let shared = harness.shared(Arc::clone(&service));
+    let (outbound, mut inbound) = rsia_daemon::NotificationQueue::channel();
+    shared.connections.register(7, outbound);
+    let handler = ConfigApplyHandler::new(Arc::clone(&shared));
+    let conn = rsia_daemon::ConnectionContext::new(7, rsia_daemon::NotificationQueue::channel().0);
+
+    handler
+        .handle(
+            serde_json::json!({"content": PROFILED}),
+            &RequestMeta::default(),
+            &conn,
+        )
+        .await
+        .expect("apply");
+
+    let note = inbound.recv().await.expect("a notification");
+    assert_eq!(note.method, "security.state_changed");
+    assert_eq!(note.params["payload"]["area"], "profile");
+}
+
+#[tokio::test]
+async fn an_unrelated_change_does_not_broadcast_a_profile_change() {
+    let harness = Harness::new();
+    let service = harness.reconciled();
+    let shared = harness.shared(Arc::clone(&service));
+    let (outbound, mut inbound) = rsia_daemon::NotificationQueue::channel();
+    shared.connections.register(7, outbound);
+    let handler = ConfigApplyHandler::new(Arc::clone(&shared));
+    let conn = rsia_daemon::ConnectionContext::new(7, rsia_daemon::NotificationQueue::channel().0);
+
+    handler
+        .handle(
+            serde_json::json!({"content": REWRITTEN}),
+            &RequestMeta::default(),
+            &conn,
+        )
+        .await
+        .expect("apply");
+    assert!(inbound.try_recv().is_err(), "no profile change");
+}

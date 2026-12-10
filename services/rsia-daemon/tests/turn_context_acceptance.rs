@@ -261,6 +261,8 @@ impl Fixture {
                 parent_session_id: None,
                 delegation_depth: 0,
                 origin: "registry".into(),
+
+                security_profile: None,
             })
             .expect("session");
 
@@ -315,6 +317,8 @@ impl Fixture {
                 parent_session_id: None,
                 delegation_depth: 0,
                 origin: "registry".into(),
+
+                security_profile: None,
             })
             .expect("second session")
             .session_id

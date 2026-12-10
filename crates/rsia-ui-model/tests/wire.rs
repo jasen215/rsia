@@ -28,6 +28,7 @@ fn page(nodes: Vec<UiNodeWire>, facts: UiFactsWire) -> UiPageWire {
         agent_id,
         workspace_id,
         title: "demo".into(),
+        security_profile: None,
         last_seq: 9,
         nodes,
         facts,

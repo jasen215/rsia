@@ -25,6 +25,8 @@ pub struct StoredBinding {
     pub preset_generation: Option<u64>,
     /// The pinned prompt hash, or `NULL` when it was never written.
     pub preset_prompt_hash: Option<String>,
+    /// The requested security profile, or `NULL` when none was requested.
+    pub security_profile: Option<String>,
 }
 
 impl StoredBinding {
@@ -65,7 +67,7 @@ impl SqliteIndex {
         let conn = self.lock();
         conn.query_row(
             "SELECT agent_id, workspace_id, workspace_generation, preset_id, \
-             preset_generation, preset_prompt_hash FROM sessions WHERE id = ?1",
+             preset_generation, preset_prompt_hash, security_profile FROM sessions WHERE id = ?1",
             params![id.to_string()],
             |row| {
                 Ok(StoredBinding {
@@ -75,6 +77,7 @@ impl SqliteIndex {
                     preset_id: optional_id::<PresetId>(row, 3)?,
                     preset_generation: optional_generation(row, 4)?,
                     preset_prompt_hash: row.get::<_, Option<String>>(5)?,
+                    security_profile: row.get::<_, Option<String>>(6)?,
                 })
             },
         )

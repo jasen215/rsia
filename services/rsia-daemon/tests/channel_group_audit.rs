@@ -158,6 +158,7 @@ impl Harness {
             preset_id: context.preset_id(),
             preset_generation: context.preset_generation(),
             preset_prompt_hash: context.preset_prompt_hash().clone(),
+            security_profile: None,
         };
         let scope = group.then(|| GroupToolScope::read_only(&[Capability::FsRead], roots, None));
         let audit = scope.as_ref().map(|scope| GroupAuditFacts {

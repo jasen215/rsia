@@ -30,6 +30,7 @@ pub(super) struct PartialUpdate {
     preset_id: String,
     preset_generation: i64,
     prompt_hash: String,
+    security_profile: Option<String>,
 }
 
 /// Backfill every existing row that needs it. Fully bound rows never open
@@ -190,6 +191,7 @@ fn plan_partial_row(
         preset_id: preset_id.to_string(),
         preset_generation: preset_generation as i64,
         prompt_hash,
+        security_profile: header.security_profile,
     }))
 }
 
@@ -203,6 +205,10 @@ fn conflicts(stored: &StoredBinding, header: &SessionHeader, prompt_hash: &str) 
         || differs(stored.workspace_generation, header.workspace_generation)
         || (stored.preset_id.is_some() && stored.preset_id != header.preset_id)
         || differs(stored.preset_generation, header.preset_generation)
+        || header
+            .security_profile
+            .as_deref()
+            .is_some_and(|next| stored.security_profile.as_deref() != Some(next))
         || stored
             .preset_prompt_hash
             .as_deref()
@@ -215,7 +221,8 @@ const UPDATE_PARTIAL: &str = "UPDATE sessions SET \
        workspace_generation = COALESCE(workspace_generation, ?4), \
        preset_id = COALESCE(preset_id, ?5), \
        preset_generation = COALESCE(preset_generation, ?6), \
-       preset_prompt_hash = COALESCE(preset_prompt_hash, ?7) \
+       preset_prompt_hash = COALESCE(preset_prompt_hash, ?7), \
+       security_profile = COALESCE(security_profile, ?8) \
      WHERE id = ?1";
 
 const UPDATE_HASH: &str = "UPDATE sessions SET preset_prompt_hash = ?2 \
@@ -239,6 +246,7 @@ pub(super) fn apply_updates(
                     row.preset_id,
                     row.preset_generation,
                     row.prompt_hash,
+                    row.security_profile,
                 ],
             ),
             Update::Hash { id, hash } => tx.execute(UPDATE_HASH, params![id.to_string(), hash]),

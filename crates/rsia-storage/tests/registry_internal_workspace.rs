@@ -451,6 +451,8 @@ fn removing_an_internal_workspace_keeps_the_directory_and_the_session() {
             parent_session_id: None,
             delegation_depth: 0,
             origin: "registry".into(),
+
+            security_profile: None,
         })
         .expect("session")
         .session_id;

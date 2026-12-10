@@ -115,6 +115,7 @@ fn synthetic_events() -> Vec<Event> {
             workspace_generation: Some(0),
             preset_id: Some(PresetId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAX").expect("preset")),
             preset_generation: Some(1),
+            security_profile: None,
         }),
     ));
     events.push(event(

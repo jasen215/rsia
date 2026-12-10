@@ -1402,6 +1402,7 @@ async fn ac4_an_active_turn_without_a_node_is_thinking_then_streams() {
         agent_id: rsia_protocol::AgentId::parse("agent-a").unwrap(),
         workspace_id: rsia_protocol::WorkspaceId::parse("workspace-a").unwrap(),
         title: "thinking".to_string(),
+        security_profile: None,
         last_seq: 0,
         nodes: Vec::new(),
         facts: rsia_ui_model::UiFacts {

@@ -87,6 +87,7 @@ pub fn validate_agents(
                 ),
             ));
         }
+        agent.security_profiles(id)?;
         if let Some(binding) = &agent.model {
             if !catalog.provider_exists(&binding.provider_id) {
                 return Err(ConfigError::invalid(

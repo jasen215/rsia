@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use rsia_protocol::SandboxMode;
+
 use crate::command_profile::strip_assignment_prefix;
 use crate::permissions::RiskKind;
 
@@ -192,6 +194,13 @@ pub fn evaluate(
             });
         }
         let access = escalation.access;
+        if access == Access::Write && policy.sandbox_mode == SandboxMode::ReadOnly {
+            return Err(ShellError::Forbidden {
+                message:
+                    "the current security profile is read-only, so a write root cannot be escalated"
+                        .to_owned(),
+            });
+        }
         let checked = if access == Access::Write {
             checker.check_write(&escalation.root, &cwd)
         } else {

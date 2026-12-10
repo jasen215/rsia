@@ -56,6 +56,7 @@ pub fn header(seq: u64, format_version: u16) -> Event {
             workspace_generation: None,
             preset_id: None,
             preset_generation: None,
+            security_profile: None,
         }),
     )
 }

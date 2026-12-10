@@ -11,6 +11,7 @@ pub mod support;
 
 use std::sync::Arc;
 
+use rsia_core::config::SecurityProfile;
 use rsia_core::context::render_system;
 use rsia_core::context::turn_context::{RuntimeFacts, SUBAGENT_PROTOCOL};
 use rsia_core::domain::WorkspaceMode;
@@ -101,6 +102,8 @@ impl Fixture {
                 parent_session_id: None,
                 delegation_depth: 0,
                 origin: "registry".into(),
+
+                security_profile: None,
             })
             .expect("session");
 
@@ -155,6 +158,7 @@ agent_instructions = 4000
 [agents.agent-a]
 name = "Scout"
 workspace_mode = "follow"
+max_security_profile = "danger-full-access"
 
 [[providers]]
 provider_id = "test"
@@ -257,4 +261,77 @@ fn an_override_above_the_round_ceiling_is_a_config_error() {
         }
         other => panic!("unexpected error: {other:?}"),
     }
+}
+
+#[test]
+fn ac3_a_child_inherits_the_parent_frozen_profile() {
+    let fixture = Fixture::new();
+    let child = fixture.child();
+    let start = fixture
+        .service
+        .start_with_options(
+            child,
+            TurnId::new(),
+            TurnStartOptions {
+                role: PromptRole::Subagent,
+                inherited_security_profile: Some(SecurityProfile::DangerFullAccess),
+                ..TurnStartOptions::default()
+            },
+        )
+        .expect("child start");
+    assert_eq!(
+        start.build.context.permission_preset(),
+        "danger-full-access"
+    );
+}
+
+#[test]
+fn ac3_a_subagent_without_an_inherited_profile_does_not_widen() {
+    let fixture = Fixture::new();
+    let child = fixture.child();
+    let start = fixture
+        .service
+        .start_with_options(
+            child,
+            TurnId::new(),
+            TurnStartOptions {
+                role: PromptRole::Subagent,
+                inherited_security_profile: None,
+                ..TurnStartOptions::default()
+            },
+        )
+        .expect("child start");
+    assert_eq!(start.build.context.permission_preset(), "workspace-write");
+}
+
+#[test]
+fn ac3_a_subagent_falls_back_to_the_parent_session_request() {
+    let fixture = Fixture::new();
+    fixture
+        .registry
+        .with_connection(|conn| {
+            conn.execute(
+                "UPDATE sessions SET security_profile = 'read-only' WHERE id = ?1",
+                rusqlite::params![fixture.session.to_string()],
+            )
+        })
+        .expect("parent request");
+    let child = fixture.child();
+    let start = fixture
+        .service
+        .start_with_options(
+            child,
+            TurnId::new(),
+            TurnStartOptions {
+                role: PromptRole::Subagent,
+                inherited_security_profile: None,
+                ..TurnStartOptions::default()
+            },
+        )
+        .expect("child start");
+    assert_eq!(start.build.context.permission_preset(), "read-only");
+    assert_eq!(
+        start.build.context.sandbox_mode(),
+        rsia_protocol::SandboxMode::ReadOnly
+    );
 }

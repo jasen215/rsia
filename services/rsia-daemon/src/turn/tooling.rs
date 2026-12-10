@@ -613,6 +613,7 @@ pub async fn build_turn_tooling(
     let executor_audit = ExecutorAudit {
         turn_id: Some(context.turn_id()),
         session_id: context.session_id(),
+        profile: rsia_core::config::SecurityProfile::parse(context.permission_preset()),
         network_egress_notified: Arc::clone(&network_egress_notified),
         proxy_denied_notified: Arc::new(AtomicBool::new(false)),
     };
@@ -715,6 +716,7 @@ pub async fn build_turn_tooling(
     let shell_config = ShellToolConfig {
         policy: command_policy(
             &roots,
+            mode,
             capabilities,
             deps.permissions.defaults().workspace_write,
         ),

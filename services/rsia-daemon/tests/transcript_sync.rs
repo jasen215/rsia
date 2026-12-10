@@ -44,6 +44,7 @@ fn session_row(last_seq: u64) -> Session {
         last_seq,
         created_at: Timestamp::from_millis(1),
         last_active_at: Timestamp::from_millis(1),
+        security_profile: None,
     }
 }
 
@@ -187,6 +188,7 @@ fn replay_rebuilds_the_same_nodes_as_the_page() {
         agent_id: session.agent_id,
         workspace_id: session.workspace_id,
         title: String::new(),
+        security_profile: None,
         last_seq: 0,
         nodes: Vec::new(),
         facts: UiFacts::default(),
@@ -335,6 +337,7 @@ fn a_failed_turn_end_replays_the_same_notice_as_the_page() {
         agent_id: session.agent_id,
         workspace_id: session.workspace_id,
         title: String::new(),
+        security_profile: None,
         last_seq: 0,
         nodes: Vec::new(),
         facts: UiFacts::default(),

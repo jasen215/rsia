@@ -14,6 +14,7 @@ fn summary(id: &str, created_at: i64, turns: u32, workspace: WorkspaceId) -> Ses
         turn_count: turns,
         archived: false,
         origin: None,
+        security_profile: None,
     }
 }
 

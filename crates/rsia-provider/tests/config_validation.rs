@@ -369,6 +369,8 @@ fn an_agent_binding_a_missing_provider_names_the_provider_field() {
             budget: None,
             session_budget: None,
             git_author: None,
+            security_profile: None,
+            max_security_profile: None,
         },
     )]);
     let error = validate_deployment(&deployment).unwrap_err();
@@ -409,6 +411,8 @@ fn the_default_pair_is_checked_before_the_agents() {
             budget: None,
             session_budget: None,
             git_author: None,
+            security_profile: None,
+            max_security_profile: None,
         },
     )]);
     assert_eq!(
@@ -439,6 +443,8 @@ fn agents_are_validated_when_the_default_pair_is_absent() {
             budget: None,
             session_budget: None,
             git_author: None,
+            security_profile: None,
+            max_security_profile: None,
         },
     )]);
     validate_deployment(&deployment).expect("a missing [model] does not skip agent validation");

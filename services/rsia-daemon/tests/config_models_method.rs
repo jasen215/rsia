@@ -60,6 +60,8 @@ fn agent(model: Option<serde_json::Value>) -> AgentConfig {
         budget: None,
         session_budget: None,
         git_author: None,
+        security_profile: None,
+        max_security_profile: None,
     }
 }
 

@@ -34,7 +34,7 @@ provider.test	command	ProviderTestParams	ProviderTestView
 credential.put	command	CredentialPutParams	CredentialPutView
 credential.delete	command	CredentialDeleteParams	CredentialDeleteView
 credential.status	query	NoParams	CredentialStatusView
-security.status	query	NoParams	SecurityStatusView
+security.status	query	SecurityStatusParams	SecurityStatusView
 security.estop	command	SecurityEstopParams	Ack
 security.resume	command	SecurityResumeParams	Ack
 approval.respond	command	ApprovalRespondParams	Ack

@@ -175,9 +175,14 @@ fn allow_unavailable_audit_carries_the_required_facts() {
         reasons: vec!["launcher_missing".to_owned()],
         turn_id: Some(rsia_protocol::TurnId::new()),
         session_id: Some(rsia_protocol::SessionId::new()),
+        profile: Some(rsia_core::config::SecurityProfile::WorkspaceWrite),
     };
     assert_eq!(event.kind, SandboxAuditKind::AllowUnavailable);
     assert!(event.turn_id.is_some() && event.session_id.is_some());
+    assert_eq!(
+        event.profile,
+        Some(rsia_core::config::SecurityProfile::WorkspaceWrite)
+    );
 }
 
 #[test]

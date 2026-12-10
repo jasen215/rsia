@@ -140,3 +140,27 @@ fn an_unknown_status_decodes_as_active_like_the_registry() {
         );
     }
 }
+
+#[test]
+fn stored_binding_carries_the_security_profile() {
+    let index = SqliteIndex::open_in_memory().expect("index");
+    index
+        .with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO sessions (id, security_profile) VALUES \
+                 ('01JCE7Y8Z6QK4M2N8V3T5B9X1B', 'read-only')",
+                [],
+            )
+        })
+        .expect("insert");
+    let id = SessionId::parse("01JCE7Y8Z6QK4M2N8V3T5B9X1B").expect("id");
+    assert_eq!(
+        index
+            .session_binding(id)
+            .expect("read")
+            .expect("row")
+            .security_profile
+            .as_deref(),
+        Some("read-only")
+    );
+}

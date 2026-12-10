@@ -666,6 +666,7 @@ impl HarnessTurn {
             workspace_generation: None,
             preset_id: None,
             preset_generation: None,
+            security_profile: None,
         }))
         .expect("the in-memory sink accepts the session header");
         sink.append(SessionEvent::Message(
@@ -744,6 +745,7 @@ fn harness_build(tool: &ToolSpec) -> TurnBuild {
             preset_id: rsia_protocol::PresetId::new(),
             preset_generation: 1,
             preset_prompt_hash: blob(),
+            security_profile: None,
         },
         cwd: "/work".to_owned(),
         provider: "test".to_owned(),

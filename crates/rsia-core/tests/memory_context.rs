@@ -39,6 +39,7 @@ fn input(entries: Vec<String>) -> TurnContextInput {
             preset_id: PresetId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAX").unwrap(),
             preset_generation: 2,
             preset_prompt_hash: blob(EMPTY_SHA256),
+            security_profile: None,
         },
         cwd: "/work".to_string(),
         provider: "openai".to_string(),

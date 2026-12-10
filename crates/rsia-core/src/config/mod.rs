@@ -20,6 +20,7 @@ pub mod publication;
 mod route;
 mod schema;
 mod secret_source;
+mod security_profile;
 mod store;
 mod tui;
 
@@ -87,6 +88,7 @@ pub(crate) use schema::{
 };
 
 pub use secret_source::{SecretSource, is_valid_env_name, is_valid_provider_id};
+pub use security_profile::SecurityProfile;
 pub use store::{ConfigStore, LoadOutcome, resolve_layers};
 pub use tui::{TuiConfig, TuiKeybindings, TuiTheme};
 

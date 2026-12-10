@@ -91,6 +91,8 @@ struct Options {
     config_get: Option<Value>,
     /// Whether `blob.put` answers with a validation error.
     blob_put_fails: bool,
+    /// The security profile the `session.ui_page` answer carries.
+    security_profile: Option<String>,
 }
 
 impl Default for Options {
@@ -124,6 +126,7 @@ impl Default for Options {
             approval_fails: false,
             config_get: None,
             blob_put_fails: false,
+            security_profile: None,
         }
     }
 }
@@ -728,6 +731,7 @@ impl FakeDaemon {
             turn_count: 0,
             archived: false,
             origin: None,
+            security_profile: None,
         }
     }
 
@@ -817,6 +821,14 @@ impl Drop for FakeDaemon {
 pub fn fake_with_page(last_seq: u64) -> (SessionFactory, FakeDaemon) {
     spawn(Options {
         last_seq,
+        ..Options::default()
+    })
+}
+
+/// A fake daemon whose page requests `profile`.
+pub fn fake_with_security_profile(profile: &str) -> (SessionFactory, FakeDaemon) {
+    spawn(Options {
+        security_profile: Some(profile.to_owned()),
         ..Options::default()
     })
 }
@@ -2157,6 +2169,7 @@ fn created_page_value(state: &State, session_id: SessionId) -> Value {
         state.agent_id.clone(),
         state.workspace_id.clone(),
         0,
+        state.options.security_profile.clone(),
     )
 }
 
@@ -2187,7 +2200,13 @@ fn listed_page_value(state: &State, session_id: SessionId) -> Value {
             )
         },
     );
-    page_value_for(session_id, agent_id, workspace_id, last_seq)
+    page_value_for(
+        session_id,
+        agent_id,
+        workspace_id,
+        last_seq,
+        state.options.security_profile.clone(),
+    )
 }
 
 /// One empty page carrying the requested identity.
@@ -2228,6 +2247,7 @@ fn paged_page_value(state: &State, params: &Value) -> Value {
         agent_id: state.agent_id.clone(),
         workspace_id: state.workspace_id.clone(),
         title: "fake".to_string(),
+        security_profile: state.options.security_profile.clone(),
         last_seq: state.options.last_seq,
         nodes,
         facts: UiFactsWire::default(),
@@ -2242,12 +2262,14 @@ fn page_value_for(
     agent_id: AgentId,
     workspace_id: WorkspaceId,
     last_seq: u64,
+    security_profile: Option<String>,
 ) -> Value {
     serde_json::to_value(UiPageWire {
         session_id,
         agent_id,
         workspace_id,
         title: "fake".to_string(),
+        security_profile,
         last_seq,
         nodes: Vec::new(),
         facts: UiFactsWire::default(),
@@ -2272,6 +2294,7 @@ fn page_value(state: &State, params: &Value) -> Value {
             "agent_id": state.agent_id,
             "workspace_id": state.workspace_id,
             "title": "fake",
+            "security_profile": state.options.security_profile,
             "last_seq": state.options.last_seq,
             "nodes": [],
             "facts": {},
@@ -2317,6 +2340,7 @@ fn page_value(state: &State, params: &Value) -> Value {
             agent_id: state.agent_id.clone(),
             workspace_id: state.workspace_id.clone(),
             title: "fake".to_string(),
+            security_profile: state.options.security_profile.clone(),
             last_seq: state.options.last_seq,
             nodes,
             facts: UiFactsWire::default(),
@@ -2394,6 +2418,7 @@ fn page_value(state: &State, params: &Value) -> Value {
         "agent_id": state.agent_id,
         "workspace_id": state.workspace_id,
         "title": "fake",
+        "security_profile": state.options.security_profile,
         "last_seq": state.options.last_seq,
         "nodes": nodes,
         "facts": Value::Object(facts),

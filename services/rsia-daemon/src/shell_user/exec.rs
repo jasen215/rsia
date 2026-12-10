@@ -134,7 +134,10 @@ async fn run_and_notify(
     cancel: CancelToken,
 ) {
     let outcome = match session_shell_config(&runtime, session, run_id).await {
-        Ok(shell) => execute_user_shell(&shell.config, shell.mode, &command, cancel).await,
+        Ok(shell) => {
+            let mode = shell.config.policy.sandbox_mode;
+            execute_user_shell(&shell.config, mode, &command, cancel).await
+        }
         Err(failure) => UserShellOutcome::failed(failure.mode, failure.cwd, failure.code),
     };
     // The connection shut the run down while it was in flight; the slot is

@@ -89,6 +89,7 @@ impl EstopState {
             sandbox: None,
             mcp: None,
             permissions: None,
+            posture: None,
         }
     }
 }

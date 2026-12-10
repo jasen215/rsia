@@ -143,6 +143,7 @@ impl Fixture {
             parent_session_id: None,
             delegation_depth: 0,
             origin: "registry".into(),
+            security_profile: None,
         }
     }
 

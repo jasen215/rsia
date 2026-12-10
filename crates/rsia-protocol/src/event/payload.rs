@@ -58,6 +58,9 @@ pub struct SessionHeader {
     pub preset_id: Option<PresetId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset_generation: Option<u64>,
+    /// The security profile the session requested at create (spec 240.1 §3.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_profile: Option<String>,
 }
 
 impl SessionHeader {
@@ -308,6 +311,7 @@ mod tests {
             workspace_generation: None,
             preset_id: None,
             preset_generation: None,
+            security_profile: None,
         };
         assert_eq!(
             serde_json::to_string(&header).unwrap(),

@@ -9,6 +9,7 @@ fn fixture_page() -> UiPage {
         agent_id: AgentId::parse("agent-a").unwrap(),
         workspace_id: WorkspaceId::parse("workspace-a").unwrap(),
         title: "completion".to_string(),
+        security_profile: None,
         last_seq: 0,
         nodes: Vec::new(),
         facts: UiFacts::default(),

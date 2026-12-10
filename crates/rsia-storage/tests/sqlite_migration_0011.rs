@@ -6,7 +6,7 @@ use rsia_storage::{SCHEMA_VERSION, SqliteIndex};
 fn migration_0011_adds_the_two_cron_tables() {
     let index = SqliteIndex::open_in_memory().unwrap();
     assert_eq!(index.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 14);
+    assert_eq!(SCHEMA_VERSION, 15);
     index.with_connection(|conn| {
         for table in ["cron_jobs", "cron_runs"] {
             let count: i64 = conn

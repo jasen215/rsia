@@ -57,6 +57,7 @@ async fn call<H: Handler + ?Sized>(
     let conn = ConnectionContext::new(1, outbound);
     let meta = RequestMeta {
         idempotency_key: key.map(str::to_string),
+        ..RequestMeta::default()
     };
     handler.handle(params, &meta, &conn).await
 }

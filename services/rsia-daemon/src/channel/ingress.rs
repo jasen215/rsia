@@ -1508,6 +1508,8 @@ impl IngressService {
                 parent_session_id: None,
                 delegation_depth: 0,
                 origin: origin.to_string(),
+
+                security_profile: None,
             })
             .map_err(|error| ChannelError::Transport(error.to_string()))?;
         self.index

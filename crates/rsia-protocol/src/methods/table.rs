@@ -26,11 +26,12 @@ use super::params::{
     CronGetParams, CronListParams, CronRunParams, CronRunsParams, CronUpdateParams,
     DaemonCapabilitiesParams, LogRecordParams, McpLoginParams, NoParams, PresetGetParams,
     PresetListParams, PresetResolveParams, ProviderTestParams, SecurityEstopParams,
-    SecurityResumeParams, SessionAttachParams, SessionCreateParams, SessionDetachParams,
-    SessionEffortParams, SessionIdParams, SessionListParams, SessionModelParams,
-    SessionRewindParams, SessionUiPageParams, StreamCloseParams, TurnCancelParams, TurnInput,
-    WorkspaceAddParams, WorkspaceGetParams, WorkspaceListParams, WorkspaceRemoveParams,
-    WorkspaceReorderParams, WorkspaceUpdateParams, canonical_params, canonical_result,
+    SecurityResumeParams, SecurityStatusParams, SessionAttachParams, SessionCreateParams,
+    SessionDetachParams, SessionEffortParams, SessionIdParams, SessionListParams,
+    SessionModelParams, SessionRewindParams, SessionUiPageParams, StreamCloseParams,
+    TurnCancelParams, TurnInput, WorkspaceAddParams, WorkspaceGetParams, WorkspaceListParams,
+    WorkspaceRemoveParams, WorkspaceReorderParams, WorkspaceUpdateParams, canonical_params,
+    canonical_result,
 };
 use super::permissions::{
     PermissionRuleView, RulesAddParams, RulesListParams, RulesListResult, RulesRevokeParams,
@@ -365,8 +366,8 @@ impl Method {
         method!(
             "security.status",
             Query,
-            NoParams,
-            "NoParams",
+            SecurityStatusParams,
+            "SecurityStatusParams",
             SecurityStatusView,
             "SecurityStatusView"
         ),

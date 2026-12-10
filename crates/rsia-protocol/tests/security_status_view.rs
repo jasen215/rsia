@@ -3,7 +3,9 @@ use rsia_protocol::methods::views::{
     NetworkProxyStatusView, SandboxBackendView, SandboxDimensionsView, SandboxPreferenceView,
     SandboxStatusView, ScratchTmpView,
 };
-use rsia_protocol::{SecurityStatusView, Timestamp};
+use rsia_protocol::{
+    ApprovalPolicy, SandboxMode, SecurityStatusView, SessionPostureView, Timestamp,
+};
 
 #[test]
 fn the_sandbox_field_is_omitted_when_absent() {
@@ -15,6 +17,7 @@ fn the_sandbox_field_is_omitted_when_absent() {
         sandbox: None,
         mcp: None,
         permissions: None,
+        posture: None,
     };
     assert!(!serde_json::to_string(&view).unwrap().contains("sandbox"));
 }
@@ -150,6 +153,7 @@ fn the_mcp_field_is_omitted_when_absent_and_serializes_snake_case_when_present()
         sandbox: None,
         mcp: None,
         permissions: None,
+        posture: None,
     };
     assert!(!serde_json::to_string(&absent).unwrap().contains("mcp"));
 
@@ -185,4 +189,52 @@ fn a_server_needing_login_serializes_as_auth_required() {
         serde_json::json!("auth_required")
     );
     assert_eq!(McpServerState::AuthRequired.as_str(), "auth_required");
+}
+
+#[test]
+fn posture_is_omitted_when_absent() {
+    let view = SecurityStatusView {
+        engaged: false,
+        scope: rsia_protocol::EstopScope::Global,
+        since: None,
+        reason: None,
+        sandbox: None,
+        mcp: None,
+        permissions: None,
+        posture: None,
+    };
+    assert!(!serde_json::to_string(&view).unwrap().contains("posture"));
+}
+
+#[test]
+fn posture_roundtrips_the_frozen_values() {
+    let view = SecurityStatusView {
+        engaged: false,
+        scope: rsia_protocol::EstopScope::Global,
+        since: None,
+        reason: None,
+        sandbox: None,
+        mcp: None,
+        permissions: None,
+        posture: Some(SessionPostureView {
+            profile: "workspace-write".into(),
+            sandbox: SandboxMode::WorkspaceWrite,
+            approval: ApprovalPolicy::Ask,
+        }),
+    };
+    let json = serde_json::to_value(&view).unwrap();
+    assert_eq!(json["posture"]["profile"], "workspace-write");
+    assert_eq!(json["posture"]["sandbox"], "workspace_write");
+    assert_eq!(json["posture"]["approval"], "ask");
+    assert_eq!(
+        serde_json::from_value::<SecurityStatusView>(json).unwrap(),
+        view
+    );
+}
+
+#[test]
+fn an_old_status_payload_without_posture_still_deserializes() {
+    let json = serde_json::json!({"engaged": false, "scope": "global"});
+    let view: SecurityStatusView = serde_json::from_value(json).unwrap();
+    assert_eq!(view.posture, None);
 }

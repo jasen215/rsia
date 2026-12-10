@@ -44,6 +44,7 @@ pub mod publication;
 pub mod router;
 pub mod run;
 pub mod sandbox_proxy;
+pub mod security_profile;
 pub mod server;
 pub mod session;
 pub mod session_effort;

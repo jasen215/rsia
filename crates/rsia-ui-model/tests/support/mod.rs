@@ -79,6 +79,7 @@ pub fn empty_page() -> UiPage {
         agent_id: AgentId::parse("agent-a").expect("fixture agent id"),
         workspace_id: WorkspaceId::parse("workspace-a").expect("fixture workspace id"),
         title: "fixture".into(),
+        security_profile: None,
         last_seq: 0,
         nodes: Vec::new(),
         facts: Default::default(),

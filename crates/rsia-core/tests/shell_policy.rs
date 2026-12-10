@@ -8,6 +8,7 @@ use rsia_core::tools::shell::{
     Access, CommandPolicy, Launch, RiskLevel, RiskVerdict, ShellError, ShellRequest, WriteApproval,
     build_env, evaluate,
 };
+use rsia_protocol::{ErrorCode, SandboxMode};
 use support::shell::fixture;
 
 fn request_argv(argv: &[&str]) -> ShellRequest {
@@ -159,6 +160,38 @@ fn an_unresolvable_escalation_root_is_invalid_params() {
             "{root}: {error:?}"
         );
     }
+}
+
+#[test]
+fn ac6_a_read_only_profile_refuses_a_write_root_escalation() {
+    let fixture = fixture();
+    let root = fixture.rw.to_str().expect("utf8");
+    let mut policy = fixture.policy.clone();
+    policy.capabilities = SandboxCapabilities::files_only_proxy();
+    policy.sandbox_mode = SandboxMode::ReadOnly;
+
+    let error = evaluate(&escalating(root, Access::Write), &policy, &fixture.rw, None)
+        .expect_err("a write root cannot be escalated under read-only");
+    assert!(
+        matches!(&error, ShellError::Forbidden { message }
+            if message.contains("read-only")),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), ErrorCode::Forbidden);
+
+    evaluate(&escalating(root, Access::Read), &policy, &fixture.rw, None)
+        .expect("a read root escalation stays available");
+}
+
+#[test]
+fn ac6_a_workspace_write_profile_still_accepts_a_write_escalation() {
+    let fixture = fixture();
+    let root = fixture.rw.to_str().expect("utf8");
+    let mut policy = fixture.policy.clone();
+    policy.capabilities = SandboxCapabilities::files_only_proxy();
+    policy.sandbox_mode = SandboxMode::WorkspaceWrite;
+    evaluate(&escalating(root, Access::Write), &policy, &fixture.rw, None)
+        .expect("workspace-write keeps the escalation");
 }
 
 fn verdict_of(error: &ShellError) -> &RiskVerdict {

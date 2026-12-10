@@ -19,6 +19,7 @@ fn summary() -> SessionSummary {
         turn_count: 0,
         archived: false,
         origin: None,
+        security_profile: None,
     }
 }
 

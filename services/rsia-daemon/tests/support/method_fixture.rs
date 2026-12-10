@@ -372,6 +372,21 @@ impl Fixture {
         Self::build(turns, true, None, None, None, None)
     }
 
+    /// [`Self::new`] with an explicit deployment document.
+    pub fn with_config(turns: Vec<ScriptedTurn>, config: String) -> Self {
+        Self::build_with(
+            Some(turns),
+            true,
+            None,
+            None,
+            None,
+            BuildOverrides {
+                config: Some(config),
+                ..BuildOverrides::default()
+            },
+        )
+    }
+
     /// [`Self::new`] with the goal round driver enabled in the deployment.
     pub fn new_with_goal(turns: Vec<ScriptedTurn>) -> Self {
         Self::build_with(
@@ -682,6 +697,8 @@ impl Fixture {
                 parent_session_id: None,
                 delegation_depth: 0,
                 origin: "registry".into(),
+
+                security_profile: None,
             })
             .expect("session");
         let workspace = created.workspace_id.clone();
@@ -1235,6 +1252,8 @@ impl Fixture {
                 parent_session_id: None,
                 delegation_depth: 0,
                 origin: "registry".into(),
+
+                security_profile: None,
             })
             .expect("second session")
             .session_id
@@ -1410,6 +1429,31 @@ impl Fixture {
     /// exercises a turn limit without a new publication.
     pub fn set_agent_max_tool_rounds(&self, value: u32) {
         self.rewrite_agent_entry(&format!("max_tool_rounds = {value}\n"));
+    }
+
+    /// Set the Agent's default and ceiling security profiles.
+    ///
+    /// The rewritten `config.toml` only affects a turn after the config
+    /// snapshot is reconciled, so this refreshes it before returning.
+    pub fn set_agent_security_profile(&self, profile: &str, max: &str) {
+        self.rewrite_agent_entry(&format!(
+            "security_profile = {profile:?}\nmax_security_profile = {max:?}\n"
+        ));
+        self.config
+            .reconcile_startup()
+            .expect("reconcile the rewritten agent");
+    }
+
+    /// Set the session row's requested security profile.
+    pub fn set_session_security_profile(&self, profile: &str) {
+        self.index
+            .with_connection(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET security_profile = ?1 WHERE id = ?2",
+                    rusqlite::params![profile, self.session.to_string()],
+                )
+            })
+            .expect("the session row is updatable");
     }
 
     /// Set the Agent's Session-level token limits.

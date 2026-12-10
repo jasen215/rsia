@@ -1020,6 +1020,8 @@ impl CronHarness {
                 parent_session_id: None,
                 delegation_depth: 0,
                 origin: "registry".into(),
+
+                security_profile: None,
             })
             .expect("session");
         let session = created.session_id;
@@ -1133,6 +1135,8 @@ impl CronHarness {
                 parent_session_id: None,
                 delegation_depth: 0,
                 origin: "registry".into(),
+
+                security_profile: None,
             })
             .expect("a second session")
             .session_id

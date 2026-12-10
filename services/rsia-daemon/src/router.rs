@@ -56,6 +56,12 @@ pub trait Handler: Send + Sync {
 pub struct RequestMeta {
     /// The command's idempotency key, when one was supplied.
     pub idempotency_key: Option<String>,
+    /// Whether this request arrived on the same-uid Unix socket.
+    ///
+    /// The connection owns this fact and the dispatch path copies it here. A
+    /// future remote transport leaves it `false`; direct handler calls default
+    /// to `false`, which is the fail-closed value.
+    pub local_operator: bool,
 }
 
 /// The process state every handler reads.
@@ -248,6 +254,8 @@ pub struct ConnectionContext {
     user_shell: Arc<UserShellRuns>,
     /// The connection's raw writer channel, when the transport has one.
     frame: Option<mpsc::Sender<Outgoing>>,
+    /// Whether this connection is the same-uid local operator socket.
+    local_operator: bool,
 }
 
 impl ConnectionContext {
@@ -263,7 +271,21 @@ impl ConnectionContext {
             capabilities: Mutex::new(BTreeSet::new()),
             user_shell: Arc::new(UserShellRuns::new()),
             frame: None,
+            local_operator: false,
         }
+    }
+
+    /// Mark this connection as the same-uid local operator socket.
+    #[must_use]
+    pub fn with_local_operator(mut self) -> Self {
+        self.local_operator = true;
+        self
+    }
+
+    /// Whether this connection is the same-uid local operator socket.
+    #[must_use]
+    pub fn is_local_operator(&self) -> bool {
+        self.local_operator
     }
 
     /// Attach the connection's raw writer channel.
@@ -566,7 +588,10 @@ impl Router {
         );
         methods.insert(
             "session.create",
-            Arc::new(crate::session::SessionCreateHandler::new(registry.clone())),
+            Arc::new(crate::session::SessionCreateHandler::new(
+                registry.clone(),
+                Arc::clone(&shared.config),
+            )),
         );
         methods.insert(
             "session.list",
@@ -876,6 +901,7 @@ impl Router {
         (found.params_canonical)(&body).map_err(ErrorObject::from)?;
         let meta = RequestMeta {
             idempotency_key: reserved.idempotency_key,
+            local_operator: conn.is_local_operator(),
         };
         handler.handle(body, &meta, conn).await
     }

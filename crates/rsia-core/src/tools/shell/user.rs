@@ -103,6 +103,13 @@ pub async fn execute_user_shell(
                 ..UserShellOutcome::failed(mode, cwd, "command_blocked")
             };
         }
+        Err(ShellError::Forbidden { message }) => {
+            return UserShellOutcome {
+                denial: Some(message),
+                error: Some("forbidden"),
+                ..UserShellOutcome::failed(mode, cwd, "forbidden")
+            };
+        }
         Err(_) => return UserShellOutcome::failed(mode, cwd, "internal_error"),
     };
 
@@ -193,6 +200,7 @@ fn map_exec_error(error: &ShellError) -> &'static str {
         | ShellError::SandboxProxyFailure => "sandbox_unavailable",
         ShellError::Spawn { .. } => "spawn_failed",
         ShellError::Io { .. } | ShellError::Internal { .. } => "internal_error",
+        ShellError::Forbidden { .. } => "forbidden",
         ShellError::InvalidParams { .. }
         | ShellError::Blocked { .. }
         | ShellError::ApprovalDenied

@@ -51,6 +51,8 @@ pub fn agent_config(id: AgentId, name: &str) -> AgentConfig {
         budget: None,
         session_budget: None,
         git_author: None,
+        security_profile: None,
+        max_security_profile: None,
     }
 }
 
@@ -107,6 +109,8 @@ fn projected(registry: &dyn Registry) -> Result<BTreeMap<AgentId, AgentConfig>, 
                 budget: None,
                 session_budget: None,
                 git_author: None,
+                security_profile: None,
+                max_security_profile: None,
             };
             agents.insert(row.id, config);
         }
