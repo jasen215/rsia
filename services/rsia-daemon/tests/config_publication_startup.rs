@@ -503,6 +503,7 @@ fn startup_publishes_an_agent_and_a_channel_that_references_it() {
             id: None,
             name: None,
             mode: Some(RootMode::Rw),
+            trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
         })
         .expect("a registered workspace")
         .id;

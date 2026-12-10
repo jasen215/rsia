@@ -3,12 +3,13 @@
 use std::path::{Path, PathBuf};
 
 use rsia_cli::commands::{
-    CliError, WorkspaceRow, render_list, status_of, success_envelope, update_params,
+    CliError, WorkspaceRow, render_list, render_view, status_of, success_envelope, update_params,
 };
 use rsia_cli::workspace::RootWarnings;
 use rsia_client::ClientError;
 use rsia_protocol::{
-    ErrorCode, RootMode, WorkspaceId, WorkspaceRootView, WorkspaceSummary, WorkspaceView,
+    ErrorCode, RootMode, WorkspaceId, WorkspaceRootView, WorkspaceSummary, WorkspaceTrust,
+    WorkspaceView,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -35,6 +36,7 @@ fn view(primary: &Path, aux: &Path) -> WorkspaceView {
         ],
         default_agent_id: None,
         generation: 3,
+        trust: WorkspaceTrust::Untrusted,
     }
 }
 
@@ -56,6 +58,7 @@ fn summary(missing: &[bool]) -> (WorkspaceSummary, TempDir) {
             handle: id("workspace-a").to_string(),
             name: "proj".into(),
             roots,
+            trust: WorkspaceTrust::Untrusted,
         },
         temp,
     )
@@ -78,7 +81,7 @@ fn update_replaces_one_root_mode_and_keeps_the_others() {
     let aux = temp.path().join("aux");
     let view = view(&primary, &aux);
 
-    let params = update_params(&view, Some(&aux), Some(RootMode::Rw), None).expect("build");
+    let params = update_params(&view, Some(&aux), Some(RootMode::Rw), None, None).expect("build");
     let roots = params.roots.expect("roots");
     assert_eq!(roots.len(), 2);
     assert_eq!(roots[0].mode, RootMode::Rw);
@@ -93,7 +96,7 @@ fn update_without_a_root_edits_the_primary() {
     let aux = temp.path().join("aux");
     let view = view(&primary, &aux);
 
-    let params = update_params(&view, None, Some(RootMode::Ro), None).expect("build");
+    let params = update_params(&view, None, Some(RootMode::Ro), None, None).expect("build");
     assert_eq!(params.roots.expect("roots")[0].mode, RootMode::Ro);
 }
 
@@ -106,6 +109,7 @@ fn update_rejects_an_unknown_root() {
         Some(Path::new("/elsewhere")),
         Some(RootMode::Ro),
         None,
+        None,
     )
     .expect_err("unknown root");
     assert_eq!(error.exit_code(), 2);
@@ -116,7 +120,7 @@ fn update_requires_a_change() {
     let temp = tempfile::tempdir().expect("tempdir");
     let view = view(&temp.path().join("proj"), &temp.path().join("aux"));
     assert_eq!(
-        update_params(&view, None, None, None)
+        update_params(&view, None, None, None, None)
             .unwrap_err()
             .exit_code(),
         2
@@ -128,7 +132,7 @@ fn a_default_agent_change_pins_the_generation() {
     let temp = tempfile::tempdir().expect("tempdir");
     let view = view(&temp.path().join("proj"), &temp.path().join("aux"));
     let agent = rsia_protocol::AgentId::parse("agent-a").expect("agent");
-    let params = update_params(&view, None, None, Some(agent)).expect("build");
+    let params = update_params(&view, None, None, Some(agent), None).expect("build");
     assert_eq!(params.roots, None);
     assert_eq!(params.expected_generation, Some(view.generation));
 }
@@ -285,4 +289,17 @@ fn render_list_shows_every_root_count() {
     let text = render_list(&rows, None);
     assert!(text.contains("roots=2"), "{text}");
     assert!(text.contains("degraded"), "{text}");
+}
+
+#[test]
+fn a_trust_change_alone_is_a_valid_update_and_renders_in_the_view() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let view = view(&temp.path().join("proj"), &temp.path().join("aux"));
+    let params =
+        update_params(&view, None, None, None, Some(WorkspaceTrust::Trusted)).expect("build");
+    assert_eq!(params.trust.as_deref(), Some("trusted"));
+    assert_eq!(params.roots, None);
+    assert_eq!(params.expected_generation, Some(view.generation));
+
+    assert!(render_view(&view).contains("trust untrusted"));
 }

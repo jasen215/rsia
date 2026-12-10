@@ -45,7 +45,9 @@ use rsia_provider::ProviderBuilder;
 use rsia_provider::diagnostics::NoDiagnostics;
 use rsia_provider::reqwest_transport::ReqwestTransport;
 use rsia_provider::secret::{InMemorySecretStore, SecretSource, SecretStore};
-use rsia_storage::registry::{CreateSession, RegisterWorkspace, Registry, RegistryService};
+use rsia_storage::registry::{
+    CreateSession, RegisterWorkspace, Registry, RegistryService, UpdateWorkspace,
+};
 use rsia_storage::{
     DataPaths, JsonlEventStore, SqliteIdempotencyStore, SqliteIndex, SqliteTurnContextStore,
 };
@@ -679,6 +681,7 @@ impl Fixture {
                         id: (selector == SessionWorkspace::Internal).then(|| "article".to_owned()),
                         name: None,
                         mode: Some(rsia_protocol::RootMode::Rw),
+                        trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
                     })
                     .expect("workspace");
                 (Some(workspace.id), None)
@@ -1263,6 +1266,20 @@ impl Fixture {
     /// turn runtime.
     pub fn shared(&self, with_turn: bool) -> Arc<DaemonShared> {
         self.shared_with(with_turn, true)
+    }
+
+    /// Set the fixture workspace's persisted trust.
+    pub fn set_workspace_trust(&self, trust: rsia_protocol::WorkspaceTrust) {
+        self.registry
+            .update_workspace(UpdateWorkspace {
+                id: self.workspace.clone(),
+                expected_generation: None,
+                name: None,
+                roots: None,
+                default_agent_id: None,
+                trust: Some(trust),
+            })
+            .expect("workspace trust");
     }
 
     /// The same process state with no registry, for the `NotImplemented` paths.

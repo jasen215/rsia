@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use rsia_protocol::{
-    AgentId, RootMode, WorkspaceId, WorkspaceSummary, WorkspaceUpdateParams, WorkspaceView,
+    AgentId, RootMode, WorkspaceId, WorkspaceSummary, WorkspaceTrust, WorkspaceUpdateParams,
+    WorkspaceView,
 };
 
 use super::envelope::CliError;
@@ -19,13 +20,14 @@ pub fn update_params(
     root: Option<&Path>,
     mode: Option<RootMode>,
     default_agent: Option<AgentId>,
+    trust: Option<WorkspaceTrust>,
 ) -> Result<WorkspaceUpdateParams, CliError> {
     if root.is_some() && mode.is_none() {
         return Err(CliError::Usage("--root needs --mode".into()));
     }
-    if mode.is_none() && default_agent.is_none() {
+    if mode.is_none() && default_agent.is_none() && trust.is_none() {
         return Err(CliError::Usage(
-            "nothing to update: pass --mode or --default-agent".into(),
+            "nothing to update: pass --mode, --default-agent, or --trust".into(),
         ));
     }
     let roots = match mode {
@@ -56,6 +58,7 @@ pub fn update_params(
         roots,
         default_agent: default_agent.map(Some),
         expected_generation: Some(view.generation),
+        trust: trust.map(|trust| trust.as_str().to_owned()),
     })
 }
 
@@ -153,6 +156,7 @@ pub fn render_view(view: &WorkspaceView) -> String {
         format!("id {}", view.handle),
         format!("name {}", view.name),
         format!("generation {}", view.generation),
+        format!("trust {}", view.trust.as_str()),
     ];
     for root in &view.roots {
         let mode = match root.mode {

@@ -6,7 +6,7 @@ use rsia_cli::cli::{
     Command, GlobalArgs, OutputFlags, OutputMode, ProviderCommand, WorkspaceCommand, parse_args,
     parse_mode,
 };
-use rsia_protocol::RootMode;
+use rsia_protocol::{RootMode, WorkspaceTrust};
 
 fn parse(line: &str) -> Result<Command, rsia_cli::cli::UsageError> {
     parse_args(line.split_whitespace().map(str::to_string))
@@ -186,4 +186,29 @@ fn a_repeated_workspace_root_is_a_usage_error() {
             .exit_code(),
         2
     );
+}
+
+#[test]
+fn parses_workspace_trust_and_rejects_a_bad_value() {
+    assert!(matches!(
+        parse("workspace add /w/proj --trust trusted"),
+        Ok(Command::Workspace(WorkspaceCommand::Add {
+            trust: Some(WorkspaceTrust::Trusted),
+            ..
+        }))
+    ));
+    assert!(matches!(
+        parse("workspace update proj --trust untrusted"),
+        Ok(Command::Workspace(WorkspaceCommand::Update {
+            trust: Some(WorkspaceTrust::Untrusted),
+            ..
+        }))
+    ));
+    assert_eq!(
+        parse("workspace update proj --trust maybe")
+            .expect_err("bad trust")
+            .exit_code(),
+        2
+    );
+    assert!(parse("workspace update proj --trust trusted --trust untrusted").is_err());
 }

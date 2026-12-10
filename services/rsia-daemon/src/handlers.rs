@@ -611,6 +611,7 @@ mod tests {
             }],
             default_agent_id: None,
             generation: 1,
+            trust: rsia_protocol::WorkspaceTrust::Untrusted,
             created_at: rsia_protocol::Timestamp::from_millis(0),
         }
     }

@@ -140,10 +140,11 @@ fn workspace_summary_has_no_archived_field() {
         handle: "workspace-a".into(),
         name: "rsia".into(),
         roots: vec![],
+        trust: WorkspaceTrust::Untrusted,
     })
     .unwrap();
     assert!(value.get("archived").is_none());
-    assert_eq!(value.as_object().unwrap().len(), 3);
+    assert_eq!(value.as_object().unwrap().len(), 4);
 }
 
 #[test]
@@ -703,4 +704,21 @@ fn security_status_accepts_an_optional_session_id() {
     assert_eq!(method.params_type, "SecurityStatusParams");
     let parsed = validate_params::<SecurityStatusParams>(&json!({})).unwrap();
     assert_eq!(parsed.session_id, None);
+}
+
+#[test]
+fn workspace_add_and_update_accept_a_trust_value() {
+    let add = validate_params::<WorkspaceAddParams>(&json!({
+        "path": "/w/proj",
+        "trust": "trusted"
+    }))
+    .expect("add");
+    assert_eq!(add.trust.as_deref(), Some("trusted"));
+
+    let update = validate_params::<WorkspaceUpdateParams>(&json!({
+        "handle": "proj",
+        "trust": "untrusted"
+    }))
+    .expect("update");
+    assert_eq!(update.trust.as_deref(), Some("untrusted"));
 }

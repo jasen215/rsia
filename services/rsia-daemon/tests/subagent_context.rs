@@ -20,11 +20,12 @@ use rsia_daemon::turn_context::{
 };
 use rsia_extension::ToolId;
 use rsia_protocol::{
-    AgentId, Budget, ClientId, PromptRole, RootMode, SessionId, Timestamp, TurnId,
+    AgentId, Budget, ClientId, PromptRole, RootMode, SessionId, Timestamp, TurnId, WorkspaceTrust,
 };
 use rsia_runtime::MAX_TOOL_ROUNDS_CEILING;
 use rsia_storage::registry::{
     CreateSession, CreateSubagentSession, RegisterWorkspace, Registry, RegistryService,
+    UpdateWorkspace,
 };
 use rsia_storage::{SqliteIndex, SqliteTurnContextStore};
 use support::{paths, temp_root};
@@ -86,6 +87,7 @@ impl Fixture {
                 id: None,
                 name: None,
                 mode: Some(RootMode::Rw),
+                trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
             })
             .expect("workspace");
 
@@ -334,4 +336,39 @@ fn ac3_a_subagent_falls_back_to_the_parent_session_request() {
         start.build.context.sandbox_mode(),
         rsia_protocol::SandboxMode::ReadOnly
     );
+}
+
+#[test]
+fn ac3_an_untrusted_child_cannot_inherit_danger() {
+    let fixture = Fixture::new();
+    let workspace = fixture
+        .registry
+        .get_session(fixture.session)
+        .expect("parent row")
+        .workspace_id;
+    fixture
+        .registry
+        .update_workspace(UpdateWorkspace {
+            id: workspace,
+            expected_generation: None,
+            name: None,
+            roots: None,
+            default_agent_id: None,
+            trust: Some(WorkspaceTrust::Untrusted),
+        })
+        .expect("untrust");
+    let child = fixture.child();
+    let start = fixture
+        .service
+        .start_with_options(
+            child,
+            TurnId::new(),
+            TurnStartOptions {
+                role: PromptRole::Subagent,
+                inherited_security_profile: Some(SecurityProfile::DangerFullAccess),
+                ..TurnStartOptions::default()
+            },
+        )
+        .expect("child start");
+    assert_eq!(start.build.context.permission_preset(), "read-only");
 }

@@ -19,6 +19,7 @@ use rsia_extension::{
 use rsia_protocol::{
     AgentId, ApprovalPolicy, BlobRef, Budget, GroupToolProfile, MessageId, PresetId, PromptMode,
     PromptRole, RoutePlan, SandboxMode, SessionId, Timestamp, TurnContextId, TurnId, WorkspaceId,
+    WorkspaceTrust,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -79,6 +80,9 @@ pub struct TurnContext {
     pub(super) model_context_window: u32,
     pub(super) model_max_output_tokens: u32,
     pub(super) sandbox_mode: SandboxMode,
+    /// The workspace trust read at turn start (spec 240.3 §3.5).
+    #[serde(default)]
+    pub(super) workspace_trust: WorkspaceTrust,
     pub(super) approval_policy: ApprovalPolicy,
     pub(super) permission_preset: String,
     pub(super) preset_id: PresetId,
@@ -217,6 +221,12 @@ impl TurnContext {
     #[must_use]
     pub fn sandbox_mode(&self) -> SandboxMode {
         self.sandbox_mode
+    }
+
+    /// The workspace trust this turn froze.
+    #[must_use]
+    pub fn workspace_trust(&self) -> WorkspaceTrust {
+        self.workspace_trust
     }
 
     /// The frozen approval policy.
@@ -468,6 +478,8 @@ pub struct TurnContextInput {
     pub wire_format: ReasoningFormat,
     /// The frozen sandbox mode.
     pub sandbox_mode: SandboxMode,
+    /// The workspace trust read at turn start (spec 240.3 §3.5).
+    pub workspace_trust: WorkspaceTrust,
     /// The resolved sandbox facts for the model-visible policy segment.
     ///
     /// `None` when no full probe has completed; the policy segment then states

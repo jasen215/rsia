@@ -339,7 +339,7 @@ impl Runner<'_> {
             .to_owned();
         let value = self
             .client
-            .request("workspace.add", json!({ "path": text }))
+            .request("workspace.add", json!({ "path": text, "trust": "trusted" }))
             .await
             .map_err(CliError::from_client)?;
         let view: WorkspaceView = decode(value, "workspace.add")?;

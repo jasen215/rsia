@@ -79,6 +79,7 @@ fn base() -> Base {
             id: None,
             name: None,
             mode: None,
+            trust: None,
         })
         .expect("workspace");
     let resolved = service
@@ -409,6 +410,7 @@ pub fn bump_workspace_generation(f: &Fixture) {
             name: None,
             roots: Some(roots),
             default_agent_id: None,
+            trust: None,
         })
         .expect("bump workspace generation");
 }

@@ -551,13 +551,25 @@ impl Router {
         );
         methods.insert(
             "workspace.add",
-            Arc::new(crate::workspace::WorkspaceAddHandler::new(registry.clone())),
+            Arc::new(
+                crate::workspace::WorkspaceAddHandler::new(registry.clone()).with_trust_audit(
+                    crate::workspace::WorkspaceTrustAudit::new(
+                        Arc::clone(&shared.connections),
+                        Arc::clone(&shared.log),
+                    ),
+                ),
+            ),
         );
         methods.insert(
             "workspace.update",
-            Arc::new(crate::workspace::WorkspaceUpdateHandler::new(
-                registry.clone(),
-            )),
+            Arc::new(
+                crate::workspace::WorkspaceUpdateHandler::new(registry.clone()).with_trust_audit(
+                    crate::workspace::WorkspaceTrustAudit::new(
+                        Arc::clone(&shared.connections),
+                        Arc::clone(&shared.log),
+                    ),
+                ),
+            ),
         );
         methods.insert(
             "workspace.remove",

@@ -25,6 +25,7 @@ pub fn seed_bound_session_without_row(paths: &DataPaths) -> SessionId {
             id: None,
             name: None,
             mode: None,
+            trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
         })
         .expect("workspace");
     let created = service

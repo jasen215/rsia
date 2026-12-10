@@ -48,6 +48,7 @@ impl Fixture {
         let workspaces = entries
             .iter()
             .map(|(workspace_id, name, roots, generation)| WorkspaceEntry {
+                trust: rsia_protocol::WorkspaceTrust::Untrusted,
                 workspace_id: id(workspace_id),
                 name: (*name).to_string(),
                 primary_root: roots

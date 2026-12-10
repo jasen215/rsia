@@ -101,6 +101,9 @@ pub struct WorkspaceAddParams {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<RootMode>,
+    /// Parsed by the daemon so an unknown value names `field = "trust"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<String>,
 }
 
 impl Params for WorkspaceAddParams {
@@ -125,6 +128,10 @@ impl Params for WorkspaceAddParams {
             name: "mode",
             required: false,
         },
+        Field {
+            name: "trust",
+            required: false,
+        },
     ];
 }
 
@@ -144,6 +151,9 @@ pub struct WorkspaceUpdateParams {
     pub default_agent: Option<Option<AgentId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_generation: Option<u64>,
+    /// Parsed by the daemon so an unknown value names `field = "trust"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<String>,
 }
 
 impl Params for WorkspaceUpdateParams {
@@ -166,6 +176,10 @@ impl Params for WorkspaceUpdateParams {
         },
         Field {
             name: "expected_generation",
+            required: false,
+        },
+        Field {
+            name: "trust",
             required: false,
         },
     ];

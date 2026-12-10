@@ -46,6 +46,7 @@ use rsia_core::sandbox::SandboxConfig;
 use rsia_protocol::{
     AgentId, BlobRef, ClientId, Cursor, Page, PresetId, PresetRef, PresetSummary, PresetView,
     ResolvedPresetView, SessionHandle, SessionId, SessionSummary, Timestamp, WorkspaceId,
+    WorkspaceTrust,
 };
 
 use crate::{DataPaths, JsonlEventStore, SqliteIdempotencyStore, SqliteIndex};
@@ -196,6 +197,9 @@ pub struct RegisterWorkspace {
     /// Omitted means the leaf of the primary root.
     pub name: Option<String>,
     pub mode: Option<rsia_protocol::RootMode>,
+    /// `None` registers as `Untrusted`; an already listed workspace keeps
+    /// its stored trust (use `UpdateWorkspace` to change it).
+    pub trust: Option<WorkspaceTrust>,
 }
 
 /// `workspace.update`.
@@ -208,6 +212,8 @@ pub struct UpdateWorkspace {
     pub roots: Option<Vec<WorkspaceRoot>>,
     /// `Some(None)` clears the default agent.
     pub default_agent_id: Option<Option<AgentId>>,
+    /// `None` leaves the stored trust unchanged.
+    pub trust: Option<WorkspaceTrust>,
 }
 
 /// `workspace.remove`: the entry that left the list (design §4.4).

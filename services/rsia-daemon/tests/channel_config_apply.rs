@@ -68,6 +68,7 @@ impl Harness {
                 id: None,
                 name: None,
                 mode: Some(RootMode::Rw),
+                trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
             })
             .expect("workspace")
             .id;

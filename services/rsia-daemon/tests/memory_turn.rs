@@ -141,7 +141,9 @@ async fn an_ephemeral_workspace_has_no_memory_and_refuses_writes() {
             _ => None,
         })
         .collect();
-    assert!(tool_text.contains("\"forbidden\""), "{tool_text}");
+    // An ephemeral workspace is untrusted, so the turn runs read-only and the
+    // memory tool is not even visible (spec 240.3 §3.3).
+    assert!(tool_text.contains("tool_not_found"), "{tool_text}");
 
     let path = fixture.memory_path();
     assert!(!path.exists(), "a refused write creates no memory file");

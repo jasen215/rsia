@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use rsia_core::domain::WorkspaceRoot;
 use rsia_protocol::{
     AgentId, Event, EventId, RootMode, SessionEvent, SessionHeader, SessionId, Timestamp,
-    WorkspaceId, WorkspaceListFile,
+    WorkspaceId, WorkspaceListFile, WorkspaceTrust,
 };
 use rsia_storage::JsonlEventStore;
 use rsia_storage::import_session_rows;
@@ -474,4 +474,15 @@ fn a_definition_without_exactly_one_primary_falls_back_to_the_headers() {
             .join("generations/2.json")
             .is_file()
     );
+}
+
+#[test]
+fn ac1_a_recovered_entry_has_no_trust_basis_and_is_untrusted() {
+    let (dir, r) = service();
+    let workspace = WorkspaceId::parse("recovered").expect("id");
+    let cwd = fake_root(&dir, "project");
+    append(r.store(), header(&workspace, Some(cwd), 1, 1_000));
+    r.reconcile().expect("recover the missing list");
+    let file = WorkspaceListFile::read(&r.paths().workspace_list()).expect("list");
+    assert_eq!(file.workspaces[0].trust, WorkspaceTrust::Untrusted);
 }

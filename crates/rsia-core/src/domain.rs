@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use rsia_protocol::{
     AgentId, BlobRef, ClientId, PresetId, RootMode, SessionId, Timestamp, WorkspaceId,
+    WorkspaceTrust,
 };
 
 pub use rsia_protocol::PromptMode;
@@ -71,6 +72,9 @@ pub struct Workspace {
     pub roots: Vec<WorkspaceRoot>,
     pub default_agent_id: Option<AgentId>,
     pub generation: u64,
+    /// The persisted workspace trust; missing or unreadable is `Untrusted`.
+    #[serde(default)]
+    pub trust: WorkspaceTrust,
     pub created_at: Timestamp,
     /// Computed on every read from the filesystem; never persisted.
     #[serde(default)]

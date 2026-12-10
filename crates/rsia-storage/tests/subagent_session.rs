@@ -51,6 +51,7 @@ fn fixture() -> Fixture {
             id: None,
             name: None,
             mode: Some(RootMode::Rw),
+            trust: None,
         })
         .expect("workspace");
     let parent = registry

@@ -155,6 +155,7 @@ mod tests {
         WorkspaceSummary {
             handle: handle.to_string(),
             name: name.to_string(),
+            trust: rsia_protocol::WorkspaceTrust::Untrusted,
             roots: roots
                 .iter()
                 .enumerate()

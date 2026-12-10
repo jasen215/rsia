@@ -75,6 +75,7 @@ pub fn write_catalog(root: &Path) -> (AgentId, WorkspaceId) {
         version: 1,
         revision: 1,
         workspaces: vec![WorkspaceEntry {
+            trust: rsia_protocol::WorkspaceTrust::Untrusted,
             workspace_id: workspace_id.clone(),
             name: "Project".into(),
             primary_root: primary_root.clone(),

@@ -5,10 +5,12 @@
 //! wire views, and translates `RegistryError` onto the frozen error codes.
 
 use rsia_core::domain::{Workspace, WorkspaceHandle, WorkspaceRoot};
+use rsia_core::turn::{Clock as _, SystemClock};
 use rsia_protocol::{
-    Page, WorkspaceAddParams, WorkspaceGetParams, WorkspaceId, WorkspaceListParams,
-    WorkspaceListValue, WorkspaceRemoveParams, WorkspaceRemovedView, WorkspaceReorderParams,
-    WorkspaceRootView, WorkspaceSummary, WorkspaceUpdateParams, WorkspaceView,
+    ErrorCode, ErrorObject, EventId, NotificationEnvelope, Page, WorkspaceAddParams,
+    WorkspaceGetParams, WorkspaceId, WorkspaceListParams, WorkspaceListValue,
+    WorkspaceRemoveParams, WorkspaceRemovedView, WorkspaceReorderParams, WorkspaceRootView,
+    WorkspaceSummary, WorkspaceTrust, WorkspaceUpdateParams, WorkspaceView,
 };
 use rsia_storage::registry::{
     MAX_LIMIT, RegisterWorkspace, Registry, RegistryError, ReorderWorkspaces, UpdateWorkspace,
@@ -16,8 +18,11 @@ use rsia_storage::registry::{
 };
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use crate::connection::ConnectionSenders;
 use crate::handlers::{RegistryHandle, decode_params, encode, registry, wire};
+use crate::log::DaemonLog;
 use crate::router::{ConnectionContext, Handler, HandlerFuture, RequestMeta};
 
 /// The `Workspace` projection every summary shares.
@@ -27,6 +32,7 @@ pub fn summary(workspace: &Workspace) -> WorkspaceSummary {
         handle: workspace.id.to_string(),
         name: workspace.name.clone(),
         roots: workspace.roots.iter().map(root_view).collect(),
+        trust: workspace.trust,
     }
 }
 
@@ -39,6 +45,7 @@ pub fn view(workspace: &Workspace) -> WorkspaceView {
         roots: workspace.roots.iter().map(root_view).collect(),
         default_agent_id: workspace.default_agent_id.clone(),
         generation: workspace.generation,
+        trust: workspace.trust,
     }
 }
 
@@ -69,6 +76,74 @@ fn looks_like_path(raw: &str) -> bool {
         || raw.starts_with("./")
         || raw.starts_with("../")
         || (separator != '/' && raw.contains(separator))
+}
+
+/// Parse the wire `trust` string, naming the field on an unknown value.
+fn trust_param(raw: Option<String>) -> Result<Option<WorkspaceTrust>, ErrorObject> {
+    raw.map(|raw| {
+        WorkspaceTrust::parse(&raw).ok_or_else(|| {
+            ErrorObject::from_code(ErrorCode::InvalidParams, "invalid workspace trust")
+                .with_details(serde_json::json!({ "field": "trust" }))
+        })
+    })
+    .transpose()
+}
+
+/// Reject a trust write from anyone but a local operator.
+fn local_trust_only(trust: Option<WorkspaceTrust>, meta: &RequestMeta) -> Result<(), ErrorObject> {
+    if trust.is_some() && !meta.local_operator {
+        return Err(ErrorObject::from_code(
+            ErrorCode::Forbidden,
+            "workspace trust can only be set by a local operator",
+        )
+        .with_details(serde_json::json!({ "field": "trust" })));
+    }
+    Ok(())
+}
+
+/// Log and broadcast one trust change.
+fn announce_trust(
+    audit: Option<&WorkspaceTrustAudit>,
+    workspace: &Workspace,
+    old: WorkspaceTrust,
+    meta: &RequestMeta,
+    conn: &ConnectionContext,
+) {
+    let Some(audit) = audit else {
+        return;
+    };
+    let handle = workspace.id.to_string();
+    let transport = if meta.local_operator {
+        "local"
+    } else {
+        "remote"
+    };
+    let actor = format!("connection:{}", conn.id);
+    audit.log.warn(&format!(
+        "security.state_changed area=trust handle={handle} old={} new={} actor={actor} transport={transport}",
+        old.as_str(),
+        workspace.trust.as_str()
+    ));
+    audit.connections.broadcast(
+        NotificationEnvelope::daemon(
+            "security.state_changed",
+            crate::config::DAEMON_PROTOCOL_VERSION.to_string(),
+            EventId::new(),
+            SystemClock.now(),
+            serde_json::json!({
+                "engaged": false,
+                "scope": "global",
+                "reason": "workspace trust changed",
+                "area": "trust",
+                "handle": handle,
+                "old": old.as_str(),
+                "new": workspace.trust.as_str(),
+                "actor": actor,
+                "transport": transport,
+            }),
+        )
+        .to_notification(),
+    );
 }
 
 /// Resolve a wire handle: id first, then name, then a path when the name lookup
@@ -147,15 +222,37 @@ impl Handler for WorkspaceGetHandler {
     }
 }
 
+pub struct WorkspaceTrustAudit {
+    connections: Arc<ConnectionSenders>,
+    log: Arc<DaemonLog>,
+}
+
+impl WorkspaceTrustAudit {
+    #[must_use]
+    pub fn new(connections: Arc<ConnectionSenders>, log: Arc<DaemonLog>) -> Self {
+        Self { connections, log }
+    }
+}
+
 /// `workspace.add`.
 pub struct WorkspaceAddHandler {
     registry: RegistryHandle,
+    audit: Option<WorkspaceTrustAudit>,
 }
 
 impl WorkspaceAddHandler {
     #[must_use]
     pub fn new(registry: RegistryHandle) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            audit: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_trust_audit(mut self, audit: WorkspaceTrustAudit) -> Self {
+        self.audit = Some(audit);
+        self
     }
 }
 
@@ -163,12 +260,14 @@ impl Handler for WorkspaceAddHandler {
     fn handle<'a>(
         &'a self,
         params: Value,
-        _meta: &'a RequestMeta,
+        meta: &'a RequestMeta,
         _conn: &'a ConnectionContext,
     ) -> HandlerFuture<'a> {
         Box::pin(async move {
             let registry = registry(&self.registry)?;
             let params: WorkspaceAddParams = decode_params(params)?;
+            let trust = trust_param(params.trust)?;
+            local_trust_only(trust, meta)?;
             let to = match &params.to {
                 Some(handle) => Some(resolve(registry.as_ref(), handle).map_err(wire)?.id),
                 None => None,
@@ -180,6 +279,7 @@ impl Handler for WorkspaceAddHandler {
                     id: params.id,
                     name: params.name,
                     mode: params.mode,
+                    trust,
                 })
                 .map_err(wire)?;
             encode(view(&workspace))
@@ -190,12 +290,22 @@ impl Handler for WorkspaceAddHandler {
 /// `workspace.update`.
 pub struct WorkspaceUpdateHandler {
     registry: RegistryHandle,
+    audit: Option<WorkspaceTrustAudit>,
 }
 
 impl WorkspaceUpdateHandler {
     #[must_use]
     pub fn new(registry: RegistryHandle) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            audit: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_trust_audit(mut self, audit: WorkspaceTrustAudit) -> Self {
+        self.audit = Some(audit);
+        self
     }
 }
 
@@ -203,13 +313,16 @@ impl Handler for WorkspaceUpdateHandler {
     fn handle<'a>(
         &'a self,
         params: Value,
-        _meta: &'a RequestMeta,
-        _conn: &'a ConnectionContext,
+        meta: &'a RequestMeta,
+        conn: &'a ConnectionContext,
     ) -> HandlerFuture<'a> {
         Box::pin(async move {
             let registry = registry(&self.registry)?;
             let params: WorkspaceUpdateParams = decode_params(params)?;
+            let trust = trust_param(params.trust)?;
+            local_trust_only(trust, meta)?;
             let workspace = resolve(registry.as_ref(), &params.handle).map_err(wire)?;
+            let old_trust = workspace.trust;
             let roots = params.roots.map(|roots| {
                 roots
                     .into_iter()
@@ -227,8 +340,12 @@ impl Handler for WorkspaceUpdateHandler {
                     name: params.name,
                     roots,
                     default_agent_id: params.default_agent,
+                    trust,
                 })
                 .map_err(wire)?;
+            if trust.is_some() && old_trust != updated.trust {
+                announce_trust(self.audit.as_ref(), &updated, old_trust, meta, conn);
+            }
             encode(view(&updated))
         })
     }
@@ -305,7 +422,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::connection::NotificationQueue;
+    use crate::connection::{ConnectionSenders, NotificationQueue};
+    use crate::log::DaemonLog;
     use rsia_protocol::{ErrorCode, ErrorObject};
     use rsia_storage::registry::RegistryService;
     use rsia_storage::{Overrides, resolve as resolve_paths};
@@ -574,5 +692,144 @@ mod tests {
         let handler = WorkspaceListHandler::new(None);
         let error = call(&handler, json!({})).await.expect_err("unwired");
         assert_eq!(error.code, ErrorCode::NotImplemented.number());
+    }
+
+    fn local_meta() -> RequestMeta {
+        RequestMeta {
+            local_operator: true,
+            ..RequestMeta::default()
+        }
+    }
+
+    fn local_conn(_fixture: &Fixture) -> ConnectionContext {
+        ConnectionContext::new(1, NotificationQueue::channel().0)
+    }
+
+    fn audit(fixture: &Fixture) -> WorkspaceTrustAudit {
+        WorkspaceTrustAudit::new(
+            Arc::new(ConnectionSenders::new()),
+            Arc::new(DaemonLog::open(&fixture.temp.path().join("logs")).expect("log")),
+        )
+    }
+
+    #[tokio::test]
+    async fn ac2_a_local_add_stores_trusted_and_the_view_reports_it() {
+        let fixture = Fixture::new();
+        let path = fixture.project();
+        let view = fixture
+            .add()
+            .with_trust_audit(audit(&fixture))
+            .handle(
+                json!({"path": path, "trust": "trusted"}),
+                &local_meta(),
+                &local_conn(&fixture),
+            )
+            .await
+            .expect("add");
+        assert_eq!(view["trust"], "trusted");
+        let stored = fixture
+            .registry
+            .get_workspace(WorkspaceId::parse(view["handle"].as_str().unwrap()).unwrap())
+            .expect("stored");
+        assert_eq!(stored.trust, WorkspaceTrust::Trusted);
+    }
+
+    #[tokio::test]
+    async fn ac2_an_unknown_trust_value_is_invalid_params_naming_the_field() {
+        let fixture = Fixture::new();
+        let error = fixture
+            .add()
+            .handle(
+                json!({"path": fixture.project(), "trust": "maybe"}),
+                &local_meta(),
+                &local_conn(&fixture),
+            )
+            .await
+            .expect_err("unknown trust");
+        assert_eq!(error.code, ErrorCode::InvalidParams.number());
+        assert_eq!(error.data.unwrap()["details"]["field"], "trust");
+    }
+
+    #[tokio::test]
+    async fn ac2_a_remote_trust_write_is_forbidden_and_changes_nothing() {
+        let fixture = Fixture::new();
+        let path = fixture.project();
+        let error = fixture
+            .add()
+            .handle(
+                json!({"path": path, "trust": "trusted"}),
+                &RequestMeta::default(),
+                &local_conn(&fixture),
+            )
+            .await
+            .expect_err("remote trust write");
+        assert_eq!(error.code, ErrorCode::Forbidden.number());
+
+        let added = fixture
+            .add()
+            .handle(
+                json!({"path": fixture.project()}),
+                &local_meta(),
+                &local_conn(&fixture),
+            )
+            .await
+            .unwrap();
+        let handle = added["handle"].as_str().unwrap().to_string();
+        let error = fixture
+            .update()
+            .handle(
+                json!({"handle": handle, "trust": "trusted"}),
+                &RequestMeta::default(),
+                &local_conn(&fixture),
+            )
+            .await
+            .expect_err("remote trust update");
+        assert_eq!(error.code, ErrorCode::Forbidden.number());
+        let stored = fixture
+            .registry
+            .get_workspace(WorkspaceId::parse(&handle).unwrap())
+            .expect("stored");
+        assert_eq!(stored.trust, WorkspaceTrust::Untrusted);
+    }
+
+    #[tokio::test]
+    async fn ac2_a_trust_update_announces_security_state_changed_area_trust() {
+        let fixture = Fixture::new();
+        let added = fixture
+            .add()
+            .handle(
+                json!({"path": fixture.project()}),
+                &local_meta(),
+                &local_conn(&fixture),
+            )
+            .await
+            .unwrap();
+        let handle = added["handle"].as_str().unwrap().to_string();
+
+        let (outbound, mut inbound) = NotificationQueue::channel();
+        let connections = Arc::new(ConnectionSenders::new());
+        connections.register(1, outbound.clone());
+        let handler = fixture.update().with_trust_audit(WorkspaceTrustAudit::new(
+            Arc::clone(&connections),
+            Arc::new(DaemonLog::open(&fixture.temp.path().join("logs")).expect("log")),
+        ));
+        let conn = ConnectionContext::new(1, outbound);
+        let view = handler
+            .handle(
+                json!({"handle": handle, "trust": "trusted"}),
+                &local_meta(),
+                &conn,
+            )
+            .await
+            .expect("update");
+        assert_eq!(view["trust"], "trusted");
+
+        let note = inbound.recv().await.expect("a notification");
+        assert_eq!(note.method, "security.state_changed");
+        assert_eq!(note.params["payload"]["area"], "trust");
+        assert_eq!(note.params["payload"]["handle"], handle);
+        assert_eq!(note.params["payload"]["old"], "untrusted");
+        assert_eq!(note.params["payload"]["new"], "trusted");
+        assert_eq!(note.params["payload"]["transport"], "local");
     }
 }

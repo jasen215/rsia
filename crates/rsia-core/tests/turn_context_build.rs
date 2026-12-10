@@ -29,7 +29,7 @@ use rsia_extension::{
 };
 use rsia_protocol::{
     AgentId, ApprovalPolicy, BlobRef, Budget, EventKind, PresetId, PromptMode, PromptRole,
-    SandboxMode, SessionId, Timestamp, TurnContextId, TurnId, WorkspaceId,
+    SandboxMode, SessionId, Timestamp, TurnContextId, TurnId, WorkspaceId, WorkspaceTrust,
 };
 
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -68,6 +68,7 @@ fn input() -> TurnContextInput {
         prefix_route: "test|model".into(),
         wire_format: rsia_core::config::ReasoningFormat::OpenRouter,
         sandbox_mode: SandboxMode::WorkspaceWrite,
+        workspace_trust: WorkspaceTrust::Trusted,
         sandbox_facts: None,
         approval_policy: ApprovalPolicy::Ask,
         permission_preset: "standard".to_string(),
@@ -346,6 +347,7 @@ fn scan(
             primary_root: Some(root),
         }),
         cwd,
+        include_workspace_context: true,
     })
 }
 
@@ -668,4 +670,16 @@ fn the_route_plan_is_frozen_in_the_turn_context() {
     input.route = Some(plan.clone());
     let build = build_turn_context(input).expect("the context builds");
     assert_eq!(build.context.route(), Some(&plan));
+}
+
+#[test]
+fn a_context_row_without_workspace_trust_reads_untrusted() {
+    let built = build_turn_context(input()).expect("build");
+    let mut value = serde_json::to_value(built.context.as_ref()).expect("row");
+    value
+        .as_object_mut()
+        .expect("object")
+        .remove("workspace_trust");
+    let restored: TurnContext = serde_json::from_value(value).expect("old row");
+    assert_eq!(restored.workspace_trust(), WorkspaceTrust::Untrusted);
 }

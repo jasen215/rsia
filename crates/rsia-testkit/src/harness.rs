@@ -759,6 +759,7 @@ fn harness_build(tool: &ToolSpec) -> TurnBuild {
         prefix_route: "test|scripted".into(),
         wire_format: rsia_core::config::ReasoningFormat::OpenRouter,
         sandbox_mode: rsia_protocol::SandboxMode::WorkspaceWrite,
+        workspace_trust: rsia_protocol::WorkspaceTrust::Trusted,
         sandbox_facts: None,
         approval_policy: ApprovalPolicy::Never,
         permission_preset: "standard".to_owned(),

@@ -254,6 +254,7 @@ impl RegistryService {
             roots,
             default_agent_id: None,
             generation,
+            trust: req.trust.unwrap_or_default(),
             created_at,
             missing: false,
         };
@@ -439,6 +440,10 @@ impl RegistryService {
                 });
             }
             workspace.default_agent_id = default;
+        }
+
+        if let Some(trust) = req.trust {
+            workspace.trust = trust;
         }
 
         let entry = entry_from_workspace(&workspace);
@@ -687,6 +692,7 @@ pub(crate) fn entry_from_workspace(workspace: &Workspace) -> WorkspaceEntry {
         roots: records_from_roots(&workspace.roots),
         default_agent_id: workspace.default_agent_id.clone(),
         generation: workspace.generation,
+        trust: workspace.trust,
         created_at: workspace.created_at,
     }
 }

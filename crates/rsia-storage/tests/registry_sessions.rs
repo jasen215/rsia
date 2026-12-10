@@ -48,6 +48,7 @@ fn fixture() -> Fixture {
             id: None,
             name: None,
             mode: None,
+            trust: None,
         })
         .expect("workspace");
     Fixture {

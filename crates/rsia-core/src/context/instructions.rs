@@ -30,6 +30,13 @@ pub struct InstructionBinding<'a> {
     pub home: &'a Path,
     pub workspace: Option<WorkspaceInstructionBinding<'a>>,
     pub cwd: &'a Path,
+    /// Whether the checkout's `AGENTS.md` chain may enter the prompt.
+    ///
+    /// The workspace `SOUL.md` and the data-root `AGENTS.md` stay regardless:
+    /// they are operator-owned, not checkout content. `false` must not be
+    /// implemented by clearing `primary_root`, because `chain_dirs` then falls
+    /// back to `cwd` and still reads the checkout.
+    pub include_workspace_context: bool,
 }
 
 /// Discover the instruction files for `binding`, in discovery order.
@@ -64,13 +71,15 @@ pub fn scan_instructions(binding: &InstructionBinding<'_>) -> InstructionSnapsho
     ));
     // `AGENTS.md` only: `AGENTS.override.md`, `AGENT.md`, and a SOUL at the
     // chain root are never candidates.
-    for (dir, logical_dir) in chain_dirs(binding) {
-        let file = "AGENTS.md";
-        let logical_path = match &logical_dir {
-            Some(prefix) if !prefix.is_empty() => format!("{prefix}/{file}"),
-            _ => file.to_string(),
-        };
-        candidates.push((dir.join(file), logical_path, InstructionScope::Chain));
+    if binding.include_workspace_context {
+        for (dir, logical_dir) in chain_dirs(binding) {
+            let file = "AGENTS.md";
+            let logical_path = match &logical_dir {
+                Some(prefix) if !prefix.is_empty() => format!("{prefix}/{file}"),
+                _ => file.to_string(),
+            };
+            candidates.push((dir.join(file), logical_path, InstructionScope::Chain));
+        }
     }
 
     let mut files: Vec<InstructionFile> = Vec::new();
@@ -209,6 +218,7 @@ mod tests {
                 primary_root,
             }),
             cwd,
+            include_workspace_context: true,
         })
     }
 
@@ -323,6 +333,7 @@ mod tests {
                 primary_root: Some(&root_a),
             }),
             cwd: &root_a.join("sub"),
+            include_workspace_context: true,
         });
         let snap_b = scan_instructions(&InstructionBinding {
             home: home_b.path(),
@@ -331,6 +342,7 @@ mod tests {
                 primary_root: Some(&root_b),
             }),
             cwd: &root_b.join("sub"),
+            include_workspace_context: true,
         });
         let logical = |snap: &InstructionSnapshot| {
             snap.files
@@ -378,6 +390,7 @@ mod tests {
                 primary_root: Some(&root),
             }),
             cwd: &cwd,
+            include_workspace_context: true,
         };
 
         let snap = scan_instructions(&binding);
@@ -411,6 +424,7 @@ mod tests {
                 primary_root: Some(&root),
             }),
             cwd: &root,
+            include_workspace_context: true,
         };
 
         let snap = scan_instructions(&binding);
@@ -440,6 +454,7 @@ mod tests {
                 primary_root: Some(&root),
             }),
             cwd: &elsewhere,
+            include_workspace_context: true,
         };
 
         let snap = scan_instructions(&binding);
@@ -470,6 +485,7 @@ mod tests {
                 primary_root: Some(&root),
             }),
             cwd: &root,
+            include_workspace_context: true,
         };
 
         let snap = scan_instructions(&binding);
@@ -493,6 +509,7 @@ mod tests {
                 primary_root: Some(&root),
             }),
             cwd: &root,
+            include_workspace_context: true,
         };
 
         let snap = scan_instructions(&binding);
@@ -521,6 +538,7 @@ mod tests {
                 primary_root: Some(&root),
             }),
             cwd: &cwd,
+            include_workspace_context: true,
         };
 
         let snap = scan_instructions(&binding);
@@ -549,6 +567,7 @@ mod tests {
                 primary_root: None,
             }),
             cwd: &cwd,
+            include_workspace_context: true,
         };
 
         let snap = scan_instructions(&binding);
@@ -560,5 +579,37 @@ mod tests {
             .collect();
         assert_eq!(chain, ["cwd"]);
         assert_eq!(snap.files.last().unwrap().logical_path, "AGENTS.md");
+    }
+
+    #[test]
+    fn ac4_a_closed_binding_skips_the_checkout_chain_but_keeps_user_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("data");
+        let root = dir.path().join("project");
+        write(&home.join("AGENTS.md"), "user rules");
+        write(&root.join("AGENTS.md"), "checkout rules");
+        let binding = InstructionBinding {
+            home: &home,
+            workspace: Some(WorkspaceInstructionBinding {
+                id: &WorkspaceId::parse("proj").unwrap(),
+                primary_root: Some(&root),
+            }),
+            cwd: &root,
+            include_workspace_context: false,
+        };
+        let snap = scan_instructions(&binding);
+        assert!(
+            snap.files.iter().any(|file| file.content == "user rules"),
+            "{:?}",
+            snap.files
+        );
+        assert!(
+            !snap
+                .files
+                .iter()
+                .any(|file| file.scope == InstructionScope::Chain),
+            "{:?}",
+            snap.files
+        );
     }
 }

@@ -28,7 +28,7 @@ use rsia_extension::ProxyEndpoint;
 use rsia_extension::SegmentKind;
 use rsia_protocol::{
     AgentId, ApprovalPolicy, CandidateRef, ClientId, ErrorCode, PromptMode, RootMode, SandboxMode,
-    SessionId, Timestamp, TurnId, WorkspaceId,
+    SessionId, Timestamp, TurnId, WorkspaceId, WorkspaceTrust,
 };
 use rsia_storage::registry::{
     CreateSession, PresetFileSandboxSource, RegisterWorkspace, Registry, RegistryService,
@@ -113,6 +113,7 @@ impl Fixture {
                 id: None,
                 name: None,
                 mode: Some(RootMode::Rw),
+                trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
             })
             .expect("workspace");
         // The registry canonicalizes the root, and the frozen runtime facts use
@@ -291,6 +292,20 @@ impl Fixture {
         .expect("raise the ceiling");
     }
 
+    /// Set this fixture's workspace trust.
+    fn set_trust(&self, trust: WorkspaceTrust) {
+        self.registry
+            .update_workspace(UpdateWorkspace {
+                id: self.workspace.clone(),
+                expected_generation: None,
+                name: None,
+                roots: None,
+                default_agent_id: None,
+                trust: Some(trust),
+            })
+            .expect("workspace trust");
+    }
+
     /// One session whose row requests `profile`.
     fn create_profile_session(&self, profile: &str) -> SessionId {
         self.registry
@@ -448,6 +463,7 @@ impl Fixture {
                 name: None,
                 roots: Some(roots),
                 default_agent_id: None,
+                trust: None,
             })
             .expect("bump workspace generation");
     }
@@ -810,19 +826,16 @@ async fn a_session_runs_from_its_pinned_cwd_after_the_workspace_leaves_the_list(
         fixture.workspace_generation
     );
 
-    // An unlisted workspace has no central or project-root source, so the turn
-    // reads the global root alone (spec 34.3 §3.1 rule 4).
+    // An unlisted workspace reads as untrusted (spec 240.3 §3.5), so the turn
+    // runs read-only, hides the skill tool, and renders no skill catalog.
     let candidates = started.build.render_candidates().expect("candidates");
-    let catalog = candidates
-        .segments
-        .iter()
-        .find(|segment| segment.kind == SegmentKind::SkillCatalog)
-        .expect("a skill catalog");
-    assert!(catalog.content.contains("- g: d"), "{}", catalog.content);
     assert!(
-        !catalog.content.contains("- central: d"),
-        "an unlisted workspace has no central root: {}",
-        catalog.content
+        !candidates
+            .segments
+            .iter()
+            .any(|segment| segment.kind == SegmentKind::SkillCatalog),
+        "{:?}",
+        candidates.segments
     );
 }
 
@@ -1101,7 +1114,7 @@ fn a_listed_workspace_scans_its_project_skills() {
 }
 
 #[test]
-fn an_ephemeral_workspace_scans_the_global_and_project_roots() {
+fn an_ephemeral_workspace_scans_the_global_root_only() {
     let fixture = Fixture::new();
     write_skill(&fixture.paths.skills.join("g"), "global body");
     let project = tempfile::Builder::new()
@@ -1137,17 +1150,35 @@ fn an_ephemeral_workspace_scans_the_global_and_project_roots() {
         .service
         .start(created.session_id, TurnId::new())
         .expect("the ephemeral turn starts");
-    let candidates = started.build.render_candidates().expect("candidates");
-    let catalog = candidates
-        .segments
-        .iter()
-        .find(|segment| segment.kind == SegmentKind::SkillCatalog)
-        .expect("the global root still produces a catalog");
-    assert!(catalog.content.contains("- g: d"), "{}", catalog.content);
     assert!(
-        catalog.content.contains("- local: d"),
-        "an ephemeral workspace still scans its project root's third source: {}",
-        catalog.content
+        started
+            .build
+            .frozen
+            .skills
+            .entries
+            .iter()
+            .any(|entry| entry.name == "g")
+    );
+    assert!(
+        !started
+            .build
+            .frozen
+            .skills
+            .entries
+            .iter()
+            .any(|entry| entry.name == "local"),
+        "{:?}",
+        started.build.frozen.skills.entries
+    );
+    // The read-only posture hides the skill tool, so no catalog is rendered.
+    let candidates = started.build.render_candidates().expect("candidates");
+    assert!(
+        !candidates
+            .segments
+            .iter()
+            .any(|segment| segment.kind == SegmentKind::SkillCatalog),
+        "{:?}",
+        candidates.segments
     );
 }
 
@@ -1166,6 +1197,7 @@ fn an_internal_workspace_scans_its_central_and_global_roots() {
             id: None,
             name: None,
             mode: Some(RootMode::Rw),
+            trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
         })
         .expect("internal workspace");
     write_skill(
@@ -1611,5 +1643,228 @@ fn ac5_the_latest_posture_reports_the_frozen_values() {
     assert_eq!(posture.profile, "workspace-write");
     assert_eq!(posture.sandbox, SandboxMode::WorkspaceWrite);
     assert_eq!(posture.approval, rsia_protocol::ApprovalPolicy::Ask);
+    assert_eq!(posture.trust, WorkspaceTrust::Trusted);
     assert_eq!(start.build.context.sandbox_mode(), posture.sandbox);
+}
+
+#[test]
+fn ac3_an_untrusted_workspace_requesting_danger_freezes_read_only() {
+    let fixture = Fixture::new();
+    fixture.allow_danger();
+    let session = fixture.create_profile_session("danger-full-access");
+    fixture.set_trust(WorkspaceTrust::Untrusted);
+    let start = fixture
+        .service
+        .start(session, TurnId::new())
+        .expect("start");
+    assert_eq!(start.build.context.permission_preset(), "read-only");
+    assert_eq!(start.build.context.sandbox_mode(), SandboxMode::ReadOnly);
+    assert_eq!(start.build.context.approval_policy(), ApprovalPolicy::Ask);
+}
+
+#[test]
+fn ac3_an_untrusted_turn_has_ro_roots_and_exposes_only_read_tools() {
+    let fixture = Fixture::new();
+    fixture.set_trust(WorkspaceTrust::Untrusted);
+    let start = fixture
+        .service
+        .start(fixture.session, TurnId::new())
+        .expect("start");
+    let scope = start
+        .group_scope
+        .as_ref()
+        .expect("a frozen read-only scope");
+    assert!(scope.roots.iter().all(|root| root.mode == RootMode::Ro));
+    let ids: Vec<&str> = start
+        .build
+        .frozen
+        .tools
+        .iter()
+        .map(|spec| spec.id.as_str())
+        .collect();
+    assert!(ids.contains(&"fs.read"), "{ids:?}");
+    assert!(!ids.contains(&"fs.write"), "{ids:?}");
+    assert!(!ids.contains(&"fs.edit"), "{ids:?}");
+    assert!(!ids.contains(&"shell.exec"), "{ids:?}");
+}
+
+#[test]
+fn ac3_an_ephemeral_workspace_turn_is_untrusted() {
+    let fixture = Fixture::new();
+    let project = tempfile::Builder::new()
+        .prefix("rsia-ephemeral-trust-")
+        .tempdir_in("/tmp")
+        .expect("project");
+    let cwd = std::fs::canonicalize(project.path()).expect("canonical");
+    let created = fixture
+        .registry
+        .create_session(CreateSession {
+            agent_id: fixture.agent.clone(),
+            workspace_id: None,
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            workspace_generation: None,
+            client_id: ClientId::new(),
+            preset_id: None,
+            preset_generation: None,
+            idempotency_key: None,
+            parent_session_id: None,
+            delegation_depth: 0,
+            origin: "registry".into(),
+            security_profile: None,
+        })
+        .expect("session");
+    let start = fixture
+        .service
+        .start(created.session_id, TurnId::new())
+        .expect("start");
+    assert_eq!(start.build.context.permission_preset(), "read-only");
+    assert_eq!(
+        start.build.context.workspace_trust(),
+        WorkspaceTrust::Untrusted
+    );
+}
+
+#[test]
+fn ac5_a_trust_change_after_start_changes_only_the_next_turn() {
+    let fixture = Fixture::new();
+    let first = fixture
+        .service
+        .start(fixture.session, TurnId::new())
+        .expect("first");
+    assert_eq!(first.build.context.permission_preset(), "workspace-write");
+    fixture.set_trust(WorkspaceTrust::Untrusted);
+    assert_eq!(
+        first.build.context.permission_preset(),
+        "workspace-write",
+        "the started turn stays frozen"
+    );
+    drop(first);
+    let second = fixture
+        .service
+        .start(fixture.session, TurnId::new())
+        .expect("second");
+    assert_eq!(second.build.context.permission_preset(), "read-only");
+    assert_eq!(
+        second.build.context.workspace_trust(),
+        WorkspaceTrust::Untrusted
+    );
+}
+
+#[test]
+fn ac4_an_untrusted_turn_keeps_user_context_but_drops_checkout_context() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.paths.root.join("AGENTS.md"), "user rules").expect("user AGENTS");
+    std::fs::write(fixture.project_root.join("AGENTS.md"), "checkout rules").expect("chain AGENTS");
+    write_skill(&fixture.paths.skills.join("global-skill"), "global");
+    write_skill(
+        &fixture.project_root.join(".agents/skills/project-skill"),
+        "project",
+    );
+    fixture.seed_memory("checkout memory\n");
+    fixture.set_trust(WorkspaceTrust::Untrusted);
+
+    let started = fixture
+        .service
+        .start(fixture.session, TurnId::new())
+        .expect("start");
+    assert!(
+        started
+            .build
+            .frozen
+            .instructions
+            .files
+            .iter()
+            .any(|file| file.content == "user rules")
+    );
+    assert!(
+        !started
+            .build
+            .frozen
+            .instructions
+            .files
+            .iter()
+            .any(|file| file.scope == rsia_extension::snapshot::InstructionScope::Chain),
+        "{:?}",
+        started.build.frozen.instructions.files
+    );
+    assert!(
+        started
+            .build
+            .frozen
+            .skills
+            .entries
+            .iter()
+            .any(|entry| entry.name == "global-skill")
+    );
+    assert!(
+        !started
+            .build
+            .frozen
+            .skills
+            .entries
+            .iter()
+            .any(|entry| entry.name == "project-skill")
+    );
+    assert!(started.build.memory.is_empty());
+    assert_eq!(started.build.context.memory_scope(), None);
+}
+
+#[test]
+fn ac4_a_trusted_turn_keeps_checkout_context() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.paths.root.join("AGENTS.md"), "user rules").expect("user AGENTS");
+    std::fs::write(fixture.project_root.join("AGENTS.md"), "checkout rules").expect("chain AGENTS");
+    write_skill(&fixture.paths.skills.join("global-skill"), "global");
+    write_skill(
+        &fixture.project_root.join(".agents/skills/project-skill"),
+        "project",
+    );
+    fixture.seed_memory("checkout memory\n");
+
+    let started = fixture
+        .service
+        .start(fixture.session, TurnId::new())
+        .expect("start");
+    assert!(
+        started
+            .build
+            .frozen
+            .instructions
+            .files
+            .iter()
+            .any(|file| file.scope == rsia_extension::snapshot::InstructionScope::Chain),
+        "{:?}",
+        started.build.frozen.instructions.files
+    );
+    assert!(
+        started
+            .build
+            .frozen
+            .skills
+            .entries
+            .iter()
+            .any(|entry| entry.name == "project-skill")
+    );
+    assert!(!started.build.memory.is_empty());
+    assert_eq!(
+        started.build.context.memory_scope(),
+        Some(&fixture.workspace)
+    );
+}
+
+#[test]
+fn ac5_the_latest_posture_reports_untrusted_for_an_untrusted_workspace() {
+    let fixture = Fixture::new();
+    fixture.set_trust(WorkspaceTrust::Untrusted);
+    fixture
+        .service
+        .start(fixture.session, TurnId::new())
+        .expect("start");
+    let posture = fixture
+        .service
+        .latest_posture(fixture.session)
+        .expect("read")
+        .expect("posture");
+    assert_eq!(posture.trust, WorkspaceTrust::Untrusted);
+    assert_eq!(posture.profile, "read-only");
 }

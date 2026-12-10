@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use rsia_core::domain::{SessionStatus, Workspace, WorkspaceMode, WorkspaceRoot};
-use rsia_protocol::{RootMode, Timestamp, WorkspaceId};
+use rsia_protocol::{RootMode, Timestamp, WorkspaceId, WorkspaceTrust};
 
 #[test]
 fn domain_enums_have_the_frozen_wire_forms() {
@@ -42,11 +42,13 @@ fn workspace_carries_primary_root_and_no_kind_or_status() {
         }],
         default_agent_id: None,
         generation: 1,
+        trust: WorkspaceTrust::Untrusted,
         created_at: Timestamp::from_millis(1),
         missing: false,
     };
     let json = serde_json::to_value(&workspace).unwrap();
     assert_eq!(json["primary_root"], "/Users/me/rsia");
+    assert_eq!(json["trust"], "untrusted");
     assert!(json.get("kind").is_none());
     assert!(json.get("status").is_none());
     assert!(json.get("owner_agent_id").is_none());

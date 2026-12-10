@@ -129,3 +129,26 @@ async fn ac5_a_session_without_a_turn_omits_posture() {
         "the probe view is not polluted by the session profile"
     );
 }
+
+#[tokio::test]
+async fn ac5_an_untrusted_session_reports_read_only_and_untrusted() {
+    let fixture = Fixture::new(vec![]);
+    fixture.set_workspace_trust(rsia_protocol::WorkspaceTrust::Untrusted);
+    fixture
+        .runtime
+        .context
+        .start(fixture.session, TurnId::new())
+        .expect("start");
+    let router = rsia_daemon::Router::from_catalog(fixture.shared(true));
+    let value = router
+        .dispatch(
+            "security.status",
+            serde_json::json!({"session_id": fixture.session.to_string()}),
+            &fixture.conn(),
+        )
+        .await
+        .expect("status");
+    assert_eq!(value["posture"]["profile"], "read-only");
+    assert_eq!(value["posture"]["sandbox"], "read_only");
+    assert_eq!(value["posture"]["trust"], "untrusted");
+}

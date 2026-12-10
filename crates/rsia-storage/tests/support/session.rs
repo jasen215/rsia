@@ -115,6 +115,7 @@ fn fixture_open(
             id: None,
             name: None,
             mode: None,
+            trust: None,
         })
         .expect("workspace");
     Fixture {
@@ -215,6 +216,7 @@ pub fn change_root_mode(f: &Fixture, mode: RootMode) {
             name: None,
             roots: Some(roots),
             default_agent_id: None,
+            trust: None,
         })
         .expect("update");
 }

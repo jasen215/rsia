@@ -117,6 +117,7 @@ fn register(service: &RegistryService, path: &Path) -> Workspace {
             id: None,
             name: None,
             mode: None,
+            trust: None,
         })
         .expect("register")
 }

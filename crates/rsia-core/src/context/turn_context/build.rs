@@ -156,6 +156,7 @@ pub fn build_turn_context(input: TurnContextInput) -> Result<TurnBuild, TurnCont
         model_context_window: input.model_limits.context_window,
         model_max_output_tokens: input.model_limits.model_max_output_tokens,
         sandbox_mode: input.sandbox_mode,
+        workspace_trust: input.workspace_trust,
         approval_policy: input.approval_policy,
         permission_preset: input.permission_preset.clone(),
         preset_id: input.session.preset_id,
