@@ -178,6 +178,8 @@ fn seed_session(layout: &DataPaths) -> (SessionId, TempDir) {
             parent_session_id: None,
             delegation_depth: 0,
             origin: "registry".into(),
+
+            security_profile: None,
         })
         .expect("create session");
     (created.session_id, project)

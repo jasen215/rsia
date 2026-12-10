@@ -12,7 +12,7 @@ use rsia_core::sandbox::status::{PROCESS_DEFAULT_POLICY, SESSION_POLICY_SNAPSHOT
 use rsia_protocol::{
     Ack, Capability, ClientCapabilitiesParams, DaemonHealthView, DomainError, ErrorCode,
     ErrorObject, LogSource, NetworkEgressView, NetworkProxyStatusView, RootMode, SandboxStatusView,
-    WorkspaceListError, WorkspaceListFile, daemon_capabilities,
+    SecurityStatusParams, WorkspaceListError, WorkspaceListFile, daemon_capabilities,
 };
 use rsia_storage::LogRecord;
 use rsia_storage::registry::{Registry, RegistryError};
@@ -287,11 +287,12 @@ impl SecurityStatusHandler {
 impl Handler for SecurityStatusHandler {
     fn handle<'a>(
         &'a self,
-        _params: Value,
+        params: Value,
         _meta: &'a RequestMeta,
         conn: &'a ConnectionContext,
     ) -> HandlerFuture<'a> {
         Box::pin(async move {
+            let params: SecurityStatusParams = decode_params(params)?;
             let stored = self.shared.estop.snapshot();
             let mut view = stored.state.status_view();
             view.sandbox = sandbox_view(&self.shared, conn);
@@ -314,6 +315,11 @@ impl Handler for SecurityStatusHandler {
                     })
                     .unwrap_or_default();
                 view.permissions = Some(turn.permissions.status(workspace.clone(), &read_only));
+            }
+            if let (Some(session), Some(turn)) = (params.session_id, self.shared.turn.as_ref()) {
+                view.posture = turn.context.latest_posture(session).map_err(|error| {
+                    internal(&self.shared.log, "security.status posture", error)
+                })?;
             }
             serde_json::to_value(view)
                 .map_err(|error| internal(&self.shared.log, "security.status encode", error))

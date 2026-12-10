@@ -254,6 +254,7 @@ fn bound_header() -> SessionHeader {
         workspace_generation: Some(3),
         preset_id: Some(PresetId::parse("01JCE7Y8Z6QK4M2N8V3T5B9X1F").unwrap()),
         preset_generation: Some(1),
+        security_profile: None,
     }
 }
 

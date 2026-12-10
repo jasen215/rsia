@@ -13,6 +13,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use rsia_channel::ConversationKey;
+use rsia_core::config::SecurityProfile;
 use rsia_core::domain::{SessionBinding, SessionStatus};
 use rsia_core::goal::GOAL_ROUND_PRODUCER;
 use rsia_core::permissions::{OneShotRoot, RuleValidationError};
@@ -1261,6 +1262,7 @@ impl TurnStartHandler {
                 parent_tool_policy_hash: build.context.tool_policy_hash().clone(),
                 group_scope: group_scope.clone(),
                 group_audit: group_audit.clone(),
+                security_profile: SecurityProfile::parse(build.context.permission_preset()),
                 approval_key: approval_key.clone(),
                 completion: None,
                 delegate: Some(self.runtime.subagent() as Arc<dyn TaskDelegate>),

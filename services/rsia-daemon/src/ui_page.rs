@@ -78,6 +78,7 @@ pub fn build_ui_page(request: UiPageRequest<'_>) -> UiPageWire {
         agent_id: request.session.agent_id.clone(),
         workspace_id: request.session.workspace_id.clone(),
         title: request.title,
+        security_profile: request.session.security_profile.clone(),
         last_seq,
         nodes,
         facts: request.facts,

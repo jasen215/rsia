@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use rsia_core::config::{
-    AgentConfig, MAX_TOOL_ROUNDS_CEILING, ModelBinding, ModelCatalog, WorkspaceMode,
-    load_deployment, name_key, validate_agent_default, validate_agents,
+    AgentConfig, MAX_TOOL_ROUNDS_CEILING, ModelBinding, ModelCatalog, SecurityProfile,
+    WorkspaceMode, load_deployment, name_key, validate_agent_default, validate_agents,
 };
 use rsia_extension::GitAuthor;
 use rsia_protocol::AgentId;
@@ -36,7 +36,88 @@ fn agent(name: &str) -> AgentConfig {
         budget: None,
         session_budget: None,
         git_author: None,
+        security_profile: None,
+        max_security_profile: None,
     }
+}
+
+/// Parse one `[agents.scout]` document and return that agent.
+fn profile_agent(source: &str) -> AgentConfig {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), source).unwrap();
+    load_deployment(dir.path())
+        .unwrap()
+        .agents
+        .remove(&AgentId::parse("scout").unwrap())
+        .unwrap()
+}
+
+#[test]
+fn an_absent_security_profile_defaults_to_workspace_write() {
+    let scout = agent("Scout");
+    let id = AgentId::parse("scout").unwrap();
+    assert_eq!(
+        scout.security_profiles(&id).unwrap(),
+        (
+            SecurityProfile::WorkspaceWrite,
+            SecurityProfile::WorkspaceWrite
+        )
+    );
+}
+
+#[test]
+fn security_profiles_are_ordered_from_read_only_to_danger() {
+    assert!(SecurityProfile::ReadOnly < SecurityProfile::WorkspaceWrite);
+    assert!(SecurityProfile::WorkspaceWrite < SecurityProfile::DangerFullAccess);
+}
+
+#[test]
+fn an_absent_ceiling_uses_the_default_profile() {
+    let scout = profile_agent("[agents.scout]\nsecurity_profile = \"read-only\"\n");
+    let id = AgentId::parse("scout").unwrap();
+    assert_eq!(
+        scout.security_profiles(&id).unwrap(),
+        (SecurityProfile::ReadOnly, SecurityProfile::ReadOnly)
+    );
+}
+
+#[test]
+fn a_bad_default_or_ceiling_is_rejected_with_its_own_field() {
+    for (source, field) in [
+        (
+            "[agents.scout]\nsecurity_profile = \"danger-full-access\"\n",
+            "agents.scout.security_profile",
+        ),
+        (
+            "[agents.scout]\nmax_security_profile = \"root\"\n",
+            "agents.scout.max_security_profile",
+        ),
+        (
+            "[agents.scout]\nsecurity_profile = \"workspace-write\"\nmax_security_profile = \"read-only\"\n",
+            "agents.scout.security_profile",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), source).unwrap();
+        let deployment = load_deployment(dir.path()).unwrap();
+        let error = validate_agents(&deployment.agents, &Catalog).unwrap_err();
+        assert_eq!(error.field(), Some(field), "{source}");
+    }
+}
+
+#[test]
+fn a_ceiling_may_be_danger_while_the_default_stays_narrow() {
+    let scout = profile_agent(
+        "[agents.scout]\nsecurity_profile = \"workspace-write\"\nmax_security_profile = \"danger-full-access\"\n",
+    );
+    let id = AgentId::parse("scout").unwrap();
+    assert_eq!(
+        scout.security_profiles(&id).unwrap(),
+        (
+            SecurityProfile::WorkspaceWrite,
+            SecurityProfile::DangerFullAccess
+        )
+    );
 }
 
 #[test]

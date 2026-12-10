@@ -1499,6 +1499,7 @@ pub fn default_input() -> TurnContextInput {
             preset_id,
             preset_generation: 0,
             preset_prompt_hash: blob_of(b"preset"),
+            security_profile: None,
         },
         cwd: "/work".into(),
         provider: "scripted".into(),

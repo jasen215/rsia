@@ -24,7 +24,7 @@ fn index_exists(conn: &Connection, name: &str) -> bool {
 
 #[test]
 fn migration_0014_adds_the_scope_key() {
-    assert_eq!(SCHEMA_VERSION, 14);
+    assert_eq!(SCHEMA_VERSION, 15);
     let conn = Connection::open_in_memory().unwrap();
     Migrator::with_migrations(&conn, &MIGRATIONS[..13])
         .run()

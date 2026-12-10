@@ -33,6 +33,7 @@ fn page_wire_round_trips_with_every_section() {
         agent_id: rsia_protocol::AgentId::parse("agent-a").unwrap(),
         workspace_id: rsia_protocol::WorkspaceId::parse("workspace-a").unwrap(),
         title: "demo".into(),
+        security_profile: None,
         last_seq: 7,
         nodes: vec![UiNodeWire {
             id: "call-1".into(),

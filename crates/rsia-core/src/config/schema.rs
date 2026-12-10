@@ -804,6 +804,12 @@ pub struct AgentConfig {
     /// The complete git identity this agent uses inside the sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_author: Option<GitAuthor>,
+    /// The profile a turn uses when the session asked for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_profile: Option<String>,
+    /// The highest profile a session may request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_security_profile: Option<String>,
 }
 
 /// Deserialize the `[agents]` keyed table.

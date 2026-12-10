@@ -141,6 +141,7 @@ impl RegistryService {
         let id = SessionId::new();
         let created_at = self.now();
         let origin = req.origin.clone();
+        let security_profile = req.security_profile.clone();
         let header = SessionHeader {
             id,
             format_version: 2,
@@ -154,6 +155,7 @@ impl RegistryService {
             workspace_generation: Some(generation),
             preset_id: Some(resolved.preset.preset_id),
             preset_generation: Some(resolved.preset.generation),
+            security_profile: security_profile.clone(),
         };
         let event = Event::new(
             EventId::new(),
@@ -187,6 +189,7 @@ impl RegistryService {
             last_seq: 0,
             created_at,
             last_active_at: created_at,
+            security_profile: security_profile.clone(),
         };
         let row = self
             .index
@@ -203,6 +206,7 @@ impl RegistryService {
             preset_prompt_hash: prompt_hash,
             workspace_generation: session.workspace_generation,
             last_seq: 0,
+            security_profile,
         })
     }
 
@@ -237,6 +241,7 @@ impl RegistryService {
             parent_session_id: Some(req.parent_session_id),
             delegation_depth: 1,
             origin: "subagent".to_owned(),
+            security_profile: None,
         })
     }
 

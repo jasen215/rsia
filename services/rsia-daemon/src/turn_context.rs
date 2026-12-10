@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use rsia_core::config::channel::MAX_APPROVAL_TIMEOUT_SECS;
 use rsia_core::config::{
     CapabilitySnapshot, ConfigError, ConfigRequest, ConfigStore, EffectiveCapabilities,
-    LoadOutcome, ModelSpec, PromptUpdate, ProviderConfig, ResolvedConfig,
+    LoadOutcome, ModelSpec, PromptUpdate, ProviderConfig, ResolvedConfig, SecurityProfile,
     channel::DEFAULT_APPROVAL_TIMEOUT_SECS, effective_reasoning, plan_route,
     resolve_effective_capabilities,
 };
@@ -50,8 +50,8 @@ use rsia_core::{
 use rsia_extension::{BacklogEntry, CredentialHandle, GroupPathDisplay, ToolId, ToolSpec};
 use rsia_protocol::{
     AgentId, ApprovalPolicy, BlobRef, Budget, ErrorCode, ErrorObject, PeerId, PresetRef,
-    PromptMode, PromptRole, RootMode, RoutePlan, SandboxMode, SessionId, Timestamp, TurnContextId,
-    TurnId, WorkspaceId,
+    PromptMode, PromptRole, RootMode, RoutePlan, SandboxMode, SessionId, SessionPostureView,
+    Timestamp, TurnContextId, TurnId, WorkspaceId,
 };
 use rsia_provider::config::resolve_credential;
 use rsia_provider::oauth::OAuthTokenManager;
@@ -70,9 +70,6 @@ use crate::publication::ConfigService;
 use crate::skill_cache::{KnownWorkspace, SkillCache};
 use crate::sync::lock;
 use crate::turn::GroupAuditFacts;
-
-/// The permission preset every v1 turn runs under.
-pub(crate) const TURN_PERMISSION_PRESET: &str = "workspace-write";
 
 /// Why a turn could not start.
 #[derive(Debug, Error)]
@@ -421,6 +418,8 @@ pub struct TurnStartOptions {
     /// The parent turn's audit facts, so a child's tool call is attributed to
     /// the human who triggered the delegation.
     pub inherited_group_audit: Option<GroupAuditFacts>,
+    /// The parent turn's frozen profile, present only for a subagent start.
+    pub inherited_security_profile: Option<SecurityProfile>,
     /// The `(provider_id, model)` pair a subagent keeps from its parent turn.
     pub provider_override: Option<(String, String)>,
 }
@@ -442,6 +441,7 @@ impl Default for TurnStartOptions {
             sender_id: None,
             inherited_group_scope: None,
             inherited_group_audit: None,
+            inherited_security_profile: None,
             provider_override: None,
         }
     }
@@ -926,12 +926,36 @@ impl TurnContextService {
                 clock_millis(now),
             )?;
 
-        let preset = self
-            .index
-            .permission_preset(TURN_PERMISSION_PRESET)?
-            .ok_or(TurnContextError::NotFound {
-                what: "permission_preset",
-            })?;
+        let is_subagent = options.role == PromptRole::Subagent;
+        let inherited = options.inherited_security_profile.filter(|_| is_subagent);
+        let requested =
+            crate::security_profile::requested_profile(binding.security_profile.as_deref())?;
+        let requested = if is_subagent && inherited.is_none() {
+            crate::security_profile::fallback_profile(
+                &self.index,
+                self.registry.as_ref(),
+                session,
+                &config.deployment,
+            )?
+            .or(requested)
+        } else {
+            requested
+        };
+        let non_local =
+            options.cron_origin || options.approval_key.is_some() || options.group_origin;
+        let profile = crate::security_profile::select_profile(
+            requested,
+            inherited,
+            &config.agent,
+            &binding.agent_id,
+            non_local,
+        )?;
+        let preset =
+            self.index
+                .permission_preset(profile.as_str())?
+                .ok_or(TurnContextError::NotFound {
+                    what: "permission_preset",
+                })?;
         let sandbox_mode = parse_sandbox(&preset.sandbox)?;
         let sandbox_facts = match self.sandbox.as_ref() {
             Some(service) => {
@@ -1241,6 +1265,25 @@ impl TurnContextService {
             approval_key: options.approval_key,
             lease,
         })
+    }
+
+    /// The effective values of `session`'s latest frozen turn.
+    ///
+    /// # Errors
+    ///
+    /// A store failure; a session with no context returns `None`.
+    pub fn latest_posture(
+        &self,
+        session: SessionId,
+    ) -> Result<Option<SessionPostureView>, TurnContextError> {
+        let Some(context) = self.store.latest_context(session)? else {
+            return Ok(None);
+        };
+        Ok(Some(SessionPostureView {
+            profile: context.permission_preset().to_owned(),
+            sandbox: context.sandbox_mode(),
+            approval: context.approval_policy(),
+        }))
     }
 
     /// The model the session's latest turn context froze.

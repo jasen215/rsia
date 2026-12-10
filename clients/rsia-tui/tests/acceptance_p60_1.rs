@@ -218,6 +218,7 @@ async fn ac7_resume_lists_sessions_and_escape_does_not_switch() {
             turn_count: 2,
             archived: false,
             origin: None,
+            security_profile: None,
         },
         SessionSummary {
             session_id: other,
@@ -228,6 +229,7 @@ async fn ac7_resume_lists_sessions_and_escape_does_not_switch() {
             turn_count: 5,
             archived: false,
             origin: None,
+            security_profile: None,
         },
     ]);
     let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 30);
@@ -267,6 +269,7 @@ async fn ac7_accepting_the_current_session_closes_without_a_second_attach() {
         turn_count: 2,
         archived: false,
         origin: None,
+        security_profile: None,
     };
     let daemon = daemon.with_sessions(vec![summary]);
     let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 30);
@@ -307,6 +310,7 @@ async fn ac7_load_more_retries_a_failed_page_and_appends_the_next() {
         turn_count,
         archived: false,
         origin: None,
+        security_profile: None,
     };
     let daemon = daemon
         .with_sessions(vec![

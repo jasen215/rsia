@@ -62,8 +62,8 @@ struct ImportRow {
 const INSERT_ROW: &str = "INSERT OR IGNORE INTO sessions \
      (id, agent_id, workspace_id, workspace_generation, client_id, preset_id, \
       preset_generation, preset_prompt_hash, format_version, parent_session_id, \
-      status, last_seq, created_at, last_active_at, origin) \
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active', ?11, ?12, ?13, ?14)";
+      status, last_seq, created_at, last_active_at, origin, security_profile) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active', ?11, ?12, ?13, ?14, ?15)";
 
 /// Rebuild missing rows and backfill `NULL` binding columns.
 ///
@@ -218,6 +218,7 @@ fn write_rows(
                     row.header.created_at.as_millis(),
                     row.last_active_at.as_millis(),
                     &row.header.origin,
+                    row.header.security_profile.as_deref(),
                 ],
             )
             .map_err(db_error)?;

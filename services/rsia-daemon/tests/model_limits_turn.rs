@@ -269,6 +269,8 @@ max_output_tokens = 8192
             parent_session_id: None,
             delegation_depth: 0,
             origin: "registry".into(),
+
+            security_profile: None,
         })
         .expect("session")
         .session_id;

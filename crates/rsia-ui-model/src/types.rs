@@ -17,6 +17,8 @@ pub struct UiPage {
     pub agent_id: AgentId,
     pub workspace_id: WorkspaceId,
     pub title: String,
+    /// The security profile the session was created with, when one was requested.
+    pub security_profile: Option<String>,
     /// The last seq covered by this consistent read; events resume at `last_seq + 1`.
     pub last_seq: u64,
     /// The most recent page of nodes in ascending seq order.

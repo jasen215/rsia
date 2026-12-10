@@ -464,6 +464,7 @@ fn create_params(
         client_id,
         preset_id: None,
         preset_generation: None,
+        security_profile: None,
     };
     let mut value = serde_json::to_value(params)
         .map_err(|error| SessionError::InvalidCreate(error.to_string()))?;
@@ -504,6 +505,7 @@ fn empty_page(agent_id: AgentId, workspace_id: WorkspaceId, session_id: SessionI
         agent_id,
         workspace_id,
         title: String::new(),
+        security_profile: None,
         last_seq: 0,
         nodes: Vec::new(),
         facts: UiFacts::default(),

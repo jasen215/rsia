@@ -122,6 +122,12 @@ pub struct SessionBinding {
     pub preset_id: PresetId,
     pub preset_generation: u64,
     pub preset_prompt_hash: BlobRef,
+    /// The profile the session requested at create, if any (spec 240.1 §3.3).
+    ///
+    /// Read with the binding rather than in a second query; `None` means the
+    /// agent default applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_profile: Option<String>,
 }
 
 /// A session record. Its binding and state live only in the `sessions` row.
@@ -144,4 +150,7 @@ pub struct Session {
     pub last_seq: u64,
     pub created_at: Timestamp,
     pub last_active_at: Timestamp,
+    /// The profile the client requested at create; `None` uses the agent default.
+    #[serde(default)]
+    pub security_profile: Option<String>,
 }

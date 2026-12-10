@@ -475,6 +475,7 @@ fn input_with_role(role: PromptRole) -> TurnContextInput {
             preset_id: PresetId::new(),
             preset_generation: 1,
             preset_prompt_hash: blob_of(b"preset"),
+            security_profile: None,
         },
         cwd: "/work".to_string(),
         provider: "test".to_string(),

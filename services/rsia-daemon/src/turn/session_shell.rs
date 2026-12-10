@@ -23,12 +23,10 @@ use crate::turn::TurnRuntime;
 use crate::turn::sandbox_policy::{command_policy, sandbox_capabilities};
 use crate::turn::sandbox_prep::{SandboxPrep, prepare_sandbox};
 use crate::turn::tooling_hooks::DaemonSandboxAudit;
-use crate::turn_context::TURN_PERMISSION_PRESET;
 
 /// Everything one user shell run needs from the session.
 pub(crate) struct SessionShell {
     pub(crate) config: ShellToolConfig,
-    pub(crate) mode: SandboxMode,
     /// Kept alive for the whole run so the probed sandbox stays open.
     _session: Option<SandboxSession>,
     /// Kept alive beside the session so proxied egress keeps its bridge.
@@ -63,17 +61,27 @@ pub(crate) async fn session_shell_config(
     run_id: UserShellRunId,
 ) -> Result<SessionShell, SessionShellFailure> {
     let unknown = SandboxMode::WorkspaceWrite;
+    let binding = runtime
+        .registry
+        .session_binding(session)
+        .map_err(|_| internal(unknown, ""))?;
+    let snapshot = runtime.config.snapshot().0;
+    let agent = snapshot
+        .agents()
+        .get(&binding.agent_id)
+        .ok_or_else(|| internal(unknown, ""))?;
+    let requested = crate::security_profile::requested_profile(binding.security_profile.as_deref())
+        .map_err(|_| internal(unknown, ""))?;
+    let profile =
+        crate::security_profile::select_profile(requested, None, agent, &binding.agent_id, false)
+            .map_err(|_| internal(unknown, ""))?;
     let preset = runtime
         .index
-        .permission_preset(TURN_PERMISSION_PRESET)
+        .permission_preset(profile.as_str())
         .map_err(|_| internal(unknown, ""))?
         .ok_or_else(|| internal(unknown, ""))?;
     let mode = SandboxMode::parse(&preset.sandbox).ok_or_else(|| internal(unknown, ""))?;
 
-    let binding = runtime
-        .registry
-        .session_binding(session)
-        .map_err(|_| internal(mode, ""))?;
     let generation = runtime
         .registry
         .resolve_workspace_generation(binding.workspace_id, binding.workspace_generation)
@@ -112,10 +120,10 @@ pub(crate) async fn session_shell_config(
     let executor_audit = ExecutorAudit {
         turn_id: None,
         session_id: session,
+        profile: Some(profile),
         network_egress_notified: Arc::new(AtomicBool::new(false)),
         proxy_denied_notified: Arc::new(AtomicBool::new(false)),
     };
-    let snapshot = runtime.config.snapshot().0;
     let (session_sandbox, executor, proxy) = prepare_sandbox(SandboxPrep {
         service: service.as_ref(),
         roots: &generation.roots,
@@ -144,6 +152,7 @@ pub(crate) async fn session_shell_config(
     let config = ShellToolConfig {
         policy: command_policy(
             &generation.roots,
+            mode,
             capabilities,
             runtime.permissions.defaults().workspace_write,
         ),
@@ -157,7 +166,6 @@ pub(crate) async fn session_shell_config(
     };
     Ok(SessionShell {
         config,
-        mode,
         _session: session_sandbox,
         _proxy: proxy,
     })

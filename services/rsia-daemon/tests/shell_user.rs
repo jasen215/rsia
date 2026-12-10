@@ -13,6 +13,7 @@ use rsia_protocol::{
     ErrorCode, ErrorObject, SessionEvent, SessionId, ShellUserCancelView, ShellUserExecView,
     UserShellRunId,
 };
+use rsia_storage::registry::Registry as _;
 use rsia_testkit::ScriptedTurn;
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -31,6 +32,38 @@ fn exec_handler(fixture: &Fixture) -> UserShellExecHandler {
 
 fn cancel_handler(fixture: &Fixture) -> UserShellCancelHandler {
     UserShellCancelHandler::new(Arc::clone(&fixture.runtime))
+}
+
+fn profile_session(fixture: &Fixture, profile: &str) -> SessionId {
+    fixture
+        .registry
+        .create_session(rsia_storage::registry::CreateSession {
+            agent_id: fixture.agent.clone(),
+            workspace_id: Some(fixture.workspace.clone()),
+            cwd: None,
+            workspace_generation: None,
+            client_id: rsia_protocol::ClientId::new(),
+            preset_id: None,
+            preset_generation: None,
+            idempotency_key: None,
+            parent_session_id: None,
+            delegation_depth: 0,
+            origin: "registry".into(),
+            security_profile: Some(profile.into()),
+        })
+        .expect("session")
+        .session_id
+}
+
+#[tokio::test]
+async fn ac3_a_read_only_session_shell_uses_the_session_profile() {
+    let mut fixture = Fixture::new_with_sandbox_config(Vec::new(), danger_full_access_sandbox());
+    let session = profile_session(&fixture, "read-only");
+    let conn = fixture.conn_for(session);
+    let handler = exec_handler(&fixture);
+    start_run(&conn, &handler, "printf ok").await;
+    let finished = fixture.notification("shell.user_finished").await;
+    assert_eq!(finished.params["payload"]["sandbox"], json!("read_only"));
 }
 
 /// The payload one `shell.user_exec` call returns.

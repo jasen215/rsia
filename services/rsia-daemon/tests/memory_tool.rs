@@ -165,6 +165,7 @@ impl Harness {
             preset_id: context.preset_id(),
             preset_generation: context.preset_generation(),
             preset_prompt_hash: context.preset_prompt_hash().clone(),
+            security_profile: None,
         };
         let data = fixture.temp.root().join("sandbox");
         let sandbox = Arc::new(SandboxService::for_test(

@@ -984,6 +984,8 @@ mod tests {
             budget: None,
             session_budget: None,
             git_author: None,
+            security_profile: None,
+            max_security_profile: None,
         }
     }
 

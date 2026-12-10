@@ -436,6 +436,7 @@ async fn execute_new(
         client_id: model.client_id,
         preset_id: None,
         preset_generation: None,
+        security_profile: model.state.session.security_profile.clone(),
     };
     let value = serde_json::to_value(params)
         .map_err(|error| CommandError::Unavailable(format!("session create failed: {error}")))?;

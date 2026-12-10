@@ -27,6 +27,8 @@ pub struct SessionRef {
     pub session_id: SessionId,
     pub agent_id: AgentId,
     pub workspace_id: WorkspaceId,
+    /// The security profile the page carried, forwarded to `/new`.
+    pub security_profile: Option<String>,
 }
 
 impl SessionRef {
@@ -37,6 +39,7 @@ impl SessionRef {
             session_id: page.session_id,
             agent_id: page.agent_id.clone(),
             workspace_id: page.workspace_id.clone(),
+            security_profile: page.security_profile.clone(),
         }
     }
 }

@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use rsia_protocol::RootMode;
+use rsia_protocol::{RootMode, SandboxMode};
 use serde::{Deserialize, Serialize};
 
 use crate::permissions::{EffectiveRoots, ExternalRoot, RiskKind};
@@ -474,6 +474,8 @@ pub struct CommandPolicy {
     pub write_approval: WriteApproval,
     /// The boundaries the sandbox actually enforces this turn.
     pub capabilities: SandboxCapabilities,
+    /// The security profile's sandbox mode for this turn.
+    pub sandbox_mode: SandboxMode,
     /// Roots whose contents are disposable (spec 45.7 §3.5).
     pub temp_roots: Vec<PathBuf>,
     /// Environment keys passed to the child.
@@ -503,6 +505,7 @@ impl CommandPolicy {
             allow_elevation: false,
             write_approval: WriteApproval::Bounded,
             capabilities: SandboxCapabilities::unavailable(),
+            sandbox_mode: SandboxMode::WorkspaceWrite,
             temp_roots: default_temp_roots(),
             shell_env_passthrough: default_env_passthrough(),
             max_command_bytes: DEFAULT_MAX_COMMAND_BYTES,

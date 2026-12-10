@@ -80,6 +80,7 @@ pub fn summary(id: &str) -> rsia_protocol::SessionSummary {
         turn_count: 3,
         archived: false,
         origin: None,
+        security_profile: None,
     }
 }
 
@@ -246,6 +247,7 @@ fn empty_page() -> UiPage {
         agent_id: AgentId::parse("agent-a").unwrap(),
         workspace_id: WorkspaceId::parse("workspace-a").unwrap(),
         title: "layout".to_string(),
+        security_profile: None,
         last_seq: 0,
         nodes: Vec::new(),
         facts: UiFacts::default(),

@@ -33,6 +33,7 @@ impl RegistryService {
             preset_id: session.preset_id,
             preset_generation: session.preset_generation,
             preset_prompt_hash,
+            security_profile: session.security_profile.clone(),
         })
     }
 }

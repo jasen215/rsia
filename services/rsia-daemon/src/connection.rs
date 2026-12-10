@@ -196,7 +196,9 @@ pub async fn serve_connection<S>(
     let (outbound_tx, outbound_rx) = NotificationQueue::channel();
     let forwarder = tokio::spawn(forward_notifications(outbound_rx, write_tx.clone()));
     let context = Arc::new(
-        ConnectionContext::new(id, outbound_tx.clone()).with_frame_writer(write_tx.clone()),
+        ConnectionContext::new(id, outbound_tx.clone())
+            .with_local_operator()
+            .with_frame_writer(write_tx.clone()),
     );
     let connections = router.connections();
     connections.register(id, outbound_tx);

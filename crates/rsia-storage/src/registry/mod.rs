@@ -253,6 +253,9 @@ pub struct CreateSession {
     /// The header origin; the public path writes `"registry"`.
     #[serde(default = "default_origin")]
     pub origin: String,
+    /// The requested security profile, validated by `session.create`.
+    #[serde(default)]
+    pub security_profile: Option<String>,
 }
 
 fn default_origin() -> String {

@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AgentId, AttachmentId, AuditId, BlobRef, MessageId, PresetId, SessionId, Timestamp, TurnId,
-    WorkspaceId,
+    AgentId, AttachmentId, AuditId, BlobRef, MessageId, PresetId, SandboxMode, SessionId,
+    Timestamp, TurnId, WorkspaceId,
 };
 
 use super::common::{Capability, Disposition, EstopScope, Page};
@@ -178,6 +178,9 @@ pub struct SessionHandle {
     pub preset_prompt_hash: BlobRef,
     pub workspace_generation: u64,
     pub last_seq: u64,
+    /// The requested security profile; omitted when the session asked for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +201,9 @@ pub struct SessionSummary {
     /// The header origin; `None` is unknown and is omitted from the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// The requested security profile; omitted when the session asked for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,6 +400,19 @@ pub struct SecurityStatusView {
     pub mcp: Option<Vec<McpServerStatusView>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<super::permissions::PermissionsStatusView>,
+    /// The latest frozen turn of the requested session; present only when the
+    /// query named a session that has frozen a turn (spec 240.1 §3.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posture: Option<SessionPostureView>,
+}
+
+/// The effective values one session's latest frozen turn ran under
+/// (spec 240.1 §3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPostureView {
+    pub profile: String,
+    pub sandbox: SandboxMode,
+    pub approval: ApprovalPolicy,
 }
 
 /// The lifecycle state a configured MCP server reports.

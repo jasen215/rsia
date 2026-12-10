@@ -24,6 +24,7 @@ fn sessions(
             turn_count: 1000 + index as u32,
             archived: false,
             origin: None,
+            security_profile: None,
         })
         .collect()
 }

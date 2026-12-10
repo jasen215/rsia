@@ -305,6 +305,7 @@ mod tests {
             agent_id: rsia_protocol::AgentId::parse("agent-a").unwrap(),
             workspace_id: rsia_protocol::WorkspaceId::parse("workspace-a").unwrap(),
             title: "shell".to_string(),
+            security_profile: None,
             last_seq: 0,
             nodes: Vec::new(),
             facts: rsia_ui_model::UiFacts::default(),

@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use rsia_core::config::SecurityProfile;
 use rsia_core::context::turn_context::TurnBuild;
 use rsia_core::delegation::{
     DelegationError, ResultEnvelope, TaskBudget, TaskDelegateArgs, TaskEnvelope, TaskStatus,
@@ -84,6 +85,8 @@ pub struct TaskToolContext {
     /// The parent turn's audit facts, so the child's calls keep the human
     /// attribution.
     pub group_audit: Option<crate::turn::GroupAuditFacts>,
+    /// The profile the parent turn froze, inherited by the child.
+    pub security_profile: Option<SecurityProfile>,
     /// The channel conversation the parent turn came from, when one did.
     ///
     /// A child inherits it so a delegated call in an `inherit` group can reach
@@ -431,6 +434,7 @@ impl SubagentSupervisor {
             parent_tool_policy_hash: task.parent_tool_policy_hash.clone(),
             inherited_group_scope: task.group_scope.clone(),
             inherited_group_audit: task.group_audit.clone(),
+            parent_security_profile: task.security_profile,
             parent_approval_key: task.approval_key.clone(),
             parent_cancel,
         };

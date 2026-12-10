@@ -117,6 +117,7 @@ impl Base {
             workspace_generation: Some(self.workspace_generation),
             preset_id: Some(self.preset_id),
             preset_generation: Some(self.preset_generation),
+            security_profile: None,
         }
     }
 
@@ -214,6 +215,22 @@ pub fn fixture_with_header_only() -> Fixture {
     )
 }
 
+/// A complete bound session whose header requests a security profile.
+pub fn fixture_with_profile(profile: &str) -> Fixture {
+    let base = base();
+    let id = SessionId::new();
+    let mut header = base.header(id);
+    header.security_profile = Some(profile.to_owned());
+    append(&base.store, id, 1, SessionEvent::Header(header));
+    delete_row(&base.index, id);
+    base.fixture(
+        id,
+        Timestamp::from_millis(BASE),
+        0,
+        Timestamp::from_millis(BASE),
+    )
+}
+
 /// A header with no binding fields at all.
 pub fn fixture_with_legacy_session() -> Fixture {
     let base = base();
@@ -278,6 +295,7 @@ pub struct RowSnapshot {
     pub created_at: Option<i64>,
     pub last_active_at: Option<i64>,
     pub origin: Option<String>,
+    pub security_profile: Option<String>,
 }
 
 pub fn read_row_optional(index: &SqliteIndex, id: SessionId) -> Option<RowSnapshot> {
@@ -286,8 +304,8 @@ pub fn read_row_optional(index: &SqliteIndex, id: SessionId) -> Option<RowSnapsh
             conn.query_row(
                 "SELECT status, archived_at, client_id, agent_id, workspace_id, \
                  workspace_generation, preset_id, preset_generation, preset_prompt_hash, \
-                 format_version, parent_session_id, last_seq, created_at, last_active_at, origin \
-                 FROM sessions WHERE id = ?1",
+                 format_version, parent_session_id, last_seq, created_at, last_active_at, origin, \
+                 security_profile FROM sessions WHERE id = ?1",
                 [id.to_string()],
                 |row| {
                     Ok(RowSnapshot {
@@ -308,6 +326,7 @@ pub fn read_row_optional(index: &SqliteIndex, id: SessionId) -> Option<RowSnapsh
                         created_at: row.get(12)?,
                         last_active_at: row.get(13)?,
                         origin: row.get(14)?,
+                        security_profile: row.get(15)?,
                     })
                 },
             )

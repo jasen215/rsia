@@ -9,7 +9,8 @@ use support::broken_registry::BrokenRegistry;
 use support::damaged_log::append_torn_line;
 use support::session_import::{
     bump_workspace_generation, delete_agent, delete_preset_generation, delete_workspace_generation,
-    fixture, fixture_with_header_only, fixture_with_legacy_session, read_row, read_row_optional,
+    fixture, fixture_with_header_only, fixture_with_legacy_session, fixture_with_profile, read_row,
+    read_row_optional,
 };
 
 #[test]
@@ -48,6 +49,15 @@ fn a_header_only_session_imports_with_a_zero_cursor() {
     let row = read_row(&f.index, f.session_id);
     assert_eq!(row.last_seq, Some(0));
     assert_eq!(row.last_active_at, Some(f.header_created_at.as_millis()));
+}
+
+#[test]
+fn imports_the_requested_security_profile_from_the_header() {
+    let f = fixture_with_profile("read-only");
+    let report = import_session_rows(&f.store, &f.index, &f.service).expect("import");
+    assert_eq!(report.imported, 1);
+    let row = read_row(&f.index, f.session_id);
+    assert_eq!(row.security_profile.as_deref(), Some("read-only"));
 }
 
 #[test]

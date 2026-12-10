@@ -379,6 +379,7 @@ async fn ac17_missing_userns_rejects_bwrap_and_refuses_shell() {
         ExecutorAudit {
             turn_id: Some(TurnId::new()),
             session_id: SessionId::new(),
+            profile: None,
             network_egress_notified: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             proxy_denied_notified: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         },

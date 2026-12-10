@@ -21,6 +21,9 @@ pub struct UiPageWire {
     pub agent_id: AgentId,
     pub workspace_id: WorkspaceId,
     pub title: String,
+    /// The security profile the session was created with, when one was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_profile: Option<String>,
     /// The last seq covered by this consistent read.
     pub last_seq: u64,
     /// Nodes in ascending seq order.

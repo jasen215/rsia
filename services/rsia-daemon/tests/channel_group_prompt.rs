@@ -187,6 +187,8 @@ fn new_session(fixture: &Fixture) -> SessionId {
             parent_session_id: None,
             delegation_depth: 0,
             origin: "registry".into(),
+
+            security_profile: None,
         })
         .expect("session")
         .session_id

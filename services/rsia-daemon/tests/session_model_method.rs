@@ -69,6 +69,7 @@ async fn call(
             params,
             &RequestMeta {
                 idempotency_key: key.map(str::to_string),
+                ..RequestMeta::default()
             },
             &fixture.conn(),
         )
@@ -92,6 +93,7 @@ async fn call_alias(
             params,
             &RequestMeta {
                 idempotency_key: key.map(str::to_string),
+                ..RequestMeta::default()
             },
             &fixture.conn(),
         )

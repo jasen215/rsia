@@ -7,8 +7,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use rsia_core::config::SecurityProfile;
 use rsia_protocol::{
-    Ack, AttachmentHandle, AttachmentId, ErrorCode, ErrorObject, SessionAttachParams,
+    Ack, AttachmentHandle, AttachmentId, DomainError, ErrorCode, ErrorObject, SessionAttachParams,
     SessionCreateParams, SessionDetachParams, SessionIdParams, SessionListParams,
 };
 use rsia_storage::registry::{CreateSession, Registry};
@@ -22,6 +23,7 @@ use crate::handlers::{
     registry, wire,
 };
 use crate::permissions::PermissionService;
+use crate::publication::ConfigService;
 use crate::router::{ConnectionContext, Handler, HandlerFuture, RequestMeta};
 use crate::skill_cache::KnownWorkspace;
 use crate::turn::{SessionInputQueue, TurnRuntime};
@@ -74,13 +76,14 @@ pub(crate) fn requires_resync(earliest: Option<u64>, from_seq: u64) -> bool {
 /// `session.create`: map the wire params onto the registry's create request.
 pub struct SessionCreateHandler {
     registry: RegistryHandle,
+    config: Arc<ConfigService>,
 }
 
 impl SessionCreateHandler {
     /// A handler over `registry`, or one that reports `NotImplemented`.
     #[must_use]
-    pub fn new(registry: Option<Arc<dyn Registry>>) -> Self {
-        Self { registry }
+    pub fn new(registry: Option<Arc<dyn Registry>>, config: Arc<ConfigService>) -> Self {
+        Self { registry, config }
     }
 }
 
@@ -94,6 +97,43 @@ impl Handler for SessionCreateHandler {
         Box::pin(async move {
             let registry = registry(&self.registry)?;
             let params: SessionCreateParams = decode(params)?;
+            let security_profile = match params.security_profile.as_deref() {
+                None => None,
+                Some(raw) => {
+                    let snapshot = self.config.snapshot().0;
+                    let agent = snapshot.agents().get(&params.agent_id).ok_or_else(|| {
+                        ErrorObject::from_code(
+                            ErrorCode::NotFound_,
+                            format!("agent {} not found", params.agent_id),
+                        )
+                    })?;
+                    let (_, ceiling) = agent
+                        .security_profiles(&params.agent_id)
+                        .map_err(|error| ErrorObject::from(DomainError::from(error)))?;
+                    let requested = SecurityProfile::parse(raw).ok_or_else(|| {
+                        ErrorObject::from_code(
+                            ErrorCode::InvalidParams,
+                            ErrorCode::InvalidParams.default_message(),
+                        )
+                        .with_details(serde_json::json!({ "field": "security_profile" }))
+                    })?;
+                    if requested > ceiling {
+                        return Err(ErrorObject::from_code(
+                            ErrorCode::InvalidParams,
+                            "security_profile is above the agent's max_security_profile",
+                        )
+                        .with_details(serde_json::json!({ "field": "security_profile" })));
+                    }
+                    if requested == SecurityProfile::DangerFullAccess && !meta.local_operator {
+                        return Err(ErrorObject::from_code(
+                            ErrorCode::Forbidden,
+                            "danger-full-access requires a local operator",
+                        )
+                        .with_details(serde_json::json!({ "field": "security_profile" })));
+                    }
+                    Some(raw.to_owned())
+                }
+            };
             let handle = registry
                 .create_session(CreateSession {
                     agent_id: params.agent_id,
@@ -107,6 +147,8 @@ impl Handler for SessionCreateHandler {
                     parent_session_id: None,
                     delegation_depth: 0,
                     origin: "registry".into(),
+
+                    security_profile,
                 })
                 .map_err(wire)?;
             encode(handle)

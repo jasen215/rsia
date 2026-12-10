@@ -312,6 +312,7 @@ fn event(
         reasons,
         turn_id: None,
         session_id: None,
+        profile: None,
     }
 }
 

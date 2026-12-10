@@ -213,6 +213,7 @@ impl JobFixture {
             parent_tool_policy_hash: BlobRef::parse(&"0".repeat(64)).expect("a blob"),
             inherited_group_scope: self.group_scope.clone(),
             inherited_group_audit: self.group_audit.clone(),
+            parent_security_profile: None,
             parent_approval_key: None,
             parent_cancel: self.cancel.clone(),
         }

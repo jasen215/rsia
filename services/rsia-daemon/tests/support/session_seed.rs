@@ -40,6 +40,8 @@ pub fn seed_bound_session_without_row(paths: &DataPaths) -> SessionId {
             parent_session_id: None,
             delegation_depth: 0,
             origin: "registry".into(),
+
+            security_profile: None,
         })
         .expect("create session");
     service

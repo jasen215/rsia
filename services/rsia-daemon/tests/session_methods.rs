@@ -33,7 +33,105 @@ fn create_params(fixture: &Fixture, workspace: WorkspaceId) -> Value {
 }
 
 fn handler(fixture: &Fixture) -> SessionCreateHandler {
-    SessionCreateHandler::new(Some(Arc::clone(&fixture.registry) as Arc<dyn Registry>))
+    SessionCreateHandler::new(
+        Some(Arc::clone(&fixture.registry) as Arc<dyn Registry>),
+        Arc::clone(&fixture.config),
+    )
+}
+
+fn danger_fixture() -> Fixture {
+    let config = support::method_fixture::CONFIG.replace(
+        "workspace_mode = \"follow\"",
+        "workspace_mode = \"follow\"\nmax_security_profile = \"danger-full-access\"",
+    );
+    Fixture::with_config(Vec::new(), config)
+}
+
+#[tokio::test]
+async fn ac2_an_in_range_profile_is_persisted_and_echoed() {
+    let fixture = Fixture::new(vec![]);
+    let mut params = create_params(&fixture, fixture.workspace.clone());
+    params["security_profile"] = json!("read-only");
+    let handle: SessionHandle = serde_json::from_value(
+        handler(&fixture)
+            .handle(params, &RequestMeta::default(), &fixture.bare_conn())
+            .await
+            .expect("create"),
+    )
+    .expect("handle");
+    assert_eq!(handle.security_profile.as_deref(), Some("read-only"));
+    assert_eq!(
+        fixture
+            .registry
+            .get_session(handle.session_id)
+            .expect("row")
+            .security_profile
+            .as_deref(),
+        Some("read-only")
+    );
+}
+
+#[tokio::test]
+async fn ac2_a_profile_above_the_ceiling_is_invalid_params() {
+    let fixture = Fixture::new(vec![]);
+    let mut params = create_params(&fixture, fixture.workspace.clone());
+    params["security_profile"] = json!("danger-full-access");
+    let error = handler(&fixture)
+        .handle(params, &RequestMeta::default(), &fixture.bare_conn())
+        .await
+        .expect_err("above the agent ceiling");
+    assert_eq!(error.code_enum(), ErrorCode::InvalidParams);
+    assert_eq!(error.data.unwrap()["details"]["field"], "security_profile");
+}
+
+#[tokio::test]
+async fn ac2_a_non_local_danger_request_is_forbidden_and_creates_nothing() {
+    let fixture = danger_fixture();
+    let before = fixture
+        .registry
+        .list_sessions(fixture.agent.clone(), true, None, 50)
+        .expect("list")
+        .items
+        .len();
+    let mut params = create_params(&fixture, fixture.workspace.clone());
+    params["security_profile"] = json!("danger-full-access");
+    let error = handler(&fixture)
+        .handle(params, &RequestMeta::default(), &fixture.bare_conn())
+        .await
+        .expect_err("danger needs a local operator");
+    assert_eq!(error.code_enum(), ErrorCode::Forbidden);
+    let after = fixture
+        .registry
+        .list_sessions(fixture.agent.clone(), true, None, 50)
+        .expect("list")
+        .items
+        .len();
+    assert_eq!(after, before, "no session was created");
+}
+
+#[tokio::test]
+async fn ac2_a_local_danger_request_is_accepted() {
+    let fixture = danger_fixture();
+    let mut params = create_params(&fixture, fixture.workspace.clone());
+    params["security_profile"] = json!("danger-full-access");
+    let handle: SessionHandle = serde_json::from_value(
+        handler(&fixture)
+            .handle(
+                params,
+                &RequestMeta {
+                    idempotency_key: None,
+                    local_operator: true,
+                },
+                &fixture.bare_conn(),
+            )
+            .await
+            .expect("a local operator may request danger"),
+    )
+    .expect("handle");
+    assert_eq!(
+        handle.security_profile.as_deref(),
+        Some("danger-full-access")
+    );
 }
 
 fn turn_start(turn_id: TurnId) -> SessionEvent {
@@ -114,6 +212,7 @@ async fn same_key_same_params_replays() {
     let params = create_params(&fixture, fixture.workspace.clone());
     let meta = RequestMeta {
         idempotency_key: Some("session-create-key".into()),
+        ..RequestMeta::default()
     };
     let first: SessionHandle = serde_json::from_value(
         handler
@@ -138,6 +237,7 @@ async fn same_key_different_params_is_version_conflict() {
     let handler = handler(&fixture);
     let meta = RequestMeta {
         idempotency_key: Some("session-create-key".into()),
+        ..RequestMeta::default()
     };
     handler
         .handle(

@@ -190,6 +190,7 @@ fn header(session: SessionId) -> SessionEvent {
         workspace_generation: None,
         preset_id: None,
         preset_generation: None,
+        security_profile: None,
     })
 }
 

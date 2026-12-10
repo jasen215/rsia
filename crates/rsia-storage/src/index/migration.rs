@@ -10,13 +10,14 @@ use super::{
     migration_0004::Migration0004, migration_0005::Migration0005, migration_0006::Migration0006,
     migration_0007::Migration0007, migration_0008::Migration0008, migration_0009::Migration0009,
     migration_0010::Migration0010, migration_0011::Migration0011, migration_0012::Migration0012,
-    migration_0013::Migration0013, migration_0014::Migration0014, rebuild, schema,
+    migration_0013::Migration0013, migration_0014::Migration0014, migration_0015::Migration0015,
+    rebuild, schema,
 };
 
 use crate::JsonlEventStore;
 
 /// The highest schema version this binary knows how to produce.
-pub const SCHEMA_VERSION: u32 = 14;
+pub const SCHEMA_VERSION: u32 = 15;
 
 /// A single forward migration. Versions are 1-based and contiguous.
 pub trait Migration: Send + Sync {
@@ -56,6 +57,7 @@ pub const MIGRATIONS: &[&dyn Migration] = &[
     &Migration0012,
     &Migration0013,
     &Migration0014,
+    &Migration0015,
 ];
 
 /// Applies `migrations` to `conn`, tracking progress in `PRAGMA user_version`.

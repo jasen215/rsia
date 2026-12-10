@@ -19,8 +19,8 @@ pub(crate) fn insert_session(
         "INSERT INTO sessions \
          (id, agent_id, workspace_id, workspace_generation, client_id, preset_id, \
           preset_generation, preset_prompt_hash, format_version, parent_session_id, status, \
-          last_seq, created_at, last_active_at, origin, sandbox_json) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+          last_seq, created_at, last_active_at, origin, sandbox_json, security_profile) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             session.id.to_string(),
             session.agent_id.to_string(),
@@ -38,6 +38,7 @@ pub(crate) fn insert_session(
             session.last_active_at.as_millis(),
             session.origin,
             sandbox_json,
+            session.security_profile,
         ],
     )
 }
@@ -67,7 +68,7 @@ pub(crate) fn select_sessions(
 ) -> Result<Vec<Session>, RegistryError> {
     const COLUMNS: &str = "id, agent_id, workspace_id, workspace_generation, client_id, preset_id, \
                            preset_generation, preset_prompt_hash, format_version, parent_session_id, \
-                           status, last_seq, created_at, last_active_at, origin";
+                           status, last_seq, created_at, last_active_at, origin, security_profile";
     let mut sessions = Vec::new();
     match after {
         Some((active, id)) => {
@@ -161,6 +162,7 @@ pub(crate) fn session_from_row(row: &Row<'_>) -> rusqlite::Result<Session> {
         created_at: Timestamp::from_millis(row.get::<_, Option<i64>>(12)?.unwrap_or_default()),
         last_active_at: Timestamp::from_millis(row.get::<_, Option<i64>>(13)?.unwrap_or_default()),
         origin: row.get::<_, Option<String>>(14)?,
+        security_profile: row.get::<_, Option<String>>(15)?,
     })
 }
 
