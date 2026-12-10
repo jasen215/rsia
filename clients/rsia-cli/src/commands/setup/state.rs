@@ -10,7 +10,7 @@ use std::path::Path;
 
 use rsia_protocol::{
     AgentId, AgentView, ConfigStatusView, ModelCatalogView, PresetId, ResolvedPresetView,
-    WorkspaceId, WorkspaceView,
+    WorkspaceView,
 };
 use rsia_provider::config::{DeploymentReadError, DeploymentView, read_deployment};
 use serde::de::DeserializeOwned;
@@ -46,8 +46,6 @@ pub struct AgentDoc {
     pub agent_id: AgentId,
     /// The Agent display name.
     pub name: String,
-    /// The Workspace new sessions inherit, when pinned.
-    pub default_workspace_id: Option<WorkspaceId>,
     /// The Preset the Agent runs, when pinned.
     pub default_preset_id: Option<PresetId>,
 }
@@ -85,7 +83,6 @@ pub fn read_local(root: &Path) -> Result<LocalState, CliError> {
                 .map(|(agent_id, agent)| AgentDoc {
                     agent_id: agent_id.clone(),
                     name: agent.name.clone(),
-                    default_workspace_id: agent.default_workspace_id.clone(),
                     default_preset_id: agent.default_preset_id,
                 })
                 .collect()
@@ -183,10 +180,6 @@ mod tests {
         AgentId::parse(AGENT).expect("agent id")
     }
 
-    fn workspace_id() -> WorkspaceId {
-        WorkspaceId::parse(WORKSPACE).expect("workspace id")
-    }
-
     #[test]
     fn reads_the_canonical_init_config_and_the_agent_table() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -199,7 +192,6 @@ mod tests {
                 secret_ref: Some("keychain:moonshot"),
                 agent_id: agent_id(),
                 agent_name: Some("Scout"),
-                workspace_id: workspace_id(),
                 default_preset_id: PresetId::standard(),
                 time_zone: "UTC",
             }),
@@ -218,7 +210,6 @@ mod tests {
         assert_eq!(state.agents.len(), 1);
         assert_eq!(state.agents[0].agent_id, agent_id());
         assert_eq!(state.agents[0].name, "Scout");
-        assert_eq!(state.agents[0].default_workspace_id, Some(workspace_id()));
         assert_eq!(
             state.agents[0].default_preset_id,
             Some(PresetId::standard())

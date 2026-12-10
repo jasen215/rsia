@@ -89,9 +89,7 @@ impl Runner<'_> {
         let workspace = self.ensure_workspace().await?;
         let agent = self.choose_agent(workspace.as_deref())?;
         let _ = ensure_user_md(self.root)?;
-        let restart_required = self
-            .write_config_if_needed(workspace.as_deref(), agent.as_ref())
-            .await?;
+        let restart_required = self.write_config_if_needed(agent.as_ref()).await?;
         let agent = self.verify_agent(agent).await?;
         let bindings = self
             .ensure_bindings(workspace.as_deref(), agent.clone())
@@ -246,17 +244,10 @@ impl Runner<'_> {
     /// is unsatisfied.
     ///
     /// Returns whether the apply asked for a daemon restart.
-    async fn write_config_if_needed(
-        &mut self,
-        workspace: Option<&str>,
-        agent: Option<&AgentId>,
-    ) -> Result<bool, CliError> {
-        let (Some(handle), Some(agent_id)) = (workspace, agent) else {
+    async fn write_config_if_needed(&mut self, agent: Option<&AgentId>) -> Result<bool, CliError> {
+        let Some(agent_id) = agent else {
             return Ok(false);
         };
-        let workspace_id = WorkspaceId::parse(handle).map_err(|error| {
-            CliError::Io(format!("invalid workspace handle {handle:?}: {error}"))
-        })?;
         let plan = self.pre_plan().await;
         let satisfied = |id: StepId| plan.status(id) == Some(&StepStatus::Satisfied);
         // An unverified secret is already declared by a satisfied config, so
@@ -268,7 +259,7 @@ impl Runner<'_> {
         if satisfied(StepId::Provider)
             && satisfied(StepId::Model)
             && (secret_ok || self.selection.no_secret)
-            && self.agent_table_matches(agent_id, &workspace_id)
+            && self.agent_table_matches(agent_id)
         {
             return Ok(false);
         }
@@ -277,9 +268,7 @@ impl Runner<'_> {
             eprintln!("WARN: could not detect the host IANA time zone; writing UTC");
         }
         let time_zone = crate::commands::init_content::init_time_zone(detected);
-        let Some(canonical) =
-            plan::canonical_config(&self.selection, agent_id, &workspace_id, &time_zone)
-        else {
+        let Some(canonical) = plan::canonical_config(&self.selection, agent_id, &time_zone) else {
             return Ok(false);
         };
         let path = crate::commands::config::config_file(self.root);
@@ -296,8 +285,9 @@ impl Runner<'_> {
     }
 
     /// Whether `config.toml` already carries the Agent table this run would
-    /// write. Workspace, preset, name, and mode must all agree.
-    fn agent_table_matches(&self, agent_id: &AgentId, workspace_id: &WorkspaceId) -> bool {
+    /// write. Preset, name, and mode must all agree; an existing
+    /// `default_workspace_id` is ignored.
+    fn agent_table_matches(&self, agent_id: &AgentId) -> bool {
         let Some(existing) = self
             .local
             .deployment
@@ -319,7 +309,6 @@ impl Runner<'_> {
             .unwrap_or_else(rsia_protocol::PresetId::standard);
         name_ok
             && existing.workspace_mode == rsia_provider::config::AgentWorkspaceMode::Follow
-            && existing.default_workspace_id.as_ref() == Some(workspace_id)
             && existing.default_preset_id.as_ref() == Some(&preset)
     }
 
@@ -351,6 +340,8 @@ impl Runner<'_> {
         let Some(handle) = workspace else {
             return Ok(None);
         };
+        // A handle from the registry or the daemon must still be a valid id
+        // before it reaches the report and the bindings check.
         WorkspaceId::parse(handle).map_err(|error| {
             CliError::Io(format!("invalid workspace handle {handle:?}: {error}"))
         })?;
