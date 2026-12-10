@@ -45,7 +45,8 @@ use rsia_extension::{
     Capability, GitAuthor, Limits, SeamFuture, ToolCall, ToolError, ToolId, ToolSource, ToolSpec,
 };
 use rsia_protocol::{
-    AgentId, BlobRef, ConversationKey, ErrorCode, ErrorObject, SessionId, TurnId, WorkspaceId,
+    AgentId, ApprovalPolicy, BlobRef, ConversationKey, ErrorCode, ErrorObject, SessionId, TurnId,
+    WorkspaceId,
 };
 use rsia_runtime::TurnToolExecutor;
 use rsia_storage::{SqliteIndex, SqliteReadRecordStore};
@@ -631,6 +632,10 @@ pub async fn build_turn_tooling(
     // A proxy turn that asks on a denied host keeps one approver for the whole
     // turn; the guard clears it when this tooling is dropped, so a later turn
     // never sees a stale one (spec 45.5 §3.4).
+    // `never` means "do not ask": installing an approver would turn a network
+    // denial into a prompt the profile forbids. An `Unavailable` route has no
+    // one who can answer at turn start, so installing one would only mint a
+    // request nobody can serve (spec 240.2 §3.1).
     let network_approver = match (
         deps.sandbox
             .config()
@@ -639,7 +644,10 @@ pub async fn build_turn_tooling(
             .map(|policy| policy.on_denied),
         handle.as_ref(),
     ) {
-        (Some(NetworkOnDenied::Ask), Some(handle)) => {
+        (Some(NetworkOnDenied::Ask), Some(handle))
+            if context.approval_policy() != ApprovalPolicy::Never
+                && route != ApprovalRoute::Unavailable =>
+        {
             Some(handle.install_approver(Arc::new(DaemonNetworkApprover::new(
                 Arc::clone(deps.approvals.broker()),
                 Arc::clone(&deps.clock),

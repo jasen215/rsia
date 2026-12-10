@@ -470,6 +470,15 @@ async fn on_denied_deny_never_asks() {
 }
 
 #[tokio::test]
+async fn ac1_an_asking_proxy_without_an_approver_refuses_the_connection() {
+    let proxy = start_without_upstream(&asking_policy(&[], &[])).unwrap();
+    let body = connect_and_read(&proxy, "192.0.2.9:9").await;
+    assert!(body.starts_with("HTTP/1.1 403"), "{body}");
+    assert!(body.contains("blocked-by-allowlist"), "{body}");
+    assert!(!proxy.has_approver());
+}
+
+#[tokio::test]
 async fn an_approved_connection_is_dialed_once_and_does_not_retry() {
     let proxy = start_without_upstream(&asking_policy(&[], &[])).unwrap();
     let approver = Arc::new(FakeApprover::with([NetworkApproval::Once]));
