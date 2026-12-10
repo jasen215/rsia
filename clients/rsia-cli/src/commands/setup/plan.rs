@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use rsia_protocol::{
     AgentId, AgentView, ConfigStatusView, CredentialStateView, ModelCatalogView, PresetId,
-    ResolvedPresetView, WorkspaceId,
+    ResolvedPresetView,
 };
 use rsia_provider::config::{AgentWorkspaceMode, DeploymentView, ProviderView, valid_base_url};
 use rsia_provider::secret::{SecretSource, is_valid_provider_id};
@@ -437,13 +437,12 @@ pub fn compute(input: &PlanInputs<'_>) -> SetupPlan {
 ///
 /// Secret resolution is part of completeness: without `--no-secret` the
 /// selection must name a `secret_ref` before a config can be rendered. The
-/// resolved Agent id and Workspace id are also required, because `rsia init`
-/// writes the first `[agents.<id>]` table.
+/// resolved Agent id is also required, because `rsia init` writes the first
+/// `[agents.<id>]` table.
 #[must_use]
 pub fn canonical_config(
     selection: &Selection,
     agent_id: &AgentId,
-    workspace_id: &WorkspaceId,
     time_zone: &str,
 ) -> Option<String> {
     let provider = selection.provider.value()?;
@@ -473,7 +472,6 @@ pub fn canonical_config(
         secret_ref,
         agent_id: agent_id.clone(),
         agent_name,
-        workspace_id: workspace_id.clone(),
         default_preset_id,
         time_zone,
     }))
@@ -548,6 +546,9 @@ pub fn agent_id_conflict(selection: &Selection, local: &LocalState, force: bool)
 }
 
 /// The existing deployment already carries what the selection would write.
+///
+/// An existing `default_workspace_id` is deliberately ignored: a legacy
+/// binding does not make the table unsatisfied.
 fn config_values_satisfied(selection: &Selection, local: &LocalState) -> bool {
     let Some(view) = local.deployment.as_ref() else {
         return false;
@@ -578,13 +579,6 @@ fn config_values_satisfied(selection: &Selection, local: &LocalState) -> bool {
             None => entry.secret_ref.is_none(),
         }
     };
-    let workspace_id = selection.workspace.value().and_then(|path| {
-        local
-            .catalog
-            .by_root(path)
-            .first()
-            .map(|entry| entry.id.clone())
-    });
     let agent_ok = match view.agents.iter().collect::<Vec<_>>().as_slice() {
         [] => false,
         [(agent_id, agent)] => {
@@ -601,9 +595,6 @@ fn config_values_satisfied(selection: &Selection, local: &LocalState) -> bool {
                     .preset
                     .value()
                     .is_none_or(|preset| agent.default_preset_id.as_ref() == Some(preset))
-                && workspace_id
-                    .as_ref()
-                    .is_none_or(|id| agent.default_workspace_id.as_ref() == Some(id))
         }
         // More than one Agent is a conflict `choose_agent` reports after the
         // connection, so preflight must not mask a missing daemon with it.
@@ -1088,10 +1079,6 @@ mod tests {
         AgentId::parse(AGENT).expect("agent id")
     }
 
-    fn workspace_id() -> WorkspaceId {
-        WorkspaceId::parse(WORKSPACE).expect("workspace id")
-    }
-
     fn input<'a>(local: &'a LocalState, selection: &'a Selection) -> PlanInputs<'a> {
         PlanInputs {
             root: Path::new("/tmp"),
@@ -1139,7 +1126,7 @@ mod tests {
                 rsia_provider::config::DeploymentAgentView {
                     name: "Scout".into(),
                     workspace_mode: rsia_provider::config::AgentWorkspaceMode::Follow,
-                    default_workspace_id: Some(workspace_id()),
+                    default_workspace_id: None,
                     default_preset_id: None,
                     allowed_preset_ids: Vec::new(),
                 },
@@ -1154,7 +1141,6 @@ mod tests {
         AgentDoc {
             agent_id: agent_id(),
             name: "Scout".into(),
-            default_workspace_id: Some(workspace_id()),
             default_preset_id: None,
         }
     }
@@ -1296,6 +1282,40 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_agent_binding_does_not_block_a_satisfied_config() {
+        let project = tempfile::tempdir().expect("project");
+        let mut view = deployment("moonshot", MODEL, Some("keychain:moonshot"));
+        let agent = view
+            .agents
+            .get_mut(&agent_id())
+            .expect("the deployment helper configures one agent");
+        // AC-2: the selection resolves to workspace-a while the legacy table
+        // is bound to workspace-b; the satisfied check must ignore the binding.
+        agent.default_workspace_id = Some(WorkspaceId::parse("workspace-b").expect("workspace id"));
+        agent.default_preset_id = Some(PresetId::standard());
+        let local = LocalState {
+            deployment: Some(view),
+            catalog: catalog_with(project.path().to_str().expect("utf-8"), None),
+            ..LocalState::default()
+        };
+        let selection = Selection {
+            provider: ValuePick::Flag("moonshot".into()),
+            model: ValuePick::Flag(MODEL.into()),
+            base_url: ValuePick::Flag(BASE_URL.into()),
+            secret_ref: ValuePick::Flag("keychain:moonshot".into()),
+            agent_name: ValuePick::Default(DEFAULT_AGENT_NAME.into()),
+            preset: ValuePick::Default(PresetId::standard()),
+            workspace: ValuePick::Flag(project.path().to_path_buf()),
+            ..Selection::default()
+        };
+
+        assert!(
+            config_conflict(&selection, &local, false).is_none(),
+            "a legacy binding must not force a rewrite"
+        );
+    }
+
+    #[test]
     fn a_differing_provider_flag_is_invalid_without_force() {
         let local = LocalState {
             deployment: Some(deployment("openai", "gpt-5", None)),
@@ -1354,7 +1374,6 @@ mod tests {
                 AgentDoc {
                     agent_id: AgentId::parse("agent-b").unwrap(),
                     name: "Other".into(),
-                    default_workspace_id: None,
                     default_preset_id: None,
                 },
             ],
@@ -1492,8 +1511,7 @@ mod tests {
             ValuePick::Default("http://localhost:11434/v1".into())
         );
         assert!(selection.no_secret);
-        let config =
-            canonical_config(&selection, &agent_id(), &workspace_id(), "UTC").expect("config");
+        let config = canonical_config(&selection, &agent_id(), "UTC").expect("config");
         assert!(config.contains("base_url = \"http://localhost:11434/v1\""));
         assert!(!config.contains("secret_ref"));
     }
@@ -1508,7 +1526,7 @@ mod tests {
             ValuePick::Default("https://api.openai.com/v1".into())
         );
         assert!(!selection.no_secret);
-        assert!(canonical_config(&selection, &agent_id(), &workspace_id(), "UTC").is_none());
+        assert!(canonical_config(&selection, &agent_id(), "UTC").is_none());
     }
 
     #[test]

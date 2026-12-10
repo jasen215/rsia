@@ -410,14 +410,28 @@ async fn capture_stdio<F: std::future::Future>(path: &Path, future: F) -> F::Out
     output
 }
 
-/// Write an existing `config.toml` with one `[agents.<id>]` table and the
-/// provider/model/secret values `NON_INTERACTIVE` selects.
+/// Write an existing `config.toml` with one `[agents.<id>]` table bound to
+/// `workspace`, plus the provider/model/secret values `NON_INTERACTIVE`
+/// selects.
+fn write_existing_config_with_agent_bound_to(root: &Path, id: &str, name: &str, workspace: &str) {
+    let table = format!(
+        "[agents.{id}]\n\
+         name = \"{name}\"\n\
+         workspace_mode = \"follow\"\n\
+         default_workspace_id = \"{workspace}\"\n\
+         default_preset_id = \"{STANDARD_PRESET}\"\n"
+    );
+    write_config_with_tables(root, &table);
+}
+
+/// Write an existing `config.toml` with one `[agents.<id>]` table in the
+/// current shape (no binding), plus the provider/model/secret values
+/// `NON_INTERACTIVE` selects.
 fn write_existing_config_with_agent(root: &Path, id: &str, name: &str) {
     let table = format!(
         "[agents.{id}]\n\
          name = \"{name}\"\n\
          workspace_mode = \"follow\"\n\
-         default_workspace_id = \"{HANDLE}\"\n\
          default_preset_id = \"{STANDARD_PRESET}\"\n"
     );
     write_config_with_tables(root, &table);
@@ -501,7 +515,7 @@ async fn workspace_root_registers_that_directory() {
     );
     assert_eq!(adds[0].params["trust"], "trusted");
     assert!(
-        fx.config().contains("default_workspace_id"),
+        !fx.config().contains("default_workspace_id"),
         "{}",
         fx.config()
     );
@@ -539,7 +553,12 @@ async fn init_writes_the_agent_table_and_no_agent_directory() {
         "{config}"
     );
     assert!(config.contains("[agents.agent-a]"), "{config}");
-    assert!(config.contains("default_workspace_id"), "{config}");
+    assert!(!config.contains("default_workspace_id"), "{config}");
+    assert!(config.contains("workspace_mode = \"follow\""), "{config}");
+    assert!(
+        config.contains(&format!("default_preset_id = \"{STANDARD_PRESET}\"")),
+        "{config}"
+    );
     assert!(!fx.root().join("agents").exists());
     assert_eq!(apply_count(&fx), 1);
 }
@@ -1030,6 +1049,64 @@ async fn an_existing_agent_table_is_not_rewritten() {
 }
 
 #[tokio::test]
+async fn a_legacy_table_bound_to_another_workspace_is_left_alone() {
+    let fx = fixture();
+    let reference = seed_secret(&fx, "moonshot");
+    let mut flags = NON_INTERACTIVE.to_vec();
+    flags.extend(["--secret-ref", &reference]);
+    write_catalog(fx.root(), fx.project(), None);
+    write_existing_config_with_agent_bound_to(fx.root(), "agent-a", "Scout", "workspace-b");
+    let before = config_bytes(fx.root());
+
+    let output = run_init(fx.root(), fx.project(), &flags).await;
+
+    assert_eq!(output.status, 0, "stderr: {}", output.stderr);
+    assert!(output.stdout.contains("result ready"), "{}", output.stdout);
+    assert_eq!(config_bytes(fx.root()), before);
+    assert_eq!(apply_count(&fx), 0);
+    assert!(fx.daemon.requests_named("workspace.add").is_empty());
+}
+
+#[tokio::test]
+async fn force_does_not_rewrite_a_legacy_binding() {
+    let fx = fixture();
+    let reference = seed_secret(&fx, "moonshot");
+    let mut flags = NON_INTERACTIVE.to_vec();
+    flags.extend(["--secret-ref", &reference, "--force"]);
+    write_catalog(fx.root(), fx.project(), None);
+    write_existing_config_with_agent_bound_to(fx.root(), "agent-a", "Scout", "workspace-b");
+    let before = config_bytes(fx.root());
+
+    let output = run_init(fx.root(), fx.project(), &flags).await;
+
+    assert_eq!(output.status, 0, "stderr: {}", output.stderr);
+    assert_eq!(config_bytes(fx.root()), before);
+    assert_eq!(apply_count(&fx), 0);
+}
+
+#[tokio::test]
+async fn check_reports_a_legacy_binding_as_satisfied() {
+    let fx = fixture();
+    fx.declare(STORE_REF, "present");
+    write_catalog(fx.root(), fx.project(), None);
+    write_existing_config_with_agent_bound_to(fx.root(), "agent-a", "Scout", "workspace-b");
+
+    let output = run_init(fx.root(), fx.project(), &["--check"]).await;
+
+    assert_eq!(
+        output.status, 0,
+        "stdout: {} stderr: {}",
+        output.stdout, output.stderr
+    );
+    assert!(
+        output.stdout.contains("agent satisfied"),
+        "{}",
+        output.stdout
+    );
+    assert!(fx.daemon.requests_named("workspace.add").is_empty());
+}
+
+#[tokio::test]
 async fn an_explicit_agent_id_names_the_table() {
     let fx = fixture();
     let mut flags = without_agent_id(NON_INTERACTIVE);
@@ -1068,8 +1145,9 @@ async fn a_mismatched_agent_table_is_refused_before_workspace_registration() {
     let mut flags = NON_INTERACTIVE.to_vec();
     flags.extend(["--secret-ref", &reference]);
     write_catalog(fx.root(), fx.project(), None);
-    // The registered workspace is `workspace-a`, but the table pins `fixed`
-    // to `workspace-b`, so the canonical document would differ.
+    // The table pins `workspace_mode = "fixed"`, while the canonical
+    // document writes `follow`; a `default_workspace_id` alone would be
+    // tolerated.
     write_config_with_tables(
         fx.root(),
         "[agents.agent-a]\nworkspace_mode = \"fixed\"\n\
@@ -1118,7 +1196,7 @@ async fn an_explicit_agent_name_rewrites_the_table_with_force() {
     let reference = seed_secret(&fx, "moonshot");
     let mut flags = NON_INTERACTIVE.to_vec();
     flags.extend(["--secret-ref", &reference]);
-    write_existing_config_with_agent(fx.root(), "agent-a", "Rex");
+    write_existing_config_with_agent_bound_to(fx.root(), "agent-a", "Rex", HANDLE);
 
     flags.extend(["--agent-name", "Scout"]);
     let refused = run_init(fx.root(), fx.project(), &flags).await;
@@ -1130,6 +1208,11 @@ async fn an_explicit_agent_name_rewrites_the_table_with_force() {
 
     assert_eq!(output.status, 0, "stderr: {}", output.stderr);
     assert!(fx.config().contains("name = \"Scout\""));
+    assert!(
+        !fx.config().contains("default_workspace_id"),
+        "a full rewrite uses the new table: {}",
+        fx.config()
+    );
 }
 
 #[tokio::test]

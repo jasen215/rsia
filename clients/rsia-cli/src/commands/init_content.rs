@@ -4,7 +4,7 @@
 //! leading/trailing whitespace in any value. The renderers therefore never
 //! need to escape anything.
 
-use rsia_protocol::{AgentId, PresetId, WorkspaceId};
+use rsia_protocol::{AgentId, PresetId};
 
 /// The `[cron]` comment block appended before the generated `time_zone` line.
 const CRON_COMMENT_BLOCK: &str = "
@@ -21,7 +21,6 @@ pub struct ConfigContent<'a> {
     pub agent_id: AgentId,
     /// Omitted from the table when `None`; an absent name is the id.
     pub agent_name: Option<&'a str>,
-    pub workspace_id: WorkspaceId,
     pub default_preset_id: PresetId,
     /// The default IANA zone for new cron jobs.
     pub time_zone: &'a str,
@@ -58,7 +57,6 @@ pub fn config_toml(content: &ConfigContent<'_>) -> String {
          [agents.{agent_id}]\n\
          {name}\
          workspace_mode = \"follow\"\n\
-         default_workspace_id = \"{workspace_id}\"\n\
          default_preset_id = \"{preset_id}\"\n\
          {cron_comment_block}time_zone = \"{time_zone}\"\n",
         provider = content.provider_id,
@@ -67,7 +65,6 @@ pub fn config_toml(content: &ConfigContent<'_>) -> String {
         secret = secret,
         agent_id = content.agent_id,
         name = name,
-        workspace_id = content.workspace_id,
         preset_id = content.default_preset_id,
         cron_comment_block = CRON_COMMENT_BLOCK,
         time_zone = content.time_zone,
@@ -94,10 +91,6 @@ mod tests {
         AgentId::parse("agent-a").expect("agent id")
     }
 
-    fn workspace() -> WorkspaceId {
-        WorkspaceId::parse("workspace-a").expect("workspace id")
-    }
-
     fn config(secret_ref: Option<&str>) -> ConfigContent<'_> {
         ConfigContent {
             provider_id: "moonshot",
@@ -106,7 +99,6 @@ mod tests {
             secret_ref,
             agent_id: agent(),
             agent_name: Some("Scout"),
-            workspace_id: workspace(),
             default_preset_id: PresetId::standard(),
             time_zone: "Asia/Shanghai",
         }
@@ -138,7 +130,6 @@ default_agent = \"agent-a\"
 [agents.agent-a]
 name = \"Scout\"
 workspace_mode = \"follow\"
-default_workspace_id = \"workspace-a\"
 default_preset_id = \"01JCE7Y8Z6QK4M2N8V3T5B9X20\"
 
 [cron]
@@ -161,7 +152,8 @@ time_zone = \"Asia/Shanghai\"
         assert!(text.contains("[agent]\ndefault_agent = \"agent-a\"\n"));
         assert!(text.contains("[agents.agent-a]"));
         assert!(text.contains("name = \"Scout\""));
-        assert!(text.contains("default_workspace_id = \"workspace-a\""));
+        assert!(text.contains("workspace_mode = \"follow\""));
+        assert!(!text.contains("default_workspace_id"), "{text}");
         assert!(text.contains("default_preset_id = \"01JCE7Y8Z6QK4M2N8V3T5B9X20\""));
     }
 
