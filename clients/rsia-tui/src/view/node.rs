@@ -3,15 +3,17 @@
 //! [`node_rows`] is the one mapping from a [`UiNode`] to rendered rows; every
 //! consumer (the interactive terminal, the headless frame path, and the tests)
 //! goes through it, so there is no second text renderer (spec 60.0 §7.0 rule 4).
-//! Detail levels only control reasoning and result bodies; a final answer is
-//! always complete (spec 60.0 §8.1). Assistant `Text` blocks are Markdown
-//! (spec 60.12); every other block and node kind stays plain text.
+//! Detail levels control reasoning, tool result bodies, and the compaction
+//! summary; a final answer is always complete (spec 60.0 §8.1). Assistant
+//! `Text` blocks are Markdown (spec 60.12); every other block and node kind
+//! stays plain text.
 
 use ratatui::text::Line;
 use rsia_protocol::TurnId;
 use rsia_ui_model::{UiBlock, UiNode, UiNodeKind};
 
 use crate::DetailLevel;
+use crate::view::SEPARATOR;
 use crate::view::markdown::{
     MarkdownCacheKey, RenderedRow, render_markdown, render_markdown_cached,
 };
@@ -182,8 +184,9 @@ fn assistant_rows(
 
 fn compaction_lines(summary: &str, tokens_before: u64, detail: DetailLevel) -> Vec<Line<'static>> {
     let mut lines = vec![Line::from(format!(
-        "◆ Context compacted · {tokens_before} tokens before"
+        "◆ Context compacted{SEPARATOR}{tokens_before} tokens before"
     ))];
+    // The summary is context handoff, not conversation; show it only at All (254).
     if detail == DetailLevel::All && !summary.trim().is_empty() {
         lines.extend(text_lines(summary));
     }

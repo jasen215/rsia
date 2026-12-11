@@ -1108,6 +1108,10 @@ fn compaction_node(summary: &str, tokens_before: u64) -> UiNode {
     }
 }
 
+fn flat(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
 #[test]
 fn a_compaction_row_is_one_line_below_all_detail() {
     let expected = "◆ Context compacted · 123456 tokens before";
@@ -1116,7 +1120,6 @@ fn a_compaction_row_is_one_line_below_all_detail() {
         let lines = node_lines(&node, detail, 80, false, None);
         assert_eq!(lines.len(), 1, "{detail:?}");
         assert_eq!(text_of(&lines), expected, "{detail:?}");
-        assert!(!text_of(&lines).contains("Goal"), "{detail:?}");
     }
 
     let zero = compaction_node("", 0);
@@ -1139,7 +1142,7 @@ fn a_compaction_row_is_one_line_below_all_detail() {
         *custom_instructions = Some("do not show me".to_string());
     }
     let text = text_of(&node_lines(&custom, DetailLevel::All, 80, false, None));
-    assert!(!text.contains("do not show me"));
+    assert_eq!(text, "◆ Context compacted · 12 tokens before\nGoal: hidden");
 }
 
 #[test]
@@ -1176,6 +1179,14 @@ fn an_empty_compaction_summary_adds_no_rows() {
         text_of(&lines),
         "◆ Context compacted · 7 tokens before\nGoal: only"
     );
+
+    let interior = compaction_node("a\n\nb", 7);
+    let lines = node_lines(&interior, DetailLevel::All, 80, false, None);
+    assert_eq!(lines.len(), 4);
+    assert_eq!(
+        text_of(&lines),
+        "◆ Context compacted · 7 tokens before\na\n\nb"
+    );
 }
 
 #[test]
@@ -1186,13 +1197,25 @@ fn a_narrow_width_keeps_one_logical_compaction_row() {
         assert_eq!(lines.len(), 1, "{detail:?}");
     }
 
-    let view = view_with_nodes(vec![node]);
+    let mut view = view_with_nodes(vec![node]);
     let text = headless_text(&view, 20, 24);
     // Soft wrapping splits the title mid-word at this width; drop all
     // whitespace (including the inserted left padding) to see it whole.
-    let flat: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    assert!(flat.contains("Contextcompacted"), "title missing: {text}");
-    assert!(flat.contains("tokensbefore"), "title missing: {text}");
+    assert!(
+        flat(&text).contains("Contextcompacted"),
+        "title missing: {text}"
+    );
+    assert!(
+        flat(&text).contains("tokensbefore"),
+        "title missing: {text}"
+    );
+
+    view.detail = DetailLevel::All;
+    let text = headless_text(&view, 20, 24);
+    assert!(
+        flat(&text).contains("Goal:hidden"),
+        "summary missing: {text}"
+    );
 }
 
 #[test]
@@ -1202,10 +1225,17 @@ fn all_detail_keeps_a_long_summary_without_panicking() {
     let mut view = view_with_nodes(vec![node]);
     view.detail = DetailLevel::All;
     let text = headless_text(&view, 40, 100);
-    let flat: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    assert!(flat.contains("Contextcompacted"), "title missing: {text}");
+    let squashed = flat(&text);
     assert!(
-        flat.contains("Goal:keepthereplyshort"),
+        squashed.contains("Contextcompacted"),
+        "title missing: {text}"
+    );
+    assert!(
+        squashed.contains("Goal:keepthereplyshort"),
         "summary missing: {text}"
+    );
+    assert!(
+        squashed.contains(&"x".repeat(400)),
+        "long line truncated: {text}"
     );
 }
