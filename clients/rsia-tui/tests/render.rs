@@ -54,7 +54,7 @@ fn view() -> TuiView {
         completion: rsia_tui::CompletionState::default(),
         skills: Vec::new(),
         skills_available: false,
-        mcp_configured: None,
+        mcp_loaded: None,
         replay_active: false,
         replay: None,
         catching_up: false,
@@ -128,7 +128,7 @@ fn a_terminal_below_the_minimum_height_shows_the_floor_message() {
 fn top_bar_view(title: &str, mcp: Option<usize>, skills: Option<usize>) -> TuiView {
     let mut view = view();
     view.page.title = title.to_string();
-    view.mcp_configured = mcp;
+    view.mcp_loaded = mcp;
     view.skills_available = skills.is_some();
     view.skills = (0..skills.unwrap_or(0))
         .map(|index| format!("skill-{index}"))

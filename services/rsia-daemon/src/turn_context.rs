@@ -648,7 +648,9 @@ impl TurnContextService {
     /// so the short-circuit below only avoids a list read. One turn start reads
     /// this once: memory and the skill roots both key off the listing fact, and
     /// `workspace_list.json` must not be read twice for it. Session attach
-    /// reads the same fact through this method so the two paths cannot drift.
+    /// reads the same fact through this method so the two paths cannot drift. A
+    /// bound `skills.list` reads it through this method as well, so the
+    /// session's catalog and its next turn cannot disagree about the listing.
     pub(crate) fn listed_workspace(
         &self,
         workspace: &WorkspaceId,

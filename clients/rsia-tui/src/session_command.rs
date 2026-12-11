@@ -20,11 +20,12 @@ use rsia_client::attachment::PreparedAttachment;
 use rsia_client::{ClientError, ResumeClient, ResumeStatus};
 use rsia_protocol::{
     AddDirParams, AgentId, ApprovalDecision, ApprovalGrantScope, ApprovalId, ApprovalRespondParams,
-    DEFAULT_WORKSPACE_AUTHORIZATION_SECONDS, Disposition, ErrorCode, IdempotencyKey, MessageId,
-    ModelCatalogView, SecurityStatusView, SessionId, SessionIdParams, SessionMessage,
-    ShellUserExecView, SkillsList, Timestamp, TurnInput, TurnReceipt, UserShellRunId, WorkspaceId,
-    WorkspaceTrust, WorkspaceUpdateParams, WorkspaceView, WorkspaceWriteAuthorizationParams,
-    WorkspaceWriteAuthorizationView, WriteAuthorizationAction, WriteAuthorizationLifetime,
+    DEFAULT_WORKSPACE_AUTHORIZATION_SECONDS, Disposition, ErrorCode, IdempotencyKey,
+    McpServerState, MessageId, ModelCatalogView, SecurityStatusView, SessionId, SessionIdParams,
+    SessionMessage, ShellUserExecView, SkillsList, Timestamp, TurnInput, TurnReceipt,
+    UserShellRunId, WorkspaceId, WorkspaceTrust, WorkspaceUpdateParams, WorkspaceView,
+    WorkspaceWriteAuthorizationParams, WorkspaceWriteAuthorizationView, WriteAuthorizationAction,
+    WriteAuthorizationLifetime,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -37,6 +38,38 @@ use crate::session::PageFetch;
 const NOTICE_DEPTH: usize = 64;
 /// The producer identity stamped on every user message this client sends.
 pub(crate) const PRODUCER: &str = "rsia-tui";
+/// How long a starting MCP host is re-queried before the count settles.
+const MCP_SETTLE_WINDOW: Duration = Duration::from_secs(15);
+/// How often the count is re-queried inside the settle window.
+const MCP_SETTLE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The top bar's view of one `security.status` answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct McpCount {
+    /// Servers whose state is `ready`.
+    ready: usize,
+    /// Whether any server is still `starting`.
+    starting: bool,
+}
+
+/// The bounded window in which a starting MCP host is re-queried.
+#[derive(Debug, Clone, Copy)]
+struct McpSettle {
+    /// The window end; a query at or after it does not arm another deadline.
+    until: tokio::time::Instant,
+    /// The next re-query. `Some` while the window is live.
+    next: Option<tokio::time::Instant>,
+}
+
+impl McpSettle {
+    /// The settle state after one query: `None` once the chain stops.
+    fn after(until: tokio::time::Instant, next: Option<tokio::time::Instant>) -> Option<Self> {
+        next.map(|next| Self {
+            until,
+            next: Some(next),
+        })
+    }
+}
 
 /// Whether the draft may be submitted, decided from the live resume status.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,8 +140,8 @@ pub enum SessionNotice {
     },
     /// The daemon's skill names, or `None` when it has no skills API.
     SkillsListed(Option<Vec<String>>),
-    /// The configured MCP server count, or `None` when the daemon has no
-    /// `security.status` API.
+    /// The loaded MCP server count (`state == ready`), or `None` when the
+    /// daemon has no `security.status` API.
     McpCountListed(Option<usize>),
     /// One `config.models` result for the paste capability gate; `None` means
     /// the query failed, so the gate refuses image pastes (spec 70.2 §3 rule 4).
@@ -288,7 +321,7 @@ impl SessionCommandSender {
         let _ = self.commands.send(SessionCommand::LoadSkills);
     }
 
-    /// Asks for the configured MCP server count shown in the top bar.
+    /// Asks for the loaded MCP server count shown in the top bar.
     pub fn load_mcp_count(&self) {
         let _ = self.commands.send(SessionCommand::LoadMcpCount);
     }
@@ -397,7 +430,33 @@ async fn run(
     notices: mpsc::Sender<SessionNotice>,
     attempt_timeout: Duration,
 ) {
-    while let Some(command) = commands.recv().await {
+    let mut settle: Option<McpSettle> = None;
+    loop {
+        let command = match settle {
+            Some(McpSettle {
+                until,
+                next: Some(deadline),
+            }) => {
+                tokio::select! {
+                    // Commands win a tie: a fresh `LoadMcpCount` replaces,
+                    // rather than duplicates, the armed deadline (spec 251
+                    // §3.4).
+                    biased;
+                    command = commands.recv() => command,
+                    () = tokio::time::sleep_until(deadline) => {
+                        match mcp_settle_query(&mut client, &notices, until).await {
+                            Ok(next) => settle = McpSettle::after(until, next),
+                            Err(()) => break,
+                        }
+                        continue;
+                    }
+                }
+            }
+            _ => commands.recv().await,
+        };
+        let Some(command) = command else {
+            break;
+        };
         match command {
             SessionCommand::Submit {
                 message,
@@ -531,8 +590,9 @@ async fn run(
                     break;
                 }
                 if reconnected
-                    && let Some(notice) = mcp_notice(&mut client).await
-                    && notices.send(notice).await.is_err()
+                    && refresh_mcp_settle(&mut client, &notices, &mut settle)
+                        .await
+                        .is_err()
                 {
                     break;
                 }
@@ -551,8 +611,9 @@ async fn run(
                 }
             }
             SessionCommand::LoadMcpCount => {
-                if let Some(notice) = mcp_notice(&mut client).await
-                    && notices.send(notice).await.is_err()
+                if refresh_mcp_settle(&mut client, &notices, &mut settle)
+                    .await
+                    .is_err()
                 {
                     break;
                 }
@@ -678,8 +739,11 @@ async fn skills_notice(client: &mut ResumeClient) -> Option<SessionNotice> {
     }
 }
 
-/// Sends one `security.status` and counts the configured MCP servers.
-async fn mcp_server_count(client: &mut ResumeClient) -> Result<usize, ClientError> {
+/// Sends one `security.status` and summarizes its MCP server rows.
+///
+/// `ready` counts the loaded servers and `starting` records whether any server
+/// is still starting; the other lifecycle states count toward neither.
+async fn mcp_status_summary(client: &mut ResumeClient) -> Result<McpCount, ClientError> {
     let value = client
         .request("security.status", serde_json::json!({}), None)
         .await?;
@@ -687,21 +751,76 @@ async fn mcp_server_count(client: &mut ResumeClient) -> Result<usize, ClientErro
         serde_json::from_value(value).map_err(|error| ClientError::HandshakeFailed {
             reason: format!("security.status result: {error}"),
         })?;
-    Ok(view.mcp.map_or(0, |servers| servers.len()))
+    let Some(servers) = view.mcp else {
+        return Ok(McpCount {
+            ready: 0,
+            starting: false,
+        });
+    };
+    Ok(McpCount {
+        ready: servers
+            .iter()
+            .filter(|server| matches!(server.state, McpServerState::Ready))
+            .count(),
+        starting: servers
+            .iter()
+            .any(|server| matches!(server.state, McpServerState::Starting)),
+    })
 }
 
-/// One `security.status` as a notice, or `None` on a transient failure.
+/// Sends one `security.status`, publishes the ready count, and returns the
+/// next re-query time when a server is still starting inside `until`.
 ///
 /// A permanent "no status API" surfaces as [`SessionNotice::McpCountListed`]
 /// with `None`; a transient error says nothing so the top bar keeps the last
-/// known count.
-async fn mcp_notice(client: &mut ResumeClient) -> Option<SessionNotice> {
-    match mcp_server_count(client).await {
-        Ok(count) => Some(SessionNotice::McpCountListed(Some(count))),
-        Err(error) if crate::command::method_unavailable(&error) => {
-            Some(SessionNotice::McpCountListed(None))
+/// known count and the settle chain stops. `Err(())` means the notice receiver
+/// is gone and the actor should close.
+async fn mcp_settle_query(
+    client: &mut ResumeClient,
+    notices: &mpsc::Sender<SessionNotice>,
+    until: tokio::time::Instant,
+) -> Result<Option<tokio::time::Instant>, ()> {
+    match mcp_status_summary(client).await {
+        Ok(count) => {
+            let notice = SessionNotice::McpCountListed(Some(count.ready));
+            if notices.send(notice).await.is_err() {
+                return Err(());
+            }
+            let now = tokio::time::Instant::now();
+            let next = if count.starting && now < until {
+                Some((now + MCP_SETTLE_INTERVAL).min(until))
+            } else {
+                None
+            };
+            Ok(next)
         }
-        Err(_) => None,
+        Err(error) if crate::command::method_unavailable(&error) => {
+            if notices
+                .send(SessionNotice::McpCountListed(None))
+                .await
+                .is_err()
+            {
+                return Err(());
+            }
+            Ok(None)
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// Starts a fresh settle window and publishes its first count.
+async fn refresh_mcp_settle(
+    client: &mut ResumeClient,
+    notices: &mpsc::Sender<SessionNotice>,
+    settle: &mut Option<McpSettle>,
+) -> Result<(), ()> {
+    let until = tokio::time::Instant::now() + MCP_SETTLE_WINDOW;
+    match mcp_settle_query(client, notices, until).await {
+        Ok(next) => {
+            *settle = McpSettle::after(until, next);
+            Ok(())
+        }
+        Err(()) => Err(()),
     }
 }
 

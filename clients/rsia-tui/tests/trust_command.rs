@@ -69,6 +69,43 @@ async fn ac4_trust_shows_the_current_state_and_can_untrust() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn ac6_a_trust_change_requeries_the_loaded_skills() {
+    let (factory, daemon) = fake_with_workspace_trust(WorkspaceTrust::Trusted);
+    let mut harness = Harness::with_daemon(factory, daemon, 120, 30);
+    harness
+        .wait_until("the attach skill seed", |_, daemon| {
+            daemon.skills_list_requests() == 1
+        })
+        .await;
+    let seeded = 1;
+
+    harness.type_text("/trust").await;
+    harness.enter().await;
+    harness
+        .wait_until("the trusted picker", |frames, _| {
+            frames
+                .last()
+                .is_some_and(|frame| frame.panel_kind == Some(PanelKind::Trust))
+        })
+        .await;
+    harness.press(KeyCode::Down, KeyModifiers::NONE).await;
+    harness.enter().await;
+    harness
+        .wait_until("the applied trust note", |frames, _| {
+            frames
+                .last()
+                .is_some_and(|frame| frame.text.contains("applies from the next turn"))
+        })
+        .await;
+    harness
+        .wait_until("the trust-triggered skill query", |_, daemon| {
+            daemon.skills_list_requests() == seeded + 1
+        })
+        .await;
+    harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
 async fn ac4_default_enter_keeps_the_current_trust_and_writes_nothing() {
     let (factory, daemon) = fake_with_workspace_trust(WorkspaceTrust::Untrusted);
     let mut harness = Harness::with_daemon(factory, daemon, 120, 30);
@@ -102,6 +139,7 @@ async fn ac4_a_failed_update_reports_the_failure_and_no_success() {
     let mut harness = Harness::with_daemon(factory, daemon, 120, 30);
     harness.run_until_quiet().await;
     dismiss_startup_prompt(&mut harness).await;
+    let seeded = harness.daemon.skills_list_requests();
     harness.type_text("/trust").await;
     harness.enter().await;
     harness
@@ -124,6 +162,11 @@ async fn ac4_a_failed_update_reports_the_failure_and_no_success() {
     assert!(
         !harness.frames_contain("applies from the next turn"),
         "a failed update must not claim the change applies"
+    );
+    assert_eq!(
+        harness.daemon.skills_list_requests(),
+        seeded,
+        "a failed update must not re-query"
     );
     harness.close_input();
 }
