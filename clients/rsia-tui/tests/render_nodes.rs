@@ -1092,3 +1092,150 @@ fn a_provider_retry_warning_renders_the_bang_glyph() {
         "warning glyph missing: {text}"
     );
 }
+
+fn compaction_node(summary: &str, tokens_before: u64) -> UiNode {
+    UiNode {
+        id: UiNodeId("compaction:fixture".to_string()),
+        seq: 0,
+        turn_id: None,
+        created_at: Timestamp::from_millis(0),
+        revision: 1,
+        kind: UiNodeKind::Compaction {
+            summary: summary.to_string(),
+            tokens_before,
+            custom_instructions: None,
+        },
+    }
+}
+
+fn flat(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+#[test]
+fn a_compaction_row_is_one_line_below_all_detail() {
+    let expected = "◆ Context compacted · 123456 tokens before";
+    let node = compaction_node("Goal: keep the reply short", 123_456);
+    for detail in [DetailLevel::Overview, DetailLevel::Details] {
+        let lines = node_lines(&node, detail, 80, false, None);
+        assert_eq!(lines.len(), 1, "{detail:?}");
+        assert_eq!(text_of(&lines), expected, "{detail:?}");
+    }
+
+    let zero = compaction_node("", 0);
+    assert_eq!(
+        text_of(&node_lines(&zero, DetailLevel::Overview, 80, false, None)),
+        "◆ Context compacted · 0 tokens before"
+    );
+    let huge = compaction_node("", u64::MAX);
+    assert_eq!(
+        text_of(&node_lines(&huge, DetailLevel::Overview, 80, false, None)),
+        "◆ Context compacted · 18446744073709551615 tokens before"
+    );
+
+    let mut custom = compaction_node("Goal: hidden", 12);
+    if let UiNodeKind::Compaction {
+        custom_instructions,
+        ..
+    } = &mut custom.kind
+    {
+        *custom_instructions = Some("do not show me".to_string());
+    }
+    let text = text_of(&node_lines(&custom, DetailLevel::All, 80, false, None));
+    assert_eq!(text, "◆ Context compacted · 12 tokens before\nGoal: hidden");
+}
+
+#[test]
+fn all_detail_shows_the_compaction_summary_as_plain_text() {
+    let summary = "Goal: keep the reply short\n# Next\n- run the tests";
+    let node = compaction_node(summary, 123_456);
+    let lines = node_lines(&node, DetailLevel::All, 80, false, None);
+    assert_eq!(lines.len(), 4);
+    assert_eq!(
+        text_of(&lines),
+        format!("◆ Context compacted · 123456 tokens before\n{summary}")
+    );
+    // Plain text: the Markdown heading marker is preserved literally.
+    assert!(text_of(&lines).contains("# Next"));
+}
+
+#[test]
+fn an_empty_compaction_summary_adds_no_rows() {
+    for summary in ["", "   ", "\n\t\n"] {
+        let node = compaction_node(summary, 7);
+        let lines = node_lines(&node, DetailLevel::All, 80, false, None);
+        assert_eq!(lines.len(), 1, "{summary:?}");
+        assert_eq!(
+            text_of(&lines),
+            "◆ Context compacted · 7 tokens before",
+            "{summary:?}"
+        );
+    }
+
+    let trailing = compaction_node("Goal: only\n", 7);
+    let lines = node_lines(&trailing, DetailLevel::All, 80, false, None);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(
+        text_of(&lines),
+        "◆ Context compacted · 7 tokens before\nGoal: only"
+    );
+
+    let interior = compaction_node("a\n\nb", 7);
+    let lines = node_lines(&interior, DetailLevel::All, 80, false, None);
+    assert_eq!(lines.len(), 4);
+    assert_eq!(
+        text_of(&lines),
+        "◆ Context compacted · 7 tokens before\na\n\nb"
+    );
+}
+
+#[test]
+fn a_narrow_width_keeps_one_logical_compaction_row() {
+    let node = compaction_node("Goal: hidden", 123_456);
+    for detail in [DetailLevel::Overview, DetailLevel::Details] {
+        let lines = node_lines(&node, detail, 20, false, None);
+        assert_eq!(lines.len(), 1, "{detail:?}");
+    }
+
+    let mut view = view_with_nodes(vec![node]);
+    let text = headless_text(&view, 20, 24);
+    // Soft wrapping splits the title mid-word at this width; drop all
+    // whitespace (including the inserted left padding) to see it whole.
+    assert!(
+        flat(&text).contains("Contextcompacted"),
+        "title missing: {text}"
+    );
+    assert!(
+        flat(&text).contains("tokensbefore"),
+        "title missing: {text}"
+    );
+
+    view.detail = DetailLevel::All;
+    let text = headless_text(&view, 20, 24);
+    assert!(
+        flat(&text).contains("Goal:hidden"),
+        "summary missing: {text}"
+    );
+}
+
+#[test]
+fn all_detail_keeps_a_long_summary_without_panicking() {
+    let summary = format!("Goal: keep the reply short\n{}", "x".repeat(400));
+    let node = compaction_node(&summary, 123_456);
+    let mut view = view_with_nodes(vec![node]);
+    view.detail = DetailLevel::All;
+    let text = headless_text(&view, 40, 100);
+    let squashed = flat(&text);
+    assert!(
+        squashed.contains("Contextcompacted"),
+        "title missing: {text}"
+    );
+    assert!(
+        squashed.contains("Goal:keepthereplyshort"),
+        "summary missing: {text}"
+    );
+    assert!(
+        squashed.contains(&"x".repeat(400)),
+        "long line truncated: {text}"
+    );
+}
