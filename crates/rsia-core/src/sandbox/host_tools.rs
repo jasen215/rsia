@@ -47,7 +47,7 @@ impl HostTools {
 
 /// Returns `dir.join(name)` for the first `dir`, in order, that holds an
 /// executable `name`.
-fn find(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+pub(crate) fn find(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     dirs.iter()
         .map(|dir| dir.join(name))
         .find(|candidate| is_executable_file(candidate))

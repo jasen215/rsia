@@ -11,9 +11,6 @@ use std::time::Duration;
 /// The subcommand the git SSH command invokes.
 pub const SUBCOMMAND: &str = "__sandbox-connect";
 
-/// The fixed exit code for every helper failure.
-const FAILURE_EXIT: u8 = 125;
-
 /// The fixed stderr prefix for every helper failure.
 const STDERR_PREFIX: &str = "rsia-connect:";
 
@@ -26,13 +23,7 @@ const HEAD_MAX_BYTES: usize = 8 * 1024;
 /// Run the helper; `args` starts at the target host.
 #[must_use]
 pub fn run_blocking(args: &[String]) -> u8 {
-    match run(args) {
-        Ok(()) => 0,
-        Err(reason) => {
-            eprintln!("{STDERR_PREFIX} {reason}");
-            FAILURE_EXIT
-        }
-    }
+    super::run_hidden(STDERR_PREFIX, run(args))
 }
 
 fn run(args: &[String]) -> Result<(), &'static str> {
@@ -84,7 +75,7 @@ fn authority(host: &str, port: &str) -> Option<String> {
 }
 
 /// Parse one decimal port, rejecting zero and non-digits.
-fn parse_port(port: &str) -> Option<u16> {
+pub(crate) fn parse_port(port: &str) -> Option<u16> {
     if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }

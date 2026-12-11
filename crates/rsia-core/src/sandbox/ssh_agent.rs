@@ -23,6 +23,23 @@ pub const HELPER_PATH_MAX: usize = 1024;
 /// The largest host `known_hosts` file the daemon copies.
 pub const MAX_KNOWN_HOSTS_BYTES: u64 = 1024 * 1024;
 
+/// The execution-private directory that holds the `ssh` wrapper, relative to
+/// the execution home.
+pub const WRAPPER_DIR: &str = ".rsia/bin";
+
+/// The `ssh` wrapper's file name.
+pub const WRAPPER_NAME: &str = "ssh";
+
+/// The hidden `rsia` subcommand the wrapper invokes.
+pub const SSH_SUBCOMMAND: &str = "__sandbox-ssh";
+
+/// The absolute `ssh` paths to prefer over `PATH`, in order.
+pub const SSH_CANDIDATES: &[&str] = &[
+    "/usr/bin/ssh",
+    "/opt/homebrew/bin/ssh",
+    "/usr/local/bin/ssh",
+];
+
 /// The host paths an execution needs for SSH.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostSsh {
@@ -152,33 +169,117 @@ async fn serve(listener: tokio::net::UnixListener, host: PathBuf, expected_uid: 
     }
 }
 
-/// Whether `helper` can be embedded in the SSH command without shell quoting.
+/// Whether `path` can be embedded in the SSH command without shell quoting.
 #[must_use]
-pub fn helper_is_usable(helper: &Path) -> bool {
-    let Some(text) = helper.to_str() else {
+pub fn path_is_embeddable(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
         return false;
     };
-    helper.is_absolute()
+    path.is_absolute()
         && text.len() <= HELPER_PATH_MAX
         && text.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'+' | b'-')
         })
 }
 
-/// The one-line `core.sshCommand` value for `helper`, when its path is usable.
+/// The one-line `core.sshCommand` value for `helper` and `ssh`, when both
+/// paths are usable.
+///
+/// `ssh` must be the resolved real binary, not the wrapper: git runs this
+/// value through a shell whose `PATH` puts the wrapper first.
+///
+/// Keep the proxy, host-key, and agent options in lockstep with the CLI's
+/// `sandbox_ssh` helper.
 #[must_use]
-pub fn command(helper: &Path) -> Option<String> {
-    if !helper_is_usable(helper) {
+pub fn command(helper: &Path, ssh: &Path) -> Option<String> {
+    // The real `ssh` starts a shell fragment, so it must pass the same
+    // shell-safe check as the helper path.
+    if !path_is_embeddable(helper) || !path_is_embeddable(ssh) {
         return None;
     }
     Some(format!(
-        "ssh -F /dev/null -o BatchMode=yes -o PreferredAuthentications=publickey \
+        "{} -F /dev/null -o BatchMode=yes -o PreferredAuthentications=publickey \
          -o IdentityFile=none -o StrictHostKeyChecking=yes -o UpdateHostKeys=no \
          -o GlobalKnownHostsFile=/dev/null \
          -o UserKnownHostsFile=\"$HOME/{KNOWN_HOSTS_NAME}\" \
          -o ProxyCommand='{} {HELPER_SUBCOMMAND} %h %p'",
+        ssh.display(),
         helper.display()
     ))
+}
+
+/// The fixed `sh` script that hands bare `ssh` to the hidden helper.
+///
+/// Returns `None` when `helper` cannot be embedded without shell quoting.
+#[must_use]
+pub fn wrapper_script(helper: &Path) -> Option<String> {
+    if !path_is_embeddable(helper) {
+        return None;
+    }
+    Some(format!(
+        "#!/bin/sh\nexec '{}' {SSH_SUBCOMMAND} \"$@\"\n",
+        helper.display()
+    ))
+}
+
+/// Write the `ssh` wrapper into `home`'s private [`WRAPPER_DIR`].
+///
+/// The directory and file are owner-only. Any partial write is removed before
+/// the error is returned.
+///
+/// # Errors
+///
+/// Returns an error when `helper` is unusable, a directory or file cannot be
+/// created or written, or the platform has no Unix permissions (non-Unix).
+pub fn write_wrapper(home: &Path, helper: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let script = wrapper_script(helper)
+            .ok_or_else(|| invalid("the helper path cannot be embedded in the wrapper"))?;
+        let bin = home.join(WRAPPER_DIR);
+        let dir = bin
+            .parent()
+            .ok_or_else(|| invalid("the wrapper directory has no parent"))?;
+        let wrapper = bin.join(WRAPPER_NAME);
+        super::backend::create_private_dir(dir)?;
+        super::backend::create_private_dir(&bin)?;
+        write_private(&wrapper, script.as_bytes(), 0o700)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (home, helper);
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+}
+
+/// Resolve the real `ssh` binary, preferring [`SSH_CANDIDATES`] over `PATH`.
+///
+/// `PATH` entries are used only when absolute, and any entry equal to
+/// `skip_dir` (the execution's wrapper directory) is ignored.
+#[must_use]
+pub fn resolve_ssh(path: Option<&std::ffi::OsStr>, skip_dir: Option<&Path>) -> Option<PathBuf> {
+    resolve_ssh_with(
+        SSH_CANDIDATES.iter().copied().map(Path::new),
+        path,
+        skip_dir,
+    )
+}
+
+fn resolve_ssh_with<'a>(
+    candidates: impl IntoIterator<Item = &'a Path>,
+    path: Option<&std::ffi::OsStr>,
+    skip_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    for candidate in candidates {
+        if crate::command_profile::is_executable_file(candidate) {
+            return Some(candidate.to_path_buf());
+        }
+    }
+    let dirs: Vec<PathBuf> = std::env::split_paths(path?)
+        .filter(|entry| entry.is_absolute())
+        .filter(|entry| skip_dir.is_none_or(|skip| skip != entry.as_path()))
+        .collect();
+    super::host_tools::find(&dirs, WRAPPER_NAME)
 }
 
 /// Copy a host `known_hosts` file into the execution's private home.
@@ -202,200 +303,40 @@ pub fn copy_known_hosts(source: &Path, dest: &Path) -> std::io::Result<()> {
     if body.len() as u64 > MAX_KNOWN_HOSTS_BYTES {
         return Err(invalid("known_hosts exceeds the size limit"));
     }
-    let result = write_private(dest, &body);
-    if result.is_err() {
-        let _ = std::fs::remove_file(dest);
-    }
-    result
+    write_private(dest, &body, 0o600)
 }
 
 fn invalid(message: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message)
 }
 
-fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
+/// Write `body` to a new owner-only file with `mode`.
+///
+/// A failed write is removed; an existing file is never replaced.
+fn write_private(path: &Path, body: &[u8], mode: u32) -> std::io::Result<()> {
+    let _ = mode;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+        options.mode(mode);
     }
     let mut file = options.open(path)?;
-    file.write_all(body)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let result: std::io::Result<()> = (|| {
+        file.write_all(body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
     }
-    Ok(())
+    result
 }
 
 #[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt as _;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-    #[test]
-    fn the_wire_identifiers_are_frozen() {
-        assert_eq!(SOCKET_NAME, ".a");
-        assert_eq!(KNOWN_HOSTS_NAME, "known_hosts");
-        assert_eq!(HELPER_SUBCOMMAND, "__sandbox-connect");
-        assert_eq!(MAX_KNOWN_HOSTS_BYTES, 1_048_576);
-    }
-
-    #[test]
-    fn the_helper_path_charset_rejects_shell_metacharacters() {
-        for bad in [
-            "/opt/my rsia",
-            "/opt/rsia'x",
-            "/opt/$rsia",
-            "/opt/rsia;x",
-            "/opt/rsia%h",
-            "/opt/rsia\"x",
-            "/opt/rsia\\x",
-            "rsia",
-            "",
-        ] {
-            assert!(command(Path::new(bad)).is_none(), "{bad}");
-        }
-        assert!(command(Path::new("/opt/rsia-1.2_3+4/x")).is_some());
-    }
-
-    #[test]
-    fn the_ssh_command_pins_every_isolation_option() {
-        assert_eq!(
-            command(Path::new("/opt/rsia")).unwrap(),
-            "ssh -F /dev/null -o BatchMode=yes -o PreferredAuthentications=publickey -o IdentityFile=none -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=\"$HOME/known_hosts\" -o ProxyCommand='/opt/rsia __sandbox-connect %h %p'"
-        );
-    }
-
-    #[tokio::test]
-    async fn bytes_flow_between_the_sandbox_client_and_the_host_agent() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = dir.path().join("host.sock");
-        let host_listener = tokio::net::UnixListener::bind(&host).unwrap();
-        let host_task = tokio::spawn(async move {
-            let (mut stream, _) = host_listener.accept().await.unwrap();
-            let mut buffer = [0_u8; 5];
-            stream.read_exact(&mut buffer).await.unwrap();
-            stream.write_all(&buffer).await.unwrap();
-        });
-        let relay_path = dir.path().join(".a");
-        let _relay = spawn(&relay_path, host).await.unwrap();
-        let mut client = tokio::net::UnixStream::connect(&relay_path).await.unwrap();
-        client.write_all(b"hello").await.unwrap();
-        let mut got = [0_u8; 5];
-        client.read_exact(&mut got).await.unwrap();
-        assert_eq!(&got, b"hello");
-        host_task.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_second_connection_is_served_after_the_first_closes() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = dir.path().join("host.sock");
-        let host_listener = tokio::net::UnixListener::bind(&host).unwrap();
-        let host_task = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (mut stream, _) = host_listener.accept().await.unwrap();
-                let mut byte = [0_u8; 1];
-                stream.read_exact(&mut byte).await.unwrap();
-                stream.write_all(&byte).await.unwrap();
-            }
-        });
-        let relay_path = dir.path().join(".a");
-        let _relay = spawn(&relay_path, host).await.unwrap();
-        for byte in *b"ab" {
-            let mut client = tokio::net::UnixStream::connect(&relay_path).await.unwrap();
-            client.write_all(&[byte]).await.unwrap();
-            let mut got = [0_u8; 1];
-            client.read_exact(&mut got).await.unwrap();
-            assert_eq!(got, [byte]);
-        }
-        host_task.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn the_peer_uid_matches_the_current_process() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s.sock");
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        let client = tokio::net::UnixStream::connect(&path).await.unwrap();
-        let (server, _) = listener.accept().await.unwrap();
-        assert_eq!(peer_uid(&server).unwrap(), current_uid());
-        drop(client);
-    }
-
-    #[tokio::test]
-    async fn a_connection_from_a_different_expected_uid_is_closed_without_forwarding() {
-        let dir = tempfile::tempdir().unwrap();
-        let host_path = dir.path().join("host.sock");
-        let _host = tokio::net::UnixListener::bind(&host_path).unwrap();
-        let relay_path = dir.path().join("relay.sock");
-        let relay = tokio::net::UnixListener::bind(&relay_path).unwrap();
-        let task = tokio::spawn(serve(relay, host_path, current_uid().wrapping_add(1)));
-        let mut client = tokio::net::UnixStream::connect(&relay_path).await.unwrap();
-        client.write_all(b"ping").await.unwrap();
-        let mut buf = [0_u8; 4];
-        let read =
-            tokio::time::timeout(std::time::Duration::from_secs(1), client.read(&mut buf)).await;
-        assert!(
-            read.is_err() || read.unwrap().unwrap_or(0) == 0,
-            "the relay must close, not echo"
-        );
-        task.abort();
-    }
-
-    #[tokio::test]
-    async fn the_relay_socket_is_owner_only_and_removed_on_drop() {
-        let dir = tempfile::tempdir().unwrap();
-        let relay_path = dir.path().join(".a");
-        let relay = spawn(&relay_path, dir.path().join("unused.sock"))
-            .await
-            .unwrap();
-        let mode = std::fs::metadata(&relay_path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-        drop(relay);
-        assert!(!relay_path.exists());
-    }
-
-    #[test]
-    fn a_valid_known_hosts_file_is_copied_with_owner_only_mode() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("known_hosts");
-        std::fs::write(&source, b"host ssh-ed25519 AAAA\n").unwrap();
-        let dest = dir.path().join("copy");
-        copy_known_hosts(&source, &dest).unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), b"host ssh-ed25519 AAAA\n");
-        let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
-
-    #[test]
-    fn a_missing_or_oversized_known_hosts_file_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("copy");
-        assert!(copy_known_hosts(&dir.path().join("missing"), &dest).is_err());
-        assert!(!dest.exists());
-        let source = dir.path().join("big");
-        std::fs::write(
-            &source,
-            vec![b'a'; usize::try_from(MAX_KNOWN_HOSTS_BYTES + 1).unwrap()],
-        )
-        .unwrap();
-        assert!(copy_known_hosts(&source, &dest).is_err());
-        assert!(!dest.exists());
-        assert!(copy_known_hosts(dir.path(), &dest).is_err());
-    }
-
-    #[test]
-    fn the_static_probe_returns_its_paths() {
-        let host = HostSsh {
-            auth_sock: Some(PathBuf::from("/agent.sock")),
-            known_hosts: Some(PathBuf::from("/known_hosts")),
-        };
-        assert_eq!(host.probe(), host);
-    }
-}
+mod tests;

@@ -141,6 +141,11 @@ pub struct SshEnv<'a> {
     pub command: &'a str,
     /// The absolute sandbox path of the per-execution agent relay.
     pub auth_sock: &'a str,
+    /// The sandbox-visible directory holding the private `ssh` wrapper.
+    ///
+    /// It is prepended to the child `PATH`, so a bare `ssh` resolves to the
+    /// wrapper before any host or toolchain binary.
+    pub bin_dir: &'a str,
 }
 
 /// [`sanitize`] with an optional agent identity.
@@ -150,9 +155,9 @@ pub struct SshEnv<'a> {
 /// the agent value wins. `credential_client` is the finished
 /// `credential.helper` value from `credential::helper_value`; when present it
 /// appends one pair at the tail of the command-scope block. `ssh` replaces the
-/// `core.sshCommand` value and injects `SSH_AUTH_SOCK`; it never adds a
-/// command-scope pair. This module never names the client subcommand or quotes
-/// the cli path itself.
+/// `core.sshCommand` value, injects `SSH_AUTH_SOCK`, and prepends its
+/// `bin_dir` to the child `PATH`; it never adds a command-scope pair. This
+/// module never names the client subcommand or quotes the cli path itself.
 #[must_use]
 pub fn sanitize_with_author(
     env: &[(String, String)],
@@ -219,6 +224,15 @@ pub fn sanitize_with_author(
     }
     if let Some(ssh) = ssh {
         kept.push(("SSH_AUTH_SOCK".to_owned(), ssh.auth_sock.to_owned()));
+        // A bare `ssh` in the child must find the wrapper before any host or
+        // toolchain binary. Only SSH-enabled executions get the prefix; every
+        // other entry of the inherited PATH keeps its relative order.
+        // Sandbox backends are Unix-only, so `:` is the child PATH separator.
+        match kept.iter_mut().find(|(key, _)| key == "PATH") {
+            Some((_, value)) if value.is_empty() => *value = ssh.bin_dir.to_owned(),
+            Some((_, value)) => *value = format!("{}:{value}", ssh.bin_dir),
+            None => kept.push(("PATH".to_owned(), ssh.bin_dir.to_owned())),
+        }
     }
     if let Some(author) = git_author {
         kept.extend(
