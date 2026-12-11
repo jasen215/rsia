@@ -444,14 +444,27 @@ fn draw_panel(
     let content_top = top_bar.y.saturating_add(top_bar.height);
     let available_height = status_top.saturating_sub(content_top);
     let body = view::panel::body(view, width);
-    let hint = view::panel::hint(&view.keybindings, PanelMode::Info);
+    let (mode, hint) = if view.panel.is_trust() {
+        (
+            PanelMode::Picker,
+            format!(
+                "automatic context · not file access · {}",
+                view::panel::hint(&view.keybindings, PanelMode::Picker)
+            ),
+        )
+    } else {
+        (
+            PanelMode::Info,
+            view::panel::hint(&view.keybindings, PanelMode::Info),
+        )
+    };
     view::panel::record_viewport(paint_panel(
         buffer,
         status_top,
         view::panel::PanelSpec {
             title: &body.title,
             rows: &body.rows,
-            mode: PanelMode::Info,
+            mode,
             anchor: view.panel.scroll,
             window_start: 0,
             counter_total: body.counter_total,

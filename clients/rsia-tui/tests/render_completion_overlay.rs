@@ -38,7 +38,7 @@ fn a_bare_slash_draws_eight_rows_with_the_first_selected() {
         !text.contains("/copy"),
         "matches past the window are absent"
     );
-    assert!(text.contains("1/14"));
+    assert!(text.contains("1/15"));
     assert!(
         !text.contains("show help for keys and commands |"),
         "the inline hint is gone"
@@ -89,11 +89,11 @@ fn a_long_description_truncates_before_the_count() {
     let mut view = open("/");
     view.completion.selected = 2;
     // The count rides the last visible row, so with the default window the
-    // long `/permissions` description and the `3/14` count share row 7.
+    // long `/permissions` description and the `3/15` count share row 7.
     view.completion.window_start = 0;
     let text = frame_text(&view, 42, 24);
     assert!(text.contains('…'));
-    assert!(text.lines().any(|line| line.ends_with("3/14")));
+    assert!(text.lines().any(|line| line.ends_with("3/15")));
 }
 
 #[test]
@@ -140,7 +140,7 @@ fn a_too_small_terminal_hides_the_overlay_and_restores_it() {
 fn the_count_tracks_the_selection_and_the_window() {
     let mut view = open("/");
     view.completion.selected = 3;
-    assert!(frame_text(&view, 80, 24).contains("4/14"));
+    assert!(frame_text(&view, 80, 24).contains("4/15"));
     view.completion.window_start = 1;
     let text = frame_text(&view, 80, 24);
     assert!(text.contains("› /todos"));

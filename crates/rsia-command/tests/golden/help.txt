@@ -12,6 +12,7 @@ commands
   /attach <path>  attach a local file to the next message
   /effort [off|low|medium|high]  choose the reasoning effort
   /theme [auto|dark|light]  show or set the color theme
+  /trust  show or change workspace trust
 
 skill
   /skill <name> [instruction...]  use a skill with an instruction

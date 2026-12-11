@@ -1873,9 +1873,9 @@ async fn typing_resets_the_selection_and_the_window() {
     harness.type_text("/").await;
     wait_for(&mut harness, "› /help").await;
     harness.press(KeyCode::PageDown, KeyModifiers::NONE).await;
-    // Fourteen matches in an eight-row window: the first page down lands on
-    // the last legal window start (row 6) and keeps the selection's window row.
-    wait_for(&mut harness, "› /config").await;
+    // Fifteen matches in an eight-row window: the first page down lands on
+    // the last legal window start (row 7) and keeps the selection's window row.
+    wait_for(&mut harness, "› /permissions").await;
     assert_eq!(
         harness
             .snapshot()
@@ -1883,7 +1883,7 @@ async fn typing_resets_the_selection_and_the_window() {
             .expect("a frame")
             .completion
             .window_start,
-        6
+        7
     );
     harness.type_text("h").await;
     harness.run_until_quiet().await;
@@ -1936,14 +1936,14 @@ async fn page_keys_move_a_whole_window() {
     harness.type_text("/").await;
     wait_for(&mut harness, "› /help").await;
     harness.press(KeyCode::PageDown, KeyModifiers::NONE).await;
-    wait_for(&mut harness, "› /config").await;
-    assert!(harness.last_frame().contains("7/14"));
+    wait_for(&mut harness, "› /permissions").await;
+    assert!(harness.last_frame().contains("8/15"));
     harness.press(KeyCode::PageDown, KeyModifiers::NONE).await;
     harness.run_until_quiet().await;
-    assert!(harness.last_frame().contains("7/14"));
+    assert!(harness.last_frame().contains("8/15"));
     harness.press(KeyCode::PageUp, KeyModifiers::NONE).await;
     wait_for(&mut harness, "› /help").await;
-    assert!(harness.last_frame().contains("1/14"));
+    assert!(harness.last_frame().contains("1/15"));
     harness.close_input();
 }
 

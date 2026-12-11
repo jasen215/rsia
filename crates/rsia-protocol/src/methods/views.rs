@@ -39,6 +39,16 @@ impl WorkspaceTrust {
             Self::Untrusted => "untrusted",
         }
     }
+
+    /// The other trust state. A trust toggle has exactly two states, so the
+    /// picker's "change" choice and the write target derive from one place.
+    #[must_use]
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Trusted => Self::Untrusted,
+            Self::Untrusted => Self::Trusted,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

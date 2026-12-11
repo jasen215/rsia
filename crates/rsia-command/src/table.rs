@@ -1,4 +1,4 @@
-//! The fixed v0.1.2 command table, C01 to C13 with C10 retired (spec
+//! The fixed v0.1.2 command table, C01 to C14 with C10 retired (spec
 //! 60.1 §3.1, spec 60.18 v1.8, spec 60.22); C11 and C12 keep their numbers.
 //!
 //! [`COMMANDS`] is the single source of truth for names, aliases, arity,
@@ -113,7 +113,7 @@ pub struct CommandDescriptor {
     pub category: Category,
 }
 
-/// The fixed table, C01 to C13 with C10 retired; C11 and C12 keep their numbers.
+/// The fixed table, C01 to C14 with C10 retired; C11 and C12 keep their numbers.
 /// Order is part of the contract.
 pub const COMMANDS: &[CommandDescriptor] = &[
     CommandDescriptor {
@@ -297,6 +297,19 @@ pub const COMMANDS: &[CommandDescriptor] = &[
         execution: Execution::ClientLocal,
         hidden: false,
         category: Category::View,
+    },
+    CommandDescriptor {
+        name: "trust",
+        aliases: &[],
+        description: "show or change workspace trust",
+        argument_hint: None,
+        argument_choices: &[],
+        takes_argument: false,
+        arity: Arity::None,
+        surfaces: &[Surface::Tui],
+        execution: Execution::Protocol,
+        hidden: false,
+        category: Category::Config,
     },
 ];
 

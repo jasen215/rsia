@@ -339,7 +339,7 @@ fn ac3_a_subagent_falls_back_to_the_parent_session_request() {
 }
 
 #[test]
-fn ac3_an_untrusted_child_cannot_inherit_danger() {
+fn ac2_an_untrusted_child_inherits_the_profile_like_a_trusted_child() {
     let fixture = Fixture::new();
     let workspace = fixture
         .registry
@@ -370,5 +370,8 @@ fn ac3_an_untrusted_child_cannot_inherit_danger() {
             },
         )
         .expect("child start");
-    assert_eq!(start.build.context.permission_preset(), "read-only");
+    assert_eq!(
+        start.build.context.permission_preset(),
+        "danger-full-access"
+    );
 }

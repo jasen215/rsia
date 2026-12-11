@@ -84,12 +84,13 @@ pub fn context(view: &TuiState, replay_active: bool) -> KeyContext {
     KeyContext {
         approval_open: view.page.facts.pending_interaction.is_some(),
         // A panel owns input through the picker layer; `panel_info` narrows it
-        // to the read-only variant. The Todo and Help toggles read `panel_info`
-        // instead of a legacy layer flag.
+        // to the read-only variant. The trust panel stays a picker so Enter
+        // resolves to `PickerAccept`. The Todo and Help toggles read
+        // `panel_info` instead of a legacy layer flag.
         picker_open: view.picker.open || view.panel.open,
         model_picker_open: view.model_picker.open,
         effort_picker_open: view.effort_picker.open,
-        panel_info: view.panel.open && !view.picker.open,
+        panel_info: view.panel.open && !view.panel.is_trust() && !view.picker.open,
         replay_active,
         help_open: false,
         todo_open: false,
