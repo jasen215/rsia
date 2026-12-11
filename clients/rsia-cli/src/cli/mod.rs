@@ -43,7 +43,7 @@ pub use cron::{CronAddOptions, CronCommand, CronEditOptions};
 pub use entry::parse_args;
 pub use global::{ApprovalPolicy, GlobalArgs, OutputFlags, OutputMode, default_for_tty};
 pub use goal::GoalCommand;
-pub use workspace::WorkspaceCommand;
+pub use workspace::{AuthorizationLifetimeArg, WorkspaceCommand};
 
 /// A command line the CLI cannot parse.
 #[derive(Debug, Clone, PartialEq, Eq)]

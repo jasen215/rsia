@@ -210,6 +210,7 @@ fn shared_from_document(
         provider_builder: builder,
         provider_test_cache: Arc::new(TestCache::new()),
         workspace_leases,
+        write_authorizations: None,
         turn: None,
         estop,
         sandbox,

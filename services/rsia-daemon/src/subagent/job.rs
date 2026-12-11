@@ -74,6 +74,8 @@ pub struct JobPlan {
     /// The parent turn's channel conversation, inherited by the child so a
     /// delegated approval reaches the same Owner.
     pub parent_approval_key: Option<rsia_channel::ConversationKey>,
+    /// Whether the parent turn was started by the local operator.
+    pub parent_local_operator: bool,
     /// The parent cancellation the child follows.
     pub parent_cancel: rsia_extension::CancelToken,
 }
@@ -158,6 +160,7 @@ pub async fn run_job(runtime: Arc<TurnRuntime>, plan: JobPlan) -> JobOutcome {
             inherited_group_audit: plan.inherited_group_audit.clone(),
             inherited_security_profile: plan.parent_security_profile,
             approval_key: plan.parent_approval_key.clone(),
+            local_operator: plan.parent_local_operator,
             provider_override: Some((plan.provider_config.provider_id.clone(), plan.model.clone())),
             ..TurnStartOptions::default()
         },
@@ -214,6 +217,7 @@ pub async fn run_job(runtime: Arc<TurnRuntime>, plan: JobPlan) -> JobOutcome {
         group_audit: parts.group_audit.clone(),
         security_profile: SecurityProfile::parse(parts.build.context.permission_preset()),
         approval_key: parts.approval_key.clone(),
+        local_operator: parts.build.context.local_operator(),
         completion: Some(Arc::clone(&sink)),
         delegate: None,
     });
@@ -288,6 +292,7 @@ pub async fn run_job(runtime: Arc<TurnRuntime>, plan: JobPlan) -> JobOutcome {
                     // delegated call under an `inherit` group reaches the Owner.
                     approval_key: parts.approval_key.as_ref(),
                     client_env: None,
+                    write_authorizations: &runtime.write_authorizations,
                 },
             )
             .await

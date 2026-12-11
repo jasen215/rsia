@@ -1,9 +1,9 @@
 use rsia_command::{Arity, COMMANDS, Category, Execution, Surface, find, resolve, usage};
 
 #[test]
-fn trust_is_the_last_row_and_theme_keeps_its_choices() {
+fn write_auth_is_the_last_row_and_theme_keeps_its_choices() {
     let row = COMMANDS.last().expect("a row");
-    assert_eq!(row.name, "trust");
+    assert_eq!(row.name, "write-auth");
     assert_eq!(row.arity, Arity::None);
     assert_eq!(row.execution, Execution::Protocol);
     assert_eq!(row.category, Category::Config);
@@ -36,7 +36,9 @@ fn ac1_the_table_is_in_the_fixed_60_1_order() {
             // C13 `/theme` (spec 60.22); C11 and C12 keep their numbers.
             "theme",
             // C14 `/trust` (spec 249).
-            "trust"
+            "trust",
+            // `/write-auth` (spec 250).
+            "write-auth"
         ]
     );
     assert_eq!(
@@ -56,6 +58,7 @@ fn ac1_the_table_is_in_the_fixed_60_1_order() {
             Category::Skill,
             Category::Config,
             Category::View,
+            Category::Config,
             Category::Config,
         ]
     );
@@ -164,6 +167,7 @@ fn ac1_usage_is_exact() {
             "/effort [off|low|medium|high]",
             "/theme [auto|dark|light]",
             "/trust",
+            "/write-auth",
         ]
     );
 }

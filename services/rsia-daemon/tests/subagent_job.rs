@@ -215,6 +215,7 @@ impl JobFixture {
             inherited_group_audit: self.group_audit.clone(),
             parent_security_profile: None,
             parent_approval_key: None,
+            parent_local_operator: true,
             parent_cancel: self.cancel.clone(),
         }
     }

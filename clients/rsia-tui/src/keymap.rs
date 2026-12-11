@@ -90,7 +90,10 @@ pub fn context(view: &TuiState, replay_active: bool) -> KeyContext {
         picker_open: view.picker.open || view.panel.open,
         model_picker_open: view.model_picker.open,
         effort_picker_open: view.effort_picker.open,
-        panel_info: view.panel.open && !view.panel.is_trust() && !view.picker.open,
+        panel_info: view.panel.open
+            && !view.panel.is_trust()
+            && !view.panel.is_write_auth()
+            && !view.picker.open,
         replay_active,
         help_open: false,
         todo_open: false,

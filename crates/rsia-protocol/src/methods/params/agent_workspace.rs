@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentId, WorkspaceId};
+use crate::{
+    AgentId, SessionId, WorkspaceId, WriteAuthorizationAction, WriteAuthorizationLifetime,
+};
 
 use super::Params;
 use crate::methods::common::{Capability, Cursor, Field};
@@ -214,6 +216,44 @@ impl Params for WorkspaceReorderParams {
         Field {
             name: "expected_revision",
             required: true,
+        },
+    ];
+}
+
+/// `workspace.write_authorization`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceWriteAuthorizationParams {
+    pub handle: String,
+    pub action: WriteAuthorizationAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<WriteAuthorizationLifetime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+}
+
+impl Params for WorkspaceWriteAuthorizationParams {
+    const FIELDS: &'static [Field] = &[
+        Field {
+            name: "handle",
+            required: true,
+        },
+        Field {
+            name: "action",
+            required: true,
+        },
+        Field {
+            name: "lifetime",
+            required: false,
+        },
+        Field {
+            name: "expires_in_seconds",
+            required: false,
+        },
+        Field {
+            name: "session_id",
+            required: false,
         },
     ];
 }

@@ -289,6 +289,14 @@ struct BuildOverrides {
     by_id: BTreeMap<String, Arc<dyn Provider>>,
     /// The compaction policy the turn runtime is built with, or the default.
     compaction: Option<rsia_core::context::compaction::CompactionPolicy>,
+    /// When set, the turn context reports workspace write authorization
+    /// through a service over this clock, so `security.status` carries the
+    /// posture fields. `None` keeps the no-service default every other fixture
+    /// relies on.
+    write_authorizations_clock: Option<Arc<dyn rsia_core::turn::Clock>>,
+    /// Corrupt the authorization document before the service opens, so every
+    /// check reports `unavailable`.
+    unavailable_write_authorizations: bool,
 }
 
 /// The three ways a fixture session can be bound to a workspace.
@@ -514,6 +522,50 @@ impl Fixture {
         Self::build_routed(config, providers, Some(policy))
     }
 
+    /// A fixture whose turn context reports workspace write authorization
+    /// through a service over `clock`.
+    ///
+    /// The service is the same instance `runtime.write_authorizations` names,
+    /// so a test grants or revokes through it and then reads the result from
+    /// `security.status { session_id }`. Without this constructor the context
+    /// has no service and the four posture fields stay absent.
+    pub fn new_with_write_authorizations(
+        turns: Vec<ScriptedTurn>,
+        clock: Arc<dyn rsia_core::turn::Clock>,
+    ) -> Self {
+        Self::build_with(
+            Some(turns),
+            true,
+            None,
+            None,
+            None,
+            BuildOverrides {
+                write_authorizations_clock: Some(clock),
+                ..BuildOverrides::default()
+            },
+        )
+    }
+
+    /// [`Self::new_with_write_authorizations`] with a corrupt authorization
+    /// document, so every check reports `unavailable`.
+    pub fn new_with_unavailable_write_authorizations(
+        turns: Vec<ScriptedTurn>,
+        clock: Arc<dyn rsia_core::turn::Clock>,
+    ) -> Self {
+        Self::build_with(
+            Some(turns),
+            true,
+            None,
+            None,
+            None,
+            BuildOverrides {
+                write_authorizations_clock: Some(clock),
+                unavailable_write_authorizations: true,
+                ..BuildOverrides::default()
+            },
+        )
+    }
+
     /// The routed build both public constructors delegate to.
     fn build_routed(
         config: &str,
@@ -638,6 +690,8 @@ impl Fixture {
             config: config_text,
             by_id,
             compaction: compaction_policy,
+            write_authorizations_clock,
+            unavailable_write_authorizations,
         }: BuildOverrides,
     ) -> Self {
         let root = temp_root();
@@ -764,12 +818,33 @@ impl Fixture {
             Arc::clone(&index),
         ));
         let registry_port: Arc<dyn Registry> = registry.clone();
-        let context = Arc::new(rsia_daemon::TurnContextService::new(
+        let write_authorization_clock: Arc<dyn rsia_core::turn::Clock> = write_authorizations_clock
+            .clone()
+            .unwrap_or_else(|| Arc::new(SystemClock));
+        if unavailable_write_authorizations {
+            // The service reads the document once in `open`, so the corruption
+            // must land first.
+            let path = paths.workspace_write_authorizations();
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("the state directory");
+            }
+            std::fs::write(&path, b"{ this is not json").expect("the corrupt document");
+        }
+        let write_authorizations = Arc::new(rsia_daemon::WriteAuthorizationService::open(
+            &paths,
+            Arc::clone(&registry) as Arc<dyn Registry>,
+            write_authorization_clock,
+        ));
+        let mut context = rsia_daemon::TurnContextService::new(
             paths.clone(),
             Arc::clone(&index),
             Arc::clone(&registry_port),
             context_store as Arc<dyn TurnContextStore>,
-        ));
+        );
+        if write_authorizations_clock.is_some() {
+            context = context.with_write_authorizations(Arc::clone(&write_authorizations));
+        }
+        let context = Arc::new(context);
         let events: Arc<dyn EventStore> = match fail_on {
             Some(fail_on) => Arc::new(FailingStore::new(
                 Arc::clone(&store) as Arc<dyn EventStore>,
@@ -883,6 +958,7 @@ impl Fixture {
             session_warnings: Arc::new(rsia_daemon::turn::SessionWarningTracker::new()),
             idempotency: Arc::new(SqliteIdempotencyStore::new(Arc::clone(&index))),
             config: Arc::clone(&config),
+            write_authorizations,
             clock,
             ids: Arc::new(UlidIdSource),
             log: Arc::clone(&log),
@@ -1302,6 +1378,7 @@ impl Fixture {
             provider_builder: Arc::clone(&self.provider_builder),
             provider_test_cache: Arc::new(TestCache::new()),
             workspace_leases: Arc::clone(&self.leases),
+            write_authorizations: Some(Arc::clone(&self.runtime.write_authorizations)),
             turn: with_turn.then(|| Arc::clone(&self.runtime)),
             estop: Arc::new(rsia_daemon::estop::EstopService::new(
                 Arc::clone(&self.index),

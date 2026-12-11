@@ -676,6 +676,12 @@ pub async fn prepare_with_secrets(
             let blob_reader = Arc::new(crate::attachment::AttachmentBlobReader::new(Arc::clone(
                 &attachments,
             )));
+            let write_authorizations =
+                Arc::new(crate::write_authorization::WriteAuthorizationService::open(
+                    &config.paths,
+                    Arc::clone(registry),
+                    Arc::clone(&clock),
+                ));
             Some({
                 let runtime = Arc::new(TurnRuntime {
                     context: Arc::new(
@@ -694,7 +700,8 @@ pub async fn prepare_with_secrets(
                         .with_secrets(Arc::clone(&secrets))
                         .with_oauth(Some(Arc::clone(&oauth)))
                         .with_mcp(Arc::clone(&mcp))
-                        .with_sandbox(Arc::clone(&sandbox)),
+                        .with_sandbox(Arc::clone(&sandbox))
+                        .with_write_authorizations(Arc::clone(&write_authorizations)),
                     ),
                     events,
                     session_models,
@@ -738,6 +745,7 @@ pub async fn prepare_with_secrets(
                     inputs: Arc::new(crate::turn::SessionInputQueue::new()),
                     client_env: Arc::new(crate::client_env::ClientEnvStore::new()),
                     queued_input: std::sync::OnceLock::new(),
+                    write_authorizations,
                 });
                 // The goal round driver consults the same queue through its probe
                 // (spec 145 §3.5, p144 admission rule).
@@ -883,6 +891,11 @@ pub async fn prepare_with_secrets(
         provider_builder,
         provider_test_cache: Arc::new(crate::provider_test::TestCache::new()),
         workspace_leases,
+        // The management method shares the one store the write gate reads, so
+        // a grant it writes is visible to the very next turn.
+        write_authorizations: turn
+            .as_ref()
+            .map(|runtime| Arc::clone(&runtime.write_authorizations)),
         turn,
         estop,
         sandbox,

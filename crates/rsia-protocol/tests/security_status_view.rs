@@ -221,6 +221,10 @@ fn posture_roundtrips_the_frozen_values() {
             sandbox: SandboxMode::WorkspaceWrite,
             approval: ApprovalPolicy::Ask,
             trust: WorkspaceTrust::Untrusted,
+            workspace_write: None,
+            workspace_write_scope: None,
+            workspace_write_expires_at: None,
+            workspace_write_reason: None,
         }),
     };
     let json = serde_json::to_value(&view).unwrap();
@@ -248,6 +252,10 @@ fn posture_reports_the_frozen_trust_and_old_payloads_default_untrusted() {
             sandbox: SandboxMode::ReadOnly,
             approval: ApprovalPolicy::Ask,
             trust: WorkspaceTrust::Untrusted,
+            workspace_write: None,
+            workspace_write_scope: None,
+            workspace_write_expires_at: None,
+            workspace_write_reason: None,
         }),
     };
     let json = serde_json::to_value(&view).unwrap();

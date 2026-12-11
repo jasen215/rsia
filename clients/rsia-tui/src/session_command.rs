@@ -20,10 +20,11 @@ use rsia_client::attachment::PreparedAttachment;
 use rsia_client::{ClientError, ResumeClient, ResumeStatus};
 use rsia_protocol::{
     AddDirParams, AgentId, ApprovalDecision, ApprovalGrantScope, ApprovalId, ApprovalRespondParams,
-    Disposition, ErrorCode, IdempotencyKey, MessageId, ModelCatalogView, SecurityStatusView,
-    SessionId, SessionIdParams, SessionMessage, ShellUserExecView, SkillsList, Timestamp,
-    TurnInput, TurnReceipt, UserShellRunId, WorkspaceId, WorkspaceTrust, WorkspaceUpdateParams,
-    WorkspaceView,
+    DEFAULT_WORKSPACE_AUTHORIZATION_SECONDS, Disposition, ErrorCode, IdempotencyKey, MessageId,
+    ModelCatalogView, SecurityStatusView, SessionId, SessionIdParams, SessionMessage,
+    ShellUserExecView, SkillsList, Timestamp, TurnInput, TurnReceipt, UserShellRunId, WorkspaceId,
+    WorkspaceTrust, WorkspaceUpdateParams, WorkspaceView, WorkspaceWriteAuthorizationParams,
+    WorkspaceWriteAuthorizationView, WriteAuthorizationAction, WriteAuthorizationLifetime,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -128,6 +129,15 @@ pub enum SessionNotice {
     ShellCancelFailed(String),
     /// `workspace.update` finished with the new trust or the failure reason.
     TrustUpdated(Result<WorkspaceTrust, String>),
+    /// `workspace.write_authorization` finished with the accepted action or
+    /// the failure reason.
+    WriteAuthorizationChanged {
+        /// The action the user accepted, so the success notice names it even
+        /// when the daemon's status cannot distinguish a revoke from an
+        /// initial `not_configured` view.
+        action: WriteAuthorizationAction,
+        error: Option<String>,
+    },
 }
 
 /// One accepted `turn.start` receipt.
@@ -187,6 +197,12 @@ enum SessionCommand {
     UpdateTrust {
         workspace: WorkspaceId,
         trust: WorkspaceTrust,
+    },
+    SetWriteAuthorization {
+        workspace: WorkspaceId,
+        action: WriteAuthorizationAction,
+        lifetime: Option<WriteAuthorizationLifetime>,
+        session: Option<SessionId>,
     },
     Request {
         method: &'static str,
@@ -296,6 +312,23 @@ impl SessionCommandSender {
         let _ = self
             .commands
             .send(SessionCommand::UpdateTrust { workspace, trust });
+    }
+
+    /// Writes one workspace write authorization through
+    /// `workspace.write_authorization`.
+    pub fn set_write_authorization(
+        &self,
+        workspace: WorkspaceId,
+        action: WriteAuthorizationAction,
+        lifetime: Option<WriteAuthorizationLifetime>,
+        session: Option<SessionId>,
+    ) {
+        let _ = self.commands.send(SessionCommand::SetWriteAuthorization {
+            workspace,
+            action,
+            lifetime,
+            session,
+        });
     }
 
     /// Sends one protocol request and resolves with its result.
@@ -561,6 +594,24 @@ async fn run(
             }
             SessionCommand::UpdateTrust { workspace, trust } => {
                 let notice = update_trust_notice(&mut client, &workspace, trust).await;
+                if notices.send(notice).await.is_err() {
+                    break;
+                }
+            }
+            SessionCommand::SetWriteAuthorization {
+                workspace,
+                action,
+                lifetime,
+                session,
+            } => {
+                let notice = set_write_authorization_notice(
+                    &mut client,
+                    &workspace,
+                    action,
+                    lifetime,
+                    session,
+                )
+                .await;
                 if notices.send(notice).await.is_err() {
                     break;
                 }
@@ -855,6 +906,51 @@ async fn update_trust_notice(
     match result {
         Ok(view) => SessionNotice::TrustUpdated(Ok(view.trust)),
         Err(error) => SessionNotice::TrustUpdated(Err(error)),
+    }
+}
+
+/// Sends one `workspace.write_authorization` and decodes the status.
+///
+/// A workspace grant that names no expiry gets the seven-day default. A failed
+/// request reports its error; the notice names only the action and the failure.
+async fn set_write_authorization_notice(
+    client: &mut ResumeClient,
+    workspace: &WorkspaceId,
+    action: WriteAuthorizationAction,
+    lifetime: Option<WriteAuthorizationLifetime>,
+    session: Option<SessionId>,
+) -> SessionNotice {
+    let expires_in_seconds = (action == WriteAuthorizationAction::Grant
+        && lifetime == Some(WriteAuthorizationLifetime::Workspace))
+    .then_some(DEFAULT_WORKSPACE_AUTHORIZATION_SECONDS);
+    let result = async {
+        let key = fresh_key()?;
+        let params = serde_json::to_value(WorkspaceWriteAuthorizationParams {
+            handle: workspace.to_string(),
+            action,
+            lifetime,
+            expires_in_seconds,
+            session_id: session,
+        })
+        .map_err(|error| error.to_string())?;
+        let value = client
+            .request("workspace.write_authorization", params, Some(key))
+            .await
+            .map_err(|error| error.to_string())?;
+        serde_json::from_value::<WorkspaceWriteAuthorizationView>(value)
+            .map(|_| ())
+            .map_err(|error| format!("invalid result: {error}"))
+    }
+    .await;
+    match result {
+        Ok(()) => SessionNotice::WriteAuthorizationChanged {
+            action,
+            error: None,
+        },
+        Err(error) => SessionNotice::WriteAuthorizationChanged {
+            action,
+            error: Some(error),
+        },
     }
 }
 

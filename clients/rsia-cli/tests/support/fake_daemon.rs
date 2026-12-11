@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use rsia_protocol::{
     Capability, DaemonCapabilitiesView, ErrorCode, ErrorObject, Notification, Request, Response,
+    WorkspaceWriteAuthorizationView, WriteAuthorizationLifetime, WriteAuthorizationOutcome,
 };
 use serde_json::Value;
 use tokio::io::BufReader;
@@ -325,4 +326,50 @@ fn record(state: &Shared, request: &Request) -> WireRequest {
     };
     state.requests.lock().unwrap().push(wire.clone());
     wire
+}
+
+/// One canned `workspace.write_authorization` view as the daemon serializes it.
+pub fn write_authorization_view(
+    outcome: WriteAuthorizationOutcome,
+    lifetime: Option<WriteAuthorizationLifetime>,
+    expires_at: Option<i64>,
+    reason: Option<&str>,
+) -> Value {
+    serde_json::to_value(WorkspaceWriteAuthorizationView {
+        workspace_write: outcome.as_str().to_string(),
+        scope: "workspace-write".to_string(),
+        lifetime,
+        expires_at,
+        authorization_id: None,
+        reason: reason.map(str::to_string),
+    })
+    .expect("the write authorization view serializes")
+}
+
+/// Answer `workspace.write_authorization` with one canned view per action.
+///
+/// The request itself is still recorded by the listener, so a test can assert
+/// the exact params the CLI sent.
+pub fn on_write_authorization(script: &mut Script, grant: Value, status: Value, revoke: Value) {
+    script.on("workspace.write_authorization", move |request, _| {
+        let action = request
+            .params
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let value = match action {
+            "grant" => &grant,
+            "revoke" => &revoke,
+            _ => &status,
+        };
+        Reply::Value(value.clone())
+    });
+}
+
+/// Refuse every `workspace.write_authorization`, as a remote connection sees it.
+pub fn forbid_write_authorization(script: &mut Script) {
+    script.on("workspace.write_authorization", |_, _| Reply::Error {
+        code: ErrorCode::Forbidden,
+        message: "workspace write authorization is local-operator only".to_string(),
+    });
 }

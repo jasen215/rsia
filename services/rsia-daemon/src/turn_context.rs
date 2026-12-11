@@ -398,6 +398,13 @@ pub struct TurnStartOptions {
     /// The scope resolver fails such a turn closed when it has no frozen row,
     /// and the group prompt shows display paths and the group guidelines.
     pub group_origin: bool,
+    /// Whether the request that started this turn came from the local operator.
+    ///
+    /// The wire `turn.start` path copies `RequestMeta.local_operator`; an
+    /// internal kernel turn sets it explicitly, and a subagent inherits its
+    /// parent's frozen fact. It can only narrow the derived fact: a cron,
+    /// channel, or group turn is never local even when the flag is set.
+    pub local_operator: bool,
     /// The group backlog frozen at dequeue.
     pub group_backlog: Vec<BacklogEntry>,
     /// The channel conversation the turn came from.
@@ -436,6 +443,7 @@ impl Default for TurnStartOptions {
             excluded_tool_prefixes: Vec::new(),
             model_limits: None,
             group_origin: false,
+            local_operator: false,
             group_backlog: Vec::new(),
             approval_key: None,
             sender_id: None,
@@ -529,6 +537,8 @@ pub struct TurnContextService {
     /// so its policy segment states the enforcement, backend, and egress
     /// policy actually in force.
     sandbox: Option<Arc<SandboxService>>,
+    /// The workspace write authorization store a local turn checks (p250).
+    write_authorizations: Option<Arc<crate::write_authorization::WriteAuthorizationService>>,
     /// Serializes the temporary MCP registration two concurrent turn starts
     /// would otherwise race on (`self.tools` is shared).
     mcp_snapshot: Mutex<()>,
@@ -586,6 +596,7 @@ impl TurnContextService {
             prefix_trackers: Mutex::new(HashMap::new()),
             mcp: None,
             sandbox: None,
+            write_authorizations: None,
             mcp_snapshot: Mutex::new(()),
             tools,
             _builtin_registration: builtin_registration,
@@ -702,6 +713,16 @@ impl TurnContextService {
         self
     }
 
+    /// Evaluate workspace write authorizations through `service`.
+    #[must_use]
+    pub fn with_write_authorizations(
+        mut self,
+        service: Arc<crate::write_authorization::WriteAuthorizationService>,
+    ) -> Self {
+        self.write_authorizations = Some(service);
+        self
+    }
+
     /// Resolve a catalog credential from `secrets` when a read is due.
     #[must_use]
     pub fn with_secrets(mut self, secrets: Arc<dyn SecretStore>) -> Self {
@@ -729,6 +750,14 @@ impl TurnContextService {
     /// [`TurnContextError::Conflict`] when the session already has an open
     /// turn, a registry or storage lookup failure, a configuration failure, or
     /// the build pipeline's rejection of the frozen inputs.
+    ///
+    /// # Note
+    ///
+    /// This convenience constructor has no production caller: every start
+    /// goes through [`start_with_options`](Self::start_with_options) so it can
+    /// pass the request's `local_operator`. A new caller that starts a turn on
+    /// behalf of a person must not use it, because the default freezes the
+    /// turn non-local.
     pub fn start(
         &self,
         session: SessionId,
@@ -950,6 +979,7 @@ impl TurnContextService {
         };
         let non_local =
             options.cron_origin || options.approval_key.is_some() || options.group_origin;
+        let local_operator = !non_local && options.local_operator;
         // Trust does not participate in execution authorization: the same
         // session profile, roots, deny rules, and approvals freeze the same
         // posture whether or not the workspace is trusted.
@@ -1219,6 +1249,7 @@ impl TurnContextService {
             wire_format: provider.compat.reasoning_format,
             sandbox_mode,
             workspace_trust,
+            local_operator,
             sandbox_facts,
             approval_policy,
             permission_preset: preset.name,
@@ -1286,6 +1317,11 @@ impl TurnContextService {
 
     /// The effective values of `session`'s latest frozen turn.
     ///
+    /// With a write authorization service installed, the read evaluates the
+    /// current grant through the same `status` path the gate uses, so it may
+    /// lazily persist an expired workspace grant or drop a stale session grant
+    /// exactly as a gate check would.
+    ///
     /// # Errors
     ///
     /// A store failure; a session with no context returns `None`.
@@ -1296,12 +1332,70 @@ impl TurnContextService {
         let Some(context) = self.store.latest_context(session)? else {
             return Ok(None);
         };
-        Ok(Some(SessionPostureView {
+        let mut view = SessionPostureView {
             profile: context.permission_preset().to_owned(),
             sandbox: context.sandbox_mode(),
             approval: context.approval_policy(),
             trust: context.workspace_trust(),
-        }))
+            workspace_write: None,
+            workspace_write_scope: None,
+            workspace_write_expires_at: None,
+            workspace_write_reason: None,
+        };
+        if let Some(service) = self.write_authorizations.as_ref() {
+            view.workspace_write_scope =
+                Some(crate::write_authorization::WORKSPACE_WRITE_SCOPE.to_owned());
+            match service.status(context.session_id(), &context.workspace_id()) {
+                crate::AuthorizationCheck::Allowed { expires_at, .. } => {
+                    view.workspace_write = Some(
+                        rsia_protocol::WriteAuthorizationOutcome::Authorized
+                            .as_str()
+                            .to_owned(),
+                    );
+                    // The wire carries Unix seconds. The store records whole
+                    // seconds, so this division is exact for every record it
+                    // writes; a future sub-second producer would need its own
+                    // conversion.
+                    view.workspace_write_expires_at =
+                        expires_at.map(|instant| instant.as_millis() / 1000);
+                }
+                crate::AuthorizationCheck::NotAuthorized { outcome, reason } => {
+                    view.workspace_write = Some(outcome.as_str().to_owned());
+                    view.workspace_write_reason = Some(reason);
+                }
+                crate::AuthorizationCheck::Unavailable { .. } => {
+                    view.workspace_write = Some(
+                        rsia_protocol::WriteAuthorizationOutcome::Unavailable
+                            .as_str()
+                            .to_owned(),
+                    );
+                    // The underlying error may name a path, so the wire carries
+                    // one fixed string and never the I/O detail.
+                    view.workspace_write_reason =
+                        Some(crate::write_authorization::UNAVAILABLE_REASON.to_owned());
+                }
+            }
+        }
+        Ok(Some(view))
+    }
+
+    /// The latest frozen `local_operator` fact for `session`.
+    ///
+    /// `None` before the session's first turn. The kernel's autonomous goal
+    /// and todo rounds call this so an internal round reports the origin its
+    /// session actually froze instead of fabricating a local-operator turn.
+    ///
+    /// # Errors
+    ///
+    /// A store failure; a session with no context returns `None`.
+    pub fn latest_local_operator(
+        &self,
+        session: SessionId,
+    ) -> Result<Option<bool>, TurnContextError> {
+        Ok(self
+            .store
+            .latest_context(session)?
+            .map(|context| context.local_operator()))
     }
 
     /// The model the session's latest turn context froze.

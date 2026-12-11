@@ -30,8 +30,8 @@ use super::params::{
     SessionDetachParams, SessionEffortParams, SessionIdParams, SessionListParams,
     SessionModelParams, SessionRewindParams, SessionUiPageParams, StreamCloseParams,
     TurnCancelParams, TurnInput, WorkspaceAddParams, WorkspaceGetParams, WorkspaceListParams,
-    WorkspaceRemoveParams, WorkspaceReorderParams, WorkspaceUpdateParams, canonical_params,
-    canonical_result,
+    WorkspaceRemoveParams, WorkspaceReorderParams, WorkspaceUpdateParams,
+    WorkspaceWriteAuthorizationParams, canonical_params, canonical_result,
 };
 use super::permissions::{
     PermissionRuleView, RulesAddParams, RulesListParams, RulesListResult, RulesRevokeParams,
@@ -46,6 +46,7 @@ use super::views::{
     McpLoginView, ModelCatalogView, PresetSummary, PresetView, ProviderTestView,
     ResolvedPresetView, SecurityStatusView, SessionEffortView, SessionHandle, SessionModelView,
     SessionSummary, TurnReceipt, WorkspaceListValue, WorkspaceRemovedView, WorkspaceView,
+    WorkspaceWriteAuthorizationView,
 };
 
 /// One method: its frozen name, its kind, and the two types it binds.
@@ -162,6 +163,14 @@ impl Method {
             "WorkspaceReorderParams",
             WorkspaceListValue,
             "WorkspaceListValue"
+        ),
+        method!(
+            "workspace.write_authorization",
+            Command,
+            WorkspaceWriteAuthorizationParams,
+            "WorkspaceWriteAuthorizationParams",
+            WorkspaceWriteAuthorizationView,
+            "WorkspaceWriteAuthorizationView"
         ),
         method!(
             "preset.list",

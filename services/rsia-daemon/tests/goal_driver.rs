@@ -22,7 +22,7 @@ use serde_json::json;
 use support::method_fixture::Fixture;
 use tokio::time::{Instant, timeout};
 
-use rsia_daemon::QueuedInput;
+use rsia_daemon::{Handler, QueuedInput, RequestMeta};
 use rsia_protocol::SessionId;
 
 /// A probe whose queued-input answer a test can flip.
@@ -83,6 +83,25 @@ fn text(chunk: &str) -> ScriptedTurn {
         chunks: vec![chunk.into()],
         delay: None,
     }
+}
+
+/// A user message shaped by the cron producer.
+fn cron_message(text: &str) -> rsia_protocol::SessionMessage {
+    rsia_protocol::SessionMessage::new(
+        rsia_protocol::MessageId::new(),
+        rsia_protocol::MessageRole::User,
+        vec![rsia_protocol::ContentBlock::Text {
+            text: text.to_string(),
+        }],
+        rsia_protocol::MessageSource {
+            producer: "cron".to_string(),
+            form: None,
+        },
+        None,
+        false,
+        rsia_protocol::Timestamp::from_millis(1_793_232_000_000),
+    )
+    .expect("a cron user message is valid")
 }
 
 /// A provider usage with the given token counts.
@@ -219,6 +238,71 @@ async fn an_exhausted_token_budget_blocks_the_goal() {
     assert_eq!(goal.blocked_reason.as_deref(), Some("budget"));
     assert!(goal.tokens_used >= 2, "the round usage was accounted");
     assert_eq!(fixture.turn_starts(), 2);
+}
+
+/// A goal round keeps the cron origin its session froze.
+///
+/// The round is kernel-authored, so before the fix it fabricated
+/// `local_operator = true` and entered the workspace write gate even though the
+/// session is not a local-operator session.
+#[tokio::test]
+async fn a_cron_origin_goal_round_keeps_the_non_local_origin() {
+    let mut fixture = Fixture::new_with_goal(vec![
+        create_turn("ship the release", Some(1), None),
+        text("working"),
+        text("round one done"),
+    ]);
+    // A subscribed connection receives the kernel round's notices; it does not
+    // start the turn.
+    let _conn = fixture.conn();
+    fixture
+        .handler()
+        .start_cron_turn(
+            fixture.session,
+            TurnId::new(),
+            cron_message("cron trigger"),
+            &[],
+            &[],
+        )
+        .await
+        .expect("the cron turn starts");
+    fixture.notification("turn.finished").await;
+    await_round(&mut fixture).await;
+
+    assert_eq!(fixture.turn_starts(), 2, "the cron trigger plus one round");
+    assert_eq!(current(&fixture).expect("a goal exists").rounds_started, 1);
+    assert!(
+        !fixture.latest_turn_context().local_operator(),
+        "a cron session's autonomous round must not become a local-operator turn"
+    );
+}
+
+/// A goal round started from a local-operator turn stays local.
+#[tokio::test]
+async fn a_local_origin_goal_round_keeps_the_local_origin() {
+    let mut fixture = Fixture::new_with_goal(vec![
+        create_turn("ship the release", Some(1), None),
+        text("working"),
+        text("round one done"),
+    ]);
+    let handler = fixture.handler();
+    let (params, _) = support::method_fixture::user_message("ship it");
+    let meta = RequestMeta {
+        local_operator: true,
+        ..RequestMeta::default()
+    };
+    handler
+        .handle(params, &meta, &fixture.conn())
+        .await
+        .expect("turn.start is served");
+    fixture.notification("turn.finished").await;
+    await_round(&mut fixture).await;
+
+    assert_eq!(fixture.turn_starts(), 2, "the local turn plus one round");
+    assert!(
+        fixture.latest_turn_context().local_operator(),
+        "a local session's autonomous round keeps the local-operator fact"
+    );
 }
 
 #[tokio::test]

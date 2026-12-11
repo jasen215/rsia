@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use clap::ArgAction;
 
-use super::ApprovalPolicy;
+use super::{ApprovalPolicy, AuthorizationLifetimeArg};
 
 /// rsia - local-first agent client
 ///
@@ -309,7 +309,7 @@ pub(crate) struct CronRunsArgs {
 #[derive(Debug, clap::Args)]
 pub(crate) struct CronStatusArgs {}
 
-/// `workspace [list|add|update|remove|reorder|name]`.
+/// `workspace [list|add|update|remove|reorder|name|authorize|write-authorization|revoke-write]`.
 // The subcommand is optional so a bare `workspace` reaches the converter and
 // keeps the CLI's own usage line instead of `clap`'s rendering.
 #[derive(Debug, clap::Parser)]
@@ -334,6 +334,12 @@ pub(crate) enum WorkspaceTree {
     Reorder(WorkspaceReorderArgs),
     /// rename a workspace
     Name(WorkspaceNameArgs),
+    /// authorize a session or the workspace to write
+    Authorize(WorkspaceAuthorizeArgs),
+    /// report the workspace write authorization
+    WriteAuthorization(WorkspaceWriteAuthorizationArgs),
+    /// revoke the workspace write authorization
+    RevokeWrite(WorkspaceRevokeWriteArgs),
 }
 
 /// `workspace list [--current]`.
@@ -412,6 +418,52 @@ pub(crate) struct WorkspaceReorderArgs {
 pub(crate) struct WorkspaceNameArgs {
     /// workspace handle and its new name
     #[arg(value_names = ["handle", "new-name"], num_args = 0..)]
+    pub(crate) words: Vec<String>,
+}
+
+/// `workspace authorize <handle> --for <session|workspace> [--expires-in <d>]
+/// [--session <id>]`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct WorkspaceAuthorizeArgs {
+    /// how long the grant lasts: session or workspace
+    #[arg(
+        long = "for",
+        value_enum,
+        required = true,
+        allow_hyphen_values = true,
+        value_name = "session|workspace"
+    )]
+    pub(crate) lifetime: Option<AuthorizationLifetimeArg>,
+    /// grant expiry: 30m, 12h, 7d, or seconds (workspace grants; default 7d)
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "duration")]
+    pub(crate) expires_in: Vec<String>,
+    /// session to grant; defaults to the connection's session
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "id")]
+    pub(crate) session: Vec<String>,
+    /// workspace handle
+    #[arg(value_name = "handle", num_args = 0..)]
+    pub(crate) words: Vec<String>,
+}
+
+/// `workspace write-authorization <handle> [--session <id>]`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct WorkspaceWriteAuthorizationArgs {
+    /// session whose grant to report; defaults to the connection's session
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "id")]
+    pub(crate) session: Vec<String>,
+    /// workspace handle
+    #[arg(value_name = "handle", num_args = 0..)]
+    pub(crate) words: Vec<String>,
+}
+
+/// `workspace revoke-write <handle> [--session <id>]`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct WorkspaceRevokeWriteArgs {
+    /// revoke this session's grant instead of the workspace grant
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "id")]
+    pub(crate) session: Vec<String>,
+    /// workspace handle
+    #[arg(value_name = "handle", num_args = 0..)]
     pub(crate) words: Vec<String>,
 }
 

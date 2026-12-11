@@ -93,6 +93,19 @@ async fn ac5_a_session_id_reports_the_last_frozen_posture() {
     assert_eq!(value["posture"]["profile"], "workspace-write");
     assert_eq!(value["posture"]["sandbox"], "workspace_write");
     assert_eq!(value["posture"]["approval"], "ask");
+    // Backward compatibility: the fixture installs no write authorization
+    // service, so the four fields stay absent rather than reporting a default.
+    for field in [
+        "workspace_write",
+        "workspace_write_scope",
+        "workspace_write_expires_at",
+        "workspace_write_reason",
+    ] {
+        assert!(
+            value["posture"].get(field).is_none(),
+            "{field} must stay absent without a service: {value}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -13,3 +13,4 @@ skill	-	<name> [instruction...]	true	one_or_more	protocol	skill	use a skill with
 effort	-	[off|low|medium|high]	true	optional_one	protocol	config	choose the reasoning effort
 theme	-	[auto|dark|light]	true	optional_one	client_local	view	show or set the color theme
 trust	-	-	false	none	protocol	config	show or change workspace trust
+write-auth	-	-	false	none	protocol	config	allow or revoke workspace writes

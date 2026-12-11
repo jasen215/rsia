@@ -84,6 +84,7 @@ fn build(session: SessionId, turn: TurnId, created_at: i64) -> TurnBuild {
         wire_format: rsia_core::config::ReasoningFormat::OpenRouter,
         sandbox_mode: SandboxMode::WorkspaceWrite,
         workspace_trust: rsia_protocol::WorkspaceTrust::Trusted,
+        local_operator: true,
         sandbox_facts: None,
         approval_policy: ApprovalPolicy::Ask,
         permission_preset: "standard".to_string(),

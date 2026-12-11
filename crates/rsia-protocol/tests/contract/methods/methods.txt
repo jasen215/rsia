@@ -9,6 +9,7 @@ workspace.add	command	WorkspaceAddParams	WorkspaceView
 workspace.update	command	WorkspaceUpdateParams	WorkspaceView
 workspace.remove	command	WorkspaceRemoveParams	WorkspaceRemovedView
 workspace.reorder	command	WorkspaceReorderParams	WorkspaceListValue
+workspace.write_authorization	command	WorkspaceWriteAuthorizationParams	WorkspaceWriteAuthorizationView
 preset.list	query	PresetListParams	Page<PresetSummary>
 preset.get	query	PresetGetParams	PresetView
 preset.resolve	query	PresetResolveParams	ResolvedPresetView

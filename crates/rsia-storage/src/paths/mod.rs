@@ -117,6 +117,12 @@ impl DataPaths {
         self.workspaces.join("workspace_list.json")
     }
 
+    /// The workspace write authorization document:
+    /// `state/workspace_write_authorizations.json`.
+    pub fn workspace_write_authorizations(&self) -> PathBuf {
+        self.state.join("workspace_write_authorizations.json")
+    }
+
     /// The directory a workspace owns: `workspaces/<id>`.
     ///
     /// The workspace id is the directory name; every content file and

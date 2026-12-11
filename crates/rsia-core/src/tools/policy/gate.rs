@@ -251,6 +251,12 @@ impl ToolGate {
             .map_err(PolicyError::into_failure)?;
         check_capabilities(inv.spec, inv.policy).map_err(PolicyError::into_failure)?;
 
+        // A hook may refuse the call before the rule snapshot is read: the
+        // refusal is a precondition, so no rule and no approval can resolve it.
+        if let Some(error) = deps.hook.policy_error(&inv.call, inv.ctx) {
+            return Err(error.into_failure());
+        }
+
         // One snapshot decides both the verdict and the mounts (spec 142 §4.1
         // step 2).
         let snapshot = deps

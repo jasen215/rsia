@@ -7,7 +7,9 @@
 
 use rsia_client::ResumeStatus;
 use rsia_keymap::Binding;
-use rsia_protocol::{AgentId, MessageId, SessionId, WorkspaceId, WorkspaceTrust};
+use rsia_protocol::{
+    AgentId, MessageId, SessionId, WorkspaceId, WorkspaceTrust, WorkspaceWriteAuthorizationView,
+};
 use rsia_ui_model::{UiNodeId, UiPage};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -384,6 +386,24 @@ impl TuiState {
     /// terminal too short for a panel leaves the view unchanged.
     pub fn show_trust_prompt(&mut self, workspace: &str, current: WorkspaceTrust) -> bool {
         self.open_panel(PanelContent::trust(workspace, current))
+    }
+
+    /// Opens the workspace write authorization picker for `workspace`, returning
+    /// whether it opened.
+    ///
+    /// The picker only chooses; accepting the choice is the caller's job. A
+    /// terminal too short for a panel leaves the view unchanged.
+    pub fn show_write_auth_prompt(
+        &mut self,
+        workspace: &str,
+        status: &WorkspaceWriteAuthorizationView,
+    ) -> bool {
+        let notes =
+            crate::view::panel::WRITE_AUTH_DISCLAIMERS.len() + usize::from(status.reason.is_some());
+        if !crate::view::panel::can_open_with_notes(notes) {
+            return false;
+        }
+        self.open_panel(PanelContent::write_auth(workspace, status))
     }
 
     /// Closes the todos panel when it is already open, otherwise opens it.

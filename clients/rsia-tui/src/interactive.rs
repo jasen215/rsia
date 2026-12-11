@@ -37,7 +37,8 @@ use rsia_protocol::{
     ConfigModelsParams, ContentBlock, Cursor, Disposition, EffortSourceView, EventKind, MessageId,
     MessageRole, MessageSource, ModelCatalogView, ModelSourceView, NotificationEnvelope, Page,
     SessionEffortParams, SessionEffortView, SessionId, SessionMessage, SessionModelParams,
-    SessionModelView, TurnEndReason, WorkspaceTrust,
+    SessionModelView, TurnEndReason, WorkspaceTrust, WriteAuthorizationAction,
+    WriteAuthorizationLifetime,
 };
 use rsia_ui_model::{DEFAULT_CAP, EXPANDED_CAP, UiPage, merge_older};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -68,7 +69,9 @@ use crate::terminal::{
     DrawMode, ExitWatchdog, TerminalSession, install_panic_hook, restore_terminal,
 };
 use crate::view::geometry::{last_max_transcript_scroll, max_scroll, with_last_frame_geometry};
-use crate::view::{FrameGeometry, LocalCard, ModelPickerState, PanelState, SessionPickerState};
+use crate::view::{
+    FrameGeometry, LocalCard, ModelPickerState, PanelState, SessionPickerState, WriteAuthChoice,
+};
 use rsia_keymap::{Action, ApprovalKey, CopyKey, EscapeStep, KeyChord, resolve_in};
 
 use crate::activation::ActivationGuard;
@@ -2096,6 +2099,9 @@ fn handle_input(
                     } else if running.state.panel.is_trust() {
                         running.state.panel.trust_next();
                         InputEffect::Draw
+                    } else if running.state.panel.is_write_auth() {
+                        running.state.panel.write_auth_next();
+                        InputEffect::Draw
                     } else {
                         panel_scroll(running, true)
                     }
@@ -2114,12 +2120,17 @@ fn handle_input(
                     } else if running.state.panel.is_trust() {
                         running.state.panel.trust_previous();
                         InputEffect::Draw
+                    } else if running.state.panel.is_write_auth() {
+                        running.state.panel.write_auth_previous();
+                        InputEffect::Draw
                     } else {
                         panel_scroll(running, false)
                     }
                 }
                 Action::PickerAccept => {
-                    if running.state.panel.is_trust() {
+                    if running.state.panel.is_write_auth() {
+                        accept_write_auth_prompt(running)
+                    } else if running.state.panel.is_trust() {
                         accept_trust_prompt(running)
                     } else if running.state.effort_picker.open {
                         accept_effort_picker(running)
@@ -2929,6 +2940,45 @@ fn accept_trust_prompt(running: &mut Running) -> InputEffect {
     InputEffect::Draw
 }
 
+/// Accepts the highlighted workspace write authorization choice.
+///
+/// The panel closes synchronously before the request leaves, so a second Enter
+/// can never send a second write. The first choice grants for the active
+/// session only, the second grants for seven days, and the third revokes the
+/// workspace grant.
+fn accept_write_auth_prompt(running: &mut Running) -> InputEffect {
+    let Some(choice) = running.state.panel.write_auth_choice else {
+        return InputEffect::Unchanged;
+    };
+    let workspace = running.state.session.workspace_id.clone();
+    let session = running.state.session.session_id;
+    running.state.panel.close();
+    let (action, lifetime, session) = match choice {
+        WriteAuthChoice::AllowSession => (
+            WriteAuthorizationAction::Grant,
+            Some(WriteAuthorizationLifetime::Session),
+            Some(session),
+        ),
+        WriteAuthChoice::AllowWorkspace => (
+            WriteAuthorizationAction::Grant,
+            Some(WriteAuthorizationLifetime::Workspace),
+            None,
+        ),
+        WriteAuthChoice::Revoke => (
+            WriteAuthorizationAction::Revoke,
+            Some(WriteAuthorizationLifetime::Workspace),
+            None,
+        ),
+    };
+    running
+        .sender
+        .set_write_authorization(workspace, action, lifetime, session);
+    running
+        .state
+        .show_note(NoteKind::Info, "updating workspace write authorization…");
+    InputEffect::Draw
+}
+
 /// Saves the highlighted model choice as the deployment default.
 ///
 /// This is the 60.17 write path unchanged: the picker closes synchronously so
@@ -3467,6 +3517,15 @@ async fn run_owned_command(running: &mut Running, command: OwnedCommand) -> Inpu
                 running
                     .state
                     .show_note(NoteKind::Error, "terminal too small for the trust prompt");
+            }
+        }
+        CommandEffect::OpenWriteAuthPrompt { status } => {
+            let workspace = running.state.session.workspace_id.to_string();
+            if !running.state.show_write_auth_prompt(&workspace, &status) {
+                running.state.show_note(
+                    NoteKind::Error,
+                    "terminal too small for the workspace write prompt",
+                );
             }
         }
         CommandEffect::AppendCard(card) => running.state.notes.push(card),
@@ -4513,6 +4572,31 @@ fn apply_notice(running: &mut Running, notice: SessionNotice) {
                     ),
                 ),
             };
+        }
+        SessionNotice::WriteAuthorizationChanged { action, error } => {
+            if let Some(error) = error {
+                running.state.show_note(
+                    NoteKind::Error,
+                    format!("workspace write authorization update failed: {error}"),
+                );
+            } else {
+                match action {
+                    WriteAuthorizationAction::Grant => {
+                        running.state.show_note(
+                            NoteKind::Info,
+                            "workspace write: authorized (applies from this turn)",
+                        );
+                    }
+                    WriteAuthorizationAction::Revoke => {
+                        running
+                            .state
+                            .show_note(NoteKind::Info, "workspace write: revoked");
+                    }
+                    // Only the picker's grant and revoke choices reach this
+                    // notice; a status read never sends one.
+                    WriteAuthorizationAction::Status => {}
+                }
+            }
         }
     }
 }

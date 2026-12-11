@@ -311,6 +311,19 @@ pub const COMMANDS: &[CommandDescriptor] = &[
         hidden: false,
         category: Category::Config,
     },
+    CommandDescriptor {
+        name: "write-auth",
+        aliases: &[],
+        description: "allow or revoke workspace writes",
+        argument_hint: None,
+        argument_choices: &[],
+        takes_argument: false,
+        arity: Arity::None,
+        surfaces: &[Surface::Tui],
+        execution: Execution::Protocol,
+        hidden: false,
+        category: Category::Config,
+    },
 ];
 
 /// Finds a command by its canonical name only. Aliases are not matched.

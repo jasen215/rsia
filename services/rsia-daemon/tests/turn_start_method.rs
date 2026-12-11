@@ -840,6 +840,50 @@ async fn a_busy_start_without_steer_is_still_a_conflict() {
     assert_eq!(fixture.turn_starts(), 1);
 }
 
+/// The queued entry keeps the request's origin so the continuation turn, which
+/// has no wire request of its own, still gates the local operator's writes.
+#[tokio::test]
+async fn a_steer_keeps_the_request_origin_in_the_queue() {
+    let fixture = Fixture::new(vec![ScriptedTurn::Hang]);
+    let handler = fixture.handler();
+    let local = RequestMeta {
+        local_operator: true,
+        ..RequestMeta::default()
+    };
+    let (first, _) = user_message("one");
+    handler
+        .handle(first, &local, &fixture.conn())
+        .await
+        .expect("the first start");
+
+    let (second, _) = steer_params("two");
+    handler
+        .handle(second, &local, &fixture.conn())
+        .await
+        .expect("a local steer joins the open turn");
+    let queued = fixture
+        .runtime
+        .inputs
+        .pop_front(fixture.session)
+        .expect("the local steer is queued");
+    assert!(queued.local_operator, "a local request stays local");
+
+    let (third, _) = steer_params("three");
+    handler
+        .handle(third, &RequestMeta::default(), &fixture.conn())
+        .await
+        .expect("a non-local steer joins the open turn");
+    let queued = fixture
+        .runtime
+        .inputs
+        .pop_front(fixture.session)
+        .expect("the non-local steer is queued");
+    assert!(
+        !queued.local_operator,
+        "a non-local request stays non-local"
+    );
+}
+
 #[tokio::test]
 async fn a_full_queue_is_too_many_requests() {
     let fixture = Fixture::new(vec![ScriptedTurn::Hang]);
@@ -1081,6 +1125,7 @@ async fn a_completed_turn_opens_the_next_turn_from_the_queue() {
                 fixture.session,
                 queued_message(&format!("parked-{index}")),
                 parked_turn,
+                false,
             )
             .expect("the queue has room");
     }

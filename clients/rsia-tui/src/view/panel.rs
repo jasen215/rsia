@@ -11,7 +11,7 @@
 use ratatui::style::Style;
 use ratatui::text::Line;
 use rsia_keymap::{ActionId, Binding, DEFAULT_BINDINGS, primary_chord};
-use rsia_protocol::WorkspaceTrust;
+use rsia_protocol::{WorkspaceTrust, WorkspaceWriteAuthorizationView};
 use unicode_width::UnicodeWidthStr;
 
 use crate::theme::theme;
@@ -135,7 +135,62 @@ pub enum PanelKind {
     Todos,
     /// The workspace trust picker: two choices, automatic context only.
     Trust,
+    /// The workspace write authorization picker: session, workspace, or revoke.
+    WriteAuth,
 }
+
+/// The three workspace write authorization choices, in panel order.
+///
+/// Movement is capped at the first and last choice; there is no hidden
+/// "allow everything" choice (spec 250 §5.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteAuthChoice {
+    /// Authorize writes for this session only.
+    AllowSession,
+    /// Authorize writes for this workspace for seven days.
+    AllowWorkspace,
+    /// Revoke the current workspace grant.
+    Revoke,
+}
+
+impl WriteAuthChoice {
+    /// The three choices in display order.
+    const ALL: [Self; 3] = [Self::AllowSession, Self::AllowWorkspace, Self::Revoke];
+
+    /// The row index of this choice.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::AllowSession => 0,
+            Self::AllowWorkspace => 1,
+            Self::Revoke => 2,
+        }
+    }
+
+    /// The choice at `index`, clamped to the last row.
+    #[must_use]
+    fn from_index(index: usize) -> Self {
+        Self::ALL[index.min(Self::ALL.len() - 1)]
+    }
+
+    /// The next choice, capped at [`Self::Revoke`].
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self::from_index(self.index() + 1)
+    }
+
+    /// The previous choice, capped at [`Self::AllowSession`].
+    #[must_use]
+    pub fn previous(self) -> Self {
+        Self::from_index(self.index().saturating_sub(1))
+    }
+}
+
+/// The two fixed explanations every write authorization panel shows.
+pub const WRITE_AUTH_DISCLAIMERS: [&str; 2] = [
+    "this does not trust project instructions or skills",
+    "this does not open writes outside the workspace, network, credentials, or danger",
+];
 
 /// One panel's content, handed to [`PanelState::open`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +200,8 @@ pub struct PanelContent {
     lines: Vec<String>,
     /// The trust state a [`PanelKind::Trust`] panel picks from.
     trust: Option<WorkspaceTrust>,
+    /// The status a [`PanelKind::WriteAuth`] panel shows.
+    write_auth: Option<WorkspaceWriteAuthorizationView>,
 }
 
 impl PanelContent {
@@ -156,6 +213,7 @@ impl PanelContent {
             title: title.into(),
             lines,
             trust: None,
+            write_auth: None,
         }
     }
 
@@ -174,6 +232,27 @@ impl PanelContent {
             title: format!("workspace trust · {workspace} · {}", current.as_str()),
             lines: vec![keep.to_string(), change.to_string()],
             trust: Some(current),
+            write_auth: None,
+        }
+    }
+
+    /// The workspace write authorization picker for `workspace`.
+    ///
+    /// The body is exactly the three choices; the status outcome is in the
+    /// title, and any reason is rendered separately with the fixed
+    /// disclaimers.
+    #[must_use]
+    pub fn write_auth(workspace: &str, status: &WorkspaceWriteAuthorizationView) -> Self {
+        Self {
+            kind: PanelKind::WriteAuth,
+            title: format!("workspace write · {workspace} · {}", status.workspace_write),
+            lines: vec![
+                "allow this session".to_string(),
+                "allow this workspace for 7 days".to_string(),
+                "revoke".to_string(),
+            ],
+            trust: None,
+            write_auth: Some(status.clone()),
         }
     }
 }
@@ -197,6 +276,10 @@ pub struct PanelState {
     /// The highlighted trust choice: `0` keeps the current state, `1` changes
     /// it. It is separate from `scroll`, which only moves an info panel.
     pub trust_selection: usize,
+    /// The source status when the open panel is [`PanelKind::WriteAuth`].
+    pub write_auth_status: Option<WorkspaceWriteAuthorizationView>,
+    /// The highlighted write authorization choice.
+    pub write_auth_choice: Option<WriteAuthChoice>,
 }
 
 impl PanelState {
@@ -205,6 +288,7 @@ impl PanelState {
     /// first choice, which keeps the current state.
     pub fn open(&mut self, content: PanelContent) {
         if content.kind == PanelKind::Trust
+            || content.kind == PanelKind::WriteAuth
             || !self.open
             || self.kind != content.kind
             || self.title != content.title
@@ -214,8 +298,15 @@ impl PanelState {
         if content.kind == PanelKind::Trust {
             self.trust_selection = 0;
         }
+        if content.kind == PanelKind::WriteAuth {
+            self.write_auth_choice = Some(WriteAuthChoice::AllowSession);
+        }
         self.trust = match content.kind {
             PanelKind::Trust => content.trust,
+            _ => None,
+        };
+        self.write_auth_status = match content.kind {
+            PanelKind::WriteAuth => content.write_auth,
             _ => None,
         };
         self.open = true;
@@ -230,6 +321,8 @@ impl PanelState {
         self.open = false;
         self.trust = None;
         self.trust_selection = 0;
+        self.write_auth_status = None;
+        self.write_auth_choice = None;
     }
 
     /// Whether the open panel is the workspace trust picker.
@@ -239,6 +332,12 @@ impl PanelState {
     #[must_use]
     pub fn is_trust(&self) -> bool {
         self.open && self.trust.is_some()
+    }
+
+    /// Whether the open panel is the workspace write authorization picker.
+    #[must_use]
+    pub fn is_write_auth(&self) -> bool {
+        self.open && self.write_auth_status.is_some()
     }
 
     /// Moves the trust selection to the next choice, capped at the last one.
@@ -257,6 +356,20 @@ impl PanelState {
     pub fn trust_previous(&mut self) {
         if self.trust.is_some() {
             self.trust_selection = self.trust_selection.saturating_sub(1);
+        }
+    }
+
+    /// Moves the write authorization selection to the next choice, capped.
+    pub fn write_auth_next(&mut self) {
+        if let Some(choice) = self.write_auth_choice {
+            self.write_auth_choice = Some(choice.next());
+        }
+    }
+
+    /// Moves the write authorization selection to the previous choice, capped.
+    pub fn write_auth_previous(&mut self) {
+        if let Some(choice) = self.write_auth_choice {
+            self.write_auth_choice = Some(choice.previous());
         }
     }
 
@@ -285,6 +398,8 @@ const MIN_CONTENT_ROWS: u16 = 3;
 thread_local! {
     /// The content area height recorded by the last `render_buffer` frame.
     static CONTENT_HEIGHT: std::cell::Cell<u16> = const { std::cell::Cell::new(u16::MAX) };
+    /// The terminal height recorded by the last `render_buffer` frame.
+    static TERMINAL_HEIGHT: std::cell::Cell<u16> = const { std::cell::Cell::new(u16::MAX) };
     /// The content rows the panel actually showed in the last frame.
     static VISIBLE_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
@@ -294,10 +409,36 @@ pub fn record_content_height(height: u16) {
     CONTENT_HEIGHT.with(|cell| cell.set(height));
 }
 
+/// Records the terminal height of the frame being drawn.
+///
+/// The height cap is a fraction of the terminal, so a panel that must fit a
+/// fixed body can only be measured against both values.
+pub fn record_terminal_height(height: u16) {
+    TERMINAL_HEIGHT.with(|cell| cell.set(height));
+}
+
 /// Whether the content area can hold a panel at all.
 #[must_use]
 pub fn can_open() -> bool {
     CONTENT_HEIGHT.with(std::cell::Cell::get) >= MIN_CONTENT_ROWS
+}
+
+/// Whether a panel with `notes` fixed explanation rows can show a full
+/// [`MIN_CONTENT_ROWS`] body without clipping it.
+///
+/// The height cap is applied first, exactly as [`render`] does, so a short
+/// terminal refuses the panel instead of dropping body rows behind the notes.
+#[must_use]
+pub fn can_open_with_notes(notes: usize) -> bool {
+    if !can_open() {
+        return false;
+    }
+    let content = CONTENT_HEIGHT.with(std::cell::Cell::get);
+    let terminal = TERMINAL_HEIGHT.with(std::cell::Cell::get);
+    let max_height = max_panel_height(terminal).min(content);
+    let notes = u16::try_from(notes).unwrap_or(u16::MAX);
+    let chrome = MIN_CONTENT_ROWS.saturating_add(2); // title and hint rows
+    max_height >= chrome.saturating_add(notes)
 }
 
 /// Records how many content rows the panel showed, or `None` when it was not
@@ -330,6 +471,8 @@ pub struct PanelSpec<'a> {
     /// A row pinned below the content window, such as the picker's
     /// load-more marker. It always stays visible and costs one content row.
     pub trailing: Option<Line<'static>>,
+    /// Fixed explanation rows between the content and the hint.
+    pub notes: &'a [String],
 }
 
 /// The lines one frame draws, plus the content rows they exposed.
@@ -352,7 +495,11 @@ pub fn render(spec: PanelSpec<'_>) -> Option<PanelRender> {
     if max_height < MIN_CONTENT_ROWS {
         return None;
     }
-    let capacity = usize::from(max_height - 2);
+    // Never spend the three-row body budget on notes: a resize while the panel
+    // is open drops notes before it hides a choice.
+    let note_capacity = usize::from(max_height.saturating_sub(2 + MIN_CONTENT_ROWS));
+    let notes = &spec.notes[..spec.notes.len().min(note_capacity)];
+    let capacity = usize::from(max_height - 2).saturating_sub(notes.len());
     let content_capacity = capacity.saturating_sub(usize::from(spec.trailing.is_some()));
     let visible = spec.rows.len().min(content_capacity);
     let start = match spec.mode {
@@ -377,6 +524,11 @@ pub fn render(spec: PanelSpec<'_>) -> Option<PanelRender> {
     if let Some(trailing) = spec.trailing {
         lines.push(trailing);
     }
+    lines.extend(
+        notes
+            .iter()
+            .map(|note| Line::from(truncate_display(note, spec.width))),
+    );
     lines.push(hint_with_position(
         spec.hint,
         position.as_deref(),
@@ -430,7 +582,14 @@ pub fn body(view: &crate::TuiState, width: u16) -> PanelBody {
             rows,
             counter_total,
         }
-    } else if view.panel.is_trust() {
+    } else if view.panel.is_trust() || view.panel.is_write_auth() {
+        let selection = if view.panel.is_trust() {
+            view.panel.trust_selection
+        } else {
+            view.panel
+                .write_auth_choice
+                .map_or(0, WriteAuthChoice::index)
+        };
         let rows = view
             .panel
             .lines
@@ -439,7 +598,7 @@ pub fn body(view: &crate::TuiState, width: u16) -> PanelBody {
             .map(|(index, line)| {
                 focus_row(
                     truncate_display(line, width),
-                    index == view.panel.trust_selection,
+                    index == selection,
                     Style::default(),
                 )
             })

@@ -74,7 +74,8 @@ fn ac16_completion_lists_canonical_names_in_table_order() {
             "skill",
             "effort",
             "theme",
-            "trust"
+            "trust",
+            "write-auth"
         ]
     );
     assert_eq!(names("/s"), ["status", "skill"]);
@@ -145,7 +146,7 @@ fn ac16_a_complete_argument_taking_name_gets_one_space() {
 #[test]
 fn ac16_lists_every_match_without_a_cap() {
     let completion = completions("/", 1);
-    assert_eq!(completion.matches.len(), 15);
+    assert_eq!(completion.matches.len(), 16);
     assert!(completions("/", 0).matches.is_empty());
     assert_eq!(names("/he"), ["help"]);
 }
@@ -229,6 +230,7 @@ fn help_offers_only_visible_canonical_names() {
             "effort",
             "theme",
             "trust",
+            "write-auth",
         ]
     );
     assert_eq!(

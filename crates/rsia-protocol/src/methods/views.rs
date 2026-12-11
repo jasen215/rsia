@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AgentId, AttachmentId, AuditId, BlobRef, MessageId, PresetId, SandboxMode, SessionId,
-    Timestamp, TurnId, WorkspaceId,
+    Timestamp, TurnId, WorkspaceId, WriteAuthorizationLifetime,
 };
 
 use super::common::{Capability, Disposition, EstopScope, Page};
@@ -461,6 +461,41 @@ pub struct SessionPostureView {
     /// The workspace trust the turn froze.
     #[serde(default)]
     pub trust: WorkspaceTrust,
+    /// The workspace write authorization outcome, when one was evaluated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_write: Option<String>,
+    /// The authorization scope, always `workspace-write` when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_write_scope: Option<String>,
+    /// The workspace grant's expiry, in Unix seconds. Never set for a session
+    /// grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_write_expires_at: Option<i64>,
+    /// Why the workspace write is not authorized, when it is not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_write_reason: Option<String>,
+}
+
+/// The `workspace.write_authorization` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceWriteAuthorizationView {
+    /// One of the [`crate::WriteAuthorizationOutcome`] spellings.
+    pub workspace_write: String,
+    /// The authorization scope, `workspace-write`.
+    pub scope: String,
+    /// How long a present grant lasts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<WriteAuthorizationLifetime>,
+    /// When a workspace grant expires, in Unix seconds. Absent for a session
+    /// grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// The grant's identifier, when one is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_id: Option<String>,
+    /// Why the write is not authorized, when it is not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// The lifecycle state a configured MCP server reports.
@@ -658,6 +693,27 @@ mod tests {
     fn root_mode_uses_the_cli_spelling() {
         assert_eq!(serde_json::to_string(&RootMode::Ro).unwrap(), r#""ro""#);
         assert_eq!(serde_json::to_string(&RootMode::Rw).unwrap(), r#""rw""#);
+    }
+
+    #[test]
+    fn the_authorization_view_serializes_workspace_write_before_scope() {
+        let view = WorkspaceWriteAuthorizationView {
+            workspace_write: "not_configured".into(),
+            scope: "workspace-write".into(),
+            lifetime: None,
+            expires_at: None,
+            authorization_id: None,
+            reason: None,
+        };
+        let text = serde_json::to_string(&view).unwrap();
+        assert_eq!(
+            text,
+            r#"{"workspace_write":"not_configured","scope":"workspace-write"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<WorkspaceWriteAuthorizationView>(&text).unwrap(),
+            view
+        );
     }
 
     #[test]

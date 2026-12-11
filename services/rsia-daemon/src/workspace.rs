@@ -148,7 +148,7 @@ fn announce_trust(
 
 /// Resolve a wire handle: id first, then name, then a path when the name lookup
 /// misses (spec 40 §4 handle rules).
-fn resolve(registry: &dyn Registry, raw: &str) -> Result<Workspace, RegistryError> {
+pub(crate) fn resolve(registry: &dyn Registry, raw: &str) -> Result<Workspace, RegistryError> {
     if let Ok(id) = WorkspaceId::parse(raw) {
         match registry.resolve_workspace(&WorkspaceHandle::Id(id)) {
             Ok(workspace) => return Ok(workspace),
