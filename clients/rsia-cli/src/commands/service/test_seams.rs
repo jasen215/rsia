@@ -112,6 +112,7 @@ pub(crate) fn service(
             manager,
             binary: PathBuf::from("/opt/rsia/rsia"),
             root: PathBuf::from(root),
+            path: "/usr/bin:/bin".into(),
         },
         ServicePaths {
             home: home.to_path_buf(),

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use rsia_core::domain::WorkspaceRoot;
 use rsia_core::sandbox::{
-    NetworkEgress, NetworkOnDenied, NetworkPolicy, NoopAudit, Platform, PlatformInfo, ProxySession,
-    SandboxConfig, SandboxPaths, SandboxService,
+    HostTools, NetworkEgress, NetworkOnDenied, NetworkPolicy, NoopAudit, Platform, PlatformInfo,
+    ProxySession, SandboxConfig, SandboxPaths, SandboxService,
 };
 use rsia_daemon::sandbox_proxy::{ProxyEnv, ProxyServer, ProxyStartError};
 use rsia_extension::{CallCtx, CancelToken, Limits, SandboxOutput, SandboxRequest};
@@ -80,6 +80,7 @@ fn fixture(config: SandboxConfig, platform: Platform) -> Fixture {
             container: None,
         },
         Arc::new(NoopAudit),
+        HostTools::default(),
     );
     Fixture {
         _root: root,

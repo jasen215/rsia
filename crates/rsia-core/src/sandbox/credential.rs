@@ -24,9 +24,6 @@ pub const SOCKET_NAME: &str = ".c";
 
 pub use super::socket::SUN_PATH_MAX;
 
-/// The host executable the listener asks for a token when none is configured.
-pub const DEFAULT_GH: &str = "gh";
-
 /// The most request bytes one connection may send.
 const MAX_REQUEST_BYTES: usize = 8 * 1024;
 

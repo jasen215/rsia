@@ -18,6 +18,7 @@ pub mod env;
 pub mod full_probe;
 pub mod gate;
 pub mod git;
+mod host_tools;
 pub mod launcher;
 pub mod platform;
 pub mod preset;
@@ -55,6 +56,7 @@ pub use env::{EnvError, EnvView, MapEnv, SystemEnv};
 pub use full_probe::{ProbeContext, ProbeResult, full_probe};
 pub use gate::{GateOutcome, SANDBOX_UNAVAILABLE};
 pub use git::{HostAuthor, HostAuthorProbe, SystemHostAuthorProbe};
+pub use host_tools::HostTools;
 pub use launcher::{
     LAUNCHER_MISSING, Launcher, LauncherKind, Locator, RejectReason, SystemLocator,
     UNSUPPORTED_PLATFORM,

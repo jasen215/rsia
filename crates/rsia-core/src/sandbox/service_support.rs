@@ -30,7 +30,7 @@ pub(super) trait BuilderFactory: Send + Sync {
         config: &SandboxConfig,
         host_author: Arc<dyn HostAuthorProbe>,
         cli: Option<&Path>,
-        credential_gh: &Path,
+        credential_gh: Option<&Path>,
         host_ssh: Arc<dyn HostSshProbe>,
     ) -> Arc<dyn CandidateBuilder>;
 }
@@ -60,7 +60,7 @@ impl BuilderFactory for SystemBuilders {
         config: &SandboxConfig,
         host_author: Arc<dyn HostAuthorProbe>,
         cli: Option<&Path>,
-        credential_gh: &Path,
+        credential_gh: Option<&Path>,
         host_ssh: Arc<dyn HostSshProbe>,
     ) -> Arc<dyn CandidateBuilder> {
         let supervisor = match config.network_egress {
@@ -75,7 +75,7 @@ impl BuilderFactory for SystemBuilders {
             probe_timeout_ms: config.probe_timeout_ms,
             supervisor,
             host_author,
-            credential_gh: credential_gh.to_path_buf(),
+            credential_gh: credential_gh.map(Path::to_path_buf),
             host_ssh,
         })
     }
@@ -90,7 +90,7 @@ impl BuilderFactory for FixedBuilderFactory {
         _config: &SandboxConfig,
         _host_author: Arc<dyn HostAuthorProbe>,
         _cli: Option<&Path>,
-        _credential_gh: &Path,
+        _credential_gh: Option<&Path>,
         _host_ssh: Arc<dyn HostSshProbe>,
     ) -> Arc<dyn CandidateBuilder> {
         Arc::clone(&self.0)

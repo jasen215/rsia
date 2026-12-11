@@ -248,7 +248,7 @@ fn expand_home(path: &str, home: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Whether `path` is a regular file with any execute bit.
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = fs::metadata(path) else {
         return false;
     };

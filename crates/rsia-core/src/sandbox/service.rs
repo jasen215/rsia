@@ -21,10 +21,9 @@ use super::bridge::{AlwaysReadyBridge, BridgeProbe, SystemBridgeProbe, locate_su
 use super::cache::{ProbeCache, ProbeKey};
 use super::clock::{Clock, SystemClock};
 use super::config::{NetworkPolicy, SandboxConfig};
-use super::credential;
 use super::env::{EnvView, SystemEnv};
 use super::full_probe::{ProbeContext, ProbeResult, full_probe};
-use super::git::{HostAuthorProbe, SystemHostAuthorProbe};
+use super::git::{HostAuthorProbe, NoHostAuthorProbe, SystemHostAuthorProbe};
 use super::launcher::{Locator, SystemLocator};
 use super::platform::{Platform, PlatformInfo};
 use super::probe::cheap_report;
@@ -35,7 +34,7 @@ use super::service_support::{
 };
 use super::ssh_agent::{HostSsh, HostSshProbe, SystemHostSshProbe};
 use super::status::{unprobed_view, view_of};
-use super::{NoopAudit, ProbeReport, SandboxAuditSink, SandboxBackend, SandboxFacts};
+use super::{HostTools, NoopAudit, ProbeReport, SandboxAuditSink, SandboxBackend, SandboxFacts};
 use crate::domain::WorkspaceRoot;
 use crate::permissions::ExternalRoot;
 
@@ -102,7 +101,7 @@ pub struct SandboxService {
     bridge: Arc<dyn BridgeProbe>,
     host_author: Arc<dyn HostAuthorProbe>,
     cli: Option<PathBuf>,
-    credential_gh: PathBuf,
+    credential_gh: Option<PathBuf>,
     host_ssh: Arc<dyn HostSshProbe>,
     cheap: Mutex<Option<Arc<ProbeReport>>>,
     cache: ProbeCache,
@@ -120,7 +119,7 @@ struct Seams {
     bridge: Arc<dyn BridgeProbe>,
     host_author: Arc<dyn HostAuthorProbe>,
     cli: Option<PathBuf>,
-    credential_gh: PathBuf,
+    credential_gh: Option<PathBuf>,
     host_ssh: Arc<dyn HostSshProbe>,
 }
 
@@ -132,6 +131,7 @@ impl SandboxService {
         paths: SandboxPaths,
         platform: PlatformInfo,
         audit: Arc<dyn SandboxAuditSink>,
+        host_tools: HostTools,
     ) -> Self {
         let locator: Arc<dyn Locator> = Arc::new(SystemLocator::default());
         let builder = Arc::new(SystemBuilders::new(
@@ -151,9 +151,9 @@ impl SandboxService {
                 clock: Arc::new(SystemClock),
                 audit,
                 bridge: system_bridge_probe(cli.clone()),
-                host_author: Arc::new(SystemHostAuthorProbe::default()),
+                host_author: Arc::new(SystemHostAuthorProbe::new(host_tools.git)),
                 cli,
-                credential_gh: PathBuf::from(credential::DEFAULT_GH),
+                credential_gh: host_tools.gh,
                 host_ssh: Arc::new(SystemHostSshProbe),
             },
         )
@@ -175,9 +175,9 @@ impl SandboxService {
                 clock: Arc::new(SystemClock),
                 audit: Arc::new(NoopAudit),
                 bridge: Arc::new(AlwaysReadyBridge),
-                host_author: Arc::new(SystemHostAuthorProbe::default()),
+                host_author: Arc::new(NoHostAuthorProbe),
                 cli: locate_supervisor(),
-                credential_gh: PathBuf::from(credential::DEFAULT_GH),
+                credential_gh: None,
                 host_ssh: Arc::new(HostSsh::default()),
             },
         )
@@ -208,9 +208,9 @@ impl SandboxService {
                 clock: Arc::new(SystemClock),
                 audit: Arc::new(NoopAudit),
                 bridge: Arc::new(AlwaysReadyBridge),
-                host_author: Arc::new(SystemHostAuthorProbe::default()),
+                host_author: Arc::new(NoHostAuthorProbe),
                 cli: locate_supervisor(),
-                credential_gh: PathBuf::from(credential::DEFAULT_GH),
+                credential_gh: None,
                 host_ssh: Arc::new(HostSsh::default()),
             },
         )
@@ -241,9 +241,9 @@ impl SandboxService {
                 clock: Arc::new(SystemClock),
                 audit: Arc::new(NoopAudit),
                 bridge: Arc::new(AlwaysReadyBridge),
-                host_author: Arc::new(SystemHostAuthorProbe::default()),
+                host_author: Arc::new(NoHostAuthorProbe),
                 cli: locate_supervisor(),
-                credential_gh: PathBuf::from(credential::DEFAULT_GH),
+                credential_gh: None,
                 host_ssh: Arc::new(HostSsh::default()),
             },
         )
@@ -291,7 +291,7 @@ impl SandboxService {
     #[doc(hidden)]
     #[must_use]
     pub fn with_test_credential_gh(mut self, gh: PathBuf) -> Self {
-        self.credential_gh = gh;
+        self.credential_gh = Some(gh);
         self
     }
 
@@ -541,7 +541,7 @@ impl SandboxService {
             &self.config,
             Arc::clone(&self.host_author),
             self.cli.as_deref(),
-            &self.credential_gh,
+            self.credential_gh.as_deref(),
             Arc::clone(&self.host_ssh),
         );
         let sandbox = builder
@@ -597,7 +597,7 @@ impl SandboxService {
             &self.config,
             Arc::clone(&self.host_author),
             self.cli.as_deref(),
-            &self.credential_gh,
+            self.credential_gh.as_deref(),
             Arc::clone(&self.host_ssh),
         );
         let result = full_probe(
@@ -642,6 +642,38 @@ mod tests {
     use rsia_extension::SandboxEnforcement;
 
     #[test]
+    fn a_child_configuration_keeps_the_daemon_scope_host_tools() {
+        let service = std::sync::Arc::new(SandboxService::new(
+            SandboxConfig::default(),
+            SandboxPaths {
+                data_root: PathBuf::from("/t/data"),
+                socket: PathBuf::from("/t/s.sock"),
+            },
+            PlatformInfo {
+                platform: Platform::Linux,
+                kernel: None,
+                os: "linux".into(),
+                container: None,
+            },
+            std::sync::Arc::new(crate::sandbox::NoopAudit),
+            crate::sandbox::HostTools {
+                gh: Some(PathBuf::from("/opt/gh")),
+                git: Some(PathBuf::from("/opt/git")),
+            },
+        ));
+        let other = SandboxConfig {
+            probe_timeout_ms: 9_999,
+            ..SandboxConfig::default()
+        };
+        let child = service.for_config(&other);
+        assert_eq!(child.credential_gh, Some(PathBuf::from("/opt/gh")));
+        assert!(std::sync::Arc::ptr_eq(
+            &child.host_author,
+            &service.host_author
+        ));
+    }
+
+    #[test]
     fn the_test_seams_store_the_cli_and_gh_paths() {
         let service = SandboxService::for_test_with_launcher(
             SandboxConfig::default(),
@@ -665,7 +697,7 @@ mod tests {
         }));
 
         assert_eq!(service.cli.as_deref(), Some(Path::new("/opt/rsia")));
-        assert_eq!(service.credential_gh, PathBuf::from("/opt/gh"));
+        assert_eq!(service.credential_gh, Some(PathBuf::from("/opt/gh")));
         assert_eq!(
             service.host_ssh.probe().auth_sock,
             Some(PathBuf::from("/t/agent.sock"))

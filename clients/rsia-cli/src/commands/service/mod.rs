@@ -1,14 +1,16 @@
 //! User service installation for launchd and systemd (spec 42).
 //!
 //! [`error`] owns the failure vocabulary, [`unit`] renders the two units and
-//! resolves their paths, [`host`] holds the external-effect seams, and
-//! [`control`] orchestrates status, start, stop, and uninstall. [`activate`]
-//! starts an installed service from an interactive client (spec 194).
+//! resolves their paths, [`host`] holds the external-effect seams, [`path`]
+//! cleans the install PATH for the unit, and [`control`] orchestrates status,
+//! start, stop, and uninstall. [`activate`] starts an installed service from an
+//! interactive client (spec 194).
 
 mod activate;
 mod control;
 mod error;
 mod host;
+mod path;
 mod unit;
 
 #[cfg(test)]
@@ -101,14 +103,40 @@ pub fn activation_error(error: ServiceError) -> CliError {
 
 /// Build the production service for one data root.
 ///
+/// The returned spec carries an empty `path`: this constructor serves verbs
+/// that read or control an installed unit and must never render or write one.
+/// Use [`service_to_install`] for `install` and `init`.
+///
 /// # Errors
 ///
 /// [`ServiceError::Unsupported`] on a host with no user service manager, and
 /// [`ServiceError::HomeUnavailable`] when `HOME` is unset.
 pub fn service_for(root: &Path) -> Result<Service, ServiceError> {
-    let spec = spec_for(root)?;
     let paths = ServicePaths::from_environment()?;
+    let spec = spec_for(root, String::new())?;
     Ok(Service::system(spec, paths))
+}
+
+/// Build the production service for one data root, capturing the PATH snapshot
+/// the install process will write into the unit (spec 243).
+///
+/// # Errors
+///
+/// As [`service_for`].
+pub fn service_to_install(root: &Path) -> Result<Service, ServiceError> {
+    let paths = ServicePaths::from_environment()?;
+    let spec = spec_for(root, current_service_path(&paths))?;
+    Ok(Service::system(spec, paths))
+}
+
+/// The cleaned PATH of the installing process.
+fn current_service_path(paths: &ServicePaths) -> String {
+    let cwd = std::env::current_dir().ok();
+    path::service_path(
+        std::env::var_os("PATH").as_deref(),
+        cwd.as_deref(),
+        &paths.home,
+    )
 }
 
 /// What `rsia status` reports about the service (spec 42 §4 behavior 2).
@@ -160,7 +188,7 @@ pub fn view(root: &Path) -> ServiceView {
     }
 }
 
-fn spec_for(root: &Path) -> Result<ServiceSpec, ServiceError> {
+fn spec_for(root: &Path, path: String) -> Result<ServiceSpec, ServiceError> {
     let manager = ServiceManager::detect().ok_or(ServiceError::Unsupported)?;
     let root = std::path::absolute(root).map_err(|error| ServiceError::Io {
         path: root.to_path_buf(),
@@ -170,6 +198,7 @@ fn spec_for(root: &Path) -> Result<ServiceSpec, ServiceError> {
         manager,
         binary: current_binary()?,
         root,
+        path,
     })
 }
 
@@ -186,12 +215,19 @@ async fn run_command(command: ServiceCommand, connection: &GlobalArgs) -> Result
     if let ServiceCommand::Install { system, .. } = &command
         && *system > 0
     {
-        let spec = spec_for(&root).map_err(|error| cli_error(&error))?;
+        let service = service_to_install(&root).map_err(|error| cli_error(&error))?;
+        let spec = service.spec();
         let owner = rsia_provider::secret::foreign_root_owner(&spec.root);
-        print_system_steps(&spec, owner);
+        print_system_steps(spec, owner);
         return Ok(2);
     }
-    let service = service_for(&root).map_err(|error| cli_error(&error))?;
+    let service = match command {
+        ServiceCommand::Install { .. } => service_to_install(&root),
+        ServiceCommand::Uninstall | ServiceCommand::Start | ServiceCommand::Stop => {
+            service_for(&root)
+        }
+    }
+    .map_err(|error| cli_error(&error))?;
     match command {
         ServiceCommand::Install { force, .. } => {
             if force == 0 {
