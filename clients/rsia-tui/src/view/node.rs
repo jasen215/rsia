@@ -76,7 +76,7 @@ pub(crate) fn node_rows(
             summary,
             tokens_before,
             ..
-        } => hard_lines(compaction_lines(summary, *tokens_before)),
+        } => hard_lines(compaction_lines(summary, *tokens_before, detail)),
         UiNodeKind::Notice { level, text } => {
             let glyph = match level {
                 rsia_ui_model::NoticeLevel::Info => "ℹ",
@@ -180,10 +180,13 @@ fn assistant_rows(
     rows
 }
 
-fn compaction_lines(summary: &str, tokens_before: u64) -> Vec<Line<'static>> {
-    let mut lines = vec![Line::from("◆ Context compacted")];
-    lines.extend(text_lines(summary));
-    lines.push(Line::from(format!("tokens before: {tokens_before}")));
+fn compaction_lines(summary: &str, tokens_before: u64, detail: DetailLevel) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from(format!(
+        "◆ Context compacted · {tokens_before} tokens before"
+    ))];
+    if detail == DetailLevel::All && !summary.trim().is_empty() {
+        lines.extend(text_lines(summary));
+    }
     lines
 }
 
