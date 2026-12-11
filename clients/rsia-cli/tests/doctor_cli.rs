@@ -1420,3 +1420,146 @@ async fn doctor_reports_the_active_count_and_nearest_expiry() {
         "{json}"
     );
 }
+
+#[tokio::test]
+async fn doctor_reports_the_security_profile_and_approval() {
+    let daemon = doctor_daemon_with(None, Some("deny"), "full");
+    std::fs::write(
+        daemon.root().join("config.toml"),
+        "\
+[agent]
+default_agent = \"scout\"
+
+[agents.scout]
+security_profile = \"read-only\"
+max_security_profile = \"workspace-write\"
+",
+    )
+    .unwrap();
+    let text = run_doctor_text(&daemon).await;
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("ok security "))
+        .unwrap_or_else(|| panic!("no ok security line: {text}"));
+    assert!(
+        line.contains(
+            "profile=read-only max=workspace-write approval=ask sandbox=bubblewrap egress=deny"
+        ),
+        "{line}"
+    );
+    assert!(line.contains("credentials=unavailable"), "{line}");
+}
+
+#[tokio::test]
+async fn doctor_warns_when_an_agent_allows_danger_full_access() {
+    let daemon = doctor_daemon(None);
+    std::fs::write(
+        daemon.root().join("config.toml"),
+        "\
+[agent]
+default_agent = \"scout\"
+
+[agents.scout]
+max_security_profile = \"danger-full-access\"
+",
+    )
+    .unwrap();
+    let text = run_doctor_text(&daemon).await;
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("warn security "))
+        .unwrap_or_else(|| panic!("no warn security line: {text}"));
+    assert!(
+        line.contains(
+            "relaxed: agents.scout.max_security_profile=danger-full-access allows local sessions to request danger-full-access; set agents.scout.max_security_profile=\"workspace-write\" to narrow"
+        ),
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn doctor_explains_that_ask_never_prompts_under_danger_full_access() {
+    let daemon = doctor_daemon(None);
+    std::fs::write(
+        daemon.root().join("config.toml"),
+        "\
+[agent]
+default_agent = \"scout\"
+
+[agents.scout]
+max_security_profile = \"danger-full-access\"
+
+[permissions]
+workspace_write = \"ask\"
+",
+    )
+    .unwrap();
+    let text = run_doctor_text(&daemon).await;
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("warn security "))
+        .unwrap_or_else(|| panic!("no warn security line: {text}"));
+    assert!(
+        line.contains(
+            "conflict: permissions.workspace_write=ask never prompts under danger-full-access (approval=never); remove permissions.workspace_write"
+        ),
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn doctor_does_not_warn_about_allow_egress_or_a_normal_profile() {
+    let daemon = doctor_daemon_with(None, Some("allow"), "partial");
+    std::fs::write(
+        daemon.root().join("config.toml"),
+        "[permissions]\nworkspace_write = \"ask\"\n",
+    )
+    .unwrap();
+    let text = run_doctor_text(&daemon).await;
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("ok security "))
+        .unwrap_or_else(|| panic!("no ok security line: {text}"));
+    assert!(!line.contains("relaxed:"), "{line}");
+    assert!(!line.contains("conflict:"), "{line}");
+    assert!(line.contains("egress=allow"), "{line}");
+}
+
+#[tokio::test]
+async fn doctor_reports_the_security_posture_without_the_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "\
+[agent]
+default_agent = \"scout\"
+
+[agents.scout]
+security_profile = \"read-only\"
+",
+    )
+    .unwrap();
+    let output = run_binary(&["doctor", "--root", dir.path().to_str().unwrap()]).await;
+    assert_eq!(output.status.code(), Some(3));
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("unavailable security "))
+        .unwrap_or_else(|| panic!("no unavailable security line: {text}"));
+    assert!(line.contains("profile=read-only max=read-only"), "{line}");
+    assert!(line.contains("sandbox=unknown egress=unknown"), "{line}");
+}
+
+#[tokio::test]
+async fn the_security_row_is_in_the_json_report() {
+    let daemon = doctor_daemon(None);
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "security");
+    assert_eq!(check["status"], "ok", "{json}");
+    let detail = check["detail"].as_str().expect("detail");
+    assert!(
+        detail.contains("profile=workspace-write max=workspace-write"),
+        "{json}"
+    );
+    assert!(detail.contains("approval=ask"), "{json}");
+}

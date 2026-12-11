@@ -4,6 +4,8 @@
 //! neither check constructs a local store, reads a value, or guesses at a
 //! consumer's state. The `keychain` check names every declared consumer; the
 //! `secrets` check narrows the same view to references the managed store owns.
+//! The view is returned beside the checks so the `security` line can summarize
+//! credential presence without a second daemon read.
 
 use rsia_protocol::{CredentialEntryView, CredentialStateView, CredentialStatusView};
 use rsia_provider::secret::backend_name;
@@ -13,19 +15,27 @@ use crate::commands::{CliError, credential};
 
 use super::{Check, CheckStatus};
 
-/// The `keychain` and `secrets` checks, from one daemon view.
+/// The `keychain` and `secrets` checks, from one daemon view, plus that view for
+/// the `security` summary.
 ///
 /// An unreachable daemon leaves both `unavailable` with the same fixed detail,
 /// and the daemon's own error wording is kept for any other failure, such as a
 /// daemon that predates the credential methods.
-pub(super) async fn credential_checks(connection: &GlobalArgs) -> (Check, Check) {
+pub(super) async fn credential_checks(
+    connection: &GlobalArgs,
+) -> (Check, Check, Option<CredentialStatusView>) {
     match credential::status(connection).await {
-        Ok(view) => (check_keychain(&view), check_secrets(&view)),
+        Ok(view) => {
+            let keychain = check_keychain(&view);
+            let secrets = check_secrets(&view);
+            (keychain, secrets, Some(view))
+        }
         Err(CliError::Unavailable(message)) if message == credential::start_daemon_hint() => {
             let detail = "daemon unreachable".to_string();
             (
                 unavailable_check("keychain", detail.clone()),
                 unavailable_check("secrets", detail),
+                None,
             )
         }
         // An old daemon also answers `Unavailable`, but with the restart hint;
@@ -35,6 +45,7 @@ pub(super) async fn credential_checks(connection: &GlobalArgs) -> (Check, Check)
             (
                 unavailable_check("keychain", detail.clone()),
                 unavailable_check("secrets", detail),
+                None,
             )
         }
     }

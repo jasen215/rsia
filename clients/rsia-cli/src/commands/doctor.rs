@@ -3,8 +3,8 @@
 //!
 //! Checks run in a fixed order: `data_dir`, `config`, `keychain`, `secrets`,
 //! `write_authorization`, `disk`, `socket`, `agents`,
-//! `workspace_memory_over_budget`, `sandbox`, `ssh_agent`, `mcp`, `cron`, and
-//! `version`; Linux also runs `userns` after `secrets`.
+//! `workspace_memory_over_budget`, `security`, `sandbox`, `ssh_agent`, `mcp`,
+//! `cron`, and `version`; Linux also runs `userns` after `secrets`.
 //! A check reports one of [`CheckStatus`]; `unavailable` means a source this
 //! install cannot serve and never fails the command. The keychain check
 //! reports each configured consumer's state from the daemon view without
@@ -36,6 +36,7 @@ use crate::cli::{GlobalArgs, OutputMode};
 use crate::workspace::Catalog;
 
 mod credentials;
+mod security;
 
 use super::client::connect_one_shot;
 use super::{CliError, success_envelope, write_json};
@@ -696,9 +697,13 @@ fn check_workspace_memory_from_view(health: Option<&DaemonHealthView>) -> Check 
 /// or incomplete enforcement is a warning at most, so it cannot change the
 /// process exit code. Every detail names the shell-only coverage, except the
 /// additive derived-allow clause, which reports configuration, not coverage.
-async fn check_sandbox(connection: &GlobalArgs, root: &Path, config: &Path) -> Check {
+fn check_sandbox(
+    security: Result<&SecurityStatusView, &'static str>,
+    root: &Path,
+    config: &Path,
+) -> Check {
     let name = "sandbox";
-    let view = match security_status(connection).await {
+    let view = match security {
         Ok(view) => view,
         Err(detail) => {
             return Check {
@@ -708,7 +713,7 @@ async fn check_sandbox(connection: &GlobalArgs, root: &Path, config: &Path) -> C
             };
         }
     };
-    let Some(sandbox) = view.sandbox else {
+    let Some(sandbox) = view.sandbox.as_ref() else {
         return Check {
             name,
             status: CheckStatus::Unavailable,
@@ -965,9 +970,9 @@ const MAX_MCP_DETAIL_ENTRIES: usize = 3;
 /// `auth_required`, `unavailable` while any server is still `starting`, then
 /// `unavailable` when every server is `disabled`, and otherwise `ok` with the
 /// ready server and tool counts.
-async fn check_mcp(connection: &GlobalArgs) -> Check {
+fn check_mcp(security: Result<&SecurityStatusView, &'static str>) -> Check {
     let name = "mcp";
-    let view = match security_status(connection).await {
+    let view = match security {
         Ok(view) => view,
         Err(detail) => {
             return Check {
@@ -977,7 +982,7 @@ async fn check_mcp(connection: &GlobalArgs) -> Check {
             };
         }
     };
-    let Some(servers) = view.mcp else {
+    let Some(servers) = view.mcp.as_ref() else {
         return Check {
             name,
             status: CheckStatus::Unavailable,
@@ -1325,7 +1330,7 @@ pub async fn run(connection: GlobalArgs) -> u8 {
 
     let config = super::config::config_file(&root);
     let mut checks = local_checks(&root, &config);
-    let (keychain, secrets) = credential_checks(&connection).await;
+    let (keychain, secrets, credentials) = credential_checks(&connection).await;
     // The credential checks belong after `config` and before `socket`, so they
     // are inserted rather than appended: Linux appends `userns` locally.
     checks.insert(2, keychain);
@@ -1334,9 +1339,18 @@ pub async fn run(connection: GlobalArgs) -> u8 {
     checks.push(socket);
     checks.push(check_agents(&connection, &root).await);
     checks.push(check_workspace_memory_from_view(health.as_ref()));
-    checks.push(check_sandbox(&connection, &root, &config).await);
+    // One `security.status` answers the `security`, `sandbox`, and `mcp`
+    // checks; a failed read is shared with the same wording.
+    let security_view = security_status(&connection).await;
+    let security_view = security_view.as_ref().map_err(|detail| *detail);
+    checks.push(security::check_security(
+        security_view,
+        credentials.as_ref(),
+        &config,
+    ));
+    checks.push(check_sandbox(security_view, &root, &config));
     checks.push(check_ssh_agent());
-    checks.push(check_mcp(&connection).await);
+    checks.push(check_mcp(security_view));
     checks.push(check_cron(&connection).await);
     checks.push(check_version(&root));
 
