@@ -701,6 +701,15 @@ impl Harness {
         panic!("the loop never went quiet");
     }
 
+    /// Waits until the daemon has `count` turn requests and the draft is empty.
+    pub async fn wait_for_text_turn(&mut self, count: usize) {
+        self.wait_until("the submitted text turn", |frames, daemon| {
+            daemon.turn_requests().len() == count
+                && frames.last().is_some_and(|frame| frame.draft.is_empty())
+        })
+        .await;
+    }
+
     /// Waits until a frame reports `Reconnecting`.
     pub async fn wait_for_reconnect(&mut self) {
         self.wait_until("a reconnecting frame", |frames, _| {

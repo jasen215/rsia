@@ -8,20 +8,39 @@ use rsia_protocol::{SessionId, SessionSummary, Timestamp};
 use rsia_tui::InputEvent;
 
 #[tokio::test(start_paused = true)]
-async fn ac3_unknown_commands_keep_the_draft_and_send_no_turn() {
+async fn p252_ac3_unknown_slash_input_is_one_text_turn() {
     let (factory, daemon) = support::fake_daemon::fake_with_page(0);
     let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
     harness.run_until_quiet().await;
-    harness.type_text("/nope").await;
+    harness.type_text("/usr/bin/env").await;
+    harness.enter().await;
+    harness.wait_for_text_turn(1).await;
+    let requests = harness.daemon.turn_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].text, "/usr/bin/env");
+    let frame = harness.snapshot().last().cloned().expect("a frame");
+    assert_eq!(frame.draft, "");
+    assert_eq!(frame.status_note, None, "no unknown-command note");
+    harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
+async fn p252_ac4_a_known_command_with_extra_arguments_keeps_the_draft_and_sends_no_turn() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
+    harness.run_until_quiet().await;
+    harness.type_text("/new x").await;
     harness.enter().await;
     harness
-        .wait_until("the note", |frames, _| {
+        .wait_until("the usage note", |frames, _| {
             frames
                 .last()
-                .is_some_and(|frame| frame.text.contains("unknown command: /nope"))
+                .is_some_and(|frame| frame.text.contains("usage: /new"))
         })
         .await;
-    assert_eq!(harness.snapshot().last().unwrap().draft, "/nope");
+    let frame = harness.snapshot().last().cloned().expect("a frame");
+    assert_eq!(frame.draft, "/new x");
+    assert_eq!(frame.draft_cursor, "/new x".len());
     assert!(harness.daemon.turn_requests().is_empty());
     harness.close_input();
 }

@@ -3,14 +3,15 @@
 //! Parsing is pure: it reads the input string, consults the fixed table with
 //! [`resolve`], and validates the argument count from [`Arity`]. It never
 //! reaches a session, the protocol, or a model. Only position zero can start a
-//! command; everything else is [`CommandInput::Text`] and gets sent verbatim.
+//! command; a line that does not start with `/`, and a first token that does
+//! not resolve, are [`CommandInput::Text`] and get sent verbatim.
 
 use crate::table::{Arity, CommandDescriptor, resolve, usage};
 
 /// What one submitted line means to the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandInput<'a> {
-    /// Not a command at position zero; send the original bytes unchanged.
+    /// Not a command; send the original bytes unchanged.
     Text(&'a str),
     /// A known command with its already-validated arguments.
     Command(ParsedCommand<'a>),
@@ -33,11 +34,9 @@ pub struct ParsedCommand<'a> {
     pub rest: &'a str,
 }
 
-/// Why a line that starts with `/` could not become a command.
+/// Why a known command could not run: its argument count does not fit its arity.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParseError {
-    #[error("unknown command: /{name} (type /help)")]
-    UnknownCommand { name: String },
     #[error("usage: {usage}")]
     BadArguments { usage: String },
 }
@@ -46,8 +45,8 @@ pub enum ParseError {
 ///
 /// Commands are recognised only at position zero and are case-sensitive. A
 /// leading `//` is a literal escape, `--` separates without being an argument,
-/// and arity is enforced from the table so unknown names never fall through to
-/// text.
+/// and arity is enforced from the table. A first token that does not resolve
+/// to a command is plain text; removed or renamed names get no exception.
 pub fn parse(input: &str) -> Result<CommandInput<'_>, ParseError> {
     if !input.starts_with('/') {
         return Ok(CommandInput::Text(input));
@@ -61,12 +60,7 @@ pub fn parse(input: &str) -> Result<CommandInput<'_>, ParseError> {
     let token = &rest[..token_end];
 
     let Some(descriptor) = resolve(token) else {
-        let name = if token == "approvals" {
-            "approvals; use /permissions".to_string()
-        } else {
-            token.to_string()
-        };
-        return Err(ParseError::UnknownCommand { name });
+        return Ok(CommandInput::Text(input));
     };
 
     let remainder = &rest[token_end..];
