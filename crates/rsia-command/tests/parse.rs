@@ -28,36 +28,22 @@ fn ac2_only_position_zero_is_a_command() {
 }
 
 #[test]
-fn ac2_the_old_approvals_command_points_at_permissions() {
-    let error = parse("/approvals list").unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "unknown command: /approvals; use /permissions (type /help)"
-    );
-}
-
-#[test]
-fn ac2_unknown_names_are_errors_and_never_text() {
-    for input in ["/usr/bin", "/Help", "/nope", "/"] {
-        let error = parse(input).unwrap_err();
-        match error {
-            ParseError::UnknownCommand { name } => {
-                assert_eq!(
-                    name,
-                    input
-                        .trim_start_matches('/')
-                        .split([' ', '\t'])
-                        .next()
-                        .unwrap()
-                );
-            }
-            other => panic!("{input}: {other:?}"),
+fn ac2_unknown_names_are_text() {
+    for input in [
+        "/usr/bin",
+        "/usr/bin/env",
+        "/usr/bin/env\ncd /tmp",
+        "/Help",
+        "/nope",
+        "/",
+        "/approvals list",
+        "/status\nx",
+    ] {
+        match parse(input) {
+            Ok(CommandInput::Text(text)) => assert_eq!(text, input),
+            other => panic!("{input:?}: expected text, got {other:?}"),
         }
     }
-    assert!(matches!(
-        parse("/").unwrap_err(),
-        ParseError::UnknownCommand { ref name } if name.is_empty()
-    ));
 }
 
 #[test]
@@ -107,6 +93,10 @@ fn ac2_arity_is_enforced_with_exact_usage() {
     ));
     assert!(matches!(
         parse("/status x").unwrap_err(),
+        ParseError::BadArguments { usage } if usage == "/status"
+    ));
+    assert!(matches!(
+        parse("/status of the build").unwrap_err(),
         ParseError::BadArguments { usage } if usage == "/status"
     ));
 }

@@ -182,21 +182,21 @@ async fn revoke_all_without_a_scope_is_a_usage_error() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_old_approvals_slash_command_points_at_permissions() {
+async fn the_old_approvals_line_sends_text_and_never_calls_the_rules_api() {
     let (factory, daemon) = fake_with_page(0);
     let mut harness = Harness::with_daemon(factory, daemon, 120, 30);
     harness.run_until_quiet().await;
     harness.type_text("/approvals list").await;
     harness.enter().await;
-    harness
-        .wait_until("the unknown-command note", |frames, _| {
-            frames.last().is_some_and(|frame| {
-                frame
-                    .text
-                    .contains("unknown command: /approvals; use /permissions (type /help)")
-            })
-        })
-        .await;
+    harness.wait_for_text_turn(1).await;
+    let requests = harness.daemon.turn_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].text, "/approvals list");
     assert!(harness.daemon.rules_list_params().is_empty());
+    assert!(harness.daemon.rules_add_params().is_empty());
+    assert!(harness.daemon.rules_revoke_params().is_empty());
+    let frame = harness.snapshot().last().cloned().expect("a frame");
+    assert_eq!(frame.draft, "");
+    assert_eq!(frame.status_note, None, "no unknown-command note");
     harness.close_input();
 }
