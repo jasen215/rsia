@@ -3,15 +3,42 @@
 
 mod support;
 
-use rsia_core::tools::policy::{PolicyError, ToolGateOutcome};
+use rsia_core::context::turn_context::TurnContext;
+use rsia_core::tools::policy::{PolicyError, ToolGateOutcome, ToolPolicyHook};
 use rsia_core::turn::{AbortCause, AbortCell};
-use rsia_extension::{Capability, Limits};
+use rsia_extension::{Capability, Limits, ToolCall};
 use rsia_protocol::{ApprovalPolicy, ErrorCode};
 use serde_json::json;
 use support::gate_fixtures::{
     fake_deps, fake_deps_with_hook_calls, fake_deps_with_paths, fake_deps_with_precondition,
     invocation, invocation_with_caps,
 };
+
+/// A hook whose precondition refuses every call.
+struct RefusingHook;
+
+impl ToolPolicyHook for RefusingHook {
+    fn policy_error(&self, _call: &ToolCall, _ctx: &TurnContext) -> Option<PolicyError> {
+        Some(PolicyError::Forbidden {
+            capability: Capability::FsWrite,
+        })
+    }
+}
+
+#[test]
+fn a_hook_policy_error_refuses_before_an_approval_request() {
+    let deps = fake_deps().with_hook(Box::new(RefusingHook));
+    let outcome = deps.invoke(
+        invocation("fs.write", vec![Capability::FsWrite], ApprovalPolicy::Ask),
+        &AbortCell::new(),
+    );
+    let ToolGateOutcome::Failed(failure) = outcome else {
+        panic!("must fail")
+    };
+    assert_eq!(failure.code, ErrorCode::Forbidden);
+    assert_eq!(failure.details["capability"], "fs_write");
+    assert_eq!(deps.sender.requests.lock().unwrap().len(), 0);
+}
 
 #[test]
 fn missing_capability_is_forbidden_without_approval() {

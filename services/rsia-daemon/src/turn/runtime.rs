@@ -125,6 +125,8 @@ pub struct TurnRuntime {
     /// The goal round driver's view of [`Self::inputs`]. Startup installs a
     /// probe over the same queue; tests may set their own.
     pub queued_input: OnceLock<Arc<dyn crate::goal::QueuedInput>>,
+    /// The workspace write authorization store every local turn evaluates.
+    pub write_authorizations: Arc<crate::write_authorization::WriteAuthorizationService>,
 }
 
 impl TurnRuntime {

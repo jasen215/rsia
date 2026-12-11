@@ -23,7 +23,7 @@ use rsia_protocol::{
     AgentId, ClientId, ConfigModelsParams, ConfigStatusView, Cursor, EFFORT_LEVELS, ErrorCode,
     ModelCatalogView, Page, PermissionRuleView, RulesListResult, RulesRevokeResult,
     SessionCreateParams, SessionHandle, SessionId, SessionListParams, SessionSummary,
-    WorkspaceTrust,
+    WorkspaceTrust, WorkspaceWriteAuthorizationView,
 };
 use rsia_ui_model::{UiBlock, UiNodeKind};
 use serde_json::{Value, json};
@@ -86,6 +86,10 @@ pub enum CommandEffect {
     ThemeSwitch { explicit: Option<ThemeMode> },
     /// Show the workspace trust picker starting at the daemon's current state.
     OpenTrustPrompt { current: WorkspaceTrust },
+    /// Show the workspace write authorization picker over the daemon's status.
+    OpenWriteAuthPrompt {
+        status: WorkspaceWriteAuthorizationView,
+    },
     /// Switch to another session.
     SwitchSession(SessionTarget),
     /// Exit the client.
@@ -202,6 +206,7 @@ pub async fn execute(
         "effort" => execute_effort(&command, model, sender).await,
         "theme" => execute_theme(&command),
         "trust" => execute_trust(model, sender).await,
+        "write-auth" => execute_write_auth(model, sender).await,
         "config" => execute_config(model, sender).await,
         "permissions" => execute_permissions(&command, model, sender).await,
         "quit" => {
@@ -289,6 +294,41 @@ async fn execute_trust(
     .await
     .map_err(|error| CommandError::Unavailable(format!("trust read failed: {error}")))?;
     Ok(CommandEffect::OpenTrustPrompt { current })
+}
+
+/// `/write-auth`: read the workspace write authorization, then ask the loop to
+/// open the picker.
+///
+/// The write happens later, only when the user accepts a choice. A failed read
+/// reports its note and opens nothing.
+async fn execute_write_auth(
+    model: &CommandModel<'_>,
+    sender: &SessionCommandSender,
+) -> Result<CommandEffect, CommandError> {
+    require_attached(model)?;
+    let workspace = model.state.session.workspace_id.clone();
+    let params = json!({"action": "status", "handle": workspace});
+    let key = fresh_key().map_err(|error| {
+        CommandError::Unavailable(format!(
+            "workspace write authorization read failed: {error}"
+        ))
+    })?;
+    let value = sender
+        .request("workspace.write_authorization", params, Some(key))
+        .await
+        .unwrap_or(Err(ClientError::Closed))
+        .map_err(|error| {
+            CommandError::Unavailable(format!(
+                "workspace write authorization read failed: {error}"
+            ))
+        })?;
+    let status: WorkspaceWriteAuthorizationView =
+        serde_json::from_value(value).map_err(|error| {
+            CommandError::Unavailable(format!(
+                "workspace write authorization read failed: {error}"
+            ))
+        })?;
+    Ok(CommandEffect::OpenWriteAuthPrompt { status })
 }
 
 /// `/permissions list|add|revoke`: the one in-TUI rule surface.

@@ -407,6 +407,7 @@ impl Harness {
                 Arc::clone(&self.index),
                 Arc::new(SystemClock),
             )),
+            write_authorizations: None,
             turn: None,
             estop: Arc::new(rsia_daemon::estop::EstopService::new(
                 Arc::clone(&self.index),

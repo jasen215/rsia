@@ -547,6 +547,7 @@ pub struct SessionDeleteHandler {
     inputs: Option<Arc<SessionInputQueue>>,
     attachments: Option<Arc<AttachmentHub>>,
     client_env: Option<Arc<ClientEnvStore>>,
+    write_authorizations: Option<Arc<crate::write_authorization::WriteAuthorizationService>>,
 }
 
 impl SessionDeleteHandler {
@@ -570,6 +571,7 @@ impl SessionDeleteHandler {
             inputs: None,
             attachments: None,
             client_env: None,
+            write_authorizations: None,
         }
     }
 
@@ -594,6 +596,16 @@ impl SessionDeleteHandler {
     #[must_use]
     pub fn with_client_env(mut self, store: Arc<ClientEnvStore>) -> Self {
         self.client_env = Some(store);
+        self
+    }
+
+    /// Also drop the session's in-memory write authorization grant.
+    #[must_use]
+    pub fn with_write_authorizations(
+        mut self,
+        service: Arc<crate::write_authorization::WriteAuthorizationService>,
+    ) -> Self {
+        self.write_authorizations = Some(service);
         self
     }
 }
@@ -629,6 +641,9 @@ impl Handler for SessionDeleteHandler {
             }
             if let Some(inputs) = self.inputs.as_ref() {
                 inputs.drain_all(params.session_id);
+            }
+            if let Some(service) = self.write_authorizations.as_ref() {
+                service.clear_session(params.session_id);
             }
             encode(summary)
         })

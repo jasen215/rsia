@@ -38,6 +38,7 @@ use rsia_core::turn::{AbortCell, Clock, IdSource, TurnMeter, TurnOutcome};
 use rsia_core::{EventStore, StorageError};
 use rsia_daemon::DaemonLog;
 use rsia_daemon::SessionEventWriter;
+use rsia_daemon::WriteAuthorizationService;
 use rsia_daemon::attachment::AttachmentBlobReader;
 use rsia_daemon::attachment::{AttachmentService, BlobAttachmentService};
 use rsia_daemon::turn::{
@@ -60,6 +61,7 @@ use rsia_protocol::{
 };
 use rsia_runtime::{TurnEventSink, TurnInputs};
 use rsia_storage::paths::{Overrides, Platform, PlatformEnv, resolve_with};
+use rsia_storage::registry::RegistryService;
 use rsia_storage::registry::builtin_preset_id;
 use rsia_storage::{DataPaths, EventIndex, JsonlEventStore, SqliteIndex};
 use rsia_testkit::{ScriptedProvider, ScriptedTurn, TempDataDir};
@@ -678,6 +680,8 @@ pub struct TurnFixture {
     blob_reader: Arc<AttachmentBlobReader>,
     /// The queued user input a turn boundary may inject.
     inputs: Arc<dyn TurnInputs>,
+    /// The process workspace write authorization store the turn evaluates.
+    pub write_authorizations: Arc<WriteAuthorizationService>,
 }
 
 impl TurnFixture {
@@ -742,6 +746,13 @@ impl TurnFixture {
         let session_id = input.session_id;
         let abort = AbortCell::new();
         let clock: Arc<dyn Clock> = Arc::new(FixedClock);
+        let registry =
+            Arc::new(RegistryService::open(paths.clone()).expect("the fixture registry opens"));
+        let write_authorizations = Arc::new(WriteAuthorizationService::open(
+            &paths,
+            registry,
+            Arc::clone(&clock),
+        ));
         let writer = Arc::new(SessionEventWriter::new(
             Arc::clone(&store),
             Arc::clone(&clock),
@@ -780,6 +791,7 @@ impl TurnFixture {
             paths,
             blob_reader,
             inputs: Arc::new(rsia_runtime::NoTurnInputs),
+            write_authorizations,
         };
         fixture.seed_turn(history_text);
         fixture
@@ -1514,6 +1526,7 @@ pub fn default_input() -> TurnContextInput {
         wire_format: rsia_core::config::ReasoningFormat::OpenRouter,
         sandbox_mode: SandboxMode::WorkspaceWrite,
         workspace_trust: rsia_protocol::WorkspaceTrust::Trusted,
+        local_operator: true,
         sandbox_facts: None,
         approval_policy: ApprovalPolicy::Ask,
         permission_preset: "standard".into(),

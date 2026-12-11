@@ -77,8 +77,9 @@ use crate::turn::tooling_hooks::{
 mod group;
 mod policy;
 
-use self::policy::DaemonPolicyHook;
+use self::policy::{DaemonPolicyHook, WriteAuthorizationGate};
 use crate::workspace_lease::{RootLease, WorkspaceLeases};
+use crate::write_authorization::WriteAuthorizationService;
 
 /// The approval timeout a client-origin turn freezes.
 const APPROVAL_TIMEOUT_MS: u64 = DEFAULT_APPROVAL_TIMEOUT_MS;
@@ -171,6 +172,8 @@ pub struct ToolingDeps<'a> {
     pub approval_key: Option<&'a ConversationKey>,
     /// The client environment snapshot the session was created with.
     pub client_env: Option<ClientEnv>,
+    /// The process workspace write authorization store this turn evaluates.
+    pub write_authorizations: &'a Arc<WriteAuthorizationService>,
 }
 
 /// Why a turn's tooling could not be built.
@@ -697,6 +700,17 @@ pub async fn build_turn_tooling(
         missing_baseline_is_stale: role == rsia_protocol::PromptRole::Subagent,
     };
     let fs_hook = FsWritePolicyHook::from_config(&fs_config);
+    let authorization = WriteAuthorizationGate::new(
+        Arc::clone(deps.write_authorizations),
+        context.session_id(),
+        context.workspace_id(),
+        context.workspace_generation(),
+        context.workspace_trust(),
+        context.local_operator(),
+        context.permission_preset().to_owned(),
+        fs_config.roots.clone(),
+        fs_config.cwd.clone(),
+    );
     let fs = Arc::new(FsToolProvider::new(fs_config));
 
     let report = session.as_ref().map(|session| session.report.as_ref());
@@ -763,7 +777,7 @@ pub async fn build_turn_tooling(
         WorkspaceRoots::new(roots.clone()),
         PathDenySet::from_environment(deps.permissions.data_root(), deps.permissions.home()),
     ));
-    let hook = Arc::new(DaemonPolicyHook::new(fs_hook, shell_hook));
+    let hook = Arc::new(DaemonPolicyHook::new(fs_hook, shell_hook, authorization));
     let preconditions = Arc::new(DaemonPreExecution {
         shell: shell_preconditions,
     });

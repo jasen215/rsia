@@ -30,6 +30,16 @@ pub struct QueuedInput {
     /// The turn the message was submitted against, for `queued` receipts and
     /// diagnostics.
     pub turn_id: TurnId,
+    /// Whether the submitting request came from the local operator.
+    ///
+    /// A queued steer re-opens the session as its own turn
+    /// ([`continue_from_queue`]). That turn has no wire request to read
+    /// `local_operator` from, so the origin must ride with the message. A
+    /// cron, channel, or group steer submits with this `false`, so carrying it
+    /// can never promote a non-local turn.
+    ///
+    /// [`continue_from_queue`]: crate::turn::handler::continue_from_queue
+    pub local_operator: bool,
 }
 
 /// The queue refused an input because it is at [`PENDING_INPUT_CAPACITY`].
@@ -78,13 +88,18 @@ impl SessionInputQueue {
         session: SessionId,
         message: SessionMessage,
         turn_id: TurnId,
+        local_operator: bool,
     ) -> Result<u32, QueueFull> {
         let mut queues = lock(&self.queues);
         let queue = queues.entry(session).or_default();
         if queue.len() >= PENDING_INPUT_CAPACITY {
             return Err(QueueFull { depth: queue.len() });
         }
-        queue.push_back(QueuedInput { message, turn_id });
+        queue.push_back(QueuedInput {
+            message,
+            turn_id,
+            local_operator,
+        });
         Ok(u32::try_from(queue.len()).unwrap_or(u32::MAX))
     }
 
@@ -196,6 +211,12 @@ pub struct TurnInputQueue {
     session: SessionId,
     turn_id: TurnId,
     remaining: Mutex<u32>,
+    /// The origin of every message this adapter took but has not committed.
+    ///
+    /// [`TurnInputs`] hands the runtime bare messages, so a message that a
+    /// failed append sends back through `restore` has lost its origin unless
+    /// the adapter remembers it here. Bounded by the per-turn injection cap.
+    taken_origins: Mutex<Vec<(MessageId, bool)>>,
 }
 
 impl TurnInputQueue {
@@ -212,6 +233,7 @@ impl TurnInputQueue {
             session,
             turn_id,
             remaining: Mutex::new(MAX_INPUT_INJECTIONS_PER_TURN.saturating_sub(folded)),
+            taken_origins: Mutex::new(Vec::new()),
         }
     }
 }
@@ -223,6 +245,14 @@ impl TurnInputs for TurnInputQueue {
         let taken = self.queue.take(self.session, limit);
         let injected = u32::try_from(taken.len()).unwrap_or(u32::MAX);
         *remaining = remaining.saturating_sub(injected);
+        {
+            let mut origins = lock(&self.taken_origins);
+            origins.extend(
+                taken
+                    .iter()
+                    .map(|input| (input.message.id, input.local_operator)),
+            );
+        }
         taken.into_iter().map(|input| input.message).collect()
     }
 
@@ -238,10 +268,31 @@ impl TurnInputs for TurnInputQueue {
                 .min(MAX_INPUT_INJECTIONS_PER_TURN);
         }
         let turn_id = self.turn_id;
-        let inputs = messages
-            .into_iter()
-            .map(|message| QueuedInput { message, turn_id })
-            .collect();
+        let inputs = {
+            let mut origins = lock(&self.taken_origins);
+            messages
+                .into_iter()
+                .map(|message| {
+                    let known = origins
+                        .iter()
+                        .position(|(id, _)| *id == message.id)
+                        .map(|index| origins.swap_remove(index));
+                    // A message this adapter never took has no observable
+                    // origin. Treat it as local so the workspace write gate
+                    // still applies: a needless prompt fails closed, while
+                    // `false` would silently skip the grant.
+                    let local_operator = match known {
+                        Some((_, local)) => local,
+                        None => true,
+                    };
+                    QueuedInput {
+                        message,
+                        turn_id,
+                        local_operator,
+                    }
+                })
+                .collect()
+        };
         self.queue.requeue(self.session, inputs);
     }
 }
@@ -290,7 +341,7 @@ mod tests {
         assert_eq!(PENDING_INPUT_CAPACITY, 8);
         for index in 0..PENDING_INPUT_CAPACITY {
             let depth = queue
-                .enqueue(session, message(&format!("m{index}")), turn)
+                .enqueue(session, message(&format!("m{index}")), turn, false)
                 .expect("a slot is free");
             assert_eq!(depth, u32::try_from(index + 1).unwrap());
         }
@@ -298,7 +349,7 @@ mod tests {
 
         let ninth = message("m8");
         let refused = queue
-            .enqueue(session, ninth, turn)
+            .enqueue(session, ninth, turn, false)
             .expect_err("the ninth input is refused");
         assert_eq!(refused.depth, PENDING_INPUT_CAPACITY);
         assert_eq!(queue.len(session), PENDING_INPUT_CAPACITY);
@@ -320,14 +371,15 @@ mod tests {
         let first = message("a");
         let first_id = first.id;
         let second = message("b");
-        queue.enqueue(session, first, turn).expect("fits");
-        queue.enqueue(session, second, turn).expect("fits");
+        queue.enqueue(session, first, turn, false).expect("fits");
+        queue.enqueue(session, second, turn, false).expect("fits");
 
         assert!(queue.remove(session, first_id));
         assert!(!queue.remove(session, first_id), "already gone");
         let first = QueuedInput {
             message: message("a"),
             turn_id: turn,
+            local_operator: false,
         };
         queue.push_front(session, first);
 
@@ -343,7 +395,7 @@ mod tests {
         let turn = TurnId::new();
         for index in 0..PENDING_INPUT_CAPACITY {
             queue
-                .enqueue(session, message(&format!("m{index}")), turn)
+                .enqueue(session, message(&format!("m{index}")), turn, false)
                 .expect("fits");
         }
 
@@ -362,8 +414,12 @@ mod tests {
         let queue = Arc::new(SessionInputQueue::new());
         let session = SessionId::new();
         let turn = TurnId::new();
-        queue.enqueue(session, message("a"), turn).expect("fits");
-        queue.enqueue(session, message("b"), turn).expect("fits");
+        queue
+            .enqueue(session, message("a"), turn, true)
+            .expect("fits");
+        queue
+            .enqueue(session, message("b"), turn, false)
+            .expect("fits");
 
         // Seven folded inputs leave exactly one injection in the budget.
         let adapter = TurnInputQueue::new(Arc::clone(&queue), session, turn, 7);
@@ -375,7 +431,9 @@ mod tests {
         assert_eq!(queue.len(session), 2);
         // A later steer lands behind the restored message, and the refunded
         // slot lets the older text leave first.
-        queue.enqueue(session, message("c"), turn).expect("fits");
+        queue
+            .enqueue(session, message("c"), turn, false)
+            .expect("fits");
         let again = adapter.take_pending();
         let texts: Vec<&str> = again.iter().map(text_of).collect();
         assert_eq!(texts, ["a"]);
@@ -394,11 +452,37 @@ mod tests {
             "no queued input admits a goal turn"
         );
         queue
-            .enqueue(session, message("a"), TurnId::new())
+            .enqueue(session, message("a"), TurnId::new(), false)
             .expect("fits");
         assert!(!queue.is_empty(session), "queued input blocks a goal turn");
 
         queue.drain_all(session);
         assert!(queue.is_empty(session), "draining reopens admission");
+    }
+
+    #[test]
+    fn a_restored_input_keeps_the_operator_origin() {
+        let queue = Arc::new(SessionInputQueue::new());
+        let session = SessionId::new();
+        let turn = TurnId::new();
+        queue
+            .enqueue(session, message("local"), turn, true)
+            .expect("fits");
+        queue
+            .enqueue(session, message("channel"), turn, false)
+            .expect("fits");
+
+        // A failed injection returns both messages to the front of the queue.
+        // The runtime only sees bare messages, so the adapter must reattach the
+        // origin it remembered; a local operator's steer that comes back as
+        // non-local would skip the workspace write gate.
+        let adapter = TurnInputQueue::new(Arc::clone(&queue), session, turn, 0);
+        let injected = adapter.take_pending();
+        assert_eq!(injected.len(), 2);
+        adapter.restore(injected);
+
+        let restored = queue.take(session, 2);
+        let origins: Vec<bool> = restored.iter().map(|input| input.local_operator).collect();
+        assert_eq!(origins, [true, false]);
     }
 }

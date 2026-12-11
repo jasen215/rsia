@@ -168,6 +168,7 @@ mod tests {
         check::<WorkspaceUpdateParams>();
         check::<WorkspaceRemoveParams>();
         check::<WorkspaceReorderParams>();
+        check::<WorkspaceWriteAuthorizationParams>();
         check::<PresetListParams>();
         check::<PresetGetParams>();
         check::<PresetResolveParams>();

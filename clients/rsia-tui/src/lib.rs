@@ -89,9 +89,9 @@ pub use terminal::{
 pub use view::{
     EffortPickerData, EffortPickerState, FrameGeometry, FrameRow, LocalCard, ModelPickerState,
     PanelContent, PanelKind, PanelMode, PanelState, RowBreak, SessionPickerState, TranscriptFrame,
-    bash_lines, effort_picker_lines, interaction_modal, last_editor_rect, last_frame_geometry,
-    modal_rule, node_lines, render_strip, status_glyph, status_rows, tool_lines, transcript_frame,
-    transcript_lines, truncate_display,
+    WriteAuthChoice, bash_lines, effort_picker_lines, interaction_modal, last_editor_rect,
+    last_frame_geometry, modal_rule, node_lines, render_strip, status_glyph, status_rows,
+    tool_lines, transcript_frame, transcript_lines, truncate_display,
 };
 
 /// The status rows shared by full and status-only frames.
@@ -165,6 +165,7 @@ pub fn render_buffer(view: &TuiView, width: u16, height: u16) -> Buffer {
         view::geometry::invalidate();
         view::geometry::clear_editor();
         view::panel::record_content_height(0);
+        view::panel::record_terminal_height(height);
         // No panel row was drawn, so a pre-shrink viewport must not survive
         // into the key path's scroll math.
         view::panel::record_viewport(None);
@@ -174,6 +175,7 @@ pub fn render_buffer(view: &TuiView, width: u16, height: u16) -> Buffer {
     view::geometry::record_editor(plan.editor);
     let content_top = plan.top_bar.y.saturating_add(plan.top_bar.height);
     view::panel::record_content_height(plan.status.y.saturating_sub(content_top));
+    view::panel::record_terminal_height(height);
     // Any modal overlay (unified panel, session picker, or model picker) owns
     // the content area while open, replacing the strip, the composer status
     // row, and the editor (spec 60.18 §3.5).
@@ -444,6 +446,7 @@ fn draw_panel(
     let content_top = top_bar.y.saturating_add(top_bar.height);
     let available_height = status_top.saturating_sub(content_top);
     let body = view::panel::body(view, width);
+    let mut notes: Vec<String> = Vec::new();
     let (mode, hint) = if view.panel.is_trust() {
         (
             PanelMode::Picker,
@@ -451,6 +454,24 @@ fn draw_panel(
                 "automatic context · not file access · {}",
                 view::panel::hint(&view.keybindings, PanelMode::Picker)
             ),
+        )
+    } else if view.panel.is_write_auth() {
+        if let Some(reason) = view
+            .panel
+            .write_auth_status
+            .as_ref()
+            .and_then(|status| status.reason.as_ref())
+        {
+            notes.push(format!("reason: {reason}"));
+        }
+        notes.extend(
+            view::panel::WRITE_AUTH_DISCLAIMERS
+                .iter()
+                .map(|note| (*note).to_string()),
+        );
+        (
+            PanelMode::Picker,
+            view::panel::hint(&view.keybindings, PanelMode::Picker),
         )
     } else {
         (
@@ -473,6 +494,7 @@ fn draw_panel(
             available_height,
             hint: &hint,
             trailing: None,
+            notes: &notes,
         },
     ));
 }
@@ -517,6 +539,7 @@ fn draw_picker(
             available_height,
             hint: &hint,
             trailing,
+            notes: &[],
         },
     ));
 }

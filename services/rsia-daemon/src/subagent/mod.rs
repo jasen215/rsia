@@ -92,6 +92,11 @@ pub struct TaskToolContext {
     /// A child inherits it so a delegated call in an `inherit` group can reach
     /// the Owner instead of failing closed for want of an approver.
     pub approval_key: Option<rsia_channel::ConversationKey>,
+    /// Whether the parent turn was started by the local operator.
+    ///
+    /// A child inherits the fact so the workspace write gate freezes the same
+    /// posture as its parent.
+    pub local_operator: bool,
     /// The child's one-result sink, present only on a child turn.
     pub completion: Option<Arc<CompletionSink>>,
     /// The parent's delegation seam, present only on a parent turn.
@@ -436,6 +441,7 @@ impl SubagentSupervisor {
             inherited_group_audit: task.group_audit.clone(),
             parent_security_profile: task.security_profile,
             parent_approval_key: task.approval_key.clone(),
+            parent_local_operator: task.local_operator,
             parent_cancel,
         };
 

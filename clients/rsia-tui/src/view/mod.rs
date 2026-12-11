@@ -49,8 +49,8 @@ pub use model_picker::{ModelPickerState, model_picker_lines, model_picker_lines_
 pub use node::node_lines;
 use node::node_rows;
 pub use panel::{
-    PanelContent, PanelKind, PanelMode, PanelState, ensure_visible, hint, max_panel_height,
-    overlay_bg, position_indicator, title_rule,
+    PanelContent, PanelKind, PanelMode, PanelState, WriteAuthChoice, ensure_visible, hint,
+    max_panel_height, overlay_bg, position_indicator, title_rule,
 };
 pub(crate) use picker::picker_trailing;
 pub use picker::{SessionPickerState, picker_lines, relative_age};

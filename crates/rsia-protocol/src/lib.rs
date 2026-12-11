@@ -27,6 +27,7 @@ pub mod time;
 pub mod ui_page;
 pub mod version;
 pub mod workspace_list;
+pub mod workspace_write_authorization;
 
 pub use catalog::ErrorCode;
 pub use channel::{
@@ -94,4 +95,10 @@ pub use version::{ProtocolVersion, V1, VersionRange};
 pub use workspace_list::{
     WORKSPACE_LIST_VERSION, WorkspaceEntry, WorkspaceListError, WorkspaceListFile,
     WorkspaceRootRecord,
+};
+pub use workspace_write_authorization::{
+    AUTHORIZATION_FILE_VERSION, DEFAULT_WORKSPACE_AUTHORIZATION_SECONDS,
+    MAX_WORKSPACE_AUTHORIZATION_SECONDS, WORKSPACE_WRITE_SCOPE, WriteAuthorizationAction,
+    WriteAuthorizationFile, WriteAuthorizationFileError, WriteAuthorizationLifetime,
+    WriteAuthorizationOutcome, WriteAuthorizationRecord, WriteAuthorizationState,
 };

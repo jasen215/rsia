@@ -83,6 +83,13 @@ pub struct TurnContext {
     /// The workspace trust read at turn start (spec 240.3 §3.5).
     #[serde(default)]
     pub(super) workspace_trust: WorkspaceTrust,
+    /// Whether the local operator started this turn (spec 250 §4.3).
+    ///
+    /// A turn that started from a channel, cron delivery, or group
+    /// conversation is not a local-operator turn. The write authorization
+    /// gate never prompts for one of those.
+    #[serde(default)]
+    pub(super) local_operator: bool,
     pub(super) approval_policy: ApprovalPolicy,
     pub(super) permission_preset: String,
     pub(super) preset_id: PresetId,
@@ -227,6 +234,12 @@ impl TurnContext {
     #[must_use]
     pub fn workspace_trust(&self) -> WorkspaceTrust {
         self.workspace_trust
+    }
+
+    /// Whether the local operator started this turn (spec 250 §4.3).
+    #[must_use]
+    pub fn local_operator(&self) -> bool {
+        self.local_operator
     }
 
     /// The frozen approval policy.
@@ -480,6 +493,8 @@ pub struct TurnContextInput {
     pub sandbox_mode: SandboxMode,
     /// The workspace trust read at turn start (spec 240.3 §3.5).
     pub workspace_trust: WorkspaceTrust,
+    /// Whether the local operator started this turn (spec 250 §4.3).
+    pub local_operator: bool,
     /// The resolved sandbox facts for the model-visible policy segment.
     ///
     /// `None` when no full probe has completed; the policy segment then states

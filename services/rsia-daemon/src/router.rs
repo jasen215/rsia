@@ -36,6 +36,7 @@ use crate::publication::ConfigService;
 use crate::shell_user::UserShellRuns;
 use crate::sync::lock;
 use crate::turn::{SessionCancelHandler, TurnCancelHandler, TurnRuntime, TurnStartHandler};
+use crate::write_authorization::WriteAuthorizationService;
 
 /// The result a handler produces.
 pub type HandlerFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, ErrorObject>> + Send + 'a>>;
@@ -91,6 +92,9 @@ pub struct DaemonShared {
     pub provider_test_cache: Arc<crate::provider_test::TestCache>,
     /// The write leases held by the sessions this process serves.
     pub workspace_leases: Arc<crate::workspace_lease::WorkspaceLeases>,
+    /// The workspace write authorization store the write gate evaluates,
+    /// absent when the registry could not be opened at startup.
+    pub write_authorizations: Option<Arc<WriteAuthorizationService>>,
     /// The turn loop's process-wide dependencies, absent when the registry
     /// could not be opened at startup.
     pub turn: Option<Arc<TurnRuntime>>,
@@ -194,6 +198,16 @@ pub(crate) fn test_shared_with_hub(
         Arc::clone(&index),
         Arc::new(rsia_core::turn::SystemClock),
     ));
+    // `turn` is always `None` in this state, so no write gate reads this
+    // service and a router test cannot reach a second live store: the handler
+    // registered below is the only owner of this instance.
+    let write_authorizations = registry.as_ref().map(|registry| {
+        Arc::new(WriteAuthorizationService::open(
+            &paths,
+            Arc::clone(registry),
+            Arc::new(rsia_core::turn::SystemClock),
+        ))
+    });
     let config = Arc::new(ConfigService::open(crate::publication::ConfigServiceDeps {
         paths: paths.clone(),
         store: Arc::clone(&index) as Arc<dyn crate::publication::PublicationStore>,
@@ -216,6 +230,7 @@ pub(crate) fn test_shared_with_hub(
         provider_builder,
         provider_test_cache: Arc::new(crate::provider_test::TestCache::new()),
         workspace_leases,
+        write_authorizations,
         turn: None,
         estop,
         sandbox,
@@ -583,6 +598,23 @@ impl Router {
                 registry.clone(),
             )),
         );
+        if let Some(write_authorizations) = shared.write_authorizations.as_ref() {
+            methods.insert(
+                "workspace.write_authorization",
+                Arc::new(
+                    crate::workspace_write_authorization::WorkspaceWriteAuthorizationHandler::new(
+                        registry.clone(),
+                        Arc::clone(write_authorizations),
+                    )
+                    .with_audit(
+                        crate::workspace_write_authorization::WorkspaceWriteAuthorizationAudit::new(
+                            Arc::clone(&shared.connections),
+                            Arc::clone(&shared.log),
+                        ),
+                    ),
+                ),
+            );
+        }
         methods.insert(
             "agent.list",
             Arc::new(crate::agent::AgentListHandler::new(registry.clone())),
@@ -635,7 +667,8 @@ impl Router {
         if let Some(turn) = shared.turn.as_ref() {
             delete = delete
                 .with_inputs(Arc::clone(&turn.inputs))
-                .with_client_env(Arc::clone(&turn.client_env));
+                .with_client_env(Arc::clone(&turn.client_env))
+                .with_write_authorizations(Arc::clone(&turn.write_authorizations));
         }
         methods.insert("session.delete", Arc::new(delete));
         if let Some(turn) = shared.turn.as_ref() {

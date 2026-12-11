@@ -13,6 +13,7 @@ commands
   /effort [off|low|medium|high]  choose the reasoning effort
   /theme [auto|dark|light]  show or set the color theme
   /trust  show or change workspace trust
+  /write-auth  allow or revoke workspace writes
 
 skill
   /skill <name> [instruction...]  use a skill with an instruction

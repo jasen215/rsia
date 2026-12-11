@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use rsia_client::{Client, ConnectOptions, Transport};
 use rsia_protocol::{
     Capability, WorkspaceId, WorkspaceListValue, WorkspaceRemovedView, WorkspaceSummary,
-    WorkspaceView,
+    WorkspaceView, WorkspaceWriteAuthorizationView, WriteAuthorizationLifetime,
 };
 use serde_json::{Value, json};
 
@@ -63,7 +63,7 @@ async fn execute(command: WorkspaceCommand) -> Result<(), CliError> {
                 trust.map(|trust| json!(trust.as_str())),
             );
             let view = view_of(request(&client, "workspace.add", params).await?)?;
-            print_view(&view, json);
+            print_view(&view, json)?;
             close(&client).await;
             Ok(())
         }
@@ -89,7 +89,7 @@ async fn execute(command: WorkspaceCommand) -> Result<(), CliError> {
             .map_err(|error| CliError::Io(error.to_string()))?;
             params["idempotency_key"] = json!(new_key());
             let view = view_of(request(&client, "workspace.update", params).await?)?;
-            print_view(&view, json);
+            print_view(&view, json)?;
             close(&client).await;
             Ok(())
         }
@@ -112,7 +112,66 @@ async fn execute(command: WorkspaceCommand) -> Result<(), CliError> {
             let client = connect(&connection).await?;
             let params = json!({"handle": handle, "name": new_name, "idempotency_key": new_key()});
             let view = view_of(request(&client, "workspace.update", params).await?)?;
-            print_view(&view, json);
+            print_view(&view, json)?;
+            close(&client).await;
+            Ok(())
+        }
+        WorkspaceCommand::Authorize {
+            handle,
+            lifetime,
+            expires_in_seconds,
+            session,
+            json,
+            connection,
+        } => {
+            let client = connect(&connection).await?;
+            let mut params = json!({
+                "action": "grant",
+                "handle": handle,
+                "lifetime": lifetime.as_str(),
+            });
+            set(
+                &mut params,
+                "expires_in_seconds",
+                expires_in_seconds.map(Value::from),
+            );
+            set(&mut params, "session_id", session.map(Value::from));
+            let view = write_authorization(&client, params).await?;
+            print_write_authorization(&view, json)?;
+            close(&client).await;
+            Ok(())
+        }
+        WorkspaceCommand::WriteAuthorization {
+            handle,
+            session,
+            json,
+            connection,
+        } => {
+            let client = connect(&connection).await?;
+            let mut params = json!({"action": "status", "handle": handle});
+            set(&mut params, "session_id", session.map(Value::from));
+            let view = write_authorization(&client, params).await?;
+            print_write_authorization(&view, json)?;
+            close(&client).await;
+            Ok(())
+        }
+        WorkspaceCommand::RevokeWrite {
+            handle,
+            session,
+            json,
+            connection,
+        } => {
+            let client = connect(&connection).await?;
+            let mut params = json!({"action": "revoke", "handle": handle});
+            match session {
+                Some(session) => {
+                    params["lifetime"] = json!("session");
+                    params["session_id"] = json!(session);
+                }
+                None => params["lifetime"] = json!("workspace"),
+            }
+            let view = write_authorization(&client, params).await?;
+            print_write_authorization(&view, json)?;
             close(&client).await;
             Ok(())
         }
@@ -347,14 +406,55 @@ fn view_of(value: Value) -> Result<WorkspaceView, CliError> {
         .map_err(|error| CliError::Io(format!("invalid workspace result: {error}")))
 }
 
-fn print_view(view: &WorkspaceView, json: bool) {
+fn print_view(view: &WorkspaceView, json: bool) -> Result<(), CliError> {
     if json {
-        write_json(&success_envelope(
-            serde_json::to_value(view).unwrap_or_default(),
-        ));
+        write_json(&success_envelope(serialize(view, "workspace result")?));
     } else {
         println!("{}", render_view(view));
     }
+    Ok(())
+}
+
+async fn write_authorization(
+    client: &Client,
+    params: Value,
+) -> Result<WorkspaceWriteAuthorizationView, CliError> {
+    serde_json::from_value(request(client, "workspace.write_authorization", params).await?).map_err(
+        |error| {
+            CliError::Io(format!(
+                "invalid workspace write authorization result: {error}"
+            ))
+        },
+    )
+}
+
+fn print_write_authorization(
+    view: &WorkspaceWriteAuthorizationView,
+    json: bool,
+) -> Result<(), CliError> {
+    if json {
+        write_json(&success_envelope(serialize(
+            view,
+            "workspace write authorization result",
+        )?));
+        return Ok(());
+    }
+    println!("workspace write: {}", view.workspace_write);
+    println!("scope: {}", view.scope);
+    if view.lifetime == Some(WriteAuthorizationLifetime::Session) {
+        println!("expires: session");
+    } else if let Some(expires_at) = view.expires_at {
+        println!("expires: {expires_at}");
+    }
+    if let Some(reason) = &view.reason {
+        println!("reason: {reason}");
+    }
+    Ok(())
+}
+
+fn serialize<T: serde::Serialize>(view: &T, what: &str) -> Result<Value, CliError> {
+    serde_json::to_value(view)
+        .map_err(|error| CliError::Io(format!("cannot serialize {what}: {error}")))
 }
 
 fn set(params: &mut Value, key: &str, value: Option<Value>) {

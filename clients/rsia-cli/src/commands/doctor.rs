@@ -2,9 +2,9 @@
 //! connection without leaking secrets (spec 41 §5).
 //!
 //! Checks run in a fixed order: `data_dir`, `config`, `keychain`, `secrets`,
-//! `disk`, `socket`, `agents`, `workspace_memory_over_budget`, `sandbox`,
-//! `ssh_agent`, `mcp`, `cron`, and `version`; Linux also runs `userns` after
-//! `secrets`.
+//! `write_authorization`, `disk`, `socket`, `agents`,
+//! `workspace_memory_over_budget`, `sandbox`, `ssh_agent`, `mcp`, `cron`, and
+//! `version`; Linux also runs `userns` after `secrets`.
 //! A check reports one of [`CheckStatus`]; `unavailable` means a source this
 //! install cannot serve and never fails the command. The keychain check
 //! reports each configured consumer's state from the daemon view without
@@ -25,7 +25,8 @@ use std::path::Path;
 use rsia_protocol::{
     AgentView, CronStatusView, DaemonHealthView, EnforcementView, McpServerState,
     McpServerStatusView, NetworkEgressView, NetworkProxyStatusView, SandboxBackendView,
-    ScratchTmpView, SecurityStatusView,
+    ScratchTmpView, SecurityStatusView, WORKSPACE_WRITE_SCOPE, WriteAuthorizationFile,
+    WriteAuthorizationState,
 };
 use rsia_provider::config::{DeploymentReadError, derived_allow, load_deployment, read_deployment};
 use serde::Serialize;
@@ -89,14 +90,14 @@ pub fn local_checks(root: &Path, config: &Path) -> Vec<Check> {
 ///
 /// Split out so the shared list stays identical everywhere and the mutating
 /// push is not a conditional statement inside it. `disk` runs on every Unix
-/// platform; `userns` is Linux-only.
+/// platform; `userns` is Linux-only. `write_authorization` is local and runs
+/// everywhere, directly after `config`.
 fn extend_local_checks(checks: &mut Vec<Check>, root: &Path) {
+    checks.push(check_write_authorizations(root));
     #[cfg(unix)]
     checks.push(check_disk(root));
     #[cfg(target_os = "linux")]
     checks.push(check_userns());
-    #[cfg(not(unix))]
-    let _ = (checks, root);
 }
 
 /// `userns`: whether this kernel lets an unprivileged process create a user
@@ -243,6 +244,87 @@ fn check_config_parses(config: &Path) -> Check {
             detail,
         },
     }
+}
+
+/// `write_authorization`: report the durable workspace write authorization
+/// store.
+///
+/// A missing document means no grant has ever been created, so the check is
+/// `ok`. A document that cannot be read or parsed is `fail`: the daemon stays
+/// fail-closed and every untrusted workspace write stays denied, so the check
+/// names the repair without touching the file. A readable document with no
+/// unexpired, unrevoked grant is `warn`, naming the command that creates one.
+/// Any active workspace grant is `ok`, naming the count and the earliest
+/// expiry.
+///
+/// Session grants are memory-only and never appear here, so every stored grant
+/// is a workspace grant. An `active` record whose expiry has passed is not
+/// counted as active; the check skips it silently rather than reporting it as
+/// expired. This is a local read of the store: it does not re-verify the
+/// record's workspace identity or generation against the registry, so a grant
+/// for a removed, recreated, or changed workspace can still be counted active
+/// even though the daemon would deny the write.
+fn check_write_authorizations(root: &Path) -> Check {
+    let name = "write_authorization";
+    let path = root
+        .join("state")
+        .join("workspace_write_authorizations.json");
+    let file = match WriteAuthorizationFile::read(&path) {
+        Ok(file) => file,
+        Err(_) => {
+            return Check {
+                name,
+                status: CheckStatus::Fail,
+                detail: "workspace write authorization store is corrupt; untrusted workspace \
+                         writes stay denied until it is repaired or re-authorized"
+                    .to_string(),
+            };
+        }
+    };
+    if file.authorizations.is_empty() {
+        return Check {
+            name,
+            status: CheckStatus::Ok,
+            detail: "no workspace write authorizations".to_string(),
+        };
+    }
+    let now = now_unix_seconds();
+    let mut active = 0usize;
+    let mut nearest: Option<i64> = None;
+    for record in &file.authorizations {
+        if record.state != WriteAuthorizationState::Active || record.expires_at <= now {
+            continue;
+        }
+        active += 1;
+        nearest = Some(nearest.map_or(record.expires_at, |current: i64| {
+            current.min(record.expires_at)
+        }));
+    }
+    match nearest {
+        Some(expiry) => Check {
+            name,
+            status: CheckStatus::Ok,
+            detail: format!(
+                "active={active} scope={WORKSPACE_WRITE_SCOPE} nearest_expiry={expiry}"
+            ),
+        },
+        None => Check {
+            name,
+            status: CheckStatus::Warn,
+            detail: "no active workspace write authorization; run rsia workspace authorize \
+                     <handle> --for workspace"
+                .to_string(),
+        },
+    }
+}
+
+/// The current time in Unix seconds, or `0` if the clock is before the epoch.
+fn now_unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        })
 }
 
 /// The smallest free space the `disk` check reports as `ok`: 256 MiB, room for

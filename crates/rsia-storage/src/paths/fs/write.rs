@@ -2,7 +2,9 @@
 //!
 //! [`PlatformFs`] is the only writer of the data root: every directory it
 //! creates is private, and every file it writes lands atomically through a
-//! sibling temporary file.
+//! sibling temporary file. The atomic write replaces the file contents by
+//! rename; syncing the parent directory afterwards is best-effort, so crash
+//! durability of the directory entry itself is not guaranteed.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -53,6 +55,14 @@ impl PlatformFs {
     /// process never share a temporary file. The bytes are flushed to disk and
     /// renamed over the destination. The destination directory must already
     /// exist. The temporary file is removed on every failure path.
+    ///
+    /// The rename atomically replaces the destination's contents, so a reader
+    /// never observes a partial file. The parent directory is synced after the
+    /// rename on a best-effort basis and a sync failure is not reported: a
+    /// failed write is only one whose bytes or rename failed. This means crash
+    /// durability of the directory entry is not guaranteed; a crash immediately
+    /// after a successful return may lose the rename, though never expose a
+    /// partially written file.
     pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), LayoutError> {
         let parent = path.parent().ok_or_else(|| LayoutError::Io {
             path: path.to_path_buf(),
@@ -83,7 +93,12 @@ impl PlatformFs {
             remove_if_present(&temp);
             return Err(io_error(path, error));
         }
-        sync_dir(parent).map_err(|error| io_error(parent, error))
+        // The rename already replaced the destination. A directory fsync
+        // failure can only weaken crash durability, not the current contents,
+        // so it is not reported as a failed write: callers that keep an
+        // in-memory mirror must not diverge from the file that now exists.
+        let _ = sync_dir(parent);
+        Ok(())
     }
 
     /// The permission bits of `path`, masked to `0o777`.

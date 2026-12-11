@@ -100,6 +100,14 @@ struct Options {
     workspace_get_fails: bool,
     /// Whether `workspace.update` answers with an error.
     workspace_update_fails: bool,
+    /// Whether `workspace.write_authorization` answers with an error.
+    write_authorization_fails: bool,
+    /// Whether the `status` action of `workspace.write_authorization` answers
+    /// with an error while every write still succeeds.
+    write_authorization_status_fails: bool,
+    /// The fixed `workspace.write_authorization` result, overriding the
+    /// action-derived default.
+    write_authorization_view: Option<Value>,
 }
 
 impl Default for Options {
@@ -141,6 +149,9 @@ impl Default for Options {
             workspace_trust: WorkspaceTrust::Trusted,
             workspace_get_fails: false,
             workspace_update_fails: false,
+            write_authorization_fails: false,
+            write_authorization_status_fails: false,
+            write_authorization_view: None,
         }
     }
 }
@@ -272,6 +283,11 @@ struct State {
     workspace_trust: Mutex<WorkspaceTrust>,
     /// The params of every `workspace.update`, in arrival order.
     workspace_update_requests: Mutex<Vec<Value>>,
+    /// The params of every `workspace.write_authorization`, in arrival order.
+    write_authorization_requests: Mutex<Vec<Value>>,
+    /// Whether a grant is currently recorded, so a revoke with none answers
+    /// `not_configured` like the daemon's empty store.
+    write_authorization_granted: Mutex<bool>,
 }
 
 /// A handle on what the fake daemon observed.
@@ -386,6 +402,15 @@ impl FakeDaemon {
     pub fn workspace_update_requests(&self) -> Vec<Value> {
         self.state
             .workspace_update_requests
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    /// The params of every `workspace.write_authorization`, in arrival order.
+    pub fn write_authorization_requests(&self) -> Vec<Value> {
+        self.state
+            .write_authorization_requests
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone()
@@ -977,6 +1002,31 @@ pub fn fake_with_workspace_update_failure(trust: WorkspaceTrust) -> (SessionFact
     })
 }
 
+/// A fake daemon whose `workspace.write_authorization` always returns `view`.
+pub fn fake_with_write_authorization(view: Value) -> (SessionFactory, FakeDaemon) {
+    spawn(Options {
+        write_authorization_view: Some(view),
+        ..Options::default()
+    })
+}
+
+/// A fake daemon whose `workspace.write_authorization` answers with an error.
+pub fn fake_with_write_authorization_failure() -> (SessionFactory, FakeDaemon) {
+    spawn(Options {
+        write_authorization_fails: true,
+        ..Options::default()
+    })
+}
+
+/// A fake daemon whose `workspace.write_authorization` status read fails while
+/// its writes would succeed.
+pub fn fake_with_write_authorization_status_failure() -> (SessionFactory, FakeDaemon) {
+    spawn(Options {
+        write_authorization_status_fails: true,
+        ..Options::default()
+    })
+}
+
 /// A fake daemon whose first `timeouts` page requests are never answered.
 pub fn fake_page_timeouts(timeouts: u32) -> (SessionFactory, FakeDaemon) {
     spawn(Options {
@@ -1274,6 +1324,8 @@ fn spawn(options: Options) -> (SessionFactory, FakeDaemon) {
         create_requests: Mutex::new(Vec::new()),
         workspace_trust: Mutex::new(workspace_trust),
         workspace_update_requests: Mutex::new(Vec::new()),
+        write_authorization_requests: Mutex::new(Vec::new()),
+        write_authorization_granted: Mutex::new(false),
     });
 
     let (server_tx, mut server_rx) = mpsc::unbounded_channel::<DuplexStream>();
@@ -1604,6 +1656,84 @@ async fn serve(stream: DuplexStream, state: Arc<State>) {
                             .unwrap_or_else(|poison| poison.into_inner()) = trust;
                     }
                     respond(&mut write, id, workspace_view(&state, trust)).await;
+                }
+            }
+            "workspace.write_authorization" => {
+                state
+                    .write_authorization_requests
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .push(params.clone());
+                let action = params
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status");
+                let status_read_fails =
+                    action == "status" && state.options.write_authorization_status_fails;
+                let grant_lifetime_missing =
+                    action == "grant" && params.get("lifetime").and_then(Value::as_str).is_none();
+                if grant_lifetime_missing {
+                    // The daemon requires a lifetime for every grant
+                    // (`a_grant_without_a_lifetime_is_invalid_params`), so a
+                    // request without one must never succeed here.
+                    let error = ErrorObject::from_code(
+                        ErrorCode::InvalidParams,
+                        ErrorCode::InvalidParams.default_message(),
+                    );
+                    write_frame(
+                        &mut write,
+                        &Outgoing::Response(Response::error(Some(id), error)),
+                    )
+                    .await;
+                } else if status_read_fails
+                    || (state.options.write_authorization_fails && action != "status")
+                {
+                    let error = ErrorObject::from_code(
+                        ErrorCode::Forbidden,
+                        "workspace write authorization rejected",
+                    );
+                    write_frame(
+                        &mut write,
+                        &Outgoing::Response(Response::error(Some(id), error)),
+                    )
+                    .await;
+                } else {
+                    let view = state
+                        .options
+                        .write_authorization_view
+                        .clone()
+                        .unwrap_or_else(|| {
+                            let outcome = match action {
+                                "grant" => {
+                                    *state
+                                        .write_authorization_granted
+                                        .lock()
+                                        .unwrap_or_else(|poison| poison.into_inner()) = true;
+                                    "authorized"
+                                }
+                                "revoke" => {
+                                    let mut granted = state
+                                        .write_authorization_granted
+                                        .lock()
+                                        .unwrap_or_else(|poison| poison.into_inner());
+                                    let outcome = if *granted {
+                                        "revoked"
+                                    } else {
+                                        "not_configured"
+                                    };
+                                    *granted = false;
+                                    outcome
+                                }
+                                _ => "not_configured",
+                            };
+                            let mut view =
+                                json!({"workspace_write": outcome, "scope": "workspace-write"});
+                            if let Some(lifetime) = params.get("lifetime") {
+                                view["lifetime"] = lifetime.clone();
+                            }
+                            view
+                        });
+                    respond(&mut write, id, view).await;
                 }
             }
             "session.list" => {

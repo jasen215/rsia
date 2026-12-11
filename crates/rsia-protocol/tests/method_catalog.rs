@@ -248,6 +248,7 @@ fn method_names_match_the_spec_table_in_order() {
         "workspace.update",
         "workspace.remove",
         "workspace.reorder",
+        "workspace.write_authorization",
         "preset.list",
         "preset.get",
         "preset.resolve",

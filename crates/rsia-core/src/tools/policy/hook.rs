@@ -100,6 +100,14 @@ pub trait ToolPolicyHook: Send + Sync {
         self.approval_context(call, ctx)
     }
 
+    /// A precondition refusal evaluated before any approval decision.
+    ///
+    /// The default refuses nothing. A hook returns an error for a call that
+    /// must fail closed without consulting the rule layer or the approver.
+    fn policy_error(&self, _call: &ToolCall, _ctx: &TurnContext) -> Option<PolicyError> {
+        None
+    }
+
     /// The paths this call touches, each with its access class.
     fn path_checks(&self, _call: &ToolCall, _ctx: &TurnContext) -> Vec<PathCheck> {
         Vec::new()

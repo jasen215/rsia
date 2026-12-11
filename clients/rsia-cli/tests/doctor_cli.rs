@@ -1305,3 +1305,118 @@ async fn doctor_reports_an_unreachable_agent() {
     let detail = check["detail"].as_str().unwrap_or_default();
     assert!(detail.contains("agent_unreachable"), "{json}");
 }
+
+/// Write `state/workspace_write_authorizations.json` under `root` with
+/// `records` as its `authorizations` array.
+fn write_authorization_store(root: &std::path::Path, records: &[Value]) {
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("workspace_write_authorizations.json"),
+        json!({"version": 1, "authorizations": records}).to_string(),
+    )
+    .unwrap();
+}
+
+/// One persisted workspace grant as the store serializes it.
+fn authorization_record(id: &str, expires_at: i64, state: &str) -> Value {
+    json!({
+        "authorization_id": id,
+        "workspace_handle": "proj",
+        "workspace_identity": "1793232000:/work/proj",
+        "workspace_generation": 1,
+        "scope": "workspace-write",
+        "created_by": "local-operator",
+        "created_at": 1793232000i64,
+        "expires_at": expires_at,
+        "state": state,
+    })
+}
+
+/// Run doctor against `root` in JSON mode and return the parsed envelope.
+/// An unreachable daemon makes the process exit 3; the checks still print.
+async fn run_doctor_root_json(root: &std::path::Path) -> Value {
+    let output = run_binary(&["doctor", "--json", "--root", root.to_str().unwrap()]).await;
+    serde_json::from_slice(&output.stdout).expect("json stdout")
+}
+
+#[tokio::test]
+async fn doctor_reports_no_write_authorizations_when_the_file_is_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let json = run_doctor_root_json(dir.path()).await;
+    let check = json_check(&json, "write_authorization");
+    assert_eq!(check["status"], "ok", "{json}");
+    assert_eq!(
+        check["detail"], "no workspace write authorizations",
+        "{json}"
+    );
+}
+
+#[tokio::test]
+async fn doctor_fails_closed_but_does_not_rewrite_a_corrupt_authorization_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let path = state.join("workspace_write_authorizations.json");
+    let corrupt = b"{not json";
+    std::fs::write(&path, corrupt).unwrap();
+
+    let json = run_doctor_root_json(dir.path()).await;
+    let check = json_check(&json, "write_authorization");
+    assert_eq!(check["status"], "fail", "{json}");
+    assert_eq!(
+        check["detail"],
+        "workspace write authorization store is corrupt; untrusted workspace writes stay denied \
+         until it is repaired or re-authorized",
+        "{json}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        corrupt,
+        "doctor must not rewrite a corrupt store"
+    );
+}
+
+#[tokio::test]
+async fn doctor_warns_when_every_workspace_authorization_is_expired() {
+    let dir = tempfile::tempdir().unwrap();
+    write_authorization_store(
+        dir.path(),
+        &[
+            authorization_record("01JCE7Y8Z6QK4M2N8V3T5B9X2A", 1793232000, "expired"),
+            authorization_record("01JCE7Y8Z6QK4M2N8V3T5B9X2B", 1793836800, "revoked"),
+        ],
+    );
+
+    let json = run_doctor_root_json(dir.path()).await;
+    let check = json_check(&json, "write_authorization");
+    assert_eq!(check["status"], "warn", "{json}");
+    assert_eq!(
+        check["detail"],
+        "no active workspace write authorization; run rsia workspace authorize <handle> --for \
+         workspace",
+        "{json}"
+    );
+}
+
+#[tokio::test]
+async fn doctor_reports_the_active_count_and_nearest_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    write_authorization_store(
+        dir.path(),
+        &[
+            authorization_record("01JCE7Y8Z6QK4M2N8V3T5B9X2A", 4_102_444_800, "active"),
+            authorization_record("01JCE7Y8Z6QK4M2N8V3T5B9X2B", 4_000_000_000, "active"),
+            authorization_record("01JCE7Y8Z6QK4M2N8V3T5B9X2C", 1793232000, "expired"),
+            authorization_record("01JCE7Y8Z6QK4M2N8V3T5B9X2D", 1793836800, "revoked"),
+        ],
+    );
+
+    let json = run_doctor_root_json(dir.path()).await;
+    let check = json_check(&json, "write_authorization");
+    assert_eq!(check["status"], "ok", "{json}");
+    assert_eq!(
+        check["detail"], "active=2 scope=workspace-write nearest_expiry=4000000000",
+        "{json}"
+    );
+}

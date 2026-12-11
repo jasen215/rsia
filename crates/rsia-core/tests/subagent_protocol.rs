@@ -490,6 +490,7 @@ fn input_with_role(role: PromptRole) -> TurnContextInput {
         wire_format: rsia_core::config::ReasoningFormat::OpenRouter,
         sandbox_mode: SandboxMode::WorkspaceWrite,
         workspace_trust: rsia_protocol::WorkspaceTrust::Trusted,
+        local_operator: true,
         sandbox_facts: None,
         approval_policy: ApprovalPolicy::Never,
         permission_preset: "standard".to_string(),

@@ -69,6 +69,7 @@ fn input() -> TurnContextInput {
         wire_format: rsia_core::config::ReasoningFormat::OpenRouter,
         sandbox_mode: SandboxMode::WorkspaceWrite,
         workspace_trust: WorkspaceTrust::Trusted,
+        local_operator: true,
         sandbox_facts: None,
         approval_policy: ApprovalPolicy::Ask,
         permission_preset: "standard".to_string(),
@@ -682,4 +683,17 @@ fn a_context_row_without_workspace_trust_reads_untrusted() {
         .remove("workspace_trust");
     let restored: TurnContext = serde_json::from_value(value).expect("old row");
     assert_eq!(restored.workspace_trust(), WorkspaceTrust::Untrusted);
+}
+
+#[test]
+fn a_context_row_without_local_operator_reads_not_local() {
+    let built = build_turn_context(input()).expect("build");
+    assert!(built.context.local_operator());
+    let mut value = serde_json::to_value(built.context.as_ref()).expect("row");
+    value
+        .as_object_mut()
+        .expect("object")
+        .remove("local_operator");
+    let restored: TurnContext = serde_json::from_value(value).expect("old row");
+    assert!(!restored.local_operator());
 }

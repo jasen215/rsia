@@ -185,6 +185,20 @@ struct AcceptParams {
     fold: FoldMode,
 }
 
+/// The frozen request facts a steered input is accepted against.
+///
+/// Bundled so `enqueue_steer` stays inside the argument-count lint without
+/// losing the distinct identity of each fact.
+struct SteerRequest<'a> {
+    session: SessionId,
+    binding: &'a SessionBinding,
+    running: TurnId,
+    input: &'a TurnInput,
+    key: Option<&'a IdempotencyKey>,
+    params: &'a Value,
+    local_operator: bool,
+}
+
 impl TurnStartHandler {
     /// A handler over one process's turn runtime.
     #[must_use]
@@ -267,7 +281,15 @@ impl TurnStartHandler {
         if input.steer_when_busy
             && let Some(running) = self.runtime.active.active(session)
         {
-            return self.enqueue_steer(session, &binding, running, &input, key.as_ref(), &params);
+            return self.enqueue_steer(SteerRequest {
+                session,
+                binding: &binding,
+                running,
+                input: &input,
+                key: key.as_ref(),
+                params: &params,
+                local_operator: meta.local_operator,
+            });
         }
 
         // `--add-dir` is Turn scope: validate every path before anything is
@@ -308,7 +330,10 @@ impl TurnStartHandler {
                         prefetched,
                         add_dirs: add_dirs.clone(),
                         notifier: None,
-                        options: TurnStartOptions::default(),
+                        options: TurnStartOptions {
+                            local_operator: meta.local_operator,
+                            ..TurnStartOptions::default()
+                        },
                         fold: FoldMode::BeforeTrigger,
                     },
                 )
@@ -353,7 +378,10 @@ impl TurnStartHandler {
                         prefetched: prefetched.take().unwrap_or_default(),
                         add_dirs,
                         notifier: None,
-                        options: TurnStartOptions::default(),
+                        options: TurnStartOptions {
+                            local_operator: meta.local_operator,
+                            ..TurnStartOptions::default()
+                        },
                         fold: FoldMode::BeforeTrigger,
                     },
                 )?;
@@ -402,15 +430,16 @@ impl TurnStartHandler {
     /// a retried steer land once; the replay returns the stored `queued`
     /// receipt unchanged, because the message still did not open a turn
     /// (spec 145 §3.2 defines `replayed` as a turn this message opened).
-    fn enqueue_steer(
-        &self,
-        session: SessionId,
-        binding: &SessionBinding,
-        running: TurnId,
-        input: &TurnInput,
-        key: Option<&IdempotencyKey>,
-        params: &Value,
-    ) -> Result<Value, ErrorObject> {
+    fn enqueue_steer(&self, request: SteerRequest<'_>) -> Result<Value, ErrorObject> {
+        let SteerRequest {
+            session,
+            binding,
+            running,
+            input,
+            key,
+            params,
+            local_operator,
+        } = request;
         // Only a user's prose can be injected: an error message would replay a
         // provider failure into the next request as if the user wrote it.
         if input.message.is_error {
@@ -434,7 +463,7 @@ impl TurnStartHandler {
 
         let Some(key) = key else {
             let depth = self
-                .queue_input(session, running, input)
+                .queue_input(session, running, input, local_operator)
                 .map_err(ErrorObject::from)?;
             let encoded = encode(depth).map_err(|error| {
                 // The client sees a failure and may retry under a fresh key;
@@ -466,7 +495,7 @@ impl TurnStartHandler {
             self.runtime.clock.now(),
             &command,
             || {
-                let depth = self.queue_input(session, running, input)?;
+                let depth = self.queue_input(session, running, input, local_operator)?;
                 queued_depth = Some(depth);
                 encode(depth)
             },
@@ -495,10 +524,11 @@ impl TurnStartHandler {
         session: SessionId,
         running: TurnId,
         input: &TurnInput,
+        local_operator: bool,
     ) -> Result<u32, DomainError> {
         self.runtime
             .inputs
-            .enqueue(session, input.message.clone(), running)
+            .enqueue(session, input.message.clone(), running, local_operator)
             .map_err(|full| {
                 DomainError::new(
                     ErrorCode::TooManyRequests,
@@ -529,12 +559,16 @@ impl TurnStartHandler {
         session: SessionId,
         message: SessionMessage,
     ) -> Result<TurnReceipt, DomainError> {
+        let local_operator = self.kernel_round_local_operator(session)?;
         self.start_kernel_turn(
             session,
             message,
             None,
             None,
-            TurnStartOptions::default(),
+            TurnStartOptions {
+                local_operator,
+                ..TurnStartOptions::default()
+            },
             FoldMode::None,
         )
         .await
@@ -547,15 +581,34 @@ impl TurnStartHandler {
         turn_id: TurnId,
         message: SessionMessage,
     ) -> Result<TurnReceipt, DomainError> {
+        let local_operator = self.kernel_round_local_operator(session)?;
         self.start_kernel_turn(
             session,
             message,
             Some(turn_id),
             None,
-            TurnStartOptions::default(),
+            TurnStartOptions {
+                local_operator,
+                ..TurnStartOptions::default()
+            },
             FoldMode::None,
         )
         .await
+    }
+
+    /// The origin fact an autonomous kernel round inherits from its session.
+    ///
+    /// A goal or todo round has no wire request whose `local_operator` could
+    /// narrow the fact, so it must not fabricate one. It reports the session's
+    /// latest frozen fact instead, and a session with no prior context fails
+    /// closed to `false`: an autonomous round with an unknown origin is never
+    /// treated as a local-operator turn.
+    fn kernel_round_local_operator(&self, session: SessionId) -> Result<bool, DomainError> {
+        self.runtime
+            .context
+            .latest_local_operator(session)
+            .map_err(|error| domain(error.to_error_object()))
+            .map(|latest| latest.unwrap_or(false))
     }
 
     /// Start a Turn from a channel event, with the binding's turn id.
@@ -1075,6 +1128,7 @@ impl TurnStartHandler {
                     folded.push_front(QueuedInput {
                         message: retry,
                         turn_id: item.turn_id,
+                        local_operator: item.local_operator,
                     });
                     inputs.requeue(session, folded.drain(..).collect());
                     return Err(storage(error));
@@ -1264,6 +1318,7 @@ impl TurnStartHandler {
                 group_audit: group_audit.clone(),
                 security_profile: SecurityProfile::parse(build.context.permission_preset()),
                 approval_key: approval_key.clone(),
+                local_operator: build.context.local_operator(),
                 completion: None,
                 delegate: Some(self.runtime.subagent() as Arc<dyn TaskDelegate>),
             });
@@ -1335,6 +1390,7 @@ impl TurnStartHandler {
                     group_audit: group_audit.as_ref(),
                     approval_key: approval_key.as_ref(),
                     client_env: self.runtime.client_env_for(session),
+                    write_authorizations: &self.runtime.write_authorizations,
                 },
             )
             .await
@@ -1846,7 +1902,7 @@ pub(crate) fn continue_from_queue<'a>(
                 first.message.clone(),
                 None,
                 None,
-                TurnStartOptions::default(),
+                continuation_options(&first),
                 FoldMode::AfterTrigger,
             )
             .await
@@ -1857,6 +1913,19 @@ pub(crate) fn continue_from_queue<'a>(
             ));
         }
     })
+}
+
+/// The start options a parked input re-opens its session with.
+///
+/// The queued entry, not the default, carries the origin: a steer submitted by
+/// the local operator must keep `local_operator` so the workspace write gate
+/// still applies to the turn it opens. A cron, channel, or group steer is
+/// queued with `false`, so this cannot promote a non-local turn.
+fn continuation_options(input: &QueuedInput) -> TurnStartOptions {
+    TurnStartOptions {
+        local_operator: input.local_operator,
+        ..TurnStartOptions::default()
+    }
 }
 
 impl Handler for TurnStartHandler {
@@ -1920,9 +1989,32 @@ fn plan_primary(plan: &RoutePlan) -> Result<rsia_protocol::CandidateRef, ErrorCo
 
 #[cfg(test)]
 mod tests {
-    use rsia_protocol::{CandidateRef, RouteEntry, RoutePlan};
+    use rsia_protocol::{
+        CandidateRef, ContentBlock, MessageId, MessageRole, MessageSource, RouteEntry, RoutePlan,
+        SessionId, SessionMessage, Timestamp, TurnId,
+    };
 
-    use super::plan_primary;
+    use crate::turn::SessionInputQueue;
+
+    use super::{continuation_options, plan_primary};
+
+    fn user_message(text: &str) -> SessionMessage {
+        SessionMessage::new(
+            MessageId::new(),
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: text.to_string(),
+            }],
+            MessageSource {
+                producer: "test".to_string(),
+                form: None,
+            },
+            None,
+            false,
+            Timestamp::from_millis(0),
+        )
+        .expect("a user message is valid")
+    }
 
     /// An empty plan cannot name a primary candidate, so the handler must
     /// reject it before it builds a router whose id would have no value.
@@ -1953,5 +2045,30 @@ mod tests {
             }],
         };
         assert_eq!(plan_primary(&plan), Ok(candidate));
+    }
+
+    /// A steer typed by the local operator re-opens the session as its own
+    /// turn. That turn has no wire request, so the queued entry is the only
+    /// source of `local_operator`; defaulting it to `false` would skip the
+    /// workspace write authorization gate for the operator's own turn.
+    #[test]
+    fn a_queued_local_steer_reopens_with_the_local_operator_fact() {
+        let queue = SessionInputQueue::new();
+        let session = SessionId::new();
+        let turn = TurnId::new();
+        queue
+            .enqueue(session, user_message("local"), turn, true)
+            .expect("fits");
+        queue
+            .enqueue(session, user_message("channel"), turn, false)
+            .expect("fits");
+
+        let local = queue.pop_front(session).expect("the local steer is queued");
+        assert!(continuation_options(&local).local_operator);
+
+        let non_local = queue
+            .pop_front(session)
+            .expect("the channel steer is queued");
+        assert!(!continuation_options(&non_local).local_operator);
     }
 }
