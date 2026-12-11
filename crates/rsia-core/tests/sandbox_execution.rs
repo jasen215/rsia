@@ -594,7 +594,10 @@ fn ssh_probe_launcher(root: &std::path::Path) -> Launcher {
         "printf 'ssh=%s\\n' \"$GIT_CONFIG_VALUE_3\"; \
          printf 'auth=%s\\n' \"${SSH_AUTH_SOCK-}\"; \
          if [ -S \"$HOME/.a\" ]; then echo relay=present; else echo relay=absent; fi; \
-         if [ -f \"$HOME/known_hosts\" ]; then echo known=present; else echo known=absent; fi",
+         if [ -f \"$HOME/known_hosts\" ]; then echo known=present; else echo known=absent; fi; \
+         printf 'path=%s\\n' \"$PATH\"; \
+         if [ -x \"$HOME/.rsia/bin/ssh\" ]; then echo wrapper=present; else echo wrapper=absent; fi; \
+         printf 'wrapper_body=%s\\n' \"$(sed -n '2p' \"$HOME/.rsia/bin/ssh\" 2>/dev/null)\"",
     )
 }
 
@@ -619,6 +622,9 @@ async fn execute_with_proxy(
     let cancel = CancelToken::new();
     let ctx = CallCtx::new(None, None, &limits, &cancel);
     let mut request = SandboxRequest::new(vec!["/bin/true".into()], "/");
+    request
+        .env
+        .push(("PATH".to_owned(), "/usr/bin:/bin".to_owned()));
     request.proxy = Some(ProxyEndpoint::new(
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         3128,
@@ -651,6 +657,8 @@ fn assert_disabled(text: &str) {
     assert!(text.contains("auth=\n"), "{text}");
     assert!(text.contains("relay=absent"), "{text}");
     assert!(text.contains("known=absent"), "{text}");
+    assert!(text.contains("wrapper=absent"), "{text}");
+    assert!(text.contains("path=/usr/bin:/bin"), "{text}");
 }
 
 #[tokio::test]
@@ -668,10 +676,21 @@ async fn workspace_write_proxy_with_ssh_assets_enables_the_ssh_command() {
         host,
     );
     let text = probe_text(&execute_with_proxy(&handle).await.unwrap());
-    assert!(text.contains("ssh=ssh -F /dev/null"), "{text}");
+    let ssh = rsia_core::sandbox::ssh_agent::resolve_ssh(
+        Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+        None,
+    )
+    .expect("a real ssh");
+    assert!(
+        text.contains(&format!("ssh={} -F /dev/null", ssh.display())),
+        "{text}"
+    );
     assert!(text.contains("__sandbox-connect"), "{text}");
     assert!(text.contains("relay=present"), "{text}");
     assert!(text.contains("known=present"), "{text}");
+    assert!(text.contains("wrapper=present"), "{text}");
+    assert!(text.contains("/.rsia/bin:/usr/bin:/bin"), "{text}");
+    assert!(text.contains("__sandbox-ssh \"$@\""), "{text}");
     let auth = text
         .lines()
         .find_map(|line| line.strip_prefix("auth="))
@@ -708,7 +727,7 @@ async fn deny_egress_disables_ssh() {
         NetworkEgress::Deny,
         host,
     );
-    let text = probe_text(&execute(&handle).await.unwrap());
+    let text = probe_text(&execute_with_proxy(&handle).await.unwrap());
     assert_disabled(&text);
 }
 

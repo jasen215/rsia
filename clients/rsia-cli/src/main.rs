@@ -29,6 +29,12 @@ fn main() -> ExitCode {
             &args[1..],
         ));
     }
+    if args
+        .first()
+        .is_some_and(|first| first == rsia_cli::commands::sandbox_ssh::SUBCOMMAND)
+    {
+        return ExitCode::from(rsia_cli::commands::sandbox_ssh::run_blocking(&args[1..]));
+    }
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => {

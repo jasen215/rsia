@@ -32,6 +32,7 @@ pub mod provider;
 pub(crate) mod provider_config;
 pub mod provider_manage;
 pub mod sandbox_connect;
+pub mod sandbox_ssh;
 pub mod service;
 pub mod session;
 pub mod setup;
@@ -58,6 +59,17 @@ pub(crate) fn print_lines(lines: &[String]) {
     for line in lines {
         if writeln!(out, "{line}").is_err() {
             break;
+        }
+    }
+}
+
+/// Run one hidden helper with its fixed stderr prefix and failure code.
+pub(crate) fn run_hidden<E: std::fmt::Display>(prefix: &str, result: Result<(), E>) -> u8 {
+    match result {
+        Ok(()) => 0,
+        Err(reason) => {
+            eprintln!("{prefix} {reason}");
+            125
         }
     }
 }

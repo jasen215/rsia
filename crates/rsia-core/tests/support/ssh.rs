@@ -42,6 +42,14 @@ impl SshdFixture {
             known_hosts: Some(self.known_hosts.clone()),
         }
     }
+
+    /// Stop the fixture agent, leaving its socket path behind.
+    ///
+    /// `Drop` ignores both results, so a repeated kill and wait is harmless.
+    pub fn stop_agent(&mut self) {
+        let _ = self._agent.kill();
+        let _ = self._agent.wait();
+    }
 }
 
 impl Drop for SshdFixture {
@@ -69,6 +77,58 @@ impl Drop for CreatedUser {
     }
 }
 
+/// Kill and reap one child unless ownership was handed to a fixture.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn take(&mut self) -> Child {
+        self.0
+            .take()
+            .expect("the child is present until it is taken")
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Start one foreground `ssh-agent` on `socket`, or return `None` with a skip.
+fn spawn_agent(socket: &Path) -> Option<Child> {
+    let Some(ssh_agent) = find("ssh-agent", &["/usr/bin/ssh-agent"]) else {
+        eprintln!("skipping: a local ssh-agent is required for the ssh acceptance test");
+        return None;
+    };
+    let mut child = match Command::new(&ssh_agent)
+        .args(["-D", "-a"])
+        .arg(socket)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => {
+            eprintln!("skipping: a local ssh-agent is required for the ssh acceptance test");
+            return None;
+        }
+    };
+    if !wait_for_path(socket) {
+        let _ = child.kill();
+        let _ = child.wait();
+        eprintln!("skipping: a local ssh-agent is required for the ssh acceptance test");
+        return None;
+    }
+    Some(child)
+}
+
 /// Start sshd and ssh-agent under `root`, or return `None` with a skip notice.
 #[must_use]
 pub fn start_sshd(root: &Path) -> Option<SshdFixture> {
@@ -84,9 +144,6 @@ pub fn start_sshd(root: &Path) -> Option<SshdFixture> {
     }
     let Some(ssh_keygen) = find("ssh-keygen", &["/usr/bin/ssh-keygen"]) else {
         return skip("ssh-keygen");
-    };
-    let Some(ssh_agent) = find("ssh-agent", &["/usr/bin/ssh-agent"]) else {
-        return skip("ssh-agent");
     };
     let Some(ssh_add) = find("ssh-add", &["/usr/bin/ssh-add"]) else {
         return skip("ssh-add");
@@ -149,32 +206,21 @@ pub fn start_sshd(root: &Path) -> Option<SshdFixture> {
 
     let log = root.join("sshd.log");
     let log_file = std::fs::File::create(&log).ok()?;
-    let sshd_child = Command::new(&sshd)
-        .args(["-D", "-e", "-f"])
-        .arg(&config)
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(log_file))
-        .spawn()
-        .ok()?;
+    let mut sshd_child = ChildGuard::new(
+        Command::new(&sshd)
+            .args(["-D", "-e", "-f"])
+            .arg(&config)
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log_file))
+            .spawn()
+            .ok()?,
+    );
     if !wait_for_port(port) {
-        let mut sshd_child = sshd_child;
-        let _ = sshd_child.kill();
         return skip("sshd startup");
     }
 
     let agent_sock = root.join("agent.sock");
-    let agent_child = Command::new(&ssh_agent)
-        .args(["-D", "-a"])
-        .arg(&agent_sock)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    if !wait_for_path(&agent_sock) {
-        let mut agent_child = agent_child;
-        let _ = agent_child.kill();
-        return skip("ssh-agent startup");
-    }
+    let mut agent_child = ChildGuard::new(spawn_agent(&agent_sock)?);
     let added = Command::new(&ssh_add)
         .arg(&client_key)
         .env("SSH_AUTH_SOCK", &agent_sock)
@@ -196,10 +242,41 @@ pub fn start_sshd(root: &Path) -> Option<SshdFixture> {
         log,
         known_hosts,
         agent_sock,
-        _sshd: sshd_child,
-        _agent: agent_child,
+        _sshd: sshd_child.take(),
+        _agent: agent_child.take(),
         _created_user: created_user,
     })
+}
+
+/// One running `ssh-agent` with no identities loaded.
+pub struct EmptyAgent {
+    /// The agent socket the execution may relay to.
+    pub socket: PathBuf,
+    _child: Child,
+}
+
+impl Drop for EmptyAgent {
+    fn drop(&mut self) {
+        let _ = self._child.kill();
+        let _ = self._child.wait();
+    }
+}
+
+/// Start an empty `ssh-agent` under `root`, or return `None` with a skip.
+#[must_use]
+pub fn start_empty_agent(root: &Path) -> Option<EmptyAgent> {
+    let socket = root.join("empty-agent.sock");
+    let child = spawn_agent(&socket)?;
+    Some(EmptyAgent {
+        socket,
+        _child: child,
+    })
+}
+
+/// The host `ssh-add`, when it exists.
+#[must_use]
+pub fn ssh_add_path() -> Option<PathBuf> {
+    find("ssh-add", &["/usr/bin/ssh-add"])
 }
 
 fn current_user() -> Option<String> {

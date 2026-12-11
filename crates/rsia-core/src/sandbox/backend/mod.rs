@@ -213,8 +213,28 @@ struct SshPlan {
     command: String,
     /// The absolute sandbox path of the agent relay.
     auth_sock: String,
+    /// The absolute sandbox path of the private `ssh` wrapper directory.
+    bin_dir: String,
     /// Keeps the relay alive for the execution; dropping it aborts.
     _relay: ssh_agent::AgentRelay,
+}
+
+/// The `PATH` a sandboxed execution was requested with.
+///
+/// The session's client value wins; otherwise the request's own environment
+/// supplies it. The resolver reads it to choose the real `ssh` the helper runs.
+fn request_path(request: &SandboxRequest) -> Option<&str> {
+    request
+        .client_env
+        .as_ref()
+        .and_then(|env| env.path.as_deref())
+        .or_else(|| {
+            request
+                .env
+                .iter()
+                .find(|(key, _)| key == "PATH")
+                .map(|(_, value)| value.as_str())
+        })
 }
 
 /// One process the handle starts: a launcher directly, or the supervisor that
@@ -399,15 +419,14 @@ impl SandboxHandle {
             .client_env
             .as_ref()
             .and_then(|env| env.ssh_auth_sock.as_deref());
-        let ssh = self.ssh_plan(&exec_dir, &sandbox_tmp, client_sock).await;
+        let path = request_path(&request);
+        let ssh = self
+            .ssh_plan(&exec_dir, &sandbox_tmp, client_sock, path)
+            .await;
         // The session's client PATH replaces any inherited value before the
         // sanitizer sees it. The sanitizer's redirects and passthrough table
         // still decide what else survives; only the value of PATH changes.
-        let client_path = request
-            .client_env
-            .as_ref()
-            .and_then(|env| env.path.as_deref());
-        let env_input = match client_path {
+        let env_input = match path {
             None => Cow::Borrowed(request.env.as_slice()),
             Some(path) => {
                 let mut patched = request.env.clone();
@@ -425,6 +444,7 @@ impl SandboxHandle {
             ssh.as_ref().map(|plan| env::SshEnv {
                 command: &plan.command,
                 auth_sock: &plan.auth_sock,
+                bin_dir: &plan.bin_dir,
             }),
         );
         let limits = ExecLimits {
@@ -479,16 +499,18 @@ impl SandboxHandle {
     /// The SSH client, relay, and known_hosts this execution exposes, or `None`.
     ///
     /// SSH is derived, never configured: it requires Linux/macOS, a writable
-    /// workspace, proxy egress, a usable helper path, a host agent socket, and
-    /// a `known_hosts` copy that succeeds. The session's client agent socket is
-    /// preferred when it is still a socket owned by this user; otherwise the
-    /// daemon's own agent is used. Every refusal leaves the execution running
-    /// with `core.sshCommand=false`.
+    /// workspace, proxy egress, a usable helper path, a resolvable `ssh`, a
+    /// host agent socket, a `known_hosts` copy that succeeds, and a written
+    /// wrapper. The session's client agent socket is preferred when it is still
+    /// a socket owned by this user; otherwise the daemon's own agent is used.
+    /// The requested `PATH` decides which real `ssh` the helper runs. Every
+    /// refusal leaves the execution running with `core.sshCommand=false`.
     async fn ssh_plan(
         &self,
         exec_dir: &Path,
         sandbox_tmp: &Path,
         client_sock: Option<&Path>,
+        path: Option<&str>,
     ) -> Option<SshPlan> {
         if self.ruleset.mode != SandboxMode::WorkspaceWrite {
             return None;
@@ -506,14 +528,18 @@ impl SandboxHandle {
             tracing::debug!(reason = "helper_path", "sandbox.ssh.disabled");
             return None;
         };
-        let Some(command) = ssh_agent::command(tool) else {
-            tracing::debug!(reason = "helper_path", "sandbox.ssh.disabled");
-            return None;
-        };
         if !tool.is_file() {
             tracing::debug!(reason = "helper_path", "sandbox.ssh.disabled");
             return None;
         }
+        let Some(ssh) = ssh_agent::resolve_ssh(path.map(std::ffi::OsStr::new), None) else {
+            tracing::debug!(reason = "ssh_missing", "sandbox.ssh.disabled");
+            return None;
+        };
+        let Some(command) = ssh_agent::command(tool, &ssh) else {
+            tracing::debug!(reason = "ssh_path", "sandbox.ssh.disabled");
+            return None;
+        };
         let host = self.host_ssh.probe();
         let host_sock = match client_sock.filter(|path| is_agent_socket(path)) {
             Some(path) => path.to_path_buf(),
@@ -554,10 +580,20 @@ impl SandboxHandle {
             tracing::debug!(reason = "known_hosts_unavailable", "sandbox.ssh.disabled");
             return None;
         }
+        // The wrapper is written under the host `exec_dir`; `bin_dir` is the
+        // sandbox-visible path of that same directory.
+        if ssh_agent::write_wrapper(exec_dir, tool).is_err() {
+            tracing::debug!(reason = "wrapper_unavailable", "sandbox.ssh.disabled");
+            return None;
+        }
         Some(SshPlan {
             command,
             auth_sock: sandbox_tmp
                 .join(ssh_agent::SOCKET_NAME)
+                .to_string_lossy()
+                .into_owned(),
+            bin_dir: sandbox_tmp
+                .join(ssh_agent::WRAPPER_DIR)
                 .to_string_lossy()
                 .into_owned(),
             _relay: relay,
@@ -870,7 +906,7 @@ fn setup_failed(path: &Path, error: &std::io::Error, message: &str) -> SandboxEr
 /// The directory holds `HOME`, the XDG redirects, and the host-identity
 /// `$HOME/.gitconfig` when one is written, so another local user must not be
 /// able to enter or list it.
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
