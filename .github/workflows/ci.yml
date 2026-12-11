@@ -73,6 +73,37 @@ jobs:
       - run: just audit
       - run: just installer
 
+  # The static selection gate enumerates the workspace's test binaries, which
+  # first compiles and links all of them. It used to run inside each test job,
+  # so those jobs built the same binaries twice: once here to enumerate, then
+  # again in `just test`. Only the second build's artifacts are used. Its own
+  # job keeps the gate off the test jobs' critical path and builds nothing
+  # they need.
+  selection:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,nextest
+      - uses: Swatinem/rust-cache@v2
+      # libdbus-sys (via keyring -> dbus-secret-service) compiles on linux, so
+      # enumerating the test binaries needs the same dev headers the test jobs
+      # install. No tests run here, which is why bubblewrap is not installed.
+      - name: install linux system dependencies
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libdbus-1-dev
+      # The same test binaries the test job links; keep them off the runner's
+      # root volume for the reason the test job documents.
+      - name: build test artifacts on the large volume
+        run: |
+          sudo mkdir -p /mnt/target
+          sudo chown "$USER:$USER" /mnt/target
+          echo "CARGO_TARGET_DIR=/mnt/target" >> "$GITHUB_ENV"
+      - run: just test-selection
+
   # Clippy checks don't link final binaries, so the root volume is enough on
   # linux. The dbus headers are needed because --all-targets compiles the
   # keyring/dbus code path.
@@ -132,7 +163,6 @@ jobs:
           sudo mkdir -p /mnt/target
           sudo chown "$USER:$USER" /mnt/target
           echo "CARGO_TARGET_DIR=/mnt/target" >> "$GITHUB_ENV"
-      - run: just test-selection
       - run: just fetch
       - run: just test
       # Proves the sandbox in `just test` really blocks egress. Runs outside
@@ -191,7 +221,7 @@ jobs:
   # turns it red; skipped checks (docs-only PRs) are allowed, but a failed
   # changes job is red even though every downstream job is skipped.
   gate:
-    needs: [changes, static, lint, test, msrv, windows-build]
+    needs: [changes, static, selection, lint, test, msrv, windows-build]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -200,6 +230,7 @@ jobs:
         env:
           CHANGES: ${{ needs.changes.result }}
           STATIC: ${{ needs.static.result }}
+          SELECTION: ${{ needs.selection.result }}
           LINT: ${{ needs.lint.result }}
           TEST: ${{ needs.test.result }}
           MSRV: ${{ needs.msrv.result }}
@@ -210,7 +241,7 @@ jobs:
             echo "::error::changes job did not succeed: ${CHANGES}"
             failed=1
           fi
-          for entry in "static:${STATIC}" "lint:${LINT}" "test:${TEST}" "msrv:${MSRV}" "windows-build:${WINDOWS}"; do
+          for entry in "static:${STATIC}" "selection:${SELECTION}" "lint:${LINT}" "test:${TEST}" "msrv:${MSRV}" "windows-build:${WINDOWS}"; do
             name=${entry%%:*}
             result=${entry#*:}
             case "$result" in
