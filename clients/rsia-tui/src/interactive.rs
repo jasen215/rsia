@@ -37,7 +37,7 @@ use rsia_protocol::{
     ConfigModelsParams, ContentBlock, Cursor, Disposition, EffortSourceView, EventKind, MessageId,
     MessageRole, MessageSource, ModelCatalogView, ModelSourceView, NotificationEnvelope, Page,
     SessionEffortParams, SessionEffortView, SessionId, SessionMessage, SessionModelParams,
-    SessionModelView, TurnEndReason,
+    SessionModelView, TurnEndReason, WorkspaceTrust,
 };
 use rsia_ui_model::{DEFAULT_CAP, EXPANDED_CAP, UiPage, merge_older};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -463,6 +463,17 @@ async fn run_loop<F: Frontend>(
         }
     }
 
+    // The one-time local startup prompt opens only now, after any keystroke
+    // already typed during startup has been applied, so the prompt never
+    // swallows it. A terminal too small for the panel leaves trust unchanged.
+    let trust_prompt_opened = match running.pending_trust_prompt.take() {
+        Some(trust) => {
+            let workspace = running.state.session.workspace_id.to_string();
+            running.state.show_trust_prompt(&workspace, trust)
+        }
+        None => false,
+    };
+
     // -- Phase::Running ----------------------------------------------------
     // A deferred batch may have drawn its own frames; a missing initial frame
     // is worse than a duplicate, so the terminal always gets one.
@@ -470,6 +481,7 @@ async fn run_loop<F: Frontend>(
     // see, so headless callers draw this first frame too.
     let mut dirty = draw_initial
         || config_theme_changed
+        || trust_prompt_opened
         || !matches!(running.state.connection, ResumeStatus::Attached);
     let mut queue_open = true;
     let mut status_open = true;
@@ -923,6 +935,9 @@ struct Running {
     client_id: ClientId,
     redraw: RedrawState,
     pending_submit: Option<PendingSubmit>,
+    /// The trust the local startup prompt still owes, opened once after the
+    /// deferred startup input has been applied.
+    pending_trust_prompt: Option<WorkspaceTrust>,
     /// When the current step began; `None` when no step is known.
     step_started_at: Option<TokioInstant>,
     /// The last live `context.built` seq, used to reject duplicate or
@@ -1267,6 +1282,7 @@ impl Running {
             keybindings,
             theme: _,
             notifications: _,
+            workspace_trust,
         } = opened;
         let agent_id = page.agent_id.clone();
         // Both watches are subscribed before the client moves into the actor.
@@ -1345,6 +1361,10 @@ impl Running {
             client_id,
             redraw: RedrawState::default(),
             pending_submit: None,
+            // Only an untrusted workspace asks; a trusted or unknown one
+            // never interrupts startup.
+            pending_trust_prompt: workspace_trust
+                .filter(|trust| *trust == WorkspaceTrust::Untrusted),
             step_started_at: None,
             step_seq: None,
             reload_in_flight: false,
@@ -1479,6 +1499,7 @@ impl Running {
             keybindings,
             theme: _,
             notifications: _,
+            workspace_trust: _,
         } = opened;
         // Both watches are subscribed before the client moves into the actor.
         let status = client.watch_status();
@@ -1501,6 +1522,8 @@ impl Running {
         self.state.session_model = crate::session_model::SessionModelState::default();
         self.state.session_effort = crate::session_effort::SessionEffortState::default();
         self.state.panel.close();
+        // A session switch never re-prompts for trust.
+        self.pending_trust_prompt = None;
         self.state.expanded_tool = None;
         self.state.pending_load_older = false;
         self.state.approval = ApprovalPresentation::default();
@@ -2070,6 +2093,9 @@ fn handle_input(
                         InputEffect::Draw
                     } else if running.state.picker.open {
                         picker_next(running)
+                    } else if running.state.panel.is_trust() {
+                        running.state.panel.trust_next();
+                        InputEffect::Draw
                     } else {
                         panel_scroll(running, true)
                     }
@@ -2085,12 +2111,17 @@ fn handle_input(
                         running.state.picker.previous();
                         running.state.picker.sync_window(picker_visible_rows());
                         InputEffect::Draw
+                    } else if running.state.panel.is_trust() {
+                        running.state.panel.trust_previous();
+                        InputEffect::Draw
                     } else {
                         panel_scroll(running, false)
                     }
                 }
                 Action::PickerAccept => {
-                    if running.state.effort_picker.open {
+                    if running.state.panel.is_trust() {
+                        accept_trust_prompt(running)
+                    } else if running.state.effort_picker.open {
                         accept_effort_picker(running)
                     } else if running.state.model_picker.open {
                         accept_model_picker(running)
@@ -2875,6 +2906,29 @@ fn accept_effort_picker(running: &mut Running) -> InputEffect {
     InputEffect::SessionEffortSwitch { effort }
 }
 
+/// Accepts the highlighted trust choice.
+///
+/// The first choice keeps the current state, so it only closes the panel and
+/// writes nothing. The second choice flips the state through the existing
+/// `workspace.update` path; an ephemeral workspace has nothing to write.
+fn accept_trust_prompt(running: &mut Running) -> InputEffect {
+    let Some(current) = running.state.panel.trust else {
+        return InputEffect::Unchanged;
+    };
+    let selected = running.state.panel.trust_selection;
+    running.state.panel.close();
+    if selected == 0 {
+        return InputEffect::Draw;
+    }
+    let target = current.opposite();
+    let workspace = running.state.session.workspace_id.clone();
+    running.sender.update_trust(workspace, target);
+    running
+        .state
+        .show_note(NoteKind::Info, "updating workspace trust…");
+    InputEffect::Draw
+}
+
 /// Saves the highlighted model choice as the deployment default.
 ///
 /// This is the 60.17 write path unchanged: the picker closes synchronously so
@@ -3404,6 +3458,16 @@ async fn run_owned_command(running: &mut Running, command: OwnedCommand) -> Inpu
         }
         CommandEffect::OpenTodoPanel => {
             running.state.show_todos();
+        }
+        CommandEffect::OpenTrustPrompt { current } => {
+            // Opening resets the picker scroll, so this runs once per
+            // `/trust`, never once per frame.
+            let workspace = running.state.session.workspace_id.to_string();
+            if !running.state.show_trust_prompt(&workspace, current) {
+                running
+                    .state
+                    .show_note(NoteKind::Error, "terminal too small for the trust prompt");
+            }
         }
         CommandEffect::AppendCard(card) => running.state.notes.push(card),
         CommandEffect::OpenSessionPicker(page) => {
@@ -4434,6 +4498,21 @@ fn apply_notice(running: &mut Running, notice: SessionNotice) {
             // `None` means the daemon has no `security.status` API, which
             // hides the segment.
             running.state.mcp_configured = count;
+        }
+        SessionNotice::TrustUpdated(result) => {
+            match result {
+                Err(error) => running.state.show_note(
+                    NoteKind::Error,
+                    format!("workspace trust update failed: {error}"),
+                ),
+                Ok(trust) => running.state.show_note(
+                    NoteKind::Info,
+                    format!(
+                        "workspace trust: {} (applies from the next turn)",
+                        trust.as_str()
+                    ),
+                ),
+            };
         }
     }
 }

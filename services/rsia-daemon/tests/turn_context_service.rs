@@ -826,17 +826,28 @@ async fn a_session_runs_from_its_pinned_cwd_after_the_workspace_leaves_the_list(
         fixture.workspace_generation
     );
 
-    // An unlisted workspace reads as untrusted (spec 240.3 §3.5), so the turn
-    // runs read-only, hides the skill tool, and renders no skill catalog.
+    // An unlisted workspace reads as untrusted (spec 240.3 §3.5). Trust gates
+    // workspace-origin sources only, so the central and project skills are
+    // skipped while the global source stays. The workspace-write profile keeps
+    // the skill tool visible, so the catalog renders the global entry alone.
+    let names: Vec<&str> = started
+        .build
+        .frozen
+        .skills
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert!(names.contains(&"g"), "{names:?}");
+    assert!(!names.contains(&"central"), "{names:?}");
     let candidates = started.build.render_candidates().expect("candidates");
-    assert!(
-        !candidates
-            .segments
-            .iter()
-            .any(|segment| segment.kind == SegmentKind::SkillCatalog),
-        "{:?}",
-        candidates.segments
-    );
+    let catalog = candidates
+        .segments
+        .iter()
+        .find(|segment| segment.kind == SegmentKind::SkillCatalog)
+        .expect("the skill tool stays visible");
+    assert!(catalog.content.contains("g:"), "{}", catalog.content);
+    assert!(!catalog.content.contains("central"), "{}", catalog.content);
 }
 
 #[tokio::test]
@@ -1170,16 +1181,17 @@ fn an_ephemeral_workspace_scans_the_global_root_only() {
         "{:?}",
         started.build.frozen.skills.entries
     );
-    // The read-only posture hides the skill tool, so no catalog is rendered.
+    // Trust gates workspace-origin sources only, so the project source is
+    // skipped. The workspace-write profile keeps the skill tool visible, so
+    // the catalog renders the global entry alone.
     let candidates = started.build.render_candidates().expect("candidates");
-    assert!(
-        !candidates
-            .segments
-            .iter()
-            .any(|segment| segment.kind == SegmentKind::SkillCatalog),
-        "{:?}",
-        candidates.segments
-    );
+    let catalog = candidates
+        .segments
+        .iter()
+        .find(|segment| segment.kind == SegmentKind::SkillCatalog)
+        .expect("the skill tool stays visible");
+    assert!(catalog.content.contains("g:"), "{}", catalog.content);
+    assert!(!catalog.content.contains("local"), "{}", catalog.content);
 }
 
 #[test]
@@ -1648,7 +1660,7 @@ fn ac5_the_latest_posture_reports_the_frozen_values() {
 }
 
 #[test]
-fn ac3_an_untrusted_workspace_requesting_danger_freezes_read_only() {
+fn ac2_an_untrusted_workspace_keeps_the_requested_danger_profile() {
     let fixture = Fixture::new();
     fixture.allow_danger();
     let session = fixture.create_profile_session("danger-full-access");
@@ -1657,24 +1669,26 @@ fn ac3_an_untrusted_workspace_requesting_danger_freezes_read_only() {
         .service
         .start(session, TurnId::new())
         .expect("start");
-    assert_eq!(start.build.context.permission_preset(), "read-only");
-    assert_eq!(start.build.context.sandbox_mode(), SandboxMode::ReadOnly);
-    assert_eq!(start.build.context.approval_policy(), ApprovalPolicy::Ask);
+    assert_eq!(
+        start.build.context.permission_preset(),
+        "danger-full-access",
+        "trust does not participate in execution authorization"
+    );
+    assert_eq!(
+        start.build.context.sandbox_mode(),
+        SandboxMode::DangerFullAccess
+    );
 }
 
 #[test]
-fn ac3_an_untrusted_turn_has_ro_roots_and_exposes_only_read_tools() {
+fn ac2_an_untrusted_turn_keeps_its_workspace_write_tools() {
     let fixture = Fixture::new();
     fixture.set_trust(WorkspaceTrust::Untrusted);
     let start = fixture
         .service
         .start(fixture.session, TurnId::new())
         .expect("start");
-    let scope = start
-        .group_scope
-        .as_ref()
-        .expect("a frozen read-only scope");
-    assert!(scope.roots.iter().all(|root| root.mode == RootMode::Ro));
+    assert_eq!(start.build.context.permission_preset(), "workspace-write");
     let ids: Vec<&str> = start
         .build
         .frozen
@@ -1682,10 +1696,53 @@ fn ac3_an_untrusted_turn_has_ro_roots_and_exposes_only_read_tools() {
         .iter()
         .map(|spec| spec.id.as_str())
         .collect();
-    assert!(ids.contains(&"fs.read"), "{ids:?}");
-    assert!(!ids.contains(&"fs.write"), "{ids:?}");
-    assert!(!ids.contains(&"fs.edit"), "{ids:?}");
-    assert!(!ids.contains(&"shell.exec"), "{ids:?}");
+    assert!(ids.contains(&"fs.write"), "{ids:?}");
+    assert!(ids.contains(&"shell.exec"), "{ids:?}");
+}
+
+#[test]
+fn ac2_trust_does_not_change_the_frozen_execution_posture() {
+    let fixture = Fixture::new();
+    let capture = |start: &rsia_daemon::turn_context::TurnStart| {
+        (
+            start.build.context.permission_preset().to_owned(),
+            start.build.context.sandbox_mode(),
+            start.build.context.approval_policy(),
+            start.group_scope.clone(),
+            start
+                .build
+                .frozen
+                .tools
+                .iter()
+                .map(|spec| spec.id.clone())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let trusted = fixture
+        .service
+        .start(fixture.session, TurnId::new())
+        .expect("trusted start");
+    assert_eq!(
+        trusted.build.context.workspace_trust(),
+        WorkspaceTrust::Trusted
+    );
+    let trusted_posture = capture(&trusted);
+    drop(trusted);
+
+    fixture.set_trust(WorkspaceTrust::Untrusted);
+    let untrusted = fixture
+        .service
+        .start(fixture.session, TurnId::new())
+        .expect("untrusted start");
+    assert_eq!(
+        untrusted.build.context.workspace_trust(),
+        WorkspaceTrust::Untrusted
+    );
+    assert_eq!(
+        capture(&untrusted),
+        trusted_posture,
+        "the same session profile, roots, deny rules, and approvals freeze the same posture"
+    );
 }
 
 #[test]
@@ -1717,7 +1774,7 @@ fn ac3_an_ephemeral_workspace_turn_is_untrusted() {
         .service
         .start(created.session_id, TurnId::new())
         .expect("start");
-    assert_eq!(start.build.context.permission_preset(), "read-only");
+    assert_eq!(start.build.context.permission_preset(), "workspace-write");
     assert_eq!(
         start.build.context.workspace_trust(),
         WorkspaceTrust::Untrusted
@@ -1732,7 +1789,16 @@ fn ac5_a_trust_change_after_start_changes_only_the_next_turn() {
         .start(fixture.session, TurnId::new())
         .expect("first");
     assert_eq!(first.build.context.permission_preset(), "workspace-write");
+    assert_eq!(
+        first.build.context.workspace_trust(),
+        WorkspaceTrust::Trusted
+    );
     fixture.set_trust(WorkspaceTrust::Untrusted);
+    assert_eq!(
+        first.build.context.workspace_trust(),
+        WorkspaceTrust::Trusted,
+        "the started turn keeps its frozen trust"
+    );
     assert_eq!(
         first.build.context.permission_preset(),
         "workspace-write",
@@ -1743,7 +1809,7 @@ fn ac5_a_trust_change_after_start_changes_only_the_next_turn() {
         .service
         .start(fixture.session, TurnId::new())
         .expect("second");
-    assert_eq!(second.build.context.permission_preset(), "read-only");
+    assert_eq!(second.build.context.permission_preset(), "workspace-write");
     assert_eq!(
         second.build.context.workspace_trust(),
         WorkspaceTrust::Untrusted
@@ -1866,5 +1932,5 @@ fn ac5_the_latest_posture_reports_untrusted_for_an_untrusted_workspace() {
         .expect("read")
         .expect("posture");
     assert_eq!(posture.trust, WorkspaceTrust::Untrusted);
-    assert_eq!(posture.profile, "read-only");
+    assert_eq!(posture.profile, "workspace-write");
 }

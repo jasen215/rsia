@@ -23,6 +23,7 @@ use rsia_protocol::{
     AgentId, ClientId, ConfigModelsParams, ConfigStatusView, Cursor, EFFORT_LEVELS, ErrorCode,
     ModelCatalogView, Page, PermissionRuleView, RulesListResult, RulesRevokeResult,
     SessionCreateParams, SessionHandle, SessionId, SessionListParams, SessionSummary,
+    WorkspaceTrust,
 };
 use rsia_ui_model::{UiBlock, UiNodeKind};
 use serde_json::{Value, json};
@@ -83,6 +84,8 @@ pub enum CommandEffect {
     SessionModelAliasSwitch { alias: String },
     /// Re-resolve and install the color theme for this process (spec 60.22).
     ThemeSwitch { explicit: Option<ThemeMode> },
+    /// Show the workspace trust picker starting at the daemon's current state.
+    OpenTrustPrompt { current: WorkspaceTrust },
     /// Switch to another session.
     SwitchSession(SessionTarget),
     /// Exit the client.
@@ -198,6 +201,7 @@ pub async fn execute(
         "model" => execute_model(&command, model, sender).await,
         "effort" => execute_effort(&command, model, sender).await,
         "theme" => execute_theme(&command),
+        "trust" => execute_trust(model, sender).await,
         "config" => execute_config(model, sender).await,
         "permissions" => execute_permissions(&command, model, sender).await,
         "quit" => {
@@ -263,6 +267,28 @@ fn theme_note() -> String {
         choice.as_str(),
         palette.mode.as_str()
     )
+}
+
+/// `/trust`: read the current workspace trust, then ask the loop to open the
+/// picker. The write happens later, through the existing `workspace.update`
+/// path, and only when the user accepts the non-default choice.
+async fn execute_trust(
+    model: &CommandModel<'_>,
+    sender: &SessionCommandSender,
+) -> Result<CommandEffect, CommandError> {
+    require_attached(model)?;
+    let workspace = model.state.session.workspace_id.clone();
+    if workspace.is_ephemeral() {
+        return Err(CommandError::Unavailable(
+            "this session is ephemeral; run `rsia workspace add` to persist trust".to_string(),
+        ));
+    }
+    let current = crate::session::read_workspace_trust(&workspace, |params| {
+        query(sender, "workspace.get", params)
+    })
+    .await
+    .map_err(|error| CommandError::Unavailable(format!("trust read failed: {error}")))?;
+    Ok(CommandEffect::OpenTrustPrompt { current })
 }
 
 /// `/permissions list|add|revoke`: the one in-TUI rule surface.

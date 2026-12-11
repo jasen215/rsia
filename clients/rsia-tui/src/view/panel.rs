@@ -11,10 +11,11 @@
 use ratatui::style::Style;
 use ratatui::text::Line;
 use rsia_keymap::{ActionId, Binding, DEFAULT_BINDINGS, primary_chord};
+use rsia_protocol::WorkspaceTrust;
 use unicode_width::UnicodeWidthStr;
 
 use crate::theme::theme;
-use crate::view::{todo, truncate_display};
+use crate::view::{focus_row, todo, truncate_display};
 
 /// The opaque background shared by every overlay: the unified panels, the
 /// session picker, the model picker, and the completion overlay (spec 60.18
@@ -120,9 +121,10 @@ pub fn hint(bindings: &[Binding], mode: PanelMode) -> String {
 
 /// The content kinds a unified panel can show (spec 60.18).
 ///
-/// The kind decides the body: every kind but [`PanelKind::Todos`] renders its
-/// stored lines truncated to the panel width without wrapping, while the todo
-/// panel derives its title and rows from `UiFacts.todo` on every frame.
+/// The kind decides the body: [`PanelKind::Todos`] derives its title and rows
+/// from `UiFacts.todo` on every frame, [`PanelKind::Trust`] renders its stored
+/// choices with the focus marker, and every other kind renders its stored lines
+/// truncated to the panel width without wrapping.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PanelKind {
     #[default]
@@ -131,14 +133,18 @@ pub enum PanelKind {
     Status,
     Config,
     Todos,
+    /// The workspace trust picker: two choices, automatic context only.
+    Trust,
 }
 
 /// One panel's content, handed to [`PanelState::open`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelContent {
-    pub kind: PanelKind,
-    pub title: String,
-    pub lines: Vec<String>,
+    kind: PanelKind,
+    title: String,
+    lines: Vec<String>,
+    /// The trust state a [`PanelKind::Trust`] panel picks from.
+    trust: Option<WorkspaceTrust>,
 }
 
 impl PanelContent {
@@ -149,16 +155,36 @@ impl PanelContent {
             kind,
             title: title.into(),
             lines,
+            trust: None,
+        }
+    }
+
+    /// The workspace trust picker for `workspace` starting at `current`.
+    ///
+    /// The first choice keeps the current state, so the default selection
+    /// changes nothing. The second choice is the opposite state.
+    #[must_use]
+    pub fn trust(workspace: &str, current: WorkspaceTrust) -> Self {
+        let (keep, change) = match current {
+            WorkspaceTrust::Untrusted => ("keep untrusted", "trust this workspace"),
+            WorkspaceTrust::Trusted => ("keep trusted", "untrust this workspace"),
+        };
+        Self {
+            kind: PanelKind::Trust,
+            title: format!("workspace trust · {workspace} · {}", current.as_str()),
+            lines: vec![keep.to_string(), change.to_string()],
+            trust: Some(current),
         }
     }
 }
 
-/// The open info panel and its scroll window.
+/// The open info or trust panel and its window.
 ///
-/// `scroll` is the first visible content row. Reopening the same kind with the
-/// same title keeps it; any other open resets it. The picker keeps its own
-/// window on [`SessionPickerState`](crate::view::SessionPickerState), so this
-/// type only ever describes info mode.
+/// `scroll` is the first visible content row for an info panel. The trust
+/// picker keeps its highlighted choice in [`Self::trust_selection`] instead:
+/// the selection is not a scroll offset. Reopening the same info kind with the
+/// same title keeps `scroll`; any other open resets it. The session picker
+/// keeps its own window on [`SessionPickerState`](crate::view::SessionPickerState).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PanelState {
     pub open: bool,
@@ -166,15 +192,32 @@ pub struct PanelState {
     pub title: String,
     pub scroll: usize,
     pub lines: Vec<String>,
+    /// The current trust state when the open panel is [`PanelKind::Trust`].
+    pub trust: Option<WorkspaceTrust>,
+    /// The highlighted trust choice: `0` keeps the current state, `1` changes
+    /// it. It is separate from `scroll`, which only moves an info panel.
+    pub trust_selection: usize,
 }
 
 impl PanelState {
     /// Opens `content`, resetting the scroll window when the panel was closed
-    /// or the kind or title changed.
+    /// or the kind or title changed. The trust picker always starts on its
+    /// first choice, which keeps the current state.
     pub fn open(&mut self, content: PanelContent) {
-        if !self.open || self.kind != content.kind || self.title != content.title {
+        if content.kind == PanelKind::Trust
+            || !self.open
+            || self.kind != content.kind
+            || self.title != content.title
+        {
             self.scroll = 0;
         }
+        if content.kind == PanelKind::Trust {
+            self.trust_selection = 0;
+        }
+        self.trust = match content.kind {
+            PanelKind::Trust => content.trust,
+            _ => None,
+        };
         self.open = true;
         self.kind = content.kind;
         self.title = content.title;
@@ -185,6 +228,36 @@ impl PanelState {
     /// it; a closed panel renders nothing.
     pub fn close(&mut self) {
         self.open = false;
+        self.trust = None;
+        self.trust_selection = 0;
+    }
+
+    /// Whether the open panel is the workspace trust picker.
+    ///
+    /// Every render, key, and command path asks this instead of comparing
+    /// [`PanelKind::Trust`] or inspecting `trust` directly.
+    #[must_use]
+    pub fn is_trust(&self) -> bool {
+        self.open && self.trust.is_some()
+    }
+
+    /// Moves the trust selection to the next choice, capped at the last one.
+    ///
+    /// It only moves while a trust panel is open.
+    pub fn trust_next(&mut self) {
+        if self.trust.is_some() {
+            let last = self.lines.len().saturating_sub(1);
+            self.trust_selection = self.trust_selection.saturating_add(1).min(last);
+        }
+    }
+
+    /// Moves the trust selection to the previous choice, stopping at the first.
+    ///
+    /// It only moves while a trust panel is open.
+    pub fn trust_previous(&mut self) {
+        if self.trust.is_some() {
+            self.trust_selection = self.trust_selection.saturating_sub(1);
+        }
     }
 
     /// Moves the scroll position by `delta`, clamped to the visible window.
@@ -343,8 +416,9 @@ pub struct PanelBody {
 
 /// Builds the panel body for `view` at `width`.
 ///
-/// The todo panel always derives its rows from `UiFacts.todo`; every other kind
-/// truncates its stored lines to the width without wrapping.
+/// The todo panel derives its rows from `UiFacts.todo`; the trust picker draws
+/// its two stored choices with the focus marker; every other kind truncates its
+/// stored lines to the width without wrapping.
 #[must_use]
 pub fn body(view: &crate::TuiState, width: u16) -> PanelBody {
     if view.panel.kind == PanelKind::Todos {
@@ -353,6 +427,26 @@ pub fn body(view: &crate::TuiState, width: u16) -> PanelBody {
         let counter_total = rows.len();
         PanelBody {
             title: todo::panel_title(todo),
+            rows,
+            counter_total,
+        }
+    } else if view.panel.is_trust() {
+        let rows = view
+            .panel
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| {
+                focus_row(
+                    truncate_display(line, width),
+                    index == view.panel.trust_selection,
+                    Style::default(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let counter_total = rows.len();
+        PanelBody {
+            title: view.panel.title.clone(),
             rows,
             counter_total,
         }

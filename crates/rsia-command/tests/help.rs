@@ -37,7 +37,12 @@ fn ac4_help_lists_every_command_with_usage_and_aliases() {
     );
     assert!(lines.iter().any(|line| line.contains("/effort")));
     assert!(lines.iter().any(|line| line.contains("/attach <path>")));
-    assert_eq!(lines.len(), 17);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("/trust  show or change workspace trust"))
+    );
+    assert_eq!(lines.len(), 18);
 }
 
 #[test]

@@ -1,14 +1,16 @@
 use rsia_command::{Arity, COMMANDS, Category, Execution, Surface, find, resolve, usage};
 
 #[test]
-fn theme_is_the_last_row_with_its_three_choices() {
+fn trust_is_the_last_row_and_theme_keeps_its_choices() {
     let row = COMMANDS.last().expect("a row");
-    assert_eq!(row.name, "theme");
-    assert_eq!(row.argument_choices, ["auto", "dark", "light"]);
-    assert_eq!(row.arity, Arity::OptionalOne);
-    assert_eq!(row.execution, Execution::ClientLocal);
-    assert_eq!(row.category, Category::View);
+    assert_eq!(row.name, "trust");
+    assert_eq!(row.arity, Arity::None);
+    assert_eq!(row.execution, Execution::Protocol);
+    assert_eq!(row.category, Category::Config);
     assert!(row.surfaces.contains(&Surface::Tui));
+
+    let theme_row = find("theme").expect("theme is a command");
+    assert_eq!(theme_row.argument_choices, ["auto", "dark", "light"]);
 }
 
 #[test]
@@ -32,7 +34,9 @@ fn ac1_the_table_is_in_the_fixed_60_1_order() {
             "skill",
             "effort",
             // C13 `/theme` (spec 60.22); C11 and C12 keep their numbers.
-            "theme"
+            "theme",
+            // C14 `/trust` (spec 249).
+            "trust"
         ]
     );
     assert_eq!(
@@ -52,6 +56,7 @@ fn ac1_the_table_is_in_the_fixed_60_1_order() {
             Category::Skill,
             Category::Config,
             Category::View,
+            Category::Config,
         ]
     );
 }
@@ -158,6 +163,7 @@ fn ac1_usage_is_exact() {
             "/skill <name> [instruction...]",
             "/effort [off|low|medium|high]",
             "/theme [auto|dark|light]",
+            "/trust",
         ]
     );
 }

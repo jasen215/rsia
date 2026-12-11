@@ -14,7 +14,7 @@ use rsia_client::{ClientError, Transport};
 use rsia_protocol::{
     AgentId, ClientId, Cursor, EffortSourceView, ErrorCode, ErrorObject, EventId, MessageId,
     ModelSourceView, NotificationEnvelope, Outgoing, Page, PresetId, Request, Response, SessionId,
-    SessionSummary, Timestamp, TurnEndReason, TurnId, WorkspaceId, encode_frame,
+    SessionSummary, Timestamp, TurnEndReason, TurnId, WorkspaceId, WorkspaceTrust, encode_frame,
 };
 use rsia_tui::session::{OpenedSession, SessionFactory, Startup, StartupEvent, start};
 use rsia_ui_model::wire::{UiBlockWire, UiFactsWire, UiNodeKindWire, UiNodeWire, UiPageWire};
@@ -93,6 +93,13 @@ struct Options {
     blob_put_fails: bool,
     /// The security profile the `session.ui_page` answer carries.
     security_profile: Option<String>,
+    /// The workspace trust `workspace.get` returns and `workspace.update`
+    /// starts from.
+    workspace_trust: WorkspaceTrust,
+    /// Whether `workspace.get` answers with an error.
+    workspace_get_fails: bool,
+    /// Whether `workspace.update` answers with an error.
+    workspace_update_fails: bool,
 }
 
 impl Default for Options {
@@ -127,6 +134,13 @@ impl Default for Options {
             config_get: None,
             blob_put_fails: false,
             security_profile: None,
+            // Most fixtures do not exercise trust; trusted keeps the startup
+            // prompt out of their input. Trust-specific tests opt in with
+            // `fake_with_workspace_trust`, including the production default
+            // `Untrusted`.
+            workspace_trust: WorkspaceTrust::Trusted,
+            workspace_get_fails: false,
+            workspace_update_fails: false,
         }
     }
 }
@@ -253,6 +267,11 @@ struct State {
     closed_attachments: AtomicU32,
     /// Every `/new`-shaped `session.create`, in arrival order.
     create_requests: Mutex<Vec<Value>>,
+    /// The workspace trust `workspace.get` returns and `workspace.update`
+    /// changes.
+    workspace_trust: Mutex<WorkspaceTrust>,
+    /// The params of every `workspace.update`, in arrival order.
+    workspace_update_requests: Mutex<Vec<Value>>,
 }
 
 /// A handle on what the fake daemon observed.
@@ -361,6 +380,15 @@ impl FakeDaemon {
     /// Every request the daemon parsed, in arrival order.
     pub fn requests(&self) -> u32 {
         self.state.request_count.load(Ordering::SeqCst)
+    }
+
+    /// The params of every `workspace.update`, in arrival order.
+    pub fn workspace_update_requests(&self) -> Vec<Value> {
+        self.state
+            .workspace_update_requests
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
     }
 
     /// Replaces the `config.models` answer served on this daemon.
@@ -923,6 +951,32 @@ pub fn fake_ephemeral_without_ui_page() -> (SessionFactory, FakeDaemon) {
     })
 }
 
+/// A fake daemon whose `workspace.get` reports `trust`.
+pub fn fake_with_workspace_trust(trust: WorkspaceTrust) -> (SessionFactory, FakeDaemon) {
+    spawn(Options {
+        workspace_trust: trust,
+        ..Options::default()
+    })
+}
+
+/// A fake daemon whose `workspace.get` answers with an error.
+pub fn fake_with_workspace_get_failure() -> (SessionFactory, FakeDaemon) {
+    spawn(Options {
+        workspace_get_fails: true,
+        ..Options::default()
+    })
+}
+
+/// A fake daemon whose `workspace.get` reports `trust` and whose
+/// `workspace.update` answers with an error.
+pub fn fake_with_workspace_update_failure(trust: WorkspaceTrust) -> (SessionFactory, FakeDaemon) {
+    spawn(Options {
+        workspace_trust: trust,
+        workspace_update_fails: true,
+        ..Options::default()
+    })
+}
+
 /// A fake daemon whose first `timeouts` page requests are never answered.
 pub fn fake_page_timeouts(timeouts: u32) -> (SessionFactory, FakeDaemon) {
     spawn(Options {
@@ -1154,6 +1208,7 @@ async fn start_with_workspace(
 fn spawn(options: Options) -> (SessionFactory, FakeDaemon) {
     let last_seq = options.last_seq;
     let workspace_id = options.workspace_id.clone();
+    let workspace_trust = options.workspace_trust;
     let replay_messages = (1..=options.resync_messages)
         .map(|index| (MessageId::new(), format!("replay message {index}")))
         .collect();
@@ -1217,6 +1272,8 @@ fn spawn(options: Options) -> (SessionFactory, FakeDaemon) {
         failing_attaches: Mutex::new(Vec::new()),
         closed_attachments: AtomicU32::new(0),
         create_requests: Mutex::new(Vec::new()),
+        workspace_trust: Mutex::new(workspace_trust),
+        workspace_update_requests: Mutex::new(Vec::new()),
     });
 
     let (server_tx, mut server_rx) = mpsc::unbounded_channel::<DuplexStream>();
@@ -1275,6 +1332,8 @@ async fn serve(stream: DuplexStream, state: Arc<State>) {
                     "session.effort".to_string(),
                     "skills.list".to_string(),
                     "security.status".to_string(),
+                    "workspace.get".to_string(),
+                    "workspace.update".to_string(),
                 ];
                 if state.options.declare_ui_page {
                     methods.push("session.ui_page".to_string());
@@ -1495,6 +1554,56 @@ async fn serve(stream: DuplexStream, state: Arc<State>) {
                         json!({"engaged": false, "scope": "global", "mcp": mcp}),
                     )
                     .await;
+                }
+            }
+            "workspace.get" => {
+                if state.options.workspace_get_fails {
+                    let error =
+                        ErrorObject::from_code(ErrorCode::InternalError, "workspace read failed");
+                    write_frame(
+                        &mut write,
+                        &Outgoing::Response(Response::error(Some(id), error)),
+                    )
+                    .await;
+                } else {
+                    let trust = *state
+                        .workspace_trust
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    respond(&mut write, id, workspace_view(&state, trust)).await;
+                }
+            }
+            "workspace.update" => {
+                state
+                    .workspace_update_requests
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .push(params.clone());
+                if state.options.workspace_update_fails {
+                    let error =
+                        ErrorObject::from_code(ErrorCode::Forbidden, "workspace update rejected");
+                    write_frame(
+                        &mut write,
+                        &Outgoing::Response(Response::error(Some(id), error)),
+                    )
+                    .await;
+                } else {
+                    let mut trust = *state
+                        .workspace_trust
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    if let Some(next) = params
+                        .get("trust")
+                        .and_then(Value::as_str)
+                        .and_then(WorkspaceTrust::parse)
+                    {
+                        trust = next;
+                        *state
+                            .workspace_trust
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner()) = trust;
+                    }
+                    respond(&mut write, id, workspace_view(&state, trust)).await;
                 }
             }
             "session.list" => {
@@ -2255,6 +2364,17 @@ fn paged_page_value(state: &State, params: &Value) -> Value {
         next_before_seq,
     })
     .expect("serialize paged page")
+}
+
+/// The `workspace.get`/`workspace.update` answer.
+fn workspace_view(state: &State, trust: WorkspaceTrust) -> Value {
+    json!({
+        "handle": state.workspace_id,
+        "name": "fake",
+        "roots": [{"path": "/tmp/rsia-fake-workspace", "mode": "rw", "primary": true}],
+        "generation": 0,
+        "trust": trust,
+    })
 }
 
 fn page_value_for(

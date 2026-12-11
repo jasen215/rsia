@@ -6,6 +6,7 @@
 //! driver's attach/replay, and the UI page is refetched when the driver reports
 //! that the log was collected.
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +18,7 @@ use rsia_client::{
 use rsia_keymap::Binding;
 use rsia_protocol::{
     AgentId, Capability, ClientId, ErrorCode, SessionCreateParams, SessionHandle, SessionId,
-    WorkspaceId,
+    WorkspaceGetParams, WorkspaceId, WorkspaceTrust, WorkspaceView,
 };
 use rsia_ui_model::wire::UiPageWire;
 use rsia_ui_model::{UiFacts, UiPage, from_wire};
@@ -37,6 +38,8 @@ pub(crate) const PAGE_LIMIT: u16 = 50;
 pub(crate) const PAGE_PREFETCH_LIMIT: u16 = 200;
 /// One older-history page per Alt+P.
 pub(crate) const PAGE_OLDER_LIMIT: u16 = 200;
+/// Per-attempt budget for the one startup `workspace.get`.
+const TRUST_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How to build a transport for every connection startup makes.
 #[derive(Clone)]
@@ -153,6 +156,10 @@ pub struct OpenedSession {
     /// The startup `[tui] notifications` switch; `None` on a session switch,
     /// which keeps the running choice.
     pub notifications: Option<bool>,
+    /// The workspace's trust at startup, when it could be read. `None` on a
+    /// session switch and whenever the read failed or the workspace is
+    /// ephemeral.
+    pub workspace_trust: Option<WorkspaceTrust>,
 }
 
 /// What one page fetch can conclude.
@@ -271,6 +278,7 @@ pub async fn open_session(
         keybindings,
         theme: None,
         notifications: None,
+        workspace_trust: None,
     })
 }
 
@@ -340,6 +348,19 @@ pub async fn start(
         }
     };
 
+    // One read at startup, before the throwaway client closes. The prompt
+    // only opens when this says untrusted; every failure degrades to no
+    // prompt and no write.
+    let workspace_trust = if page.workspace_id.is_ephemeral() {
+        None
+    } else {
+        read_workspace_trust(&page.workspace_id, |params| {
+            client.request_with_timeout("workspace.get", params, TRUST_READ_TIMEOUT)
+        })
+        .await
+        .ok()
+    };
+
     // The page is already in hand; a failed close of the throwaway client is
     // not a startup failure. The resume client below is a fresh connection.
     let _ = client.close().await;
@@ -373,9 +394,33 @@ pub async fn start(
             keybindings: settings.keybindings,
             theme: settings.theme,
             notifications: Some(settings.notifications),
+            workspace_trust,
         }))
         .await;
     Ok(())
+}
+
+/// One `workspace.get` read of the workspace's current trust.
+///
+/// The request is supplied by the caller so startup can bound it with
+/// `TRUST_READ_TIMEOUT` and the command actor can use its own connection. The
+/// params and result decode live here so both paths agree on the wire shape.
+pub(crate) async fn read_workspace_trust<F, Fut, E>(
+    workspace: &WorkspaceId,
+    request: F,
+) -> Result<WorkspaceTrust, String>
+where
+    F: FnOnce(Value) -> Fut,
+    Fut: Future<Output = Result<Value, E>>,
+    E: std::fmt::Display,
+{
+    let params = serde_json::to_value(WorkspaceGetParams {
+        handle: workspace.to_string(),
+    })
+    .map_err(|error| error.to_string())?;
+    let value = request(params).await.map_err(|error| error.to_string())?;
+    let view = serde_json::from_value::<WorkspaceView>(value).map_err(|error| error.to_string())?;
+    Ok(view.trust)
 }
 
 /// Whether the handshake advertised `session.ui_page`.

@@ -49,7 +49,7 @@ use rsia_protocol::{
     ApprovalId, ApprovalStatus, ContentBlock, EnforcementView, ErrorCode, MessageRole,
     NetworkEgressView, Notification, PathAccess, PermissionEffect, PermissionMatcherView,
     PermissionScope, RulesAddParams, SessionEvent, SessionMessage, Timestamp, ToolCallId,
-    WorkspaceId,
+    WorkspaceId, WorkspaceTrust,
 };
 use rsia_storage::registry::Registry;
 use rsia_testkit::ScriptedTurn;
@@ -259,6 +259,47 @@ async fn ac_3_the_default_allow_still_enforces_file_not_read_and_stale_read() {
     assert_eq!(
         std::fs::read_to_string(&target).expect("the file is unchanged"),
         "changed underneath\n"
+    );
+}
+
+/// AC-3: trust does not participate in execution authorization. An untrusted
+/// workspace's write, already allowed by the same profile, roots, deny rules,
+/// and approvals as a trusted one, lands and leaves the trust unchanged.
+#[tokio::test]
+async fn ac3_an_allowed_write_on_an_untrusted_workspace_leaves_trust_untrusted() {
+    let name = "trusted-write.txt";
+    let read = tool_call("fs_read", json!({ "path": name }));
+    let write = tool_call("fs_write", json!({ "path": name, "content": "after\n" }));
+    let mut turns = tool_turn(read);
+    turns.extend(tool_turn(write));
+    let mut fixture = Fixture::new(turns);
+    let conn = fixture.conn();
+    let target = workspace_root(&fixture).join(name);
+    std::fs::write(&target, "before\n").expect("the workspace file");
+    fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
+
+    run_turn(&mut fixture, &conn, "read it").await;
+    run_turn(&mut fixture, &conn, "write it").await;
+
+    let tools = tool_messages(&fixture);
+    assert_eq!(tools.len(), 2);
+    let body = tool_body(&tools[1]);
+    assert!(
+        body.get("error").is_none(),
+        "the allowed write is not refused by trust: {body}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("the file is written"),
+        "after\n"
+    );
+    assert_eq!(
+        fixture
+            .registry
+            .get_workspace(fixture.workspace.clone())
+            .expect("the workspace resolves")
+            .trust,
+        WorkspaceTrust::Untrusted,
+        "an allowed execution does not change the workspace trust"
     );
 }
 

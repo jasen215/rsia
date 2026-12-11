@@ -131,7 +131,7 @@ async fn ac5_a_session_without_a_turn_omits_posture() {
 }
 
 #[tokio::test]
-async fn ac5_an_untrusted_session_reports_read_only_and_untrusted() {
+async fn ac5_an_untrusted_session_reports_its_execution_profile_and_untrusted() {
     let fixture = Fixture::new(vec![]);
     fixture.set_workspace_trust(rsia_protocol::WorkspaceTrust::Untrusted);
     fixture
@@ -148,7 +148,7 @@ async fn ac5_an_untrusted_session_reports_read_only_and_untrusted() {
         )
         .await
         .expect("status");
-    assert_eq!(value["posture"]["profile"], "read-only");
-    assert_eq!(value["posture"]["sandbox"], "read_only");
+    assert_eq!(value["posture"]["profile"], "workspace-write");
+    assert_eq!(value["posture"]["sandbox"], "workspace_write");
     assert_eq!(value["posture"]["trust"], "untrusted");
 }

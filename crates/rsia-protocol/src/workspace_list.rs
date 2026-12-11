@@ -491,6 +491,14 @@ mod tests {
         assert_eq!(WorkspaceTrust::default(), WorkspaceTrust::Untrusted);
         assert_eq!(WorkspaceTrust::Trusted.as_str(), "trusted");
         assert_eq!(WorkspaceTrust::Untrusted.as_str(), "untrusted");
+        assert_eq!(
+            WorkspaceTrust::Trusted.opposite(),
+            WorkspaceTrust::Untrusted
+        );
+        assert_eq!(
+            WorkspaceTrust::Untrusted.opposite(),
+            WorkspaceTrust::Trusted
+        );
     }
 
     #[test]

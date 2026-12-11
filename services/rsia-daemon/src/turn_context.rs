@@ -758,8 +758,8 @@ impl TurnContextService {
         let lease = self.gate.begin(session)?;
 
         let binding = self.registry.session_binding(session)?;
-        // Trust is read once, before anything resolves a posture. A read failure
-        // reads as untrusted (spec 240.3 §3.5).
+        // Trust is read once, before any workspace-origin source is gated. A
+        // read failure reads as untrusted (spec 240.3 §3.5).
         let workspace_trust =
             crate::workspace_trust::read(self.registry.as_ref(), &binding.workspace_id);
         // One listing read serves both gates below: memory keys off it, and the
@@ -862,16 +862,6 @@ impl TurnContextService {
             ),
             None => (cwd.clone(), generation.roots.clone()),
         };
-        // An untrusted turn keeps only what the read-only posture allows. The
-        // narrowing runs after normal resolution, so no session request or
-        // agent default can widen it (spec 240.3 §3.3).
-        if workspace_trust == WorkspaceTrust::Untrusted {
-            scope = Some(crate::workspace_trust::narrow_to_read_only(
-                scope,
-                &preset_capabilities,
-                generation.roots.clone(),
-            ));
-        }
         let (config, published_generation) =
             self.load_config(binding.agent_id.clone(), binding.workspace_id.clone())?;
         let ((provider_id, model_name), route_plan) = match options.provider_override.clone() {
@@ -960,17 +950,16 @@ impl TurnContextService {
         };
         let non_local =
             options.cron_origin || options.approval_key.is_some() || options.group_origin;
-        let profile = if workspace_trust == WorkspaceTrust::Untrusted {
-            SecurityProfile::ReadOnly
-        } else {
-            crate::security_profile::select_profile(
-                requested,
-                inherited,
-                &config.agent,
-                &binding.agent_id,
-                non_local,
-            )?
-        };
+        // Trust does not participate in execution authorization: the same
+        // session profile, roots, deny rules, and approvals freeze the same
+        // posture whether or not the workspace is trusted.
+        let profile = crate::security_profile::select_profile(
+            requested,
+            inherited,
+            &config.agent,
+            &binding.agent_id,
+            non_local,
+        )?;
         let preset =
             self.index
                 .permission_preset(profile.as_str())?

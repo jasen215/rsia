@@ -22,7 +22,8 @@ use rsia_protocol::{
     AddDirParams, AgentId, ApprovalDecision, ApprovalGrantScope, ApprovalId, ApprovalRespondParams,
     Disposition, ErrorCode, IdempotencyKey, MessageId, ModelCatalogView, SecurityStatusView,
     SessionId, SessionIdParams, SessionMessage, ShellUserExecView, SkillsList, Timestamp,
-    TurnInput, TurnReceipt, UserShellRunId,
+    TurnInput, TurnReceipt, UserShellRunId, WorkspaceId, WorkspaceTrust, WorkspaceUpdateParams,
+    WorkspaceView,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -125,6 +126,8 @@ pub enum SessionNotice {
     },
     /// `shell.user_cancel` failed. The run stays cancellable.
     ShellCancelFailed(String),
+    /// `workspace.update` finished with the new trust or the failure reason.
+    TrustUpdated(Result<WorkspaceTrust, String>),
 }
 
 /// One accepted `turn.start` receipt.
@@ -180,6 +183,10 @@ enum SessionCommand {
         before_seq: Option<u64>,
         limit: u16,
         older: bool,
+    },
+    UpdateTrust {
+        workspace: WorkspaceId,
+        trust: WorkspaceTrust,
     },
     Request {
         method: &'static str,
@@ -282,6 +289,13 @@ impl SessionCommandSender {
             limit,
             older,
         });
+    }
+
+    /// Writes one workspace trust through `workspace.update`.
+    pub fn update_trust(&self, workspace: WorkspaceId, trust: WorkspaceTrust) {
+        let _ = self
+            .commands
+            .send(SessionCommand::UpdateTrust { workspace, trust });
     }
 
     /// Sends one protocol request and resolves with its result.
@@ -545,6 +559,12 @@ async fn run(
                 // A dropped receiver is not an error: no notice, keep serving.
                 let _ = reply.send(result);
             }
+            SessionCommand::UpdateTrust { workspace, trust } => {
+                let notice = update_trust_notice(&mut client, &workspace, trust).await;
+                if notices.send(notice).await.is_err() {
+                    break;
+                }
+            }
             SessionCommand::Close(reply) => {
                 let _ = client.close().await;
                 let _ = reply.send(());
@@ -805,6 +825,37 @@ async fn respond_approval(
         .await
         .map(|_value: Value| ())
         .map_err(|error| error.to_string())
+}
+
+/// Sends one `workspace.update` for the trust field only.
+async fn update_trust_notice(
+    client: &mut ResumeClient,
+    workspace: &WorkspaceId,
+    trust: WorkspaceTrust,
+) -> SessionNotice {
+    let result = async {
+        let key = fresh_key()?;
+        let params = serde_json::to_value(WorkspaceUpdateParams {
+            handle: workspace.to_string(),
+            name: None,
+            roots: None,
+            default_agent: None,
+            expected_generation: None,
+            trust: Some(trust.as_str().to_string()),
+        })
+        .map_err(|error| error.to_string())?;
+        let value = client
+            .request("workspace.update", params, Some(key))
+            .await
+            .map_err(|error| error.to_string())?;
+        serde_json::from_value::<WorkspaceView>(value)
+            .map_err(|error| format!("invalid result: {error}"))
+    }
+    .await;
+    match result {
+        Ok(view) => SessionNotice::TrustUpdated(Ok(view.trust)),
+        Err(error) => SessionNotice::TrustUpdated(Err(error)),
+    }
 }
 
 /// Waits for attachment, then reloads the page.

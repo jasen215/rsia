@@ -7,7 +7,7 @@
 
 use rsia_client::ResumeStatus;
 use rsia_keymap::Binding;
-use rsia_protocol::{AgentId, MessageId, SessionId, WorkspaceId};
+use rsia_protocol::{AgentId, MessageId, SessionId, WorkspaceId, WorkspaceTrust};
 use rsia_ui_model::{UiNodeId, UiPage};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -375,6 +375,15 @@ impl TuiState {
     /// unchanged.
     pub fn show_todos(&mut self) -> bool {
         self.open_panel(PanelContent::info(PanelKind::Todos, "todos", Vec::new()))
+    }
+
+    /// Opens the workspace trust picker for `workspace`, returning whether it
+    /// opened.
+    ///
+    /// The picker only chooses; accepting the choice is the caller's job. A
+    /// terminal too short for a panel leaves the view unchanged.
+    pub fn show_trust_prompt(&mut self, workspace: &str, current: WorkspaceTrust) -> bool {
+        self.open_panel(PanelContent::trust(workspace, current))
     }
 
     /// Closes the todos panel when it is already open, otherwise opens it.

@@ -12,3 +12,4 @@ attach	-	<path>	true	one_or_more	protocol	session	attach a local file to the nex
 skill	-	<name> [instruction...]	true	one_or_more	protocol	skill	use a skill with an instruction
 effort	-	[off|low|medium|high]	true	optional_one	protocol	config	choose the reasoning effort
 theme	-	[auto|dark|light]	true	optional_one	client_local	view	show or set the color theme
+trust	-	-	false	none	protocol	config	show or change workspace trust
