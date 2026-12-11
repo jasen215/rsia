@@ -15,6 +15,7 @@ use rsia_daemon::session::{
 use rsia_daemon::{
     CloseReason, ConnectionContext, Handler, NotificationQueue, RequestMeta, Router,
 };
+use rsia_extension::ClientEnv;
 use rsia_protocol::{
     ClientId, ErrorCode, EventId, MessageId, NotificationEnvelope, Page, SessionEvent,
     SessionHandle, SessionId, SessionSummary, Timestamp, TurnEndReason, TurnId, WorkspaceId,
@@ -37,6 +38,36 @@ fn handler(fixture: &Fixture) -> SessionCreateHandler {
         Some(Arc::clone(&fixture.registry) as Arc<dyn Registry>),
         Arc::clone(&fixture.config),
     )
+}
+
+fn handler_with_snapshot(fixture: &Fixture) -> SessionCreateHandler {
+    SessionCreateHandler::new(
+        Some(Arc::clone(&fixture.registry) as Arc<dyn Registry>),
+        Arc::clone(&fixture.config),
+    )
+    .with_client_env(
+        Arc::clone(&fixture.runtime.client_env),
+        Arc::clone(&fixture.runtime.log),
+    )
+}
+
+fn log_text(fixture: &Fixture) -> String {
+    fixture.runtime.log.flush();
+    std::fs::read_to_string(fixture.paths.logs.join("daemon.log")).expect("daemon.log")
+}
+
+fn local_meta() -> RequestMeta {
+    RequestMeta {
+        local_operator: true,
+        ..RequestMeta::default()
+    }
+}
+
+fn non_local_meta() -> RequestMeta {
+    RequestMeta {
+        local_operator: false,
+        ..RequestMeta::default()
+    }
 }
 
 fn danger_fixture() -> Fixture {
@@ -834,4 +865,172 @@ async fn delete_stops_the_sessions_proxy() {
 
     assert!(proxy.get(fixture.session).is_none());
     assert!(!proxy.any_listening());
+}
+
+/// The first root of the workspace the fixture's own session is bound to.
+fn first_workspace_root(fixture: &Fixture) -> std::path::PathBuf {
+    let binding = fixture
+        .registry
+        .session_binding(fixture.session)
+        .expect("binding");
+    let generation = fixture
+        .registry
+        .resolve_workspace_generation(binding.workspace_id, binding.workspace_generation)
+        .expect("workspace generation");
+    generation.primary_root().expect("a root").to_path_buf()
+}
+
+#[tokio::test]
+async fn a_local_snapshot_is_stored_for_the_new_session() {
+    let fixture = Fixture::new(Vec::new());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("agent.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+
+    let mut params = create_params(&fixture, fixture.workspace.clone());
+    params["client_env"] = json!({
+        "path": "/client/bin:relative:/client/bin:/usr/bin",
+        "ssh_auth_sock": socket.to_string_lossy(),
+    });
+    let handle: SessionHandle = serde_json::from_value(
+        handler_with_snapshot(&fixture)
+            .handle(params, &local_meta(), &fixture.bare_conn())
+            .await
+            .expect("create"),
+    )
+    .expect("handle");
+
+    let stored = fixture
+        .runtime
+        .client_env
+        .get(handle.session_id)
+        .expect("the snapshot is stored");
+    assert_eq!(stored.path.as_deref(), Some("/client/bin:/usr/bin"));
+    assert!(stored.ssh_auth_sock.is_some(), "the client socket is kept");
+    let text = log_text(&fixture);
+    assert!(text.contains("source=client"), "{text}");
+    assert!(text.contains("ssh_agent=client"), "{text}");
+}
+
+#[tokio::test]
+async fn a_non_local_request_drops_the_snapshot_and_logs() {
+    let fixture = Fixture::new(Vec::new());
+    let mut params = create_params(&fixture, fixture.workspace.clone());
+    params["client_env"] = json!({ "path": "/client/bin" });
+    let handle: SessionHandle = serde_json::from_value(
+        handler_with_snapshot(&fixture)
+            .handle(params, &non_local_meta(), &fixture.bare_conn())
+            .await
+            .expect("the session is still created"),
+    )
+    .expect("handle");
+
+    assert!(fixture.runtime.client_env.get(handle.session_id).is_none());
+    let text = log_text(&fixture);
+    assert!(text.contains("client_env.dropped"), "{text}");
+    assert!(text.contains("reason=transport"), "{text}");
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.contains("client_env.dropped"))
+            .count(),
+        1,
+        "exactly one drop line"
+    );
+}
+
+#[tokio::test]
+async fn a_docker_socket_is_rejected_before_the_session_is_created() {
+    let fixture = Fixture::new(Vec::new());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("docker.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+    let before = fixture
+        .registry
+        .list_sessions(fixture.agent.clone(), true, None, 50)
+        .expect("list")
+        .items
+        .len();
+
+    let mut params = create_params(&fixture, fixture.workspace.clone());
+    params["client_env"] = json!({ "ssh_auth_sock": socket.to_string_lossy() });
+    let error = handler_with_snapshot(&fixture)
+        .handle(params, &local_meta(), &fixture.bare_conn())
+        .await
+        .expect_err("a container control socket is refused");
+    assert_eq!(error.code_enum(), ErrorCode::InvalidParams);
+    assert_eq!(
+        error.data.expect("details")["details"]["reason"],
+        json!("agent_forbidden_socket")
+    );
+    let after = fixture
+        .registry
+        .list_sessions(fixture.agent.clone(), true, None, 50)
+        .expect("list")
+        .items
+        .len();
+    assert_eq!(after, before, "no session was created");
+    assert!(log_text(&fixture).contains("reason=agent_forbidden_socket"));
+}
+
+#[tokio::test]
+async fn a_socket_inside_the_workspace_is_dropped_after_create() {
+    let fixture = Fixture::new(Vec::new());
+    let root = first_workspace_root(&fixture);
+    let socket = root.join("agent.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+
+    let mut params = create_params(&fixture, fixture.workspace.clone());
+    params["client_env"] = json!({
+        "path": "/client/bin:/usr/bin",
+        "ssh_auth_sock": socket.to_string_lossy(),
+    });
+    let handle: SessionHandle = serde_json::from_value(
+        handler_with_snapshot(&fixture)
+            .handle(params, &local_meta(), &fixture.bare_conn())
+            .await
+            .expect("create"),
+    )
+    .expect("handle");
+
+    let stored = fixture
+        .runtime
+        .client_env
+        .get(handle.session_id)
+        .expect("the path is stored");
+    assert_eq!(stored.path.as_deref(), Some("/client/bin:/usr/bin"));
+    assert!(
+        stored.ssh_auth_sock.is_none(),
+        "the workspace socket is dropped"
+    );
+    assert!(log_text(&fixture).contains("reason=workspace"));
+}
+
+#[tokio::test]
+async fn deleting_a_session_removes_its_snapshot() {
+    let fixture = Fixture::new(Vec::new());
+    fixture.runtime.client_env.set_if_absent(
+        fixture.session,
+        ClientEnv {
+            path: Some("/client/bin".into()),
+            ssh_auth_sock: None,
+        },
+    );
+    assert!(!fixture.runtime.client_env.is_empty());
+
+    SessionDeleteHandler::new(
+        Some(Arc::clone(&fixture.registry) as Arc<dyn Registry>),
+        None,
+        None,
+        None,
+    )
+    .with_client_env(Arc::clone(&fixture.runtime.client_env))
+    .handle(
+        json!({"session_id": fixture.session}),
+        &RequestMeta::default(),
+        &fixture.bare_conn(),
+    )
+    .await
+    .expect("session.delete is served");
+
+    assert!(fixture.runtime.client_env.get(fixture.session).is_none());
 }

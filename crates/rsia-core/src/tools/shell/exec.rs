@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use rsia_extension::{
-    CallCtx, CancelToken, GitAuthor, Limits, Sandbox, SandboxError, SandboxRequest, SeamFuture,
+    CallCtx, CancelToken, ClientEnv, GitAuthor, Limits, Sandbox, SandboxError, SandboxRequest,
+    SeamFuture,
 };
 use rsia_protocol::{SandboxMode, SessionId, TurnId};
 use tokio::io::AsyncRead;
@@ -48,6 +49,8 @@ pub struct ExecRequest {
     /// The agent identity this execution must use, overriding repository and
     /// host identity.
     pub git_author: Option<GitAuthor>,
+    /// The client environment of the session this execution belongs to.
+    pub client_env: Option<ClientEnv>,
 }
 
 /// The status and bounded streams of one finished command.
@@ -335,6 +338,7 @@ impl SandboxExecutor {
             plan,
             capture_max_bytes,
             git_author,
+            client_env,
         } = request;
         validate_env(&plan.env)?;
 
@@ -350,6 +354,7 @@ impl SandboxExecutor {
         let mut sandbox_request = SandboxRequest::new(argv, plan.cwd.to_string_lossy());
         sandbox_request.env = plan.env;
         sandbox_request.git_author = git_author;
+        sandbox_request.client_env = client_env;
         if self.network_egress == NetworkEgress::Proxy {
             sandbox_request.proxy = self.proxy.as_ref().map(|proxy| proxy.endpoint());
             if self.backend == SandboxBackend::Bubblewrap

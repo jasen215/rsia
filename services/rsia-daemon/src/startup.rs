@@ -736,6 +736,7 @@ pub async fn prepare_with_secrets(
                     attachments,
                     blob_reader,
                     inputs: Arc::new(crate::turn::SessionInputQueue::new()),
+                    client_env: Arc::new(crate::client_env::ClientEnvStore::new()),
                     queued_input: std::sync::OnceLock::new(),
                 });
                 // The goal round driver consults the same queue through its probe

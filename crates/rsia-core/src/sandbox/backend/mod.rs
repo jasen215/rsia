@@ -6,6 +6,7 @@
 //! execution: it creates the per-call private directory, runs the launcher,
 //! maps its outcome, and removes the directory on every path.
 
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -394,9 +395,29 @@ impl SandboxHandle {
         })?;
         let sandbox_tmp = self.sandbox_tmp(&exec_dir)?;
         let credentials = self.credential_plan(&exec_dir).await;
-        let ssh = self.ssh_plan(&exec_dir, &sandbox_tmp).await;
+        let client_sock = request
+            .client_env
+            .as_ref()
+            .and_then(|env| env.ssh_auth_sock.as_deref());
+        let ssh = self.ssh_plan(&exec_dir, &sandbox_tmp, client_sock).await;
+        // The session's client PATH replaces any inherited value before the
+        // sanitizer sees it. The sanitizer's redirects and passthrough table
+        // still decide what else survives; only the value of PATH changes.
+        let client_path = request
+            .client_env
+            .as_ref()
+            .and_then(|env| env.path.as_deref());
+        let env_input = match client_path {
+            None => Cow::Borrowed(request.env.as_slice()),
+            Some(path) => {
+                let mut patched = request.env.clone();
+                patched.retain(|(key, _)| key != "PATH");
+                patched.push(("PATH".to_owned(), path.to_owned()));
+                Cow::Owned(patched)
+            }
+        };
         let child_env = env::sanitize_with_author(
-            &request.env,
+            &env_input,
             &sandbox_tmp,
             self.child_proxy_endpoint(&request),
             request.git_author.as_ref(),
@@ -459,9 +480,16 @@ impl SandboxHandle {
     ///
     /// SSH is derived, never configured: it requires Linux/macOS, a writable
     /// workspace, proxy egress, a usable helper path, a host agent socket, and
-    /// a `known_hosts` copy that succeeds. Every refusal leaves the execution
-    /// running with `core.sshCommand=false`.
-    async fn ssh_plan(&self, exec_dir: &Path, sandbox_tmp: &Path) -> Option<SshPlan> {
+    /// a `known_hosts` copy that succeeds. The session's client agent socket is
+    /// preferred when it is still a socket owned by this user; otherwise the
+    /// daemon's own agent is used. Every refusal leaves the execution running
+    /// with `core.sshCommand=false`.
+    async fn ssh_plan(
+        &self,
+        exec_dir: &Path,
+        sandbox_tmp: &Path,
+        client_sock: Option<&Path>,
+    ) -> Option<SshPlan> {
         if self.ruleset.mode != SandboxMode::WorkspaceWrite {
             return None;
         }
@@ -487,14 +515,20 @@ impl SandboxHandle {
             return None;
         }
         let host = self.host_ssh.probe();
-        let Some(host_sock) = host.auth_sock else {
-            tracing::debug!(reason = "agent_missing", "sandbox.ssh.disabled");
-            return None;
+        let host_sock = match client_sock.filter(|path| is_agent_socket(path)) {
+            Some(path) => path.to_path_buf(),
+            None => match host.auth_sock.clone() {
+                Some(path) if is_agent_socket(&path) => path,
+                Some(_) => {
+                    tracing::debug!(reason = "agent_unavailable", "sandbox.ssh.disabled");
+                    return None;
+                }
+                None => {
+                    tracing::debug!(reason = "agent_missing", "sandbox.ssh.disabled");
+                    return None;
+                }
+            },
         };
-        if !is_agent_socket(&host_sock) {
-            tracing::debug!(reason = "agent_unavailable", "sandbox.ssh.disabled");
-            return None;
-        }
         let Some(source) = host.known_hosts else {
             tracing::debug!(reason = "known_hosts_missing", "sandbox.ssh.disabled");
             return None;
@@ -727,9 +761,16 @@ impl SandboxHandle {
 fn is_agent_socket(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::FileTypeExt as _;
-        path.metadata()
-            .is_ok_and(|meta| meta.file_type().is_socket())
+        let Ok(canonical) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        if super::client_env::is_forbidden_socket_name(&canonical) {
+            return false;
+        }
+        canonical.metadata().is_ok_and(|meta| {
+            super::client_env::metadata_is_socket(&meta)
+                && super::client_env::socket_metadata_is_owned_by(&meta, ssh_agent::current_uid())
+        })
     }
     #[cfg(not(unix))]
     {
@@ -1175,5 +1216,16 @@ mod tests {
         );
         assert_eq!(exact_capture_totals(&exact, &missing), None);
         assert_eq!(exact_capture_totals(&missing, &exact), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_container_socket_is_not_an_agent_socket() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let docker = dir.path().join("docker.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&docker).expect("bind");
+        let link = dir.path().join("agent.sock");
+        std::os::unix::fs::symlink(&docker, &link).expect("symlink");
+        assert!(!is_agent_socket(&link));
     }
 }

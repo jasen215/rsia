@@ -303,6 +303,7 @@ impl Harness {
                 group_scope: None,
                 group_audit: None,
                 approval_key: None,
+                client_env: None,
                 cron_origin: false,
                 excluded_tool_ids: &[],
                 excluded_tool_prefixes: &[],

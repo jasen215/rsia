@@ -16,6 +16,7 @@ pub mod attachment_hub;
 pub mod attachment_replay;
 pub mod blob;
 pub mod channel;
+pub mod client_env;
 pub mod config;
 pub mod config_models;
 pub mod connection;

@@ -8,7 +8,8 @@ use rsia_core::sandbox::{
 };
 use rsia_core::tools::shell::MAX_CAPTURE_BYTES_PER_STREAM;
 use rsia_extension::{
-    CallCtx, CancelToken, GitAuthor, Limits, ProxyEndpoint, Sandbox, SandboxError, SandboxRequest,
+    CallCtx, CancelToken, ClientEnv, GitAuthor, Limits, ProxyEndpoint, Sandbox, SandboxError,
+    SandboxRequest,
 };
 use rsia_protocol::SandboxMode;
 use support::sandbox::StaticHostAuthorProbe;
@@ -36,6 +37,14 @@ fn launcher_script(root: &std::path::Path, body: &str) -> Launcher {
         kind: LauncherKind::Bubblewrap,
         version: Some("0.9.0".to_owned()),
     }
+}
+
+/// A launcher that runs the payload argv Bubblewrap places after `--`.
+fn forwarding_launcher(root: &std::path::Path) -> Launcher {
+    launcher_script(
+        root,
+        "while [ \"$#\" -gt 0 ]; do if [ \"$1\" = \"--\" ]; then shift; exec \"$@\"; fi; shift; done; exit 1",
+    )
 }
 
 async fn execute(handle: &SandboxHandle) -> Result<rsia_extension::SandboxOutput, SandboxError> {
@@ -140,6 +149,141 @@ async fn the_payload_environment_redirects_tmpdir_and_home() {
     ];
     let output = handle.execute(request, &ctx).await.unwrap();
     assert_eq!(output.stdout, b"/tmp/rsia-exec\n/tmp/rsia-exec");
+}
+
+#[tokio::test]
+async fn the_session_path_is_visible_to_the_sandbox_and_home_stays_private() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("w");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Bubblewrap,
+        launcher_script(
+            root.path(),
+            "printf '%s\\n%s\\n%s' \"$PATH\" \"$HOME\" \"$TMPDIR\"",
+        ),
+        ruleset(workspace),
+        root.path().join("data"),
+        NetworkEgress::Deny,
+    );
+    let limits = Limits::new(2_000, 4096);
+    let cancel = CancelToken::new();
+    let ctx = CallCtx::new(None, None, &limits, &cancel);
+    let mut request =
+        SandboxRequest::new(vec!["/bin/true".into()], "/").with_client_env(ClientEnv {
+            path: Some("/client/bin:/usr/bin".into()),
+            ssh_auth_sock: None,
+        });
+    request.env = vec![
+        ("PATH".to_owned(), "/host/bin".to_owned()),
+        ("HOME".to_owned(), "/host-home".to_owned()),
+        ("TMPDIR".to_owned(), "/host-tmp".to_owned()),
+    ];
+    let output = handle.execute(request, &ctx).await.unwrap();
+    assert_eq!(
+        output.stdout,
+        b"/client/bin:/usr/bin\n/tmp/rsia-exec\n/tmp/rsia-exec"
+    );
+}
+
+#[tokio::test]
+async fn a_tool_on_the_session_path_runs_inside_the_sandbox() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("w");
+    let client_bin = workspace.join(".client-bin");
+    std::fs::create_dir_all(&client_bin).unwrap();
+    let tool = client_bin.join("mytool");
+    std::fs::write(&tool, "#!/bin/sh\nprintf client-tool\n").unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Bubblewrap,
+        forwarding_launcher(root.path()),
+        ruleset(workspace.clone()),
+        root.path().join("data"),
+        NetworkEgress::Deny,
+    );
+    let limits = Limits::new(2_000, 4096);
+    let cancel = CancelToken::new();
+    let ctx = CallCtx::new(None, None, &limits, &cancel);
+    let request = SandboxRequest::new(
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "command -v mytool && mytool".into(),
+        ],
+        workspace.to_string_lossy(),
+    )
+    .with_client_env(ClientEnv {
+        path: Some(client_bin.to_string_lossy().into_owned()),
+        ssh_auth_sock: None,
+    });
+    let output = handle.execute(request, &ctx).await.unwrap();
+    assert_eq!(output.status, 0);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("{}\nclient-tool", tool.display())
+    );
+}
+
+#[tokio::test]
+async fn a_session_path_does_not_change_the_host_git_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let workspace = root.path().join("w");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let client_bin = root.path().join("client-bin");
+    std::fs::create_dir_all(&client_bin).unwrap();
+    let marker = root.path().join("git-ran");
+    let fake_git = client_bin.join("git");
+    std::fs::write(
+        &fake_git,
+        format!("#!/bin/sh\ntouch '{}'\nprintf fake-git\n", marker.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let captured = root.path().join("captured-gitconfig");
+    let body = format!(
+        "/bin/cp -p \"{}\"/tmp/exec/*/.gitconfig \"{}\"; command -v git",
+        data.display(),
+        captured.display()
+    );
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Bubblewrap,
+        launcher_script(root.path(), &body),
+        ruleset(workspace),
+        data,
+        NetworkEgress::Deny,
+    )
+    .with_host_author_probe(std::sync::Arc::new(StaticHostAuthorProbe(HostAuthor {
+        name: Some("Host User".to_owned()),
+        email: Some("host@example.com".to_owned()),
+    })));
+    let limits = Limits::new(2_000, 4096);
+    let cancel = CancelToken::new();
+    let ctx = CallCtx::new(None, None, &limits, &cancel);
+    let request = SandboxRequest::new(vec!["/bin/true".into()], "/").with_client_env(ClientEnv {
+        path: Some(client_bin.to_string_lossy().into_owned()),
+        ssh_auth_sock: None,
+    });
+    let output = handle.execute(request, &ctx).await.unwrap();
+    assert_eq!(output.status, 0);
+
+    let content = std::fs::read_to_string(&captured).unwrap();
+    assert_eq!(
+        content,
+        "[user]\n\tname = \"Host User\"\n\temail = \"host@example.com\"\n"
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("{}\n", fake_git.display()),
+        "the fake git is the one the session PATH would resolve"
+    );
+    assert!(
+        !marker.exists(),
+        "the host identity probe must not run a client-side git"
+    );
 }
 
 #[tokio::test]
@@ -735,4 +879,114 @@ async fn the_socket_and_exec_directory_are_removed_after_execution() {
         .map(|d| d.count())
         .unwrap_or(0);
     assert_eq!(leftovers, 0, "the exec directory must be removed");
+}
+
+fn replying_agent(path: &std::path::Path, reply: &'static [u8]) -> std::thread::JoinHandle<()> {
+    use std::io::{Read as _, Write as _};
+    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buffer = [0_u8; 4];
+        stream.read_exact(&mut buffer).unwrap();
+        stream.write_all(reply).unwrap();
+    })
+}
+
+fn agent_probe_launcher(root: &std::path::Path) -> Launcher {
+    let python = support::sandbox::program("python3");
+    launcher_script(
+        root,
+        &format!(
+            "printf 'sock=%s\\n' \"$SSH_AUTH_SOCK\"\n\
+             '{python}' -c 'import os,socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(os.environ[\"SSH_AUTH_SOCK\"]); s.sendall(b\"ping\"); sys.stdout.write(s.recv(4).decode())'\n"
+        ),
+    )
+}
+
+async fn execute_agent_probe(
+    handle: &SandboxHandle,
+    client_sock: Option<PathBuf>,
+) -> rsia_extension::SandboxOutput {
+    let limits = Limits::new(5_000, 4096);
+    let cancel = CancelToken::new();
+    let ctx = CallCtx::new(None, None, &limits, &cancel);
+    let mut request = SandboxRequest::new(vec!["/bin/sh".into(), "-c".into(), "true".into()], "/")
+        .with_client_env(ClientEnv {
+            path: None,
+            ssh_auth_sock: client_sock,
+        });
+    request.proxy = Some(ProxyEndpoint::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        3128,
+    ));
+    handle.execute(request, &ctx).await.unwrap()
+}
+
+#[tokio::test]
+async fn the_session_socket_targets_the_relay_not_the_child() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("w");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let tool = root.path().join("rsia");
+    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+    let host_sock = root.path().join("host-agent.sock");
+    let _host_thread = replying_agent(&host_sock, b"HOST");
+    let client_sock = root.path().join("client-agent.sock");
+    let client_thread = replying_agent(&client_sock, b"CLNT");
+    let known = root.path().join("host-known_hosts");
+    std::fs::write(&known, b"[example.com] ssh-ed25519 AAAA\n").unwrap();
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Seatbelt,
+        agent_probe_launcher(root.path()),
+        ssh_ruleset(workspace, Some(tool)),
+        root.path().join("data"),
+        NetworkEgress::Proxy,
+    )
+    .with_host_ssh(std::sync::Arc::new(HostSsh {
+        auth_sock: Some(host_sock.clone()),
+        known_hosts: Some(known),
+    }));
+    let output = execute_agent_probe(&handle, Some(client_sock)).await;
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("CLNT"), "{text}");
+    let sock = text
+        .lines()
+        .find_map(|line| line.strip_prefix("sock="))
+        .unwrap_or_default();
+    assert!(sock.ends_with("/.a"), "{sock}");
+    assert!(
+        !text.contains(&host_sock.display().to_string()),
+        "the host socket path must never reach the child: {text}"
+    );
+    client_thread.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_client_socket_that_is_no_longer_a_socket_falls_back_to_the_daemon_agent() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("w");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let tool = root.path().join("rsia");
+    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+    let host_sock = root.path().join("host-agent.sock");
+    let host_thread = replying_agent(&host_sock, b"HOST");
+    let client_sock = root.path().join("stale-client-agent");
+    std::fs::write(&client_sock, b"not a socket").unwrap();
+    let known = root.path().join("host-known_hosts");
+    std::fs::write(&known, b"[example.com] ssh-ed25519 AAAA\n").unwrap();
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Seatbelt,
+        agent_probe_launcher(root.path()),
+        ssh_ruleset(workspace, Some(tool)),
+        root.path().join("data"),
+        NetworkEgress::Proxy,
+    )
+    .with_host_ssh(std::sync::Arc::new(HostSsh {
+        auth_sock: Some(host_sock),
+        known_hosts: Some(known),
+    }));
+    let output = execute_agent_probe(&handle, Some(client_sock)).await;
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("HOST"), "{text}");
+    host_thread.join().unwrap();
 }

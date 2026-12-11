@@ -15,7 +15,7 @@ use rsia_core::tools::shell::{
 
 use rsia_core::tools::output::default_policy;
 use rsia_extension::tool::output::{RedactionMode, RedactionPolicy, SourceKind};
-use rsia_extension::{CancelToken, GitAuthor, SeamFuture};
+use rsia_extension::{CancelToken, ClientEnv, GitAuthor, SeamFuture};
 use rsia_protocol::{RootMode, SandboxMode};
 use tempfile::TempDir;
 
@@ -41,6 +41,7 @@ fn config(root: &TempDir, executor: Arc<dyn CommandExecutor>) -> ShellToolConfig
         roots,
         rebind: Arc::new(UnavailableRebinder),
         git_author: None,
+        client_env: None,
     }
 }
 
@@ -54,6 +55,7 @@ struct Fake {
     calls: Arc<AtomicUsize>,
     seen_env: Arc<Mutex<Vec<(String, String)>>>,
     seen_git_author: Arc<Mutex<Option<GitAuthor>>>,
+    seen_client_env: Arc<Mutex<Option<ClientEnv>>>,
 }
 
 impl Fake {
@@ -68,6 +70,7 @@ impl Fake {
             calls: Arc::new(AtomicUsize::new(0)),
             seen_env: Arc::new(Mutex::new(Vec::new())),
             seen_git_author: Arc::new(Mutex::new(None)),
+            seen_client_env: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -88,6 +91,10 @@ impl CommandExecutor for Fake {
             .seen_git_author
             .lock()
             .expect("the identity lock is not poisoned") = request.git_author.clone();
+        *self
+            .seen_client_env
+            .lock()
+            .expect("the client environment lock is not poisoned") = request.client_env.clone();
         let result = match &self.error {
             Some(error) => Err(error.clone()),
             None => Ok(CommandCapture {
@@ -315,6 +322,32 @@ async fn the_human_shell_ignores_the_agent_identity() {
             .expect("the identity lock is not poisoned")
             .clone(),
         None
+    );
+}
+
+#[tokio::test]
+async fn the_session_client_env_reaches_the_user_shell_executor() {
+    let root = TempDir::new().expect("a temp dir");
+    let fake = Arc::new(Fake::new("ok"));
+    let mut config = config(&root, Arc::clone(&fake) as Arc<dyn CommandExecutor>);
+    config.client_env = Some(ClientEnv {
+        path: Some("/client/bin:/usr/bin".into()),
+        ssh_auth_sock: Some("/var/run/agent.sock".into()),
+    });
+    let outcome = execute_user_shell(
+        &config,
+        SandboxMode::WorkspaceWrite,
+        "echo hi",
+        CancelToken::new(),
+    )
+    .await;
+    assert_eq!(outcome.exit_code, Some(0));
+    assert_eq!(
+        *fake
+            .seen_client_env
+            .lock()
+            .expect("the client environment lock is not poisoned"),
+        config.client_env
     );
 }
 

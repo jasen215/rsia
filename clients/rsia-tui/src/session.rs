@@ -465,6 +465,7 @@ fn create_params(
         preset_id: None,
         preset_generation: None,
         security_profile: None,
+        client_env: rsia_client::client_env::capture(),
     };
     let mut value = serde_json::to_value(params)
         .map_err(|error| SessionError::InvalidCreate(error.to_string()))?;

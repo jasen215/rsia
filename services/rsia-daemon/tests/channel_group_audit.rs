@@ -279,6 +279,7 @@ impl Harness {
                 group_scope: self.scope.as_ref(),
                 group_audit: self.audit.as_ref(),
                 approval_key: None,
+                client_env: None,
                 cron_origin: false,
                 excluded_tool_ids: &[],
                 excluded_tool_prefixes: &[],

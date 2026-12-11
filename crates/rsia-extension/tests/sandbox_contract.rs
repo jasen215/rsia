@@ -3,6 +3,8 @@
 
 mod support;
 
+use std::path::PathBuf;
+
 use rsia_extension::{
     CallCtx, CancelToken, GitAuthor, Limits, MAX_GIT_AUTHOR_VALUE_BYTES, Sandbox,
     SandboxCaptureTotals, SandboxEnforcement, SandboxError, SandboxOutput, SandboxRequest,
@@ -91,6 +93,27 @@ fn a_request_defaults_to_no_proxy_endpoint() {
 fn a_request_defaults_to_no_git_author() {
     let request = SandboxRequest::new(vec!["/bin/echo".to_owned()], "/");
     assert_eq!(request.git_author, None);
+}
+
+#[test]
+fn a_sandbox_request_carries_the_session_client_env() {
+    let mut request = SandboxRequest::new(vec!["true".into()], "/tmp");
+    assert!(request.client_env.is_none());
+    request = request.with_client_env(rsia_extension::ClientEnv {
+        path: Some("/client/bin:/usr/bin".into()),
+        ssh_auth_sock: Some(PathBuf::from("/var/run/agent.sock")),
+    });
+    let value = serde_json::to_value(&request).unwrap();
+    assert_eq!(value["client_env"]["path"], "/client/bin:/usr/bin");
+    assert_eq!(value["client_env"]["ssh_auth_sock"], "/var/run/agent.sock");
+    let back: SandboxRequest = serde_json::from_value(value).unwrap();
+    assert_eq!(back.client_env, request.client_env);
+}
+
+#[test]
+fn an_absent_client_env_stays_out_of_the_wire_shape() {
+    let value = serde_json::to_value(SandboxRequest::new(vec!["true".into()], "/tmp")).unwrap();
+    assert!(value.get("client_env").is_none());
 }
 
 #[test]

@@ -4,13 +4,20 @@
 mod support;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rsia_core::tools::shell::{
-    CommandExecutor, ExecRequest, Launch, Plan, RiskLevel, RiskVerdict, ShellError, TokioExecutor,
-    read_bounded,
+    CommandExecutor, ExecRequest, Launch, Plan, RiskLevel, RiskVerdict, ShellError,
+    ShellToolConfig, TokioExecutor, UnavailableRebinder, execute_shell, read_bounded,
 };
-use rsia_extension::{CancelToken, GitAuthor};
+use rsia_extension::{CallCtx, CancelToken, GitAuthor, Limits};
+use rsia_protocol::ToolCallId;
 use tokio::io::AsyncReadExt;
+
+use support::block_on_poll_once;
+use support::shell::{
+    RecordingAudit, RecordingExecutor, fixture, redaction, request as shell_request,
+};
 
 fn argv_plan(argv: &[&str], cwd: &Path, timeout_ms: u64) -> Plan {
     Plan {
@@ -31,6 +38,7 @@ fn request(plan: Plan, capture_max_bytes: usize) -> ExecRequest {
         plan,
         capture_max_bytes,
         git_author: None,
+        client_env: None,
     }
 }
 
@@ -86,6 +94,7 @@ async fn the_danger_full_access_shell_injects_the_agent_identity() {
                     name: "Scout".to_owned(),
                     email: "scout@rsia.invalid".to_owned(),
                 }),
+                client_env: None,
             },
             CancelToken::new(),
         )
@@ -211,6 +220,40 @@ fn process_exists(pid: u32) -> bool {
         let _ = pid;
         false
     }
+}
+
+#[test]
+fn the_session_client_env_reaches_the_executor() {
+    let fixture = fixture();
+    let executor = Arc::new(RecordingExecutor::new(b"ok", b""));
+    let config = ShellToolConfig {
+        policy: fixture.policy,
+        cwd: fixture.rw,
+        executor: Arc::clone(&executor) as Arc<dyn CommandExecutor>,
+        audit: Arc::new(RecordingAudit::default()),
+        redaction: redaction(),
+        roots: Vec::new(),
+        rebind: Arc::new(UnavailableRebinder),
+        git_author: None,
+        client_env: Some(rsia_extension::ClientEnv {
+            path: Some("/client/bin:/usr/bin".into()),
+            ssh_auth_sock: Some("/var/run/agent.sock".into()),
+        }),
+    };
+    let limits = Limits::new(30_000, 64 * 1024);
+    let cancel = CancelToken::new();
+    let ctx = CallCtx::new(None, None, &limits, &cancel);
+    block_on_poll_once(execute_shell(
+        &config,
+        ToolCallId::new(),
+        shell_request(&["true"]),
+        &ctx,
+    ))
+    .expect("the shell call runs");
+    assert_eq!(
+        executor.calls.lock().unwrap()[0].client_env,
+        config.client_env
+    );
 }
 
 #[allow(dead_code)]

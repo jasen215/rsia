@@ -312,6 +312,7 @@ fn a_one_shot_mount_that_the_backend_cannot_build_fails_closed() {
         roots: Vec::new(),
         rebind: Arc::new(FailingRebinder),
         git_author: None,
+        client_env: None,
     });
     let roots = EffectiveRoots::default().with_one_shot(&[OneShotRoot {
         path: dir.path().to_path_buf(),

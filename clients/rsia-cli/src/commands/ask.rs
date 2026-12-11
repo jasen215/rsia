@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use rsia_client::attachment::{PreparedAttachment, prepare_path};
@@ -27,6 +27,25 @@ use super::tool_step::ToolSteps;
 use super::{CliError, Ndjson, failure_envelope, success_envelope, write_json};
 
 static ROOT_WARNINGS: LazyLock<RootWarnings> = LazyLock::new(RootWarnings::default);
+
+/// Build the `session.create` params both `ask` and `chat` send.
+pub(crate) fn session_create_params(
+    agent_id: AgentId,
+    workspace_id: Option<WorkspaceId>,
+    cwd: &Path,
+    client_id: ClientId,
+    key: &str,
+) -> Value {
+    let mut params = json!({
+        "agent_id": agent_id,
+        "workspace_id": workspace_id.map(|id| id.to_string()),
+        "cwd": cwd.display().to_string(),
+        "client_id": client_id,
+        "idempotency_key": key,
+    });
+    rsia_client::client_env::attach(&mut params);
+    params
+}
 
 /// `rsia ask <prompt>`: create one session, run one turn, stream, and exit with
 /// the turn's exit code.
@@ -193,17 +212,9 @@ async fn run_ask(
 
     // Create the session on a one-shot client, then close it.
     let client = connect_one_shot(connection).await?;
+    let params = session_create_params(agent_id, workspace_id, &cwd, client_id, key.as_str());
     let result = client
-        .request(
-            "session.create",
-            json!({
-                "agent_id": agent_id,
-                "workspace_id": workspace_id.map(|id| id.to_string()),
-                "cwd": cwd.display().to_string(),
-                "client_id": client_id,
-                "idempotency_key": key.as_str(),
-            }),
-        )
+        .request("session.create", params)
         .await
         .map_err(CliError::from_client)?;
     let _ = client.close().await;

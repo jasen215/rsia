@@ -201,13 +201,29 @@ fn doctor_daemon_with_bridge(ready: bool, step: Option<&str>) -> RunningDaemon {
 
 /// Run the `rsia` binary with `args` and capture its output.
 async fn run_binary(args: &[&str]) -> Output {
+    run_binary_env(args, &[], &[]).await
+}
+
+/// Run the `rsia` binary with `args`, setting `set` and removing `remove` in
+/// its environment, and capture its output.
+async fn run_binary_env(args: &[&str], set: &[(&str, &str)], remove: &[&str]) -> Output {
     let bin = BIN.to_string();
     let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let set: Vec<(String, String)> = set
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+        .collect();
+    let remove: Vec<String> = remove.iter().map(|s| s.to_string()).collect();
     tokio::task::spawn_blocking(move || {
-        std::process::Command::new(bin)
-            .args(argv)
-            .output()
-            .expect("spawn rsia")
+        let mut command = std::process::Command::new(bin);
+        command.args(argv);
+        for (key, value) in &set {
+            command.env(key, value);
+        }
+        for key in &remove {
+            command.env_remove(key);
+        }
+        command.output().expect("spawn rsia")
     })
     .await
     .expect("join spawn_blocking")
@@ -1171,4 +1187,121 @@ async fn doctor_agents_is_unavailable_on_a_parse_failure() {
     let json: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
     let check = json_check(&json, "agents");
     assert_eq!(check["status"], "unavailable", "{json}");
+}
+
+/// Write an executable fake `ssh-add` into a fresh `bin` directory under
+/// `dir`. It records its arguments to `record`, then runs `body`.
+fn fake_ssh_add(dir: &std::path::Path, record: &std::path::Path, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let path = bin.join("ssh-add");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nprintf '%s' \"$*\" > \"{}\"\n{body}\n",
+            record.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+/// A `PATH` with `bin` first and the inherited entries after it.
+fn path_with(bin: &std::path::Path) -> String {
+    let inherited = std::env::var("PATH").unwrap_or_default();
+    format!("{}:{inherited}", bin.display())
+}
+
+#[tokio::test]
+async fn doctor_reports_a_missing_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let output = run_binary_env(
+        &["doctor", "--json", "--root", root.to_str().unwrap()],
+        &[],
+        &["SSH_AUTH_SOCK"],
+    )
+    .await;
+    let json: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
+    let check = json_check(&json, "ssh_agent");
+    assert_eq!(check["status"], "warn", "{json}");
+    let detail = check["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("agent_missing"), "{json}");
+}
+
+#[tokio::test]
+async fn doctor_reports_an_empty_agent_and_only_lists_identities() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("ssh-add-args");
+    let bin = fake_ssh_add(
+        dir.path(),
+        &record,
+        "echo 'The agent has no identities.'\nexit 1",
+    );
+    let root = dir.path().join("root");
+    let sock = dir.path().join("agent.sock");
+    let output = run_binary_env(
+        &["doctor", "--json", "--root", root.to_str().unwrap()],
+        &[
+            ("PATH", path_with(&bin).as_str()),
+            ("SSH_AUTH_SOCK", sock.to_str().unwrap()),
+        ],
+        &[],
+    )
+    .await;
+    let json: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
+    let check = json_check(&json, "ssh_agent");
+    assert_eq!(check["status"], "warn", "{json}");
+    let detail = check["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("agent_empty"), "{json}");
+    assert!(detail.contains("ssh-add"), "{json}");
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "-l");
+}
+
+#[tokio::test]
+async fn doctor_reports_an_agent_with_identities() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("ssh-add-args");
+    let bin = fake_ssh_add(dir.path(), &record, "echo 'ssh-ed25519 AAAA'\nexit 0");
+    let root = dir.path().join("root");
+    let sock = dir.path().join("agent.sock");
+    let output = run_binary_env(
+        &["doctor", "--json", "--root", root.to_str().unwrap()],
+        &[
+            ("PATH", path_with(&bin).as_str()),
+            ("SSH_AUTH_SOCK", sock.to_str().unwrap()),
+        ],
+        &[],
+    )
+    .await;
+    let json: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
+    let check = json_check(&json, "ssh_agent");
+    assert_eq!(check["status"], "ok", "{json}");
+    let detail = check["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("identities=1"), "{json}");
+}
+
+#[tokio::test]
+async fn doctor_reports_an_unreachable_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("ssh-add-args");
+    let bin = fake_ssh_add(dir.path(), &record, "exit 2");
+    let root = dir.path().join("root");
+    let sock = dir.path().join("agent.sock");
+    let output = run_binary_env(
+        &["doctor", "--json", "--root", root.to_str().unwrap()],
+        &[
+            ("PATH", path_with(&bin).as_str()),
+            ("SSH_AUTH_SOCK", sock.to_str().unwrap()),
+        ],
+        &[],
+    )
+    .await;
+    let json: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
+    let check = json_check(&json, "ssh_agent");
+    assert_eq!(check["status"], "warn", "{json}");
+    let detail = check["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("agent_unreachable"), "{json}");
 }

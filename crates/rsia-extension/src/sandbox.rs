@@ -12,6 +12,7 @@
 
 use std::fmt;
 use std::net::IpAddr;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -132,6 +133,19 @@ impl SandboxOrigin {
     }
 }
 
+/// The client environment a session turn runs with.
+///
+/// This is the seam form: the daemon maps the session's client environment
+/// snapshot onto it, so a backend can reproduce the client's `PATH` and SSH
+/// agent socket without knowing the wire type.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientEnv {
+    /// The client `PATH`, when the client reported one.
+    pub path: Option<String>,
+    /// The client SSH agent socket, when the client reported one.
+    pub ssh_auth_sock: Option<PathBuf>,
+}
+
 /// One command to run in a sandbox.
 ///
 /// Non-exhaustive: the kernel may add fields such as stdin or a resource
@@ -156,6 +170,10 @@ pub struct SandboxRequest {
     /// The agent identity that must override repository and host identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_author: Option<GitAuthor>,
+    /// The client environment of the session this execution belongs to.
+    /// Absent for cron runs and for clients that reported no environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_env: Option<ClientEnv>,
 }
 
 impl SandboxRequest {
@@ -169,6 +187,7 @@ impl SandboxRequest {
             proxy: None,
             origin: SandboxOrigin::Turn,
             git_author: None,
+            client_env: None,
         }
     }
 
@@ -190,6 +209,13 @@ impl SandboxRequest {
     #[must_use]
     pub fn with_origin(mut self, origin: SandboxOrigin) -> Self {
         self.origin = origin;
+        self
+    }
+
+    /// Attaches the session client environment this execution must use.
+    #[must_use]
+    pub fn with_client_env(mut self, client_env: ClientEnv) -> Self {
+        self.client_env = Some(client_env);
         self
     }
 }

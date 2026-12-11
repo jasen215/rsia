@@ -1334,6 +1334,7 @@ impl TurnStartHandler {
                     group_scope: group_scope.as_ref(),
                     group_audit: group_audit.as_ref(),
                     approval_key: approval_key.as_ref(),
+                    client_env: self.runtime.client_env_for(session),
                 },
             )
             .await

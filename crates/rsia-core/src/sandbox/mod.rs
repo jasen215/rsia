@@ -10,6 +10,7 @@ pub mod backend;
 pub mod bridge;
 mod cache;
 pub mod classify;
+pub mod client_env;
 pub mod clock;
 pub mod config;
 pub mod container;
@@ -43,6 +44,7 @@ pub use bridge::{
     SystemBridgeProbe,
 };
 pub use classify::{Classified, classify};
+pub use client_env::{SocketReject, sanitize_path, validate_ssh_auth_sock};
 pub use clock::{Clock, SystemClock};
 pub use config::{
     FsTable, NetworkEgress, NetworkOnDenied, NetworkPolicy, NetworkTable, SandboxConfig,

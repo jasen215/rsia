@@ -140,6 +140,7 @@ async fn run(
                 plan: plan(),
                 capture_max_bytes: TEST_CAPTURE_CEILING,
                 git_author: None,
+                client_env: None,
             },
             cancel,
         )

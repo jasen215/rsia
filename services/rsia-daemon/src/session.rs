@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rsia_core::config::SecurityProfile;
+use rsia_core::sandbox::SocketReject;
 use rsia_protocol::{
     Ack, AttachmentHandle, AttachmentId, DomainError, ErrorCode, ErrorObject, SessionAttachParams,
     SessionCreateParams, SessionDetachParams, SessionIdParams, SessionListParams,
@@ -18,10 +19,14 @@ use serde_json::{Value, json};
 use crate::approval::ApprovalHub;
 use crate::attachment_hub::{AttachmentHub, CloseReason};
 use crate::attachment_replay::{ReplaySend, ReplayStatus, replay};
+use crate::client_env::{
+    ClientEnvDrop, ClientEnvStore, resolve_client_env, socket_inside_workspace,
+};
 use crate::handlers::{
     RegistryHandle, decode_params as decode, encode, not_implemented, opaque_internal as internal,
     registry, wire,
 };
+use crate::log::DaemonLog;
 use crate::permissions::PermissionService;
 use crate::publication::ConfigService;
 use crate::router::{ConnectionContext, Handler, HandlerFuture, RequestMeta};
@@ -77,13 +82,28 @@ pub(crate) fn requires_resync(earliest: Option<u64>, from_seq: u64) -> bool {
 pub struct SessionCreateHandler {
     registry: RegistryHandle,
     config: Arc<ConfigService>,
+    client_env: Option<Arc<ClientEnvStore>>,
+    log: Option<Arc<DaemonLog>>,
 }
 
 impl SessionCreateHandler {
     /// A handler over `registry`, or one that reports `NotImplemented`.
     #[must_use]
     pub fn new(registry: Option<Arc<dyn Registry>>, config: Arc<ConfigService>) -> Self {
-        Self { registry, config }
+        Self {
+            registry,
+            config,
+            client_env: None,
+            log: None,
+        }
+    }
+
+    /// Also store the client environment a local session was created with.
+    #[must_use]
+    pub fn with_client_env(mut self, store: Arc<ClientEnvStore>, log: Arc<DaemonLog>) -> Self {
+        self.client_env = Some(store);
+        self.log = Some(log);
+        self
     }
 }
 
@@ -97,6 +117,27 @@ impl Handler for SessionCreateHandler {
         Box::pin(async move {
             let registry = registry(&self.registry)?;
             let params: SessionCreateParams = decode(params)?;
+            let daemon_has_agent = std::env::var_os("SSH_AUTH_SOCK").is_some();
+            let resolved = match resolve_client_env(
+                params.client_env.as_ref(),
+                meta.local_operator,
+                daemon_has_agent,
+            ) {
+                Ok(resolved) => resolved,
+                Err(reason) => {
+                    if let Some(log) = self.log.as_ref() {
+                        log.line(&format!("client_env.dropped reason={}", reason.as_str()));
+                    }
+                    return Err(ErrorObject::from_code(
+                        ErrorCode::InvalidParams,
+                        "client_env.ssh_auth_sock is a forbidden agent socket",
+                    )
+                    .with_details(json!({
+                        "field": "client_env.ssh_auth_sock",
+                        "reason": reason.as_str(),
+                    })));
+                }
+            };
             let security_profile = match params.security_profile.as_deref() {
                 None => None,
                 Some(raw) => {
@@ -151,6 +192,83 @@ impl Handler for SessionCreateHandler {
                     security_profile,
                 })
                 .map_err(wire)?;
+            if resolved.present {
+                if !meta.local_operator {
+                    // A non-local transport never keeps its snapshot: the
+                    // client's environment describes a machine the daemon
+                    // cannot verify.
+                    if let Some(log) = self.log.as_ref() {
+                        log.line(&format!(
+                            "client_env.dropped reason={} session={}",
+                            ClientEnvDrop::Transport.as_str(),
+                            handle.session_id
+                        ));
+                    }
+                } else if let Some(store) = self.client_env.as_ref() {
+                    let mut env = resolved.env;
+                    let mut agent_source = resolved.agent_source;
+                    let mut dropped = resolved.dropped;
+                    if let Some(canonical) = resolved.canonical_sock.as_ref() {
+                        let roots = registry
+                            .session_binding(handle.session_id)
+                            .and_then(|binding| {
+                                registry.resolve_workspace_generation(
+                                    binding.workspace_id,
+                                    binding.workspace_generation,
+                                )
+                            })
+                            .map(|generation| {
+                                generation
+                                    .roots
+                                    .into_iter()
+                                    .map(|root| root.path)
+                                    .collect::<Vec<_>>()
+                            });
+                        let reason = match roots {
+                            Ok(roots) if socket_inside_workspace(canonical, &roots) => {
+                                Some(ClientEnvDrop::WorkspacePath)
+                            }
+                            Ok(_) => None,
+                            Err(_) => Some(ClientEnvDrop::Socket(SocketReject::Unresolvable)),
+                        };
+                        if let Some(reason) = reason {
+                            env.ssh_auth_sock = None;
+                            agent_source = if daemon_has_agent {
+                                "daemon"
+                            } else {
+                                "missing"
+                            };
+                            dropped.push(reason);
+                        }
+                    }
+                    if let Some(log) = self.log.as_ref() {
+                        if env.path.is_some() {
+                            log.line(&format!(
+                                "client_env path_entries={} path_source={} path_dropped={} truncated={} session={}",
+                                resolved.path_entries,
+                                resolved.path_source,
+                                resolved.path_dropped,
+                                resolved.path_truncated,
+                                handle.session_id
+                            ));
+                        }
+                        log.line(&format!(
+                            "client_env ssh_agent={agent_source} session={}",
+                            handle.session_id
+                        ));
+                        for reason in &dropped {
+                            log.line(&format!(
+                                "client_env.dropped reason={} session={}",
+                                reason.as_str(),
+                                handle.session_id
+                            ));
+                        }
+                    }
+                    if env.path.is_some() || env.ssh_auth_sock.is_some() {
+                        store.set_if_absent(handle.session_id, env);
+                    }
+                }
+            }
             encode(handle)
         })
     }
@@ -428,6 +546,7 @@ pub struct SessionDeleteHandler {
     proxy: Option<Arc<crate::sandbox_proxy::SandboxProxyRegistry>>,
     inputs: Option<Arc<SessionInputQueue>>,
     attachments: Option<Arc<AttachmentHub>>,
+    client_env: Option<Arc<ClientEnvStore>>,
 }
 
 impl SessionDeleteHandler {
@@ -450,6 +569,7 @@ impl SessionDeleteHandler {
             proxy,
             inputs: None,
             attachments: None,
+            client_env: None,
         }
     }
 
@@ -469,6 +589,13 @@ impl SessionDeleteHandler {
         self.attachments = Some(attachments);
         self
     }
+
+    /// Also drop the session's stored client environment snapshot.
+    #[must_use]
+    pub fn with_client_env(mut self, store: Arc<ClientEnvStore>) -> Self {
+        self.client_env = Some(store);
+        self
+    }
 }
 
 impl Handler for SessionDeleteHandler {
@@ -482,6 +609,9 @@ impl Handler for SessionDeleteHandler {
             let registry = registry(&self.registry)?;
             let params: SessionIdParams = decode(params)?;
             let summary = registry.archive_session(params.session_id).map_err(wire)?;
+            if let Some(store) = self.client_env.as_ref() {
+                store.remove(params.session_id);
+            }
             if let Some(hub) = self.attachments.as_ref() {
                 for attachment in hub.detach_session(params.session_id) {
                     hub.close_sync(attachment, CloseReason::SessionArchived);

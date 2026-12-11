@@ -76,7 +76,11 @@ pub struct AgentRelay;
 pub async fn spawn(socket: &Path, host: PathBuf) -> std::io::Result<AgentRelay> {
     #[cfg(unix)]
     {
-        super::socket::ExecSocket::spawn(socket, move |listener| serve(listener, host)).await
+        let expected_uid = current_uid();
+        super::socket::ExecSocket::spawn(socket, move |listener| {
+            serve(listener, host, expected_uid)
+        })
+        .await
     }
     #[cfg(not(unix))]
     {
@@ -85,8 +89,54 @@ pub async fn spawn(socket: &Path, host: PathBuf) -> std::io::Result<AgentRelay> 
     }
 }
 
+/// The effective uid of this process.
 #[cfg(unix)]
-async fn serve(listener: tokio::net::UnixListener, host: PathBuf) {
+pub(crate) fn current_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+/// The effective uid of this process on a platform without Unix ownership.
+#[cfg(not(unix))]
+pub(crate) fn current_uid() -> u32 {
+    0
+}
+
+/// The uid of the process on the other end of a connected Unix socket.
+#[cfg(target_os = "linux")]
+fn peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<u32> {
+    use std::os::fd::AsFd as _;
+    rustix::net::sockopt::socket_peercred(stream.as_fd())
+        .map(|cred| cred.uid.as_raw())
+        .map_err(std::io::Error::from)
+}
+
+/// The uid of the process on the other end of a connected Unix socket.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<u32> {
+    use std::os::fd::AsRawFd as _;
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    // SAFETY: `stream` owns a connected Unix socket for the duration of the
+    // call, and `getpeereid` only writes the two out-parameters.
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    if rc == 0 {
+        Ok(uid)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// The uid of the process on the other end of a connected Unix socket.
+// Unix-only: `serve`, the sole caller, and tokio's `UnixStream` exist only on
+// Unix, so no non-Unix stub is needed.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn peer_uid(_stream: &tokio::net::UnixStream) -> std::io::Result<u32> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+#[cfg(unix)]
+async fn serve(listener: tokio::net::UnixListener, host: PathBuf, expected_uid: u32) {
     loop {
         let Ok((mut client, _)) = listener.accept().await else {
             continue;
@@ -94,6 +144,10 @@ async fn serve(listener: tokio::net::UnixListener, host: PathBuf) {
         let Ok(mut upstream) = tokio::net::UnixStream::connect(&host).await else {
             continue;
         };
+        if !matches!(peer_uid(&upstream), Ok(uid) if uid == expected_uid) {
+            tracing::debug!(reason = "peer_uid", "sandbox.ssh.relay_rejected");
+            continue;
+        }
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     }
 }
@@ -261,6 +315,37 @@ mod tests {
             assert_eq!(got, [byte]);
         }
         host_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_peer_uid_matches_the_current_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let client = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        assert_eq!(peer_uid(&server).unwrap(), current_uid());
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn a_connection_from_a_different_expected_uid_is_closed_without_forwarding() {
+        let dir = tempfile::tempdir().unwrap();
+        let host_path = dir.path().join("host.sock");
+        let _host = tokio::net::UnixListener::bind(&host_path).unwrap();
+        let relay_path = dir.path().join("relay.sock");
+        let relay = tokio::net::UnixListener::bind(&relay_path).unwrap();
+        let task = tokio::spawn(serve(relay, host_path, current_uid().wrapping_add(1)));
+        let mut client = tokio::net::UnixStream::connect(&relay_path).await.unwrap();
+        client.write_all(b"ping").await.unwrap();
+        let mut buf = [0_u8; 4];
+        let read =
+            tokio::time::timeout(std::time::Duration::from_secs(1), client.read(&mut buf)).await;
+        assert!(
+            read.is_err() || read.unwrap().unwrap_or(0) == 0,
+            "the relay must close, not echo"
+        );
+        task.abort();
     }
 
     #[tokio::test]

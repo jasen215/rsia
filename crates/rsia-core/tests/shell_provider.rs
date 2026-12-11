@@ -22,6 +22,7 @@ fn provider() -> (ShellToolProvider, tempfile::TempDir) {
         roots: Vec::new(),
         rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
         git_author: None,
+        client_env: None,
     });
     (provider, fixture.temp)
 }

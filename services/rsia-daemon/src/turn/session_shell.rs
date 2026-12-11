@@ -149,6 +149,7 @@ pub(crate) async fn session_shell_config(
     }
 
     let redaction = default_policy(SourceKind::Terminal, RedactionMode::Sentinel);
+    let client_env = runtime.client_env_for(session);
     let config = ShellToolConfig {
         policy: command_policy(
             &generation.roots,
@@ -163,6 +164,7 @@ pub(crate) async fn session_shell_config(
         roots: generation.roots.clone(),
         rebind: Arc::new(UnavailableRebinder),
         git_author: None,
+        client_env,
     };
     Ok(SessionShell {
         config,
