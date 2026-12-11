@@ -287,6 +287,7 @@ pub async fn run_job(runtime: Arc<TurnRuntime>, plan: JobPlan) -> JobOutcome {
                     // The child inherits the parent's channel conversation, so a
                     // delegated call under an `inherit` group reaches the Owner.
                     approval_key: parts.approval_key.as_ref(),
+                    client_env: None,
                 },
             )
             .await

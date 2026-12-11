@@ -479,6 +479,11 @@ async fn chat_approval_reads_the_answer_from_the_shared_reader() {
     assert_eq!(daemon.requests_named("turn.start"), 1);
     assert_eq!(daemon.requests_named("approval.respond"), 1);
     let create = daemon.daemon.requests_named("session.create");
+    assert!(
+        create[0].params["client_env"]["path"].is_string(),
+        "{}",
+        create[0].params
+    );
     let turn = daemon.daemon.requests_named("turn.start");
     let respond = daemon.daemon.requests_named("approval.respond");
     assert_ne!(

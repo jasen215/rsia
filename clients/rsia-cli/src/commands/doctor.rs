@@ -3,18 +3,22 @@
 //!
 //! Checks run in a fixed order: `data_dir`, `config`, `keychain`, `secrets`,
 //! `disk`, `socket`, `agents`, `workspace_memory_over_budget`, `sandbox`,
-//! `mcp`, `cron`, and `version`; Linux also runs `userns` after `secrets`.
+//! `ssh_agent`, `mcp`, `cron`, and `version`; Linux also runs `userns` after
+//! `secrets`.
 //! A check reports one of [`CheckStatus`]; `unavailable` means a source this
 //! install cannot serve and never fails the command. The keychain check
 //! reports each configured consumer's state from the daemon view without
 //! reporting a value, and the secrets check narrows that view to references the
 //! managed store owns. The sandbox check reads the daemon's cached probe and warns
 //! rather than fails when enforcement is incomplete. The MCP check reports the
-//! configured server states and never fails. The agents check reports the
-//! configured count and warns about dangling Workspace or Preset references a
-//! hand edit introduced. The workspace memory check names every workspace whose
-//! `MEMORY.md` no longer fits the injectable budget. The cron check reports
-//! ticker health, bad rows, paused jobs, and expired claims.
+//! configured server states and never fails. The SSH agent check reports
+//! whether `SSH_AUTH_SOCK` is set and how many identities `ssh-add -l` lists,
+//! and warns rather than fails so a host without an agent still passes. The
+//! agents check reports the configured count and warns about dangling
+//! Workspace or Preset references a hand edit introduced. The workspace memory
+//! check names every workspace whose `MEMORY.md` no longer fits the injectable
+//! budget. The cron check reports ticker health, bad rows, paused jobs, and
+//! expired claims.
 
 use std::path::Path;
 
@@ -1156,6 +1160,64 @@ fn version_verdict(recorded: Option<&str>, client: &str) -> Check {
     }
 }
 
+/// `ssh_agent`: whether the client can reach an agent with identities.
+///
+/// A missing socket, an empty agent, and an unreachable agent all warn rather
+/// than fail: an agent is convenient for GitHub and remote hosts, not required
+/// by the client itself. A missing `ssh-add` is `unavailable`.
+fn check_ssh_agent() -> Check {
+    let name = "ssh_agent";
+    if std::env::var_os("SSH_AUTH_SOCK").is_none() {
+        return Check {
+            name,
+            status: CheckStatus::Warn,
+            detail: "agent_missing; start the client from a shell with an SSH agent or run ssh-add"
+                .to_string(),
+        };
+    }
+    match std::process::Command::new("ssh-add").arg("-l").output() {
+        Ok(output) if output.status.success() => {
+            let count = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count();
+            if count == 0 {
+                Check {
+                    name,
+                    status: CheckStatus::Warn,
+                    detail: "agent_empty; add a key with: ssh-add".to_string(),
+                }
+            } else {
+                Check {
+                    name,
+                    status: CheckStatus::Ok,
+                    detail: format!("identities={count}"),
+                }
+            }
+        }
+        Ok(output) if output.status.code() == Some(1) => Check {
+            name,
+            status: CheckStatus::Warn,
+            detail: "agent_empty; add a key with: ssh-add".to_string(),
+        },
+        Ok(_) => Check {
+            name,
+            status: CheckStatus::Warn,
+            detail: "agent_unreachable".to_string(),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Check {
+            name,
+            status: CheckStatus::Unavailable,
+            detail: "ssh-add not found".to_string(),
+        },
+        Err(_) => Check {
+            name,
+            status: CheckStatus::Warn,
+            detail: "agent_unreachable".to_string(),
+        },
+    }
+}
+
 /// `rsia doctor`: run every check, print the report, and return the process
 /// exit code.
 ///
@@ -1191,6 +1253,7 @@ pub async fn run(connection: GlobalArgs) -> u8 {
     checks.push(check_agents(&connection, &root).await);
     checks.push(check_workspace_memory_from_view(health.as_ref()));
     checks.push(check_sandbox(&connection, &root, &config).await);
+    checks.push(check_ssh_agent());
     checks.push(check_mcp(&connection).await);
     checks.push(check_cron(&connection).await);
     checks.push(check_version(&root));

@@ -2,6 +2,7 @@
 
 pub mod attachment;
 mod client;
+pub mod client_env;
 mod connection;
 mod error;
 mod frame;

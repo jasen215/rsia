@@ -76,6 +76,11 @@ async fn ac5_new_creates_once_with_the_current_agent_and_workspace() {
         .await;
     let creates = harness.daemon.create_requests();
     assert_eq!(creates.len(), 1);
+    assert!(
+        creates[0]["client_env"]["path"].is_string(),
+        "{}",
+        creates[0]
+    );
     assert!(creates[0].get("cwd").is_none());
     assert!(creates[0].get("preset_id").is_none());
     assert_eq!(

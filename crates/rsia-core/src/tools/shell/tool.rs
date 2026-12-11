@@ -44,6 +44,8 @@ pub struct ShellToolConfig {
     pub rebind: Arc<dyn SandboxRebinder>,
     /// The agent identity this turn's shell commands must use.
     pub git_author: Option<GitAuthor>,
+    /// The client environment of the session this tool serves.
+    pub client_env: Option<rsia_extension::ClientEnv>,
 }
 
 /// The fixed model-facing copy for a sandbox denial (spec 53 §4.5 item 24).
@@ -149,6 +151,7 @@ pub fn execute_shell<'a>(
                     plan,
                     capture_max_bytes: MAX_CAPTURE_BYTES_PER_STREAM,
                     git_author: config.git_author.clone(),
+                    client_env: config.client_env.clone(),
                 },
                 ctx.cancel.clone(),
             )

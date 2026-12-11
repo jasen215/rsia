@@ -699,6 +699,51 @@ fn session_create_accepts_a_security_profile() {
 }
 
 #[test]
+fn session_create_accepts_an_optional_client_env() {
+    let full = validate_params::<SessionCreateParams>(&json!({
+        "agent_id": "agent-a", "client_id": "01JCE7Y8Z6QK4M2N8V3T5B9X1X",
+        "client_env": { "path": "/opt/homebrew/bin:/usr/bin", "ssh_auth_sock": "/var/run/agent.sock" }
+    })).unwrap();
+    let env = full.client_env.expect("client_env parses");
+    assert_eq!(env.path.as_deref(), Some("/opt/homebrew/bin:/usr/bin"));
+    assert_eq!(env.ssh_auth_sock.as_deref(), Some("/var/run/agent.sock"));
+
+    let partial = validate_params::<SessionCreateParams>(&json!({
+        "agent_id": "agent-a", "client_id": "01JCE7Y8Z6QK4M2N8V3T5B9X1X",
+        "client_env": { "path": "/usr/bin" }
+    }))
+    .unwrap();
+    assert_eq!(partial.client_env.unwrap().ssh_auth_sock, None);
+
+    let absent = validate_params::<SessionCreateParams>(&json!({
+        "agent_id": "agent-a", "client_id": "01JCE7Y8Z6QK4M2N8V3T5B9X1X"
+    }))
+    .unwrap();
+    assert!(absent.client_env.is_none());
+}
+
+#[test]
+fn a_present_client_env_is_serialized_and_an_absent_one_is_skipped() {
+    let mut params: SessionCreateParams = serde_json::from_value(json!({
+        "agent_id": "agent-a", "client_id": "01JCE7Y8Z6QK4M2N8V3T5B9X1X"
+    }))
+    .unwrap();
+    assert!(
+        serde_json::to_value(&params)
+            .unwrap()
+            .get("client_env")
+            .is_none()
+    );
+    params.client_env = Some(ClientEnvParams {
+        path: Some("/usr/bin".into()),
+        ssh_auth_sock: None,
+    });
+    let value = serde_json::to_value(&params).unwrap();
+    assert_eq!(value["client_env"]["path"], "/usr/bin");
+    assert!(value["client_env"].get("ssh_auth_sock").is_none());
+}
+
+#[test]
 fn security_status_accepts_an_optional_session_id() {
     let method = Method::find("security.status").unwrap();
     assert_eq!(method.params_type, "SecurityStatusParams");

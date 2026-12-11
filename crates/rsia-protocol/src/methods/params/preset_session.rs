@@ -72,6 +72,15 @@ impl Params for PresetResolveParams {
     ];
 }
 
+/// The client's environment values a session may need on the daemon side.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientEnvParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_auth_sock: Option<String>,
+}
+
 /// `session.create`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCreateParams {
@@ -91,6 +100,9 @@ pub struct SessionCreateParams {
     /// validates it against the agent's ceiling before persisting it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security_profile: Option<String>,
+    /// The client's PATH and SSH agent socket, sampled when the session starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_env: Option<ClientEnvParams>,
 }
 
 impl Params for SessionCreateParams {
@@ -125,6 +137,10 @@ impl Params for SessionCreateParams {
         },
         Field {
             name: "security_profile",
+            required: false,
+        },
+        Field {
+            name: "client_env",
             required: false,
         },
     ];

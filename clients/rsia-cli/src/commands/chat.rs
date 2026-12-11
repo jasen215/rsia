@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 
 use crate::cli::{GlobalArgs, OutputMode};
 
-use super::ask::{self, ResolvedContext, resolve_context};
+use super::ask::{self, ResolvedContext, resolve_context, session_create_params};
 use super::client::connect_one_shot;
 use super::diagnostics::Diagnostics;
 use super::stream::{Interrupts, TurnOutcome, open_stream};
@@ -150,17 +150,9 @@ async fn run_chat<R: AsyncBufRead + Unpin + Send + 'static>(
     let client_id = ClientId::new();
 
     let client = connect_one_shot(connection).await?;
+    let params = session_create_params(agent_id, workspace_id, &cwd, client_id, key.as_str());
     let result = client
-        .request(
-            "session.create",
-            json!({
-                "agent_id": agent_id,
-                "workspace_id": workspace_id.map(|id| id.to_string()),
-                "cwd": cwd.display().to_string(),
-                "client_id": client_id,
-                "idempotency_key": key.as_str(),
-            }),
-        )
+        .request("session.create", params)
         .await
         .map_err(CliError::from_client)?;
     let _ = client.close().await;

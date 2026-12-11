@@ -2974,6 +2974,7 @@ dependencies = [
  "cap-std",
  "futures-util",
  "jiff",
+ "libc",
  "regex",
  "rsia-extension",
  "rsia-keymap",

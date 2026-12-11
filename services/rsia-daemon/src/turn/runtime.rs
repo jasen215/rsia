@@ -11,12 +11,14 @@ use rsia_core::EventStore;
 use rsia_core::sandbox::SandboxService;
 use rsia_core::tools::fs::WriteLocks;
 use rsia_core::turn::{Clock, IdSource, TurnMeter};
+use rsia_extension::ClientEnv;
 use rsia_protocol::ProtocolVersion;
 use rsia_provider::secret::SecretStore;
 use rsia_storage::registry::Registry;
 use rsia_storage::{SqliteIdempotencyStore, SqliteIndex};
 
 use crate::approval::ApprovalHub;
+use crate::client_env::ClientEnvStore;
 use crate::log::DaemonLog;
 use crate::mcp::McpHost;
 use crate::permissions::PermissionService;
@@ -118,12 +120,20 @@ pub struct TurnRuntime {
     pub blob_reader: Arc<crate::attachment::AttachmentBlobReader>,
     /// Input submitted while a turn was open, per session (spec 145).
     pub inputs: Arc<SessionInputQueue>,
+    /// The per-session client environment snapshots (spec 246).
+    pub client_env: Arc<ClientEnvStore>,
     /// The goal round driver's view of [`Self::inputs`]. Startup installs a
     /// probe over the same queue; tests may set their own.
     pub queued_input: OnceLock<Arc<dyn crate::goal::QueuedInput>>,
 }
 
 impl TurnRuntime {
+    /// The client environment snapshot `session` was created with, if any.
+    #[must_use]
+    pub fn client_env_for(&self, session: rsia_protocol::SessionId) -> Option<ClientEnv> {
+        self.client_env.get(session)
+    }
+
     /// The sandbox configuration `session` was created with, or the process
     /// default when its row carries no snapshot.
     ///

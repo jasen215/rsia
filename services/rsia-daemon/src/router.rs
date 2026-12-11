@@ -598,13 +598,12 @@ impl Router {
             "preset.resolve",
             Arc::new(crate::agent::PresetResolveHandler::new(registry.clone())),
         );
-        methods.insert(
-            "session.create",
-            Arc::new(crate::session::SessionCreateHandler::new(
-                registry.clone(),
-                Arc::clone(&shared.config),
-            )),
-        );
+        let mut create =
+            crate::session::SessionCreateHandler::new(registry.clone(), Arc::clone(&shared.config));
+        if let Some(turn) = shared.turn.as_ref() {
+            create = create.with_client_env(Arc::clone(&turn.client_env), Arc::clone(&shared.log));
+        }
+        methods.insert("session.create", Arc::new(create));
         methods.insert(
             "session.list",
             Arc::new(crate::session::SessionListHandler::new(registry.clone())),
@@ -634,7 +633,9 @@ impl Router {
         )
         .with_attachments(Arc::clone(&shared.attachment_hub));
         if let Some(turn) = shared.turn.as_ref() {
-            delete = delete.with_inputs(Arc::clone(&turn.inputs));
+            delete = delete
+                .with_inputs(Arc::clone(&turn.inputs))
+                .with_client_env(Arc::clone(&turn.client_env));
         }
         methods.insert("session.delete", Arc::new(delete));
         if let Some(turn) = shared.turn.as_ref() {

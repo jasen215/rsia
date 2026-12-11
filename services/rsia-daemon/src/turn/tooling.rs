@@ -42,7 +42,8 @@ use rsia_core::turn::{
 };
 use rsia_extension::tool::output::{RedactionMode, SourceKind};
 use rsia_extension::{
-    Capability, GitAuthor, Limits, SeamFuture, ToolCall, ToolError, ToolId, ToolSource, ToolSpec,
+    Capability, ClientEnv, GitAuthor, Limits, SeamFuture, ToolCall, ToolError, ToolId, ToolSource,
+    ToolSpec,
 };
 use rsia_protocol::{
     AgentId, ApprovalPolicy, BlobRef, ConversationKey, ErrorCode, ErrorObject, SessionId, TurnId,
@@ -168,6 +169,8 @@ pub struct ToolingDeps<'a> {
     pub group_audit: Option<&'a GroupAuditFacts>,
     /// The channel conversation a channel turn came from, group or direct.
     pub approval_key: Option<&'a ConversationKey>,
+    /// The client environment snapshot the session was created with.
+    pub client_env: Option<ClientEnv>,
 }
 
 /// Why a turn's tooling could not be built.
@@ -735,6 +738,7 @@ pub async fn build_turn_tooling(
         roots: roots.clone(),
         rebind,
         git_author: agent_git_author(deps.deployment, context.agent_id()),
+        client_env: deps.client_env.clone(),
     };
     let shell_hook = ShellPolicyHook::from_config(&shell_config);
     let shell_preconditions = ShellPreExecution::from_config(&shell_config);

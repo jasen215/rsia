@@ -44,6 +44,7 @@ fn config() -> (ShellToolConfig, tempfile::TempDir) {
         roots: Vec::new(),
         rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
         git_author: None,
+        client_env: None,
     };
     (config, fixture.temp)
 }
@@ -69,6 +70,7 @@ fn deny_is_returned_before_approval() {
         roots: Vec::new(),
         rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
         git_author: None,
+        client_env: None,
     };
     config.policy.allow_shell_operators = true;
     let precondition = ShellPreExecution::from_config(&config);
@@ -262,6 +264,7 @@ fn run_gate_with_policy(
         roots: Vec::new(),
         rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
         git_author: None,
+        client_env: None,
     };
     let hook = ShellPolicyHook::from_config(&config);
     let precondition = ShellPreExecution::from_config(&config);
@@ -344,6 +347,7 @@ fn run_gate_with_rule_layer(
         roots: Vec::new(),
         rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
         git_author: None,
+        client_env: None,
     };
     let hook = ShellPolicyHook::from_config(&config);
     let precondition = ShellPreExecution::from_config(&config);
@@ -593,6 +597,7 @@ fn ac1_a_shell_external_read_rule_mounts_and_skips_approval() {
         roots: Vec::new(),
         rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
         git_author: None,
+        client_env: None,
     };
     let hook = ShellPolicyHook::from_config(&config);
     let precondition = ShellPreExecution::from_config(&config);
@@ -749,6 +754,7 @@ fn run_gate_with_escalation(
         roots: Vec::new(),
         rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
         git_author: None,
+        client_env: None,
     };
     config.policy.capabilities = SandboxCapabilities::enforced();
     let hook = ShellPolicyHook::from_config(&config);

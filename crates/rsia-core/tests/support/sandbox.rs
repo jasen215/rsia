@@ -173,6 +173,19 @@ pub async fn run_with_proxy(
     cwd: &Path,
     proxy: &rsia_core::sandbox::ProxySession,
 ) -> rsia_extension::SandboxOutput {
+    run_with_proxy_and_env(session, argv, cwd, proxy, &[], None).await
+}
+
+/// Run one request with the session's proxy endpoint, extra environment, and
+/// optionally the session's client environment.
+pub async fn run_with_proxy_and_env(
+    session: &rsia_core::sandbox::SandboxSession,
+    argv: &[&str],
+    cwd: &Path,
+    proxy: &rsia_core::sandbox::ProxySession,
+    env: &[(&str, &str)],
+    client_env: Option<rsia_extension::ClientEnv>,
+) -> rsia_extension::SandboxOutput {
     use rsia_extension::{CallCtx, CancelToken, Limits, SandboxRequest};
 
     let sandbox = session.sandbox.as_ref().expect("a selected backend");
@@ -187,6 +200,11 @@ pub async fn run_with_proxy(
             socket.display().to_string(),
         ));
     }
+    request.env.extend(
+        env.iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
+    );
+    request.client_env = client_env;
     let limits = Limits::new(10_000, 64 * 1024);
     let cancel = CancelToken::new();
     let ctx = CallCtx::new(None, None, &limits, &cancel);
@@ -313,6 +331,7 @@ pub async fn unsandboxed(argv: &[&str], cwd: &Path) -> i32 {
                 plan,
                 capture_max_bytes: 64 * 1024,
                 git_author: None,
+                client_env: None,
             },
             rsia_extension::CancelToken::new(),
         )

@@ -341,6 +341,7 @@ impl Harness {
                 group_scope: None,
                 group_audit: None,
                 approval_key: self.approval_key.as_ref(),
+                client_env: None,
                 cron_origin: self.cron_origin,
                 excluded_tool_ids: &[],
                 excluded_tool_prefixes: &[],

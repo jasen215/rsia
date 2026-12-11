@@ -909,6 +909,7 @@ impl Fixture {
             attachments,
             blob_reader,
             inputs: Arc::new(rsia_daemon::SessionInputQueue::new()),
+            client_env: Arc::new(rsia_daemon::client_env::ClientEnvStore::new()),
             queued_input: std::sync::OnceLock::new(),
         });
         let (outbound, inbound) = NotificationQueue::channel();
