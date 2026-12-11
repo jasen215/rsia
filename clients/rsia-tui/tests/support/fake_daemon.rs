@@ -217,6 +217,8 @@ struct State {
     apply_requests: Mutex<Vec<Value>>,
     /// The coded error `skills.list` returns instead of an answer.
     skills_error: Mutex<Option<ErrorCode>>,
+    /// How many `skills.list` requests the daemon received.
+    skills_list_requests: AtomicU32,
     /// The `mcp` rows `security.status` answers with; `None` answers `null`.
     security_mcp: Mutex<Option<Value>>,
     /// The coded error `security.status` returns instead of an answer.
@@ -514,6 +516,15 @@ impl FakeDaemon {
         self
     }
 
+    /// Replaces the `mcp` rows the next `security.status` answers with.
+    pub fn set_mcp_rows(&self, rows: Value) {
+        *self
+            .state
+            .security_mcp
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(rows);
+    }
+
     /// Makes `security.status` answer with `code` instead of a status view.
     #[must_use]
     pub fn with_security_error(self, code: ErrorCode) -> Self {
@@ -545,6 +556,11 @@ impl FakeDaemon {
     /// How many `security.status` requests the daemon received.
     pub fn security_status_requests(&self) -> u32 {
         self.state.security_status_requests.load(Ordering::SeqCst)
+    }
+
+    /// How many `skills.list` requests the daemon received.
+    pub fn skills_list_requests(&self) -> u32 {
+        self.state.skills_list_requests.load(Ordering::SeqCst)
     }
 
     /// Sets the source a successful `session.model` response reports.
@@ -1291,6 +1307,7 @@ fn spawn(options: Options) -> (SessionFactory, FakeDaemon) {
         apply_error: Mutex::new(None),
         apply_requests: Mutex::new(Vec::new()),
         skills_error: Mutex::new(None),
+        skills_list_requests: AtomicU32::new(0),
         security_mcp: Mutex::new(None),
         security_error: Mutex::new(None),
         security_error_once: Mutex::new(None),
@@ -1567,6 +1584,7 @@ async fn serve(stream: DuplexStream, state: Arc<State>) {
                 }
             }
             "skills.list" => {
+                state.skills_list_requests.fetch_add(1, Ordering::SeqCst);
                 if let Some(code) = locked_code(&state.skills_error) {
                     let error = ErrorObject::from_code(code, "skills.list unavailable");
                     write_frame(

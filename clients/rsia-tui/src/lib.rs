@@ -307,8 +307,8 @@ pub fn editor_cursor_position(view: &TuiView, area: Rect) -> Option<(u16, u16)> 
     ))
 }
 
-/// Draws the product name, session title, deployment counts, and connection
-/// glyph on one row.
+/// Draws the product name, session title, loaded counts, and connection glyph
+/// on one row.
 ///
 /// The product name and the glyph keep the default style; the title and the
 /// counts use the shared low-emphasis hint style, so the row reads as

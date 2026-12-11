@@ -213,13 +213,14 @@ pub struct TuiState {
     pub copy: CopyState,
     /// The slash-command completion overlay; terminal-only, never persisted.
     pub completion: CompletionState,
-    /// The canonical names from the last `skills.list`; never bodies or paths.
+    /// The names from the last bound-session `skills.list`; never bodies or
+    /// paths.
     pub skills: Vec<String>,
     /// Whether the daemon answered `skills.list` successfully.
     pub skills_available: bool,
-    /// The configured MCP server count from `security.status`; `None` is unknown
-    /// or the interface is permanently unavailable.
-    pub mcp_configured: Option<usize>,
+    /// The loaded MCP server count (`state == ready`) from `security.status`;
+    /// `None` is unknown or the interface is permanently unavailable.
+    pub mcp_loaded: Option<usize>,
     /// A loop-refreshed mirror of `Projection::replay_active`.
     ///
     /// The renderer has no projection, and 61.5 hides the completion overlay

@@ -1,5 +1,5 @@
-//! The one-row top bar: product name, session title, and deployment counts
-//! (spec 203).
+//! The one-row top bar: product name, session title, and loaded counts
+//! (specs 203 and 251).
 
 use unicode_width::UnicodeWidthStr;
 
@@ -17,16 +17,22 @@ pub(crate) const BRAND: &str = "RSIA";
 ///
 /// `reserve` excludes the last column, which always carries the connection
 /// glyph. A segment is kept whole or dropped whole; the title yields first.
-/// The result always starts with [`BRAND`]: below the brand's own width it is
-/// a truncated brand with no title or counts. The draw path never reaches that
-/// case, because every drawn top bar reserves at least 19 columns.
+/// `mcp_loaded` and `skills_loaded` are the loaded counts; `None` hides the
+/// segment. The result always starts with [`BRAND`]: below the brand's own
+/// width it is a truncated brand with no title or counts. The draw path never
+/// reaches that case, because every drawn top bar reserves at least 19 columns.
 #[must_use]
-pub fn fitted(title: &str, mcp: Option<usize>, skills: Option<usize>, reserve: usize) -> String {
+pub fn fitted(
+    title: &str,
+    mcp_loaded: Option<usize>,
+    skills_loaded: Option<usize>,
+    reserve: usize,
+) -> String {
     let mut segments = Vec::with_capacity(2);
-    if let Some(count) = mcp {
+    if let Some(count) = mcp_loaded {
         segments.push(format!("[MCP] {count}"));
     }
-    if let Some(count) = skills {
+    if let Some(count) = skills_loaded {
         segments.push(format!("[Skill] {count}"));
     }
 
@@ -61,7 +67,7 @@ pub fn render(view: &TuiView, reserve: usize) -> String {
     let skills = view.skills_available.then_some(view.skills.len());
     fitted(
         &clean_single_line(&view.page.title),
-        view.mcp_configured,
+        view.mcp_loaded,
         skills,
         reserve,
     )

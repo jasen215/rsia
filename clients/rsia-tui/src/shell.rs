@@ -346,7 +346,7 @@ mod tests {
             completion: Default::default(),
             skills: Vec::new(),
             skills_available: false,
-            mcp_configured: None,
+            mcp_loaded: None,
             replay_active: false,
             replay: None,
             catching_up: false,

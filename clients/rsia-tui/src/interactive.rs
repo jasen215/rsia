@@ -1342,7 +1342,7 @@ impl Running {
             completion: crate::state::CompletionState::default(),
             skills: Vec::new(),
             skills_available: false,
-            mcp_configured: None,
+            mcp_loaded: None,
             replay_active: false,
             replay: None,
             catching_up: false,
@@ -1413,8 +1413,8 @@ impl Running {
         // One query at attach (and again on every reconnect) seeds `/skill`;
         // the daemon pushes nothing for skills.
         running.sender.load_skills();
-        // The MCP count is a deployment fact, so it shares the attach-time
-        // snapshot and is not pushed either.
+        // Attach starts the loaded MCP count. The actor re-queries while a
+        // server is starting; nothing is pushed.
         running.sender.load_mcp_count();
         // One catalogue query at attach seeds the paste capability gate
         // (spec 70.2 §4 rule 3); the model picker re-queries on demand.
@@ -4556,21 +4556,29 @@ fn apply_notice(running: &mut Running, notice: SessionNotice) {
         SessionNotice::McpCountListed(count) => {
             // `None` means the daemon has no `security.status` API, which
             // hides the segment.
-            running.state.mcp_configured = count;
+            running.state.mcp_loaded = count;
         }
         SessionNotice::TrustUpdated(result) => {
             match result {
-                Err(error) => running.state.show_note(
-                    NoteKind::Error,
-                    format!("workspace trust update failed: {error}"),
-                ),
-                Ok(trust) => running.state.show_note(
-                    NoteKind::Info,
-                    format!(
-                        "workspace trust: {} (applies from the next turn)",
-                        trust.as_str()
-                    ),
-                ),
+                Err(error) => {
+                    running.state.show_note(
+                        NoteKind::Error,
+                        format!("workspace trust update failed: {error}"),
+                    );
+                }
+                Ok(trust) => {
+                    running.state.show_note(
+                        NoteKind::Info,
+                        format!(
+                            "workspace trust: {} (applies from the next turn)",
+                            trust.as_str()
+                        ),
+                    );
+                    // The effective catalog depends on trust: a newly trusted
+                    // checkout contributes its project root, so re-list for the
+                    // top bar and `/skill` (spec 251 §3.4).
+                    running.sender.load_skills();
+                }
             };
         }
         SessionNotice::WriteAuthorizationChanged { action, error } => {
@@ -5072,7 +5080,7 @@ fn error_state(reason: String) -> TuiState {
         completion: crate::state::CompletionState::default(),
         skills: Vec::new(),
         skills_available: false,
-        mcp_configured: None,
+        mcp_loaded: None,
         replay_active: false,
         replay: None,
         catching_up: false,
@@ -5130,7 +5138,7 @@ fn startup_state(note: Option<&str>) -> TuiState {
         completion: crate::state::CompletionState::default(),
         skills: Vec::new(),
         skills_available: false,
-        mcp_configured: None,
+        mcp_loaded: None,
         replay_active: false,
         replay: None,
         catching_up: false,
