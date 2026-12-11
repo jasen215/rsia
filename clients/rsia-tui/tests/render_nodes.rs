@@ -317,6 +317,9 @@ fn tool_title_text_is_dim_and_the_glyph_keeps_its_status_style() {
     let long = tool_lines(&long, DetailLevel::Details, 20, false);
     let title = &long[0];
     assert!(title.width() <= 20);
+    assert_eq!(title.spans[0].content, "✓");
+    assert_eq!(title.spans[0].style.fg, Some(Color::Green));
+    assert!(!title.spans[0].style.add_modifier.contains(Modifier::DIM));
     for span in &title.spans[1..] {
         assert!(
             span.style.add_modifier.contains(Modifier::DIM),
