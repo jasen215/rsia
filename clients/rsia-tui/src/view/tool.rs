@@ -14,7 +14,7 @@ use rsia_ui_model::{ToolStatus, UiNode, UiNodeKind};
 use unicode_width::UnicodeWidthStr;
 
 use crate::DetailLevel;
-use crate::theme::theme;
+use crate::theme::{hint_style, theme};
 use crate::truncate_chars;
 use crate::view::surface::{clean_text, fit};
 
@@ -232,22 +232,23 @@ fn compact_title(
     elapsed: Option<String>,
     width: u16,
 ) -> Line<'static> {
+    let hint = hint_style();
     let mut spans = Vec::with_capacity(8);
     if !indent.is_empty() {
-        spans.push(Span::raw(indent.to_string()));
+        spans.push(Span::styled(indent.to_string(), hint));
     }
     spans.push(Span::styled(
         status_glyph(status).to_string(),
         status_style(status),
     ));
-    spans.push(Span::raw(format!(" {tool}")));
+    spans.push(Span::styled(format!(" {tool}"), hint));
     if !arguments.is_empty() {
-        spans.push(Span::raw(" · "));
-        spans.push(Span::raw(arguments.to_string()));
+        spans.push(Span::styled(" · ", hint));
+        spans.push(Span::styled(arguments.to_string(), hint));
     }
     if let Some(elapsed) = elapsed {
-        spans.push(Span::raw(" · "));
-        spans.push(Span::raw(elapsed));
+        spans.push(Span::styled(" · ", hint));
+        spans.push(Span::styled(elapsed, hint));
     }
     truncate_styled(spans, width)
 }

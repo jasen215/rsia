@@ -246,6 +246,151 @@ fn a_tool_title_has_glyph_status_and_elapsed() {
 }
 
 #[test]
+fn tool_title_text_is_dim_and_the_glyph_keeps_its_status_style() {
+    use ratatui::style::{Color, Modifier};
+
+    let states = [
+        (ToolStatus::Queued, "…", None, true),
+        (ToolStatus::Preparing, "…", None, true),
+        (ToolStatus::Running, "▶", Some(Color::Cyan), false),
+        (ToolStatus::Ok, "✓", Some(Color::Green), false),
+        (ToolStatus::Failed, "✗", Some(Color::Red), false),
+        (ToolStatus::Denied, "⊘", Some(Color::Yellow), false),
+        (ToolStatus::Timeout, "⏱", Some(Color::Red), false),
+        (ToolStatus::Cancelled, "■", Some(Color::Yellow), false),
+        (ToolStatus::Unknown, "?", None, true),
+    ];
+    for (status, glyph, fg, dim_glyph) in states {
+        let node = tool_card(status, Some(850), "git diff --stat", "", false, None);
+        let lines = tool_lines(&node, DetailLevel::Details, 80, false);
+        let title = &lines[0];
+        assert_eq!(title.spans[0].content, glyph, "{status:?}");
+        assert_eq!(title.spans[0].style.fg, fg, "{status:?}");
+        assert_eq!(
+            title.spans[0].style.add_modifier.contains(Modifier::DIM),
+            dim_glyph,
+            "{status:?}"
+        );
+        for span in &title.spans[1..] {
+            assert_eq!(span.style.fg, None, "{status:?} {:?}", span.content);
+            assert!(
+                span.style.add_modifier.contains(Modifier::DIM),
+                "{status:?} {:?}",
+                span.content
+            );
+        }
+        assert_eq!(
+            title.to_string(),
+            format!("{glyph} bash · git diff --stat · 850ms")
+        );
+    }
+
+    // AC-4: the nested marker is dim; the glyph keeps the Running colour.
+    let nested = tool_lines(&support::child_call(), DetailLevel::Details, 80, false);
+    let nested = &nested[0];
+    assert_eq!(nested.spans[0].content, "  ↳ ");
+    assert!(nested.spans[0].style.add_modifier.contains(Modifier::DIM));
+    assert_eq!(nested.spans[1].content, "▶");
+    assert_eq!(nested.spans[1].style.fg, Some(Color::Cyan));
+    assert!(!nested.spans[1].style.add_modifier.contains(Modifier::DIM));
+    for span in &nested.spans[2..] {
+        assert!(span.style.add_modifier.contains(Modifier::DIM));
+        assert_eq!(span.style.fg, None);
+    }
+
+    // §5: empty arguments add no separator and no argument span.
+    let empty = tool_card(ToolStatus::Ok, None, "", "", false, None);
+    let empty = tool_lines(&empty, DetailLevel::Details, 80, false);
+    assert_eq!(empty[0].spans.len(), 2);
+    assert_eq!(empty[0].spans[1].content, " bash");
+    assert!(empty[0].spans[1].style.add_modifier.contains(Modifier::DIM));
+
+    // §5 and AC-6: a span cut by the width keeps its dim style.
+    let long = tool_card(
+        ToolStatus::Ok,
+        Some(850),
+        "a-very-long-argument",
+        "",
+        false,
+        None,
+    );
+    let long = tool_lines(&long, DetailLevel::Details, 20, false);
+    let title = &long[0];
+    assert!(title.width() <= 20);
+    for span in &title.spans[1..] {
+        assert!(
+            span.style.add_modifier.contains(Modifier::DIM),
+            "{:?}",
+            span.content
+        );
+        assert_eq!(span.style.fg, None);
+    }
+
+    // §4.3: the bash title uses the same rule; the glyph keeps Failed red.
+    let bash = bash_card(Some(2), false, None, "", false, None);
+    let lines = rsia_tui::bash_lines(&bash, DetailLevel::Details, 80, false, None);
+    let title = &lines[0];
+    assert_eq!(title.spans[0].content, "✗");
+    assert_eq!(title.spans[0].style.fg, Some(Color::Red));
+    for span in &title.spans[1..] {
+        assert_eq!(span.style.fg, None);
+        assert!(span.style.add_modifier.contains(Modifier::DIM));
+    }
+}
+
+#[test]
+fn tool_title_stays_dim_under_the_plain_theme() {
+    use ratatui::style::{Color, Modifier};
+
+    let _guard = rsia_tui::theme::install_for_test(
+        rsia_tui::theme::Theme::plain(),
+        None,
+        rsia_tui::theme::ThemeSource::Fallback,
+    );
+    let node = tool_card(
+        ToolStatus::Ok,
+        Some(850),
+        "git diff --stat",
+        "",
+        false,
+        None,
+    );
+    let lines = tool_lines(&node, DetailLevel::Details, 80, false);
+    let title = &lines[0];
+    assert_eq!(title.spans[0].content, "✓");
+    assert_eq!(title.spans[0].style.fg, Some(Color::Reset));
+    assert!(!title.spans[0].style.add_modifier.contains(Modifier::DIM));
+    for span in &title.spans[1..] {
+        assert_eq!(span.style.fg, None);
+        assert!(span.style.add_modifier.contains(Modifier::DIM));
+    }
+}
+
+#[test]
+fn a_bash_multiline_title_is_dim_and_later_lines_are_not() {
+    use ratatui::style::Modifier;
+
+    let node = assistant(UiNodeKind::BashExecution {
+        command: "cargo test\ncargo fmt".to_string(),
+        output_tail: "tail line".to_string(),
+        exit_code: Some(0),
+        cancelled: false,
+        truncated: false,
+        full_output_path: None,
+    });
+    let lines = node_lines(&node, DetailLevel::All, 80, false, None);
+    assert_eq!(lines[0].to_string(), "✓ bash · cargo test");
+    for span in &lines[0].spans[1..] {
+        assert!(span.style.add_modifier.contains(Modifier::DIM));
+    }
+    for line in &lines[1..] {
+        for span in &line.spans {
+            assert!(!span.style.add_modifier.contains(Modifier::DIM), "{line:?}");
+        }
+    }
+}
+
+#[test]
 fn narrow_cards_drop_elapsed_below_sixty_columns() {
     let node = tool_card(ToolStatus::Ok, Some(850), "", "", false, None);
     assert!(!rendered_at(&node, DetailLevel::Details, 59, false).contains("850ms"));
