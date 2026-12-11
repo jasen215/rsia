@@ -260,4 +260,45 @@ model = \"m\"
         );
         assert_eq!(oauth.revocation_url, None);
     }
+
+    #[test]
+    fn the_view_reports_agent_security_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "\
+[agent]
+default_agent = \"scout\"
+
+[agents.scout]
+security_profile = \"read-only\"
+max_security_profile = \"danger-full-access\"
+",
+        )
+        .unwrap();
+        let view = read_deployment(&path).unwrap().unwrap();
+        assert_eq!(view.default_agent, Some(AgentId::parse("scout").unwrap()));
+        let agent = &view.agents[&AgentId::parse("scout").unwrap()];
+        assert_eq!(agent.security_profile.as_deref(), Some("read-only"));
+        assert_eq!(
+            agent.max_security_profile.as_deref(),
+            Some("danger-full-access")
+        );
+    }
+
+    #[test]
+    fn the_view_reports_the_permissions_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[permissions]\nworkspace_write = \"ask\"\nexternal = \"deny\"\n",
+        )
+        .unwrap();
+        let view = read_deployment(&path).unwrap().unwrap();
+        let permissions = view.permissions.as_ref().expect("permissions");
+        assert_eq!(permissions.workspace_write.as_deref(), Some("ask"));
+        assert_eq!(permissions.external.as_deref(), Some("deny"));
+    }
 }

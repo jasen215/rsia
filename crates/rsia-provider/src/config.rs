@@ -29,7 +29,7 @@ use crate::secret::{SecretError, SecretScrubber, SecretSource, SecretStore};
 /// The deployment document and its OAuth table, re-exported for callers that
 /// must not depend on `rsia-core` directly.
 pub use rsia_core::config::{
-    DeploymentConfig, ProviderConfig, ProviderOAuthConfig, load_deployment,
+    DeploymentConfig, ProviderConfig, ProviderOAuthConfig, SecurityProfile, load_deployment,
 };
 
 /// The exact-host allow entries derived from the deployment's own URLs.
@@ -290,9 +290,9 @@ pub struct McpServerView {
 /// It reports the providers, the default pair, the `[agent]` default, every
 /// `[agents.<id>]` entry, every `[model_aliases.<name>]` binding, and every
 /// `mcp.servers` entry (whose table form uses the mapping key as the server
-/// name). Unknown keys are ignored, and an absent or empty agent `name` is the
-/// table id. Structural failures, including an invalid agent id or an invalid
-/// `workspace_mode`, are
+/// name), plus the `[permissions]` defaults. Unknown keys are ignored, and an
+/// absent or empty agent `name` is the table id. Structural failures, including
+/// an invalid agent id or an invalid `workspace_mode`, are
 /// [`DeploymentReadError::Parse`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeploymentView {
@@ -310,6 +310,8 @@ pub struct DeploymentView {
     pub model_aliases: BTreeMap<String, ModelBinding>,
     /// Every `mcp.servers` entry, in file order for the array form.
     pub mcp_servers: Vec<McpServerView>,
+    /// `[permissions]`, when present.
+    pub permissions: Option<DeploymentPermissionsView>,
 }
 
 impl DeploymentView {
@@ -339,8 +341,13 @@ impl ModelCatalog for DeploymentView {
     }
 }
 
-/// The fields of one `[agents.<id>]` entry that onboarding reads.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The fields of one `[agents.<id>]` entry that onboarding and the doctor
+/// security posture read.
+///
+/// The security fields are projected verbatim with no validation, so a
+/// document a newer build wrote still reads and the caller can report an
+/// unknown value instead of the projection guessing. Unknown keys are ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeploymentAgentView {
     /// The effective display name; an absent or empty `name` is the id.
     pub name: String,
@@ -352,6 +359,22 @@ pub struct DeploymentAgentView {
     pub default_preset_id: Option<PresetId>,
     /// `allowed_preset_ids`, in file order.
     pub allowed_preset_ids: Vec<PresetId>,
+    /// `security_profile`, if any.
+    pub security_profile: Option<String>,
+    /// `max_security_profile`, if any.
+    pub max_security_profile: Option<String>,
+}
+
+/// The `[permissions]` defaults the security posture projection reads.
+///
+/// Values are projected verbatim with no validation, and unknown keys are
+/// ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeploymentPermissionsView {
+    /// `permissions.workspace_write`, if any.
+    pub workspace_write: Option<String>,
+    /// `permissions.external`, if any.
+    pub external: Option<String>,
 }
 
 /// The fields of one `[[providers]]` entry that onboarding reads.
@@ -434,6 +457,7 @@ struct RawDeployment {
     agent: Option<AgentDefaults>,
     model_aliases: BTreeMap<String, ModelBinding>,
     mcp: Option<RawMcp>,
+    permissions: Option<RawPermissions>,
 }
 
 impl RawDeployment {
@@ -460,6 +484,24 @@ impl RawDeployment {
             default_agent: self.agent.and_then(|agent| agent.default_agent),
             model_aliases: self.model_aliases,
             mcp_servers: self.mcp.map(RawMcp::into_view).unwrap_or_default(),
+            permissions: self.permissions.map(RawPermissions::into_view),
+        }
+    }
+}
+
+/// The `[permissions]` table. Unknown keys are ignored.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawPermissions {
+    workspace_write: Option<String>,
+    external: Option<String>,
+}
+
+impl RawPermissions {
+    fn into_view(self) -> DeploymentPermissionsView {
+        DeploymentPermissionsView {
+            workspace_write: self.workspace_write,
+            external: self.external,
         }
     }
 }
@@ -561,6 +603,8 @@ struct RawAgent {
     default_workspace_id: Option<WorkspaceId>,
     default_preset_id: Option<PresetId>,
     allowed_preset_ids: Vec<PresetId>,
+    security_profile: Option<String>,
+    max_security_profile: Option<String>,
 }
 
 impl RawAgent {
@@ -575,6 +619,8 @@ impl RawAgent {
             default_workspace_id: self.default_workspace_id,
             default_preset_id: self.default_preset_id,
             allowed_preset_ids: self.allowed_preset_ids,
+            security_profile: self.security_profile,
+            max_security_profile: self.max_security_profile,
         }
     }
 }

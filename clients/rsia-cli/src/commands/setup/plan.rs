@@ -1126,14 +1126,10 @@ mod tests {
                 rsia_provider::config::DeploymentAgentView {
                     name: "Scout".into(),
                     workspace_mode: rsia_provider::config::AgentWorkspaceMode::Follow,
-                    default_workspace_id: None,
-                    default_preset_id: None,
-                    allowed_preset_ids: Vec::new(),
+                    ..Default::default()
                 },
             )]),
-            default_agent: None,
-            model_aliases: std::collections::BTreeMap::new(),
-            mcp_servers: Vec::new(),
+            ..Default::default()
         }
     }
 
