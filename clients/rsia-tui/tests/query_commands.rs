@@ -277,13 +277,34 @@ async fn ac11_ac12_queries_require_an_attached_session() {
 }
 
 fn mcp_rows(count: usize) -> Value {
+    let states = vec!["ready"; count];
+    mcp_rows_with(&states)
+}
+
+fn mcp_rows_with(states: &[&str]) -> Value {
     Value::Array(
-        (0..count)
-            .map(|index| {
-                json!({"name": format!("server-{index}"), "state": "ready", "tool_count": 0})
+        states
+            .iter()
+            .enumerate()
+            .map(|(index, state)| {
+                json!({"name": format!("server-{index}"), "state": state, "tool_count": 0})
             })
             .collect(),
     )
+}
+
+/// Yields until the fake daemon has answered `count` status requests.
+async fn wait_for_security_requests(daemon: &support::fake_daemon::FakeDaemon, count: u32) {
+    for _ in 0..1_000 {
+        if daemon.security_status_requests() >= count {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!(
+        "security.status requests: {}",
+        daemon.security_status_requests()
+    );
 }
 
 async fn actor_with(
@@ -299,12 +320,17 @@ async fn actor_with(
 }
 
 #[tokio::test]
-async fn ac5_the_mcp_count_reads_the_configured_server_rows() {
+async fn ac5_the_mcp_count_counts_only_ready_rows() {
     for (mcp, expected) in [
         (json!(null), 0_usize),
         (json!([]), 0),
         (mcp_rows(1), 1),
         (mcp_rows(3), 3),
+        (
+            mcp_rows_with(&["ready", "ready", "starting", "failed", "disabled"]),
+            2,
+        ),
+        (mcp_rows_with(&["starting", "failed", "disabled"]), 0),
     ] {
         let (factory, daemon) = support::fake_daemon::fake_with_page(0);
         let daemon = daemon.with_mcp_rows(mcp);
@@ -407,4 +433,197 @@ async fn ac6_attach_queries_the_mcp_count_once_and_draws_it() {
 
     assert_eq!(harness.daemon.security_status_requests(), 1);
     harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
+async fn ac1_a_mixed_status_list_renders_only_the_ready_count() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let daemon = daemon.with_mcp_rows(mcp_rows_with(&[
+        "ready", "ready", "starting", "failed", "disabled",
+    ]));
+    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
+    harness
+        .wait_until("the top bar's loaded count", |frames, daemon| {
+            daemon.security_status_requests() >= 1
+                && frames
+                    .last()
+                    .is_some_and(|frame| frame.text.contains("[MCP] 2"))
+        })
+        .await;
+    harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
+async fn ac2_a_starting_server_requeries_until_ready() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let daemon = daemon.with_mcp_rows(mcp_rows_with(&["starting"]));
+    let (sender, mut notices) = actor_with(&factory).await;
+
+    sender.load_mcp_count();
+    assert!(matches!(
+        notices.recv().await,
+        Some(SessionNotice::McpCountListed(Some(0)))
+    ));
+    assert_eq!(daemon.security_status_requests(), 1);
+
+    daemon.set_mcp_rows(mcp_rows_with(&["ready"]));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(matches!(
+        notices.recv().await,
+        Some(SessionNotice::McpCountListed(Some(1)))
+    ));
+    assert_eq!(daemon.security_status_requests(), 2);
+
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        notices.try_recv().is_err(),
+        "a ready answer ends the settle chain"
+    );
+    assert_eq!(daemon.security_status_requests(), 2);
+    drop(sender);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ac2_a_ready_answer_does_not_arm_a_requery() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let daemon = daemon.with_mcp_rows(mcp_rows(2));
+    let (sender, mut notices) = actor_with(&factory).await;
+    sender.load_mcp_count();
+    assert!(matches!(
+        notices.recv().await,
+        Some(SessionNotice::McpCountListed(Some(2)))
+    ));
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::task::yield_now().await;
+    assert!(notices.try_recv().is_err());
+    assert_eq!(daemon.security_status_requests(), 1);
+    drop(sender);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ac2_the_settle_window_stops_after_fifteen_seconds() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let daemon = daemon.with_mcp_rows(mcp_rows_with(&["starting"]));
+    let (sender, mut notices) = actor_with(&factory).await;
+    sender.load_mcp_count();
+    assert!(matches!(
+        notices.recv().await,
+        Some(SessionNotice::McpCountListed(Some(0)))
+    ));
+    for expected in 2..=16 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(
+            notices.recv().await,
+            Some(SessionNotice::McpCountListed(Some(0)))
+        ));
+        assert_eq!(daemon.security_status_requests(), expected);
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    assert!(notices.try_recv().is_err(), "the window is over");
+    assert_eq!(daemon.security_status_requests(), 16);
+    drop(sender);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ac2_a_transient_failure_stops_the_settle_chain() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let daemon = daemon.with_mcp_rows(mcp_rows_with(&["starting"]));
+    let (sender, mut notices) = actor_with(&factory).await;
+    sender.load_mcp_count();
+    assert!(matches!(
+        notices.recv().await,
+        Some(SessionNotice::McpCountListed(Some(0)))
+    ));
+
+    daemon.set_security_error_once(ErrorCode::InternalError);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    wait_for_security_requests(&daemon, 2).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), notices.recv())
+            .await
+            .is_err(),
+        "a transient error publishes nothing"
+    );
+    daemon.set_mcp_rows(mcp_rows_with(&["ready"]));
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(daemon.security_status_requests(), 2);
+    drop(sender);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ac2_a_manual_reconnect_resets_the_settle_window() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let daemon = daemon.with_mcp_rows(mcp_rows_with(&["starting"]));
+    let (sender, mut notices) = actor_with(&factory).await;
+    sender.load_mcp_count();
+    assert!(matches!(
+        notices.recv().await,
+        Some(SessionNotice::McpCountListed(Some(0)))
+    ));
+
+    tokio::time::advance(Duration::from_millis(300)).await;
+    sender.reconnect();
+    assert!(matches!(
+        notices.recv().await,
+        Some(SessionNotice::Reconnected(Ok(_)))
+    ));
+    assert!(matches!(
+        notices.recv().await,
+        Some(SessionNotice::SkillsListed(Some(_)))
+    ));
+    assert!(matches!(
+        notices.recv().await,
+        Some(SessionNotice::McpCountListed(Some(0)))
+    ));
+    let before = daemon.security_status_requests();
+    assert_eq!(before, 2, "the reconnect queries once immediately");
+
+    tokio::time::advance(Duration::from_millis(1100)).await;
+    assert!(matches!(
+        notices.recv().await,
+        Some(SessionNotice::McpCountListed(Some(0)))
+    ));
+    tokio::task::yield_now().await;
+    assert!(notices.try_recv().is_err(), "the old deadline was replaced");
+    assert_eq!(daemon.security_status_requests(), before + 1);
+    drop(sender);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ac2_an_unknown_server_state_is_a_transient_answer() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let daemon = daemon.with_mcp_rows(json!([
+        {"name": "server-a", "state": "mystery", "tool_count": 0}
+    ]));
+    let (sender, mut notices) = actor_with(&factory).await;
+    sender.load_mcp_count();
+    wait_for_security_requests(&daemon, 1).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), notices.recv())
+            .await
+            .is_err(),
+        "a decode failure publishes nothing"
+    );
+    assert_eq!(daemon.security_status_requests(), 1, "and arms nothing");
+    drop(sender);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ac2_the_actor_exits_with_a_settle_armed() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let _daemon = daemon.with_mcp_rows(mcp_rows_with(&["starting"]));
+    let (sender, mut notices) = actor_with(&factory).await;
+    sender.load_mcp_count();
+    assert!(matches!(
+        notices.recv().await,
+        Some(SessionNotice::McpCountListed(Some(0)))
+    ));
+    drop(sender);
+    assert!(
+        notices.recv().await.is_none(),
+        "dropping every sender closes the actor"
+    );
 }

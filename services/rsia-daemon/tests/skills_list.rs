@@ -8,8 +8,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rsia_daemon::skills::SkillsListHandler;
-use rsia_daemon::{ConnectionContext, Handler, RequestMeta};
-use rsia_protocol::{SkillName, SkillsList, WorkspaceId};
+use rsia_daemon::{ConnectionContext, DaemonShared, Handler, RequestMeta};
+use rsia_protocol::{
+    ErrorCode, RootMode, SessionId, SkillName, SkillsList, WorkspaceId, WorkspaceTrust,
+};
+use rsia_storage::registry::{RegisterWorkspace, Registry};
 use serde_json::json;
 use support::method_fixture::Fixture;
 
@@ -36,6 +39,20 @@ fn workspace_skills(fixture: &Fixture, workspace: WorkspaceId) -> std::path::Pat
 /// state.
 fn context(fixture: &Fixture) -> ConnectionContext {
     fixture.bare_conn()
+}
+
+/// The names a handler serves one connection, decoded from the wire value.
+async fn names(shared: Arc<DaemonShared>, conn: &ConnectionContext) -> Vec<String> {
+    let value = SkillsListHandler::new(shared)
+        .handle(json!({}), &RequestMeta::default(), conn)
+        .await
+        .unwrap();
+    let list: SkillsList = serde_json::from_value(value).unwrap();
+    list.names
+        .iter()
+        .map(SkillName::as_str)
+        .map(str::to_owned)
+        .collect()
 }
 
 #[tokio::test]
@@ -260,4 +277,138 @@ async fn an_open_turn_does_not_reject_the_query() {
         .expect("skills.list is read-only even while a turn is open");
     let list: SkillsList = serde_json::from_value(value).unwrap();
     assert!(list.names.is_empty(), "no skill roots were written");
+}
+
+#[tokio::test]
+async fn a_bound_connection_lists_only_its_session_catalog() {
+    let fixture = Fixture::new(Vec::new());
+    let shared = fixture.shared(true);
+    let cache = shared
+        .turn
+        .as_ref()
+        .expect("the fixture shared state has a turn runtime")
+        .context
+        .skills();
+    let workspace = fixture.workspace.clone();
+    let project_root = fixture
+        .registry
+        .get_workspace(workspace.clone())
+        .unwrap()
+        .primary_root;
+
+    write_skill(&fixture.paths.skills.join("global-a"), "global-a");
+    write_skill(&fixture.paths.skills.join("global-b"), "global-b");
+    write_skill(
+        &workspace_skills(&fixture, workspace.clone()).join("central-a"),
+        "central-a",
+    );
+    write_skill(&project_root.join(".agents/skills/project-a"), "project-a");
+    write_skill(&project_root.join(".agents/skills/project-b"), "project-b");
+
+    let b_project = tempfile::tempdir().unwrap();
+    let b = fixture
+        .registry
+        .register_workspace(RegisterWorkspace {
+            path: b_project.path().to_path_buf(),
+            to: None,
+            id: Some("workspace-b".to_owned()),
+            name: None,
+            mode: Some(RootMode::Rw),
+            trust: Some(WorkspaceTrust::Trusted),
+        })
+        .unwrap();
+    for index in 0..5 {
+        let name = format!("b-{index}");
+        write_skill(&workspace_skills(&fixture, b.id.clone()).join(&name), &name);
+    }
+    cache.note_workspace(rsia_daemon::KnownWorkspace {
+        id: workspace.clone(),
+        primary_root: project_root.clone(),
+        listed: true,
+    });
+    cache.note_workspace(rsia_daemon::KnownWorkspace {
+        id: b.id.clone(),
+        primary_root: b_project.path().to_path_buf(),
+        listed: true,
+    });
+
+    assert_eq!(
+        names(Arc::clone(&shared), &fixture.conn()).await,
+        [
+            "central-a",
+            "global-a",
+            "global-b",
+            "project-a",
+            "project-b"
+        ],
+        "the bound session sees only its own effective catalog"
+    );
+    assert_eq!(
+        names(Arc::clone(&shared), &fixture.bare_conn()).await.len(),
+        10,
+        "an unbound connection keeps the daemon-wide union"
+    );
+}
+
+#[tokio::test]
+async fn an_untrusted_bound_workspace_omits_the_project_root() {
+    let fixture = Fixture::new(Vec::new());
+    fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
+    let shared = fixture.shared(true);
+    let workspace = fixture.workspace.clone();
+    let project_root = fixture
+        .registry
+        .get_workspace(workspace.clone())
+        .unwrap()
+        .primary_root;
+
+    write_skill(&fixture.paths.skills.join("global-a"), "global-a");
+    write_skill(
+        &workspace_skills(&fixture, workspace.clone()).join("central-a"),
+        "central-a",
+    );
+    write_skill(&project_root.join(".agents/skills/project-a"), "project-a");
+
+    assert_eq!(
+        names(shared, &fixture.conn()).await,
+        ["central-a", "global-a"],
+        "an untrusted checkout contributes no project skills"
+    );
+}
+
+#[tokio::test]
+async fn an_ephemeral_bound_workspace_lists_only_global() {
+    let fixture = Fixture::new_with_ephemeral_workspace(Vec::new());
+    let shared = fixture.shared(true);
+    let binding = fixture.registry.session_binding(fixture.session).unwrap();
+    let generation = fixture
+        .registry
+        .resolve_workspace_generation(binding.workspace_id.clone(), binding.workspace_generation)
+        .unwrap();
+    let project_root = generation.primary_root().unwrap();
+
+    write_skill(&fixture.paths.skills.join("global-a"), "global-a");
+    write_skill(
+        &workspace_skills(&fixture, binding.workspace_id.clone()).join("central-a"),
+        "central-a",
+    );
+    write_skill(&project_root.join(".agents/skills/project-a"), "project-a");
+
+    assert_eq!(
+        names(shared, &fixture.conn()).await,
+        ["global-a"],
+        "an ephemeral workspace contributes neither central nor project roots"
+    );
+}
+
+#[tokio::test]
+async fn a_bound_connection_with_no_session_row_is_a_wire_error() {
+    let fixture = Fixture::new(Vec::new());
+    let conn = fixture.bare_conn();
+    conn.attach_session(SessionId::new()).unwrap();
+    let error = SkillsListHandler::new(fixture.shared(true))
+        .handle(json!({}), &RequestMeta::default(), &conn)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code_enum(), ErrorCode::NotFound_);
 }

@@ -59,9 +59,9 @@ impl KnownWorkspace {
 /// The global skill root alone.
 ///
 /// A turn reads the global partition through [`skill_roots`], which composes it
-/// with the workspace roots. `skills.list` reads it once here and then adds
-/// each workspace's [`workspace_skill_roots`], so the global partition is
-/// stat-ed and merged once rather than once per known workspace.
+/// with the workspace roots. An unbound `skills.list` reads it once here and
+/// then adds each workspace's [`workspace_skill_roots`], so the global
+/// partition is stat-ed and merged once rather than once per known workspace.
 #[must_use]
 pub fn global_skill_roots(paths: &DataPaths) -> SkillRoots {
     SkillRoots {
@@ -72,9 +72,9 @@ pub fn global_skill_roots(paths: &DataPaths) -> SkillRoots {
     }
 }
 
-/// The roots a turn bound to `workspace` reads: the global root, and — when
-/// the workspace is listed — its central skills. The project root's third
-/// source is scanned either way (spec 34.3 §3.1 rule 4, v2.1).
+/// The roots a turn, or a bound session's `skills.list`, reads: the global
+/// root, and — when the workspace is listed — its central skills. The project
+/// root's third source is scanned either way (spec 34.3 §3.1 rule 4, v2.1).
 ///
 /// `project_root` is the workspace's primary root (`W.root`); the third source
 /// lives in its `.agents/skills` directory, the cross-tool shared convention.
