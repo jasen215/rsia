@@ -12,6 +12,7 @@ mod document;
 mod effort_profiles;
 mod env;
 mod files;
+mod git;
 mod layers;
 mod merge;
 mod name;
@@ -52,6 +53,7 @@ pub use effort_profiles::{
 };
 pub use env::{ENV_PATHS, apply_env, env_name};
 pub use files::{read_prose, read_user};
+pub use git::{GitConfig, GitRemoteConfig, GitUrl, ResolvedGitRemote};
 pub use layers::{
     ConfigRequest, DEPLOYMENT_TABLES, Layer, LayerSet, builtin_layer, deployment_layer_from_toml,
     read_deployment, read_layer_set,
@@ -151,7 +153,9 @@ pub fn load_deployment(root: &Path) -> Result<DeploymentConfig, ConfigError> {
     if let Some(goal) = &deployment.goal {
         goal.resolve()?;
     }
-    deployment.ssh_profiles()?;
+    // `git_remotes` resolves `[ssh]` as a side effect, so one call validates both
+    // tables without resolving the same profiles twice.
+    deployment.git_remotes()?;
     Ok(deployment)
 }
 

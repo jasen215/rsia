@@ -53,6 +53,7 @@ fn make_deployment(models: Vec<ModelSpec>, default: Option<ModelDefault>) -> Dep
         model: default,
         sandbox: None,
         ssh: None,
+        git: None,
         mcp: None,
         permissions: None,
         channels: None,

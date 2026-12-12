@@ -9,6 +9,7 @@ use std::sync::Arc;
 use rsia_core::context::skill_tool::SKILL_MANAGE_ID;
 use rsia_core::permissions::EffectiveRoots;
 use rsia_core::tools::fs::{FS_EDIT_ID, FS_WRITE_ID, FsRoots, write::FsWritePolicyHook};
+use rsia_core::tools::git::GIT_PUSH_ID;
 use rsia_core::tools::policy::{
     ApprovalContext, ApprovalNeed, ApprovalReason, ApprovalRequestMeta, HookFacts, PathCheck,
     PolicyError, ToolPolicyHook,
@@ -21,6 +22,8 @@ use rsia_protocol::{SessionId, WorkspaceId, WorkspaceTrust};
 
 use crate::turn::tooling_hooks::fs_path_checks;
 use crate::write_authorization::{AuthorizationCheck, WriteAuthorizationService};
+
+use super::git::GitPolicyHook;
 
 /// The approval reason code a workspace write authorization reports.
 const WORKSPACE_WRITE_AUTHORIZATION_CODE: &str = "workspace_write_authorization";
@@ -212,32 +215,25 @@ pub(crate) struct DaemonPolicyHook {
     fs: FsWritePolicyHook,
     shell: ShellPolicyHook,
     ssh: SshExecPolicyHook,
+    git: GitPolicyHook,
     authorization: WriteAuthorizationGate,
 }
 
 impl DaemonPolicyHook {
-    /// Pairs the fs and shell hooks one turn's gate routes through.
+    /// Pairs the fs, shell, and git hooks one turn's gate routes through.
     pub(crate) fn new(
         fs: FsWritePolicyHook,
         shell: ShellPolicyHook,
         ssh: SshExecPolicyHook,
+        git: GitPolicyHook,
         authorization: WriteAuthorizationGate,
     ) -> Self {
         Self {
             fs,
             shell,
             ssh,
+            git,
             authorization,
-        }
-    }
-
-    /// The base context for a tool that has no approval of its own.
-    fn no_approval() -> ApprovalContext {
-        ApprovalContext {
-            need: ApprovalNeed::NotRequired,
-            meta: ApprovalRequestMeta::none(),
-            command: None,
-            command_display: None,
         }
     }
 }
@@ -255,6 +251,7 @@ impl ToolPolicyHook for DaemonPolicyHook {
             FS_WRITE_ID | FS_EDIT_ID => self.approval_context(call, ctx).need,
             SHELL_EXEC_ID => self.shell.approval_need(call, ctx),
             SSH_EXEC_ID => self.ssh.approval_need(call, ctx),
+            GIT_PUSH_ID => self.git.approval_need(),
             _ => ApprovalNeed::NotRequired,
         }
     }
@@ -268,6 +265,7 @@ impl ToolPolicyHook for DaemonPolicyHook {
             FS_WRITE_ID => self.fs.path_checks(call, ctx),
             SHELL_EXEC_ID => self.shell.path_checks(call, ctx),
             SSH_EXEC_ID => self.ssh.path_checks(call, ctx),
+            GIT_PUSH_ID => self.git.path_checks(call),
             other => fs_path_checks(other, call).unwrap_or_default(),
         }
     }
@@ -289,10 +287,21 @@ impl ToolPolicyHook for DaemonPolicyHook {
             FS_WRITE_ID => self
                 .authorization
                 .route_approval(call, self.fs.approval_context(call, ctx)),
-            FS_EDIT_ID => self.authorization.route_approval(call, Self::no_approval()),
+            FS_EDIT_ID => self
+                .authorization
+                .route_approval(call, ApprovalContext::not_required()),
             SHELL_EXEC_ID => self.shell.approval_context(call, ctx),
             SSH_EXEC_ID => self.ssh.approval_context(call, ctx),
-            _ => Self::no_approval(),
+            // Without roots the commit cannot be frozen, so this entry never
+            // writes the slot; the gate reads the frozen decision through
+            // `hook_facts`.
+            GIT_PUSH_ID => ApprovalContext {
+                need: self.git.approval_need(),
+                meta: ApprovalRequestMeta::none(),
+                command: None,
+                command_display: None,
+            },
+            _ => ApprovalContext::not_required(),
         }
     }
 
@@ -306,9 +315,12 @@ impl ToolPolicyHook for DaemonPolicyHook {
             FS_WRITE_ID => self
                 .authorization
                 .route_approval(call, self.fs.approval_context_with_roots(call, ctx, roots)),
-            FS_EDIT_ID => self.authorization.route_approval(call, Self::no_approval()),
+            FS_EDIT_ID => self
+                .authorization
+                .route_approval(call, ApprovalContext::not_required()),
             SHELL_EXEC_ID => self.shell.approval_context_with_roots(call, ctx, roots),
             SSH_EXEC_ID => self.ssh.approval_context_with_roots(call, ctx, roots),
+            GIT_PUSH_ID => self.git.approval_context(call, roots),
             _ => self.approval_context(call, ctx),
         }
     }
@@ -322,6 +334,14 @@ impl ToolPolicyHook for DaemonPolicyHook {
         match call.tool_id.as_str() {
             SHELL_EXEC_ID => self.shell.hook_facts(call, ctx, roots),
             SSH_EXEC_ID => self.ssh.hook_facts(call, ctx, roots),
+            // The default branch calls the roots-free `approval_context`,
+            // which cannot freeze the commit. A push must freeze here.
+            GIT_PUSH_ID => HookFacts {
+                context: self.approval_context_with_roots(call, ctx, roots),
+                paths: self.path_checks(call, ctx),
+                containment: None,
+                rule_ids: Vec::new(),
+            },
             _ => HookFacts {
                 context: self.approval_context(call, ctx),
                 paths: self.path_checks(call, ctx),
@@ -345,10 +365,11 @@ impl ToolPolicyHook for DaemonPolicyHook {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use rsia_core::config::PromptUpdate;
+    use rsia_core::config::{GitUrl, PromptUpdate, ResolvedGitRemote, ResolvedSshHost};
     use rsia_core::context::budget::ContextBudget;
     use rsia_core::context::model_limits::{
         CatalogStatus, ModelCalibration, ModelCalibrationCell, ModelLimits,
@@ -364,8 +385,9 @@ mod tests {
         FsToolConfig, ReadRecord, ReadRecordStore, ReadStoreError, SinkError, WriteLease,
         WriteLocks,
     };
+    use rsia_core::tools::git::{GitPushFreeze, GitPushTool, NoopGitPushAudit};
     use rsia_core::tools::output::default_policy;
-    use rsia_core::tools::policy::PolicyClock;
+    use rsia_core::tools::policy::{Access, PolicyClock};
     use rsia_core::tools::shell::{
         CommandPolicy, NoopAudit, ShellToolConfig, TokioExecutor, UnavailableRebinder,
     };
@@ -383,6 +405,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::turn::tooling::git::GitPolicyHook;
     use crate::write_authorization::WORKSPACE_WRITE_SCOPE;
 
     /// The fixture clock; the gate tests never depend on wall time.
@@ -588,6 +611,7 @@ mod tests {
             WorkspaceTrust::Untrusted,
             local_operator,
             WORKSPACE_WRITE_SCOPE,
+            BTreeMap::new(),
         )
     }
 
@@ -597,6 +621,7 @@ mod tests {
         trust: WorkspaceTrust,
         local_operator: bool,
         preset: &str,
+        git_remotes: BTreeMap<String, ResolvedGitRemote>,
     ) -> DaemonPolicyHook {
         let gate = world.gate(trust, local_operator, preset);
         let fs_config = FsToolConfig {
@@ -632,10 +657,18 @@ mod tests {
             audit: Arc::new(NoopSshAudit),
             redaction: default_policy(SourceKind::Terminal, RedactionMode::Sentinel),
         };
+        let git_tool = Arc::new(GitPushTool::new(
+            git_remotes,
+            gate.cwd.clone(),
+            None,
+            Arc::new(GitPushFreeze::default()),
+            Arc::new(NoopGitPushAudit),
+        ));
         DaemonPolicyHook::new(
             FsWritePolicyHook::from_config(&fs_config),
             ShellPolicyHook::from_config(&shell_config),
             SshExecPolicyHook::from_config(Arc::new(ssh_config)),
+            GitPolicyHook::new(git_tool),
             gate,
         )
     }
@@ -860,7 +893,7 @@ mod tests {
         let gate = world.gate(WorkspaceTrust::Untrusted, true, "workspace-write");
         let context = gate.route_approval(
             &call(FS_WRITE_ID, "src/main.rs"),
-            DaemonPolicyHook::no_approval(),
+            ApprovalContext::not_required(),
         );
         let ApprovalNeed::Required {
             reason,
@@ -910,9 +943,9 @@ mod tests {
         assert_eq!(
             gate.route_approval(
                 &call(FS_WRITE_ID, "src/main.rs"),
-                DaemonPolicyHook::no_approval()
+                ApprovalContext::not_required()
             ),
-            DaemonPolicyHook::no_approval()
+            ApprovalContext::not_required()
         );
     }
 
@@ -984,12 +1017,24 @@ mod tests {
     fn policy_error_is_none_when_the_gate_does_not_apply() {
         let world = World::new(true);
         let ctx = turn_context();
-        let trusted = daemon_hook_for(&world, WorkspaceTrust::Trusted, true, WORKSPACE_WRITE_SCOPE);
+        let trusted = daemon_hook_for(
+            &world,
+            WorkspaceTrust::Trusted,
+            true,
+            WORKSPACE_WRITE_SCOPE,
+            BTreeMap::new(),
+        );
         assert_eq!(
             trusted.policy_error(&call(FS_WRITE_ID, "src/main.rs"), &ctx),
             None
         );
-        let read_only = daemon_hook_for(&world, WorkspaceTrust::Untrusted, true, "read-only");
+        let read_only = daemon_hook_for(
+            &world,
+            WorkspaceTrust::Untrusted,
+            true,
+            "read-only",
+            BTreeMap::new(),
+        );
         assert_eq!(
             read_only.policy_error(&call(FS_WRITE_ID, "src/main.rs"), &ctx),
             None
@@ -1033,6 +1078,94 @@ mod tests {
     }
 
     #[test]
+    fn hook_facts_freezes_a_git_push_before_the_prompt() {
+        let world = World::new(false);
+        let git = rsia_core::sandbox::HostTools::from_process_env()
+            .0
+            .git
+            .expect("git is on PATH");
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            let status = std::process::Command::new(&git)
+                .current_dir(&world.root)
+                .args(&args)
+                .status()
+                .expect("the host git runs");
+            assert!(status.success(), "git {args:?} failed");
+        }
+        let remotes = BTreeMap::from([(
+            "origin".to_owned(),
+            ResolvedGitRemote {
+                id: "origin".into(),
+                url: GitUrl {
+                    text: "git@github.com:owner/repo.git".into(),
+                    host: "github.com".into(),
+                    port: 22,
+                    user: "git".into(),
+                    path: "owner/repo.git".into(),
+                },
+                ssh_host: ResolvedSshHost {
+                    id: "github".into(),
+                    address: "github.com".into(),
+                    user: "git".into(),
+                    port: 22,
+                    identity_file: PathBuf::from("/keys/id_ed25519"),
+                    known_hosts: PathBuf::from("/keys/known_hosts"),
+                    timeout_ms: 30_000,
+                },
+            },
+        )]);
+        let hook = daemon_hook_for(
+            &world,
+            WorkspaceTrust::Untrusted,
+            true,
+            WORKSPACE_WRITE_SCOPE,
+            remotes,
+        );
+        let ctx = turn_context();
+        let roots = effective_roots(&world);
+        let call = ToolCall::new(
+            ToolCallId::new(),
+            ToolId::new("git.push").expect("a static tool id"),
+            serde_json::json!({"repo": ".", "remote": "origin", "branch": "agent/fix"}),
+        );
+
+        let facts = hook.hook_facts(&call, &ctx, &roots);
+
+        assert!(
+            matches!(
+                facts.context.need,
+                ApprovalNeed::Required {
+                    rememberable: false,
+                    ..
+                }
+            ),
+            "{:?}",
+            facts.context.need
+        );
+        assert_eq!(
+            facts.paths,
+            vec![PathCheck {
+                path: ".".into(),
+                access: Access::Read,
+                escalated: false,
+            }]
+        );
+    }
+
+    #[test]
     fn approval_need_agrees_with_approval_context_for_a_gated_write() {
         let world = World::new(false);
         let hook = daemon_hook(&world, true);
@@ -1068,8 +1201,20 @@ mod tests {
     fn approval_need_is_not_required_for_trusted_and_read_only_turns() {
         let world = World::new(false);
         let ctx = turn_context();
-        let trusted = daemon_hook_for(&world, WorkspaceTrust::Trusted, true, WORKSPACE_WRITE_SCOPE);
-        let read_only = daemon_hook_for(&world, WorkspaceTrust::Untrusted, true, "read-only");
+        let trusted = daemon_hook_for(
+            &world,
+            WorkspaceTrust::Trusted,
+            true,
+            WORKSPACE_WRITE_SCOPE,
+            BTreeMap::new(),
+        );
+        let read_only = daemon_hook_for(
+            &world,
+            WorkspaceTrust::Untrusted,
+            true,
+            "read-only",
+            BTreeMap::new(),
+        );
         for call in [call(FS_WRITE_ID, "src/main.rs"), edit_call("src/main.rs")] {
             for hook in [&trusted, &read_only] {
                 assert_eq!(hook.approval_need(&call, &ctx), ApprovalNeed::NotRequired);

@@ -16,6 +16,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
     specs.extend(crate::tools::goal::goal_tool_specs());
     specs.extend(crate::tools::cron::cron_tool_specs());
     specs.extend(crate::tools::task::task_tool_specs());
+    specs.push(crate::tools::git::git_push_spec());
     specs
 }
 
@@ -79,7 +80,8 @@ mod tests {
                 "cron.update",
                 "cron.delete",
                 "task.delegate",
-                "task.complete"
+                "task.complete",
+                "git.push"
             ]
         );
     }

@@ -954,6 +954,7 @@ async fn a_started_turn_freezes_the_fifteen_parent_builtins_in_sorted_order() {
             "fs.list",
             "fs.read",
             "fs.write",
+            "git.push",
             "memory.write",
             "shell.exec",
             "skill.manage",

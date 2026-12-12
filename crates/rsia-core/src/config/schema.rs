@@ -234,6 +234,9 @@ pub struct DeploymentConfig {
     /// The optional `[ssh]` table: operator-registered host profiles (spec 259 §5.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<super::ssh::SshProfileTable>,
+    /// The optional `[git]` table: operator-configured SSH remotes (spec 258).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<super::git::GitConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

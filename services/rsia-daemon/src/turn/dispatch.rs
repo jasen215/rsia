@@ -11,6 +11,7 @@ use rsia_core::delegation::{TaskDelegateArgs, TaskStatus};
 use rsia_core::memory::MEMORY_WRITE_ID;
 use rsia_core::permissions::EffectiveRoots;
 use rsia_core::tools::fs::FsToolProvider;
+use rsia_core::tools::git::{GIT_PUSH_ID, GitPushTool};
 use rsia_core::tools::goal::{GOAL_CREATE_ID, GOAL_READ_ID, GOAL_UPDATE_ID, GoalToolFacts};
 use rsia_core::tools::policy::ToolDispatch;
 use rsia_core::tools::shell::{SHELL_EXEC_ID, ShellToolProvider};
@@ -50,6 +51,7 @@ pub(crate) struct BuiltinDispatch {
     pub(crate) fs: Arc<FsToolProvider>,
     pub(crate) shell: Arc<ShellToolProvider>,
     pub(crate) ssh: Arc<SshExecToolProvider>,
+    pub(crate) git_push: Arc<GitPushTool>,
     pub(crate) skills: Arc<SkillSnapshot>,
     pub(crate) memory: Arc<MemoryTool>,
     pub(crate) todo: Arc<TodoTool>,
@@ -72,6 +74,7 @@ impl BuiltinDispatch {
         fs: Arc<FsToolProvider>,
         shell: Arc<ShellToolProvider>,
         ssh: Arc<SshExecToolProvider>,
+        git_push: Arc<GitPushTool>,
         skills: Arc<SkillSnapshot>,
         memory_store: Arc<MemoryStore>,
         todo_store: Arc<TodoWriteStore>,
@@ -110,6 +113,7 @@ impl BuiltinDispatch {
             fs,
             shell,
             ssh,
+            git_push,
             skills,
             memory,
             todo,
@@ -211,6 +215,7 @@ impl ToolDispatch for BuiltinDispatch {
             match id {
                 SHELL_EXEC_ID => self.shell.invoke_with_roots(call, ctx, roots).await,
                 SSH_EXEC_ID => self.ssh.invoke(call, ctx).await,
+                GIT_PUSH_ID => self.git_push.execute(call, ctx, roots).await,
                 MEMORY_WRITE_ID => self.memory.execute(call, ctx),
                 TODO_WRITE_ID => self.todo.execute(call, ctx),
                 GOAL_CREATE_ID | GOAL_READ_ID | GOAL_UPDATE_ID => self.goal.execute(call, ctx),

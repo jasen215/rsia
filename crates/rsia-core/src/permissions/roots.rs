@@ -170,7 +170,7 @@ pub fn session_grant_roots(grants: &[SessionGrant]) -> Vec<ExternalRoot> {
     roots
 }
 
-/// The canonical path of a workspace root, falling back to its configured path.
-fn canonical_root(path: &Path) -> PathBuf {
+/// The canonical path of a root, falling back to its configured path.
+pub(crate) fn canonical_root(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }

@@ -43,6 +43,7 @@ fn deployment() -> DeploymentConfig {
         model: None,
         sandbox: None,
         ssh: None,
+        git: None,
         mcp: None,
         permissions: None,
         channels: None,

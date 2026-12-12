@@ -375,7 +375,8 @@ fn test_user() -> Option<(String, Option<String>)> {
     Some((user.clone(), Some(user)))
 }
 
-fn find(name: &str, candidates: &[&str]) -> Option<PathBuf> {
+/// The first candidate (or `PATH` entry) that names an existing file.
+pub fn find(name: &str, candidates: &[&str]) -> Option<PathBuf> {
     for candidate in candidates {
         let path = PathBuf::from(candidate);
         if path.is_file() {

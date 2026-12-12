@@ -251,6 +251,15 @@ fn a_write_rule_normalizes_a_file_to_its_parent_directory() {
 }
 
 #[test]
+fn a_tool_allow_rule_may_not_name_git_push() {
+    let error = validate_tool("git.push").expect_err("git.push must be approved on every call");
+    assert!(
+        matches!(&error, RuleValidationError::Forbidden { field, .. } if field == "tool_id"),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn a_tool_allow_rule_may_not_name_a_builtin_shell_or_fs_tool() {
     assert!(validate_tool("shell.exec").is_err());
     assert!(validate_tool("fs.write").is_err());
@@ -313,6 +322,14 @@ fn every_suggestion_summary_is_the_exact_project_allow_line() {
             "always allow write {} (this project)",
             canonical("/tmp/data").display()
         )
+    );
+}
+
+#[test]
+fn git_push_has_no_tool_suggestion() {
+    assert!(
+        suggest_tool(&ToolId::new("git.push").expect("a tool id")).is_none(),
+        "git.push must never be a rememberable tool rule"
     );
 }
 

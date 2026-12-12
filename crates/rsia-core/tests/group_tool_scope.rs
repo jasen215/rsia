@@ -33,6 +33,7 @@ fn visible_ids() -> Vec<ToolId> {
         "skill.manage",
         "memory.write",
         "todo.write",
+        "git.push",
     ]
     .into_iter()
     .map(tool)
@@ -40,7 +41,7 @@ fn visible_ids() -> Vec<ToolId> {
 }
 
 #[test]
-fn inherit_removes_only_session_search_and_memory_write() {
+fn inherit_removes_the_three_group_excluded_ids() {
     let preset = vec![Capability::FsRead, Capability::FsWrite];
     let roots = vec![root("/work")];
     let scope = GroupToolScope::inherit(&preset, roots.clone());
@@ -56,7 +57,7 @@ fn inherit_removes_only_session_search_and_memory_write() {
             .iter()
             .map(ToolId::as_str)
             .collect::<Vec<_>>(),
-        [SESSION_SEARCH_ID, "memory.write"]
+        [SESSION_SEARCH_ID, "memory.write", "git.push"]
     );
 
     let mut remaining: Vec<String> = visible_ids()

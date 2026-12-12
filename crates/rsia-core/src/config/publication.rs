@@ -274,6 +274,8 @@ struct DigestDeployment {
     sandbox: SandboxConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     ssh: Option<super::ssh::SshProfileTable>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    git: Option<super::git::GitConfig>,
     cron: CronConfig,
     goal: GoalConfig,
     power: PowerConfig,
@@ -316,6 +318,7 @@ impl TryFrom<&DeploymentConfig> for DigestDeployment {
             context_budget,
             sandbox,
             ssh: config.ssh.clone(),
+            git: config.git.clone().filter(|git| !git.remotes.is_empty()),
             cron: config.cron.clone().unwrap_or_default(),
             goal: config.goal_config(),
             power: config.power_config(),
@@ -507,6 +510,7 @@ mod tests {
             context_budget: None,
             sandbox: None,
             ssh: None,
+            git: None,
             mcp: None,
             permissions: None,
             channels: None,
@@ -671,6 +675,7 @@ mod tests {
             context_budget: Some(ContextBudgetTable::default()),
             sandbox: Some(SandboxTable::default()),
             ssh: None,
+            git: None,
             mcp: Some(mcp_config()),
             cron: Some(CronConfig::default()),
             goal: Some(GoalConfig::default()),
