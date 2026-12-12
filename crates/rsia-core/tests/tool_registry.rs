@@ -11,13 +11,13 @@ use rsia_protocol::PromptRole;
 use support::tools::{Provider, SpecExt, builtins, registry_with, spec, view};
 
 #[test]
-fn nineteen_builtins_are_rejected_at_the_ceiling() {
+fn twenty_builtins_are_rejected_at_the_ceiling() {
     let host = Arc::new(RegistrationHost::new(1));
     let registry = ToolRegistry::new(Arc::clone(&host));
     let error = registry
-        .register_provider("fixture", Arc::new(Provider(builtins(19))))
+        .register_provider("fixture", Arc::new(Provider(builtins(20))))
         .err()
-        .expect("nineteen builtins exceed the ceiling");
+        .expect("twenty builtins exceed the ceiling");
     let RegistrationError::InvalidSpec { message } = error else {
         panic!("expected InvalidSpec, got {error:?}");
     };
@@ -53,7 +53,7 @@ fn six_builtins_and_forty_externals_fill_the_default_eight() {
 }
 
 #[test]
-fn eighteen_real_builtins_and_an_external_keep_both_meta_tools() {
+fn nineteen_real_builtins_and_an_external_keep_both_meta_tools() {
     let mut tools = builtin_tool_specs();
     tools.push(spec(
         "mcp.extra",
@@ -63,7 +63,7 @@ fn eighteen_real_builtins_and_an_external_keep_both_meta_tools() {
     let (registry, _) = registry_with(tools);
     let visible = registry.visible(&view());
     let ids: Vec<&str> = visible.specs.iter().map(|spec| spec.id.as_str()).collect();
-    assert_eq!(visible.specs.len(), 19);
+    assert_eq!(visible.specs.len(), 20);
     assert_eq!(&ids[..2], &["tool.describe", "tool.search"]);
     assert!(ids.contains(&"todo.write"));
     assert!(ids.contains(&"cron.create"));
@@ -90,8 +90,8 @@ fn an_explicit_max_count_is_not_extended_for_meta_tools() {
     let ids: Vec<&str> = visible.specs.iter().map(|spec| spec.id.as_str()).collect();
     assert_eq!(
         visible.specs.len(),
-        17,
-        "seventeen parent builtins exceed the explicit ceiling"
+        18,
+        "eighteen parent builtins exceed the explicit ceiling"
     );
     assert!(ids.iter().all(|id| !id.starts_with("tool.")));
 }

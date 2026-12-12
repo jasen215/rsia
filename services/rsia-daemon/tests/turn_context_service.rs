@@ -929,7 +929,7 @@ fn the_system_clock_captures_runtime_facts() {
 }
 
 #[tokio::test]
-async fn a_started_turn_freezes_the_fourteen_parent_builtins_in_sorted_order() {
+async fn a_started_turn_freezes_the_fifteen_parent_builtins_in_sorted_order() {
     let fixture = Fixture::new();
     let started = fixture
         .service
@@ -957,6 +957,7 @@ async fn a_started_turn_freezes_the_fourteen_parent_builtins_in_sorted_order() {
             "memory.write",
             "shell.exec",
             "skill.manage",
+            "ssh.exec",
             "task.delegate",
             "todo.write"
         ]

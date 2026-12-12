@@ -14,6 +14,7 @@ use rsia_core::tools::policy::{
     PolicyError, ToolPolicyHook,
 };
 use rsia_core::tools::shell::{SHELL_EXEC_ID, ShellPolicyHook};
+use rsia_core::tools::ssh::{SSH_EXEC_ID, SshExecPolicyHook};
 use rsia_core::tools::task::{TASK_COMPLETE_ID, TASK_DELEGATE_ID};
 use rsia_extension::{Capability, ToolCall};
 use rsia_protocol::{SessionId, WorkspaceId, WorkspaceTrust};
@@ -210,6 +211,7 @@ impl WriteAuthorizationGate {
 pub(crate) struct DaemonPolicyHook {
     fs: FsWritePolicyHook,
     shell: ShellPolicyHook,
+    ssh: SshExecPolicyHook,
     authorization: WriteAuthorizationGate,
 }
 
@@ -218,11 +220,13 @@ impl DaemonPolicyHook {
     pub(crate) fn new(
         fs: FsWritePolicyHook,
         shell: ShellPolicyHook,
+        ssh: SshExecPolicyHook,
         authorization: WriteAuthorizationGate,
     ) -> Self {
         Self {
             fs,
             shell,
+            ssh,
             authorization,
         }
     }
@@ -250,6 +254,7 @@ impl ToolPolicyHook for DaemonPolicyHook {
             // same security decision.
             FS_WRITE_ID | FS_EDIT_ID => self.approval_context(call, ctx).need,
             SHELL_EXEC_ID => self.shell.approval_need(call, ctx),
+            SSH_EXEC_ID => self.ssh.approval_need(call, ctx),
             _ => ApprovalNeed::NotRequired,
         }
     }
@@ -262,6 +267,7 @@ impl ToolPolicyHook for DaemonPolicyHook {
         match call.tool_id.as_str() {
             FS_WRITE_ID => self.fs.path_checks(call, ctx),
             SHELL_EXEC_ID => self.shell.path_checks(call, ctx),
+            SSH_EXEC_ID => self.ssh.path_checks(call, ctx),
             other => fs_path_checks(other, call).unwrap_or_default(),
         }
     }
@@ -285,6 +291,7 @@ impl ToolPolicyHook for DaemonPolicyHook {
                 .route_approval(call, self.fs.approval_context(call, ctx)),
             FS_EDIT_ID => self.authorization.route_approval(call, Self::no_approval()),
             SHELL_EXEC_ID => self.shell.approval_context(call, ctx),
+            SSH_EXEC_ID => self.ssh.approval_context(call, ctx),
             _ => Self::no_approval(),
         }
     }
@@ -301,6 +308,7 @@ impl ToolPolicyHook for DaemonPolicyHook {
                 .route_approval(call, self.fs.approval_context_with_roots(call, ctx, roots)),
             FS_EDIT_ID => self.authorization.route_approval(call, Self::no_approval()),
             SHELL_EXEC_ID => self.shell.approval_context_with_roots(call, ctx, roots),
+            SSH_EXEC_ID => self.ssh.approval_context_with_roots(call, ctx, roots),
             _ => self.approval_context(call, ctx),
         }
     }
@@ -313,6 +321,7 @@ impl ToolPolicyHook for DaemonPolicyHook {
     ) -> HookFacts {
         match call.tool_id.as_str() {
             SHELL_EXEC_ID => self.shell.hook_facts(call, ctx, roots),
+            SSH_EXEC_ID => self.ssh.hook_facts(call, ctx, roots),
             _ => HookFacts {
                 context: self.approval_context(call, ctx),
                 paths: self.path_checks(call, ctx),
@@ -349,6 +358,7 @@ mod tests {
         ProviderConfigDigest, RuntimeFacts, TurnContext, TurnContextInput, build_turn_context,
     };
     use rsia_core::domain::{SessionBinding, WorkspaceMode, WorkspaceRoot};
+    use rsia_core::host_ssh::audit::HostAuditRecord;
     use rsia_core::permissions::EffectiveRoots;
     use rsia_core::tools::fs::{
         FsToolConfig, ReadRecord, ReadRecordStore, ReadStoreError, SinkError, WriteLease,
@@ -359,6 +369,7 @@ mod tests {
     use rsia_core::tools::shell::{
         CommandPolicy, NoopAudit, ShellToolConfig, TokioExecutor, UnavailableRebinder,
     };
+    use rsia_core::tools::ssh::{SshAuditSink, SshExecToolConfig};
     use rsia_core::turn::Clock;
     use rsia_extension::tool::output::{RedactionMode, SourceKind};
     use rsia_extension::{InstructionSnapshot, MemorySnapshot, SeamFuture, SkillSnapshot, ToolId};
@@ -381,6 +392,12 @@ mod tests {
         fn now(&self) -> Timestamp {
             Timestamp::from_millis(1_793_232_000_000)
         }
+    }
+
+    struct NoopSshAudit;
+
+    impl SshAuditSink for NoopSshAudit {
+        fn record(&self, _record: &HostAuditRecord) {}
     }
 
     struct World {
@@ -606,9 +623,19 @@ mod tests {
             git_author: None,
             client_env: None,
         };
+        let ssh_config = SshExecToolConfig {
+            profiles: Arc::new(Default::default()),
+            ssh: Some(PathBuf::from("/usr/bin/ssh")),
+            platform_supported: true,
+            write_roots: Vec::new(),
+            session_id: gate.session,
+            audit: Arc::new(NoopSshAudit),
+            redaction: default_policy(SourceKind::Terminal, RedactionMode::Sentinel),
+        };
         DaemonPolicyHook::new(
             FsWritePolicyHook::from_config(&fs_config),
             ShellPolicyHook::from_config(&shell_config),
+            SshExecPolicyHook::from_config(Arc::new(ssh_config)),
             gate,
         )
     }

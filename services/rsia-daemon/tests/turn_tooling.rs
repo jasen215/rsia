@@ -9,6 +9,7 @@ pub mod support;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use rsia_core::config::{SshHostConfig, SshProfileTable};
 use rsia_core::context::turn_context::{TurnContext, TurnContextInput};
 use rsia_core::domain::{ResolvedWorkspace, SessionBinding, WorkspaceRoot};
 use rsia_core::sandbox::NetworkPolicy;
@@ -82,6 +83,7 @@ struct Harness {
     mcp_specs: Vec<ToolSpec>,
     cron_origin: bool,
     approval_key: Option<ConversationKey>,
+    deployment: rsia_core::config::DeploymentConfig,
 }
 
 impl Harness {
@@ -193,6 +195,7 @@ impl Harness {
             mcp_specs: Vec::new(),
             cron_origin: false,
             approval_key: None,
+            deployment: empty_deployment(),
         }
     }
 
@@ -294,6 +297,17 @@ impl Harness {
         self
     }
 
+    /// Register one `[ssh.hosts.<id>]` profile in the deployment this harness
+    /// freezes.
+    fn with_ssh_profile(mut self, id: &str, config: SshHostConfig) -> Self {
+        let table = self
+            .deployment
+            .ssh
+            .get_or_insert_with(SshProfileTable::default);
+        table.hosts.insert(id.to_owned(), config);
+        self
+    }
+
     async fn build(&self) -> Result<rsia_daemon::turn::TurnTooling, ToolingError> {
         let fixture = &self.fixture;
         let meter: Arc<dyn Meter> = fixture.meter.clone();
@@ -303,7 +317,7 @@ impl Harness {
             Arc::clone(&fixture.clock),
             None,
         ));
-        let deployment = empty_deployment();
+        let deployment = self.deployment.clone();
         build_turn_tooling(
             &fixture.build,
             &self.binding,
@@ -405,7 +419,91 @@ fn cron_invocation<'a>(
 }
 
 #[tokio::test]
-async fn the_turn_tooling_freezes_thirteen_parent_tools_in_id_order() {
+async fn a_registered_ssh_host_requires_approval() {
+    let root = tempfile::tempdir().expect("the tempdir");
+    let identity = root.path().join("id");
+    let known = root.path().join("known_hosts");
+    std::fs::write(&identity, b"key").expect("the key fixture");
+    std::fs::write(&known, b"host ssh-ed25519 AAAA\n").expect("the known_hosts fixture");
+    if rsia_core::host_ssh::resolve_ssh().is_none() {
+        return;
+    }
+    let harness = Harness::new(vec![
+        Capability::FsRead,
+        Capability::FsWrite,
+        Capability::CodeExecute,
+    ])
+    .with_ssh_profile(
+        "build",
+        SshHostConfig {
+            address: "127.0.0.1".into(),
+            user: "git".into(),
+            port: 22,
+            identity_file: identity.display().to_string(),
+            known_hosts: known.display().to_string(),
+            timeout_ms: 10_000,
+        },
+    );
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+    let inv = invocation(
+        &tooling,
+        ctx,
+        "ssh_exec",
+        serde_json::json!({
+            "host": "build",
+            "command": ["uname"],
+            "timeout_ms": 1000
+        }),
+    );
+    let outcome = tooling.invoke(&inv, &abort).await;
+    assert!(
+        matches!(
+            outcome,
+            ToolGateOutcome::Failed(ref failure) if failure.code == ErrorCode::ApprovalDenied
+        ),
+        "got {outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_unregistered_ssh_host_is_forbidden_before_approval() {
+    let harness = Harness::new(vec![
+        Capability::FsRead,
+        Capability::FsWrite,
+        Capability::CodeExecute,
+    ]);
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+    let inv = invocation(
+        &tooling,
+        ctx,
+        "ssh_exec",
+        serde_json::json!({
+            "host": "build",
+            "command": ["uname"],
+            "timeout_ms": 1000
+        }),
+    );
+    let outcome = tooling.invoke(&inv, &abort).await;
+    assert!(
+        matches!(
+            outcome,
+            ToolGateOutcome::Failed(ref failure) if failure.code == ErrorCode::Forbidden
+        ),
+        "got {outcome:?}"
+    );
+    assert_eq!(
+        harness.approval_requests.load(Ordering::SeqCst),
+        0,
+        "an unregistered host must not ask for approval"
+    );
+}
+
+#[tokio::test]
+async fn the_turn_tooling_freezes_fifteen_parent_tools_in_id_order() {
     let harness = Harness::new(vec![
         Capability::FsRead,
         Capability::FsWrite,
@@ -428,6 +526,7 @@ async fn the_turn_tooling_freezes_thirteen_parent_tools_in_id_order() {
             "fs.write",
             "shell.exec",
             "skill.manage",
+            "ssh.exec",
             "task.delegate",
             "todo.write"
         ]

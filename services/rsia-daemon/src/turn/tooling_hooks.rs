@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rsia_core::context::turn_context::TurnContext;
+use rsia_core::host_ssh::audit::HostAuditRecord;
 use rsia_core::permissions::EffectiveRoots;
 use rsia_core::sandbox::{SandboxAuditEvent, SandboxAuditSink};
 use rsia_core::tools::fs::{
@@ -21,6 +22,7 @@ use rsia_core::tools::shell::{
     CommandCapture, CommandExecutor, ExecRequest, SHELL_EXEC_ID, ShellAuditEvent, ShellAuditSink,
     ShellError, ShellPreExecution,
 };
+use rsia_core::tools::ssh::{SSH_EXEC_ID, SshAuditSink, SshExecPreExecution};
 use rsia_core::turn::{Clock, Meter};
 use rsia_extension::{CancelToken, SeamFuture, ToolCall, ToolId, ToolSpec};
 use rsia_protocol::{
@@ -330,9 +332,21 @@ fn list_check(call: &ToolCall) -> Vec<PathCheck> {
     }
 }
 
-/// Runs the shell precondition before approval; every other tool allows.
+/// Writes one `ssh.exec` audit line to the daemon log.
+pub(crate) struct DaemonSshAuditSink {
+    pub(crate) log: Arc<DaemonLog>,
+}
+
+impl SshAuditSink for DaemonSshAuditSink {
+    fn record(&self, record: &HostAuditRecord) {
+        self.log.line(&format!("ssh.exec {}", record.line()));
+    }
+}
+
+/// Runs the shell and SSH preconditions before approval; every other tool allows.
 pub(crate) struct DaemonPreExecution {
     pub(crate) shell: ShellPreExecution,
+    pub(crate) ssh: SshExecPreExecution,
 }
 
 impl PreExecutionPolicy for DaemonPreExecution {
@@ -342,10 +356,10 @@ impl PreExecutionPolicy for DaemonPreExecution {
         spec: &ToolSpec,
         ctx: &TurnContext,
     ) -> Result<(), PolicyError> {
-        if call.tool_id.as_str() == SHELL_EXEC_ID {
-            self.shell.check(call, spec, ctx)
-        } else {
-            Ok(())
+        match call.tool_id.as_str() {
+            SHELL_EXEC_ID => self.shell.check(call, spec, ctx),
+            SSH_EXEC_ID => self.ssh.check(call, spec, ctx),
+            _ => Ok(()),
         }
     }
 
@@ -356,10 +370,10 @@ impl PreExecutionPolicy for DaemonPreExecution {
         ctx: &TurnContext,
         roots: &EffectiveRoots,
     ) -> Result<(), PolicyError> {
-        if call.tool_id.as_str() == SHELL_EXEC_ID {
-            self.shell.check_with_roots(call, spec, ctx, roots)
-        } else {
-            self.check(call, spec, ctx)
+        match call.tool_id.as_str() {
+            SHELL_EXEC_ID => self.shell.check_with_roots(call, spec, ctx, roots),
+            SSH_EXEC_ID => self.ssh.check_with_roots(call, spec, ctx, roots),
+            _ => self.check(call, spec, ctx),
         }
     }
 }

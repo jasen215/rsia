@@ -43,6 +43,7 @@ fn display_name_normalizes_every_registered_tool_in_both_spellings() {
         ("fs_write", "fs.write", "write"),
         ("fs_edit", "fs.edit", "edit"),
         ("shell_exec", "shell.exec", "bash"),
+        ("ssh_exec", "ssh.exec", "ssh"),
         ("todo_write", "todo.write", "todo"),
         ("skill_manage", "skill.manage", "skill_manage"),
         ("memory_write", "memory.write", "memory_write"),
@@ -179,6 +180,22 @@ fn every_single_field_tool_shows_its_significant_field() {
         ]}),
         "2 items",
     );
+}
+
+#[test]
+fn ssh_shows_the_host_and_the_first_two_argv_words() {
+    assert_row(
+        "ssh_exec",
+        "ssh.exec",
+        json!({
+            "host": "build",
+            "command": ["uname", "-a", "--extra"],
+            "cwd": null,
+            "timeout_ms": 30000
+        }),
+        "build uname -a",
+    );
+    assert_eq!(args_summary("ssh_exec", &json!({"host": "build"})), "build");
 }
 
 #[test]
