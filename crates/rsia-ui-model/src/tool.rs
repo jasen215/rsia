@@ -18,7 +18,7 @@ use crate::project::ARGS_SUMMARY_MAX_BYTES;
 ///
 /// The order follows `builtin_tool_specs()` plus `meta_tool_specs()`
 /// (`crates/rsia-core/src/tools/builtin.rs`); correctness does not depend on it.
-const DISPLAY_NAMES: [(&str, &str); 22] = [
+const DISPLAY_NAMES: [(&str, &str); 23] = [
     ("fs_read", "read"),
     ("fs_list", "list"),
     ("fs_write", "write"),
@@ -38,6 +38,7 @@ const DISPLAY_NAMES: [(&str, &str); 22] = [
     ("cron_delete", "cron_delete"),
     ("task_delegate", "task_delegate"),
     ("task_complete", "task_complete"),
+    ("git_fetch", "fetch"),
     ("git_push", "push"),
     ("tool_search", "tool_search"),
     ("tool_describe", "tool_describe"),
@@ -104,6 +105,7 @@ pub fn args_summary(tool: &str, args: &Value) -> String {
         "cron_create" => field_text(args, "title"),
         "cron_get" | "cron_update" | "cron_delete" => field_text(args, "id"),
         "task_delegate" => delegate_summary(args),
+        "fetch" => git_fetch_summary(args),
         "push" => field_text(args, "repo"),
         "tool_search" => field_text(args, "query"),
         "tool_describe" => names_summary(args),
@@ -178,6 +180,17 @@ fn ssh_summary(args: &Value) -> String {
         (false, true) => host.to_string(),
         (false, false) => format!("{host} {command}"),
     }
+}
+
+fn git_fetch_summary(args: &Value) -> String {
+    let operation = string_field(args, "operation").unwrap_or_default();
+    let remote = string_field(args, "remote").unwrap_or_default();
+    let branch = string_field(args, "branch").unwrap_or_default();
+    [operation, remote, branch]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn skill_summary(args: &Value) -> String {

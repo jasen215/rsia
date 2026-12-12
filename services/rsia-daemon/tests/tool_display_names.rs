@@ -9,7 +9,7 @@ use rsia_core::tools::{builtin_tool_specs, meta_tool_specs};
 use rsia_ui_model::tool::display_name;
 
 /// The display names spec 239 §3.3 gives a summary row, one per tool.
-const KNOWN_DISPLAY_NAMES: [&str; 22] = [
+const KNOWN_DISPLAY_NAMES: [&str; 23] = [
     "read",
     "list",
     "write",
@@ -29,6 +29,7 @@ const KNOWN_DISPLAY_NAMES: [&str; 22] = [
     "cron_delete",
     "task_delegate",
     "task_complete",
+    "fetch",
     "push",
     "tool_search",
     "tool_describe",
@@ -42,7 +43,7 @@ fn every_registered_tool_maps_both_spellings_to_one_known_display_name() {
         .collect();
     assert_eq!(
         specs.len(),
-        22,
+        23,
         "the catalog and the display table must agree on size"
     );
 

@@ -9,7 +9,7 @@ pub mod support;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rsia_core::config::{SshHostConfig, SshProfileTable};
+use rsia_core::config::{GitConfig, GitRemoteConfig, SshHostConfig, SshProfileTable};
 use rsia_core::context::turn_context::{TurnContext, TurnContextInput};
 use rsia_core::domain::{ResolvedWorkspace, SessionBinding, WorkspaceRoot};
 use rsia_core::sandbox::NetworkPolicy;
@@ -308,6 +308,35 @@ impl Harness {
         self
     }
 
+    /// Register one remote and its matching SSH profile in the deployment.
+    fn with_git_remote(mut self, id: &str, url: &str, host: &str, user: &str) -> Self {
+        let root = self.fixture.temp.root().to_path_buf();
+        let identity = root.join("fetch-id");
+        let known = root.join("fetch-known_hosts");
+        std::fs::write(&identity, b"key").expect("the identity fixture");
+        std::fs::write(&known, b"host ssh-ed25519 AAAA\n").expect("the known_hosts fixture");
+        self = self.with_ssh_profile(
+            "fetch",
+            SshHostConfig {
+                address: host.into(),
+                user: user.into(),
+                port: 22,
+                identity_file: identity.display().to_string(),
+                known_hosts: known.display().to_string(),
+                timeout_ms: 30_000,
+            },
+        );
+        let git = self.deployment.git.get_or_insert_with(GitConfig::default);
+        git.remotes.insert(
+            id.into(),
+            GitRemoteConfig {
+                url: url.into(),
+                ssh_host: "fetch".into(),
+            },
+        );
+        self
+    }
+
     async fn build(&self) -> Result<rsia_daemon::turn::TurnTooling, ToolingError> {
         let fixture = &self.fixture;
         let meter: Arc<dyn Meter> = fixture.meter.clone();
@@ -503,6 +532,49 @@ async fn an_unregistered_ssh_host_is_forbidden_before_approval() {
 }
 
 #[tokio::test]
+async fn a_git_fetch_clone_requires_approval_before_any_git_process() {
+    let mut input = default_input();
+    input.tools.sort_by(|left, right| left.id.cmp(&right.id));
+    input.permission_preset = "workspace-write".into();
+    input.workspace_trust = rsia_protocol::WorkspaceTrust::Trusted;
+    let harness = Harness::from_input(
+        vec![
+            Capability::FsRead,
+            Capability::FsWrite,
+            Capability::CodeExecute,
+        ],
+        input,
+    )
+    .with_git_remote(
+        "origin",
+        "ssh://git@example.invalid/owner/repo.git",
+        "example.invalid",
+        "git",
+    );
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+    let inv = invocation(
+        &tooling,
+        ctx,
+        "git_fetch",
+        serde_json::json!({
+            "operation": "clone",
+            "repo": harness.workspace().join("checkout").display().to_string(),
+            "remote": "origin"
+        }),
+    );
+    let outcome = tooling.invoke(&inv, &abort).await;
+    assert!(
+        matches!(
+            outcome,
+            ToolGateOutcome::Failed(ref failure) if failure.code == ErrorCode::ApprovalDenied
+        ),
+        "got {outcome:?}"
+    );
+}
+
+#[tokio::test]
 async fn the_turn_tooling_freezes_fifteen_parent_tools_in_id_order() {
     let harness = Harness::new(vec![
         Capability::FsRead,
@@ -524,6 +596,7 @@ async fn the_turn_tooling_freezes_fifteen_parent_tools_in_id_order() {
             "fs.list",
             "fs.read",
             "fs.write",
+            "git.fetch",
             "git.push",
             "shell.exec",
             "skill.manage",
@@ -542,6 +615,7 @@ async fn the_turn_tooling_freezes_fifteen_parent_tools_in_id_order() {
         "fs_list",
         "fs_write",
         "fs_edit",
+        "git_fetch",
         "git_push",
         "shell_exec",
         "skill_manage",

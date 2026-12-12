@@ -210,6 +210,28 @@ fn git_push_shows_the_repository() {
 }
 
 #[test]
+fn git_fetch_shows_operation_remote_and_branch() {
+    assert_row(
+        "git_fetch",
+        "git.fetch",
+        json!({
+            "operation": "fetch",
+            "repo": "crates/rsia-core",
+            "remote": "origin",
+            "branch": "main"
+        }),
+        "fetch origin main",
+    );
+    assert_eq!(
+        args_summary(
+            "git_fetch",
+            &json!({"operation": "ls_remote", "repo": "r", "remote": "origin"})
+        ),
+        "ls_remote origin"
+    );
+}
+
+#[test]
 fn a_zero_length_array_is_still_a_summary() {
     // R8 drops a missing field, not an empty collection: "0 items" tells the
     // reader the model cleared the list, while an empty segment would be

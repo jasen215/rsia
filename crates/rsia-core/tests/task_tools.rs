@@ -119,7 +119,7 @@ fn the_specs_carry_the_frozen_ids_names_and_schemas() {
 }
 
 #[test]
-fn the_catalog_is_nineteen_builtins() {
+fn the_catalog_is_twenty_one_builtins() {
     let specs = builtin_tool_specs();
     let ids: Vec<&str> = specs.iter().map(|s| s.id.as_str()).collect();
     assert_eq!(
@@ -144,6 +144,7 @@ fn the_catalog_is_nineteen_builtins() {
             "cron.delete",
             "task.delegate",
             "task.complete",
+            "git.fetch",
             "git.push"
         ]
     );
