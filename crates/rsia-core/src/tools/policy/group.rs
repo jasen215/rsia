@@ -15,12 +15,13 @@ use rsia_protocol::{GroupToolProfile, RootMode};
 use crate::domain::WorkspaceRoot;
 use crate::memory::MEMORY_WRITE_ID;
 use crate::tools::fs::{FS_LIST_ID, FS_READ_ID};
+use crate::tools::git::GIT_PUSH_ID;
 
 /// The conversation-search tool a group turn never exposes.
 pub const SESSION_SEARCH_ID: &str = "session.search";
 
 /// The tool ids every non-`none` group turn excludes.
-const EXCLUDED_IDS: [&str; 2] = [SESSION_SEARCH_ID, MEMORY_WRITE_ID];
+const EXCLUDED_IDS: [&str; 3] = [SESSION_SEARCH_ID, MEMORY_WRITE_ID, GIT_PUSH_ID];
 
 /// Why a scope is not a subset of the preset it was built from.
 #[derive(Debug, Clone, PartialEq, Eq)]

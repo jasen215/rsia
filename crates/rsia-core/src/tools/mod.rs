@@ -4,6 +4,7 @@
 pub mod builtin;
 pub mod cron;
 pub mod fs;
+pub mod git;
 pub mod goal;
 pub mod meta;
 pub mod output;
@@ -20,6 +21,7 @@ pub mod wire;
 
 pub use builtin::{BuiltinToolProvider, builtin_tool_specs};
 pub use cron::cron_tool_specs;
+pub use git::{GIT_PUSH_ID, GIT_PUSH_NAME, GitPushArgs, git_push_spec};
 pub use goal::{
     GOAL_CREATE_ID, GOAL_CREATE_NAME, GOAL_READ_ID, GOAL_READ_NAME, GOAL_TOOL_IDS, GOAL_UPDATE_ID,
     GOAL_UPDATE_NAME, GoalCreateArgs, GoalCreateError, GoalRejected, GoalRejectedReason,

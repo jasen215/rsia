@@ -57,6 +57,7 @@ fn display_name_normalizes_every_registered_tool_in_both_spellings() {
         ("cron_delete", "cron.delete", "cron_delete"),
         ("task_delegate", "task.delegate", "task_delegate"),
         ("task_complete", "task.complete", "task_complete"),
+        ("git_push", "git.push", "push"),
         ("tool_search", "tool.search", "tool_search"),
         ("tool_describe", "tool.describe", "tool_describe"),
     ] {
@@ -196,6 +197,16 @@ fn ssh_shows_the_host_and_the_first_two_argv_words() {
         "build uname -a",
     );
     assert_eq!(args_summary("ssh_exec", &json!({"host": "build"})), "build");
+}
+
+#[test]
+fn git_push_shows_the_repository() {
+    assert_row(
+        "git_push",
+        "git.push",
+        json!({"repo": "crates/rsia-core", "remote": "origin", "branch": "main"}),
+        "crates/rsia-core",
+    );
 }
 
 #[test]

@@ -459,6 +459,7 @@ fn the_frozen_preset_binding_and_tool_set_are_stored() {
             "fs.list",
             "fs.read",
             "fs.write",
+            "git.push",
             "memory.write",
             "shell.exec",
             "skill.manage",
@@ -514,7 +515,7 @@ fn a_fs_write_grant_shows_only_capability_free_and_write_tools() {
     // The default preset requests nothing, so its capabilities inherit the
     // grant (Task 4). With only `FsWrite`, the read-gated and execute-gated
     // builtins are denied; `fs.edit`/`fs.write` stay, and the five cron tools,
-    // `todo.write`, and `task.delegate` need no capability.
+    // `git.push`, `todo.write`, and `task.delegate` need no capability.
     let fixture = Fixture::with_grant(vec![Capability::FsWrite]);
     let started = fixture
         .service
@@ -537,6 +538,7 @@ fn a_fs_write_grant_shows_only_capability_free_and_write_tools() {
             "cron.update",
             "fs.edit",
             "fs.write",
+            "git.push",
             "task.delegate",
             "todo.write"
         ]

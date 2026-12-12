@@ -268,6 +268,19 @@ pub struct ApprovalContext {
     pub command_display: Option<String>,
 }
 
+impl ApprovalContext {
+    /// The context for a tool that needs no approval and carries no command.
+    #[must_use]
+    pub fn not_required() -> Self {
+        Self {
+            need: ApprovalNeed::NotRequired,
+            meta: ApprovalRequestMeta::none(),
+            command: None,
+            command_display: None,
+        }
+    }
+}
+
 /// Why an approval is required (spec 45 §3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalReason {

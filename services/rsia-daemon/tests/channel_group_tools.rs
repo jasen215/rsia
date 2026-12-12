@@ -460,9 +460,11 @@ async fn channel_group_tools_shrink_exactly_for_each_profile() {
     let mut expected_inherit = tool_ids(&direct);
     drop(direct);
 
-    // The two ids every non-`none` group turn removes. `session.search` is not
-    // registered in this build, so only `memory.write` is actually present.
-    expected_inherit.retain(|id| id != "memory.write" && id != "session.search");
+    // The three ids every non-`none` group turn removes. `session.search` is not
+    // registered in this build, so only `memory.write` and `git.push` are
+    // actually present.
+    expected_inherit
+        .retain(|id| id != "memory.write" && id != "session.search" && id != "git.push");
 
     let inherit_session = new_session(&fixture);
     let inherit_binding = insert_binding(
@@ -484,6 +486,7 @@ async fn channel_group_tools_shrink_exactly_for_each_profile() {
     let inherit_ids = tool_ids(&inherit);
     assert_eq!(inherit_ids, expected_inherit);
     assert!(!inherit_ids.iter().any(|id| id == "memory.write"));
+    assert!(!inherit_ids.iter().any(|id| id == "git.push"));
     assert_eq!(
         inherit.group_scope.as_ref().map(|scope| scope.profile),
         Some(GroupToolProfile::Inherit)

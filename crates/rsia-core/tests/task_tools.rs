@@ -143,7 +143,8 @@ fn the_catalog_is_nineteen_builtins() {
             "cron.update",
             "cron.delete",
             "task.delegate",
-            "task.complete"
+            "task.complete",
+            "git.push"
         ]
     );
 }

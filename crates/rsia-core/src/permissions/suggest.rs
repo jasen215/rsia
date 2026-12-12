@@ -292,9 +292,10 @@ pub fn suggest_command(
 /// The suggestion for allowing one tool id, or `None` when the id must always
 /// be approved on its own.
 ///
-/// The built-in `shell.exec` and every `fs.*` id get no suggestion: their allow
-/// rule would be a blanket grant, and [`super::validate::validate_rule`] refuses
-/// to store one. `mcp__*` ids and every other non-builtin id are suggestable.
+/// The built-in `shell.exec`, every `fs.*` id, and `git.push` get no
+/// suggestion: their allow rule would be a blanket grant, and
+/// [`super::validate::validate_rule`] refuses to store one. `mcp__*` ids and
+/// every other non-builtin id are suggestable.
 #[must_use]
 pub fn suggest_tool(tool_id: &ToolId) -> Option<ApprovalSuggestion> {
     if is_builtin_sensitive_tool(tool_id.as_str()) {

@@ -79,6 +79,7 @@ fn a_profile_change_advances_the_publication_digest() {
             ))
             .unwrap(),
         ),
+        git: None,
         mcp: None,
         permissions: None,
         channels: None,

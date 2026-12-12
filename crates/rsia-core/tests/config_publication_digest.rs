@@ -34,6 +34,7 @@ fn deployment() -> DeploymentConfig {
         context_budget: None,
         sandbox: None,
         ssh: None,
+        git: None,
         mcp: None,
         permissions: None,
         channels: None,
@@ -254,6 +255,7 @@ fn the_digest_accepts_a_deployment_with_an_agent() {
         context_budget: Some(rsia_core::config::ContextBudgetTable::default()),
         sandbox: Some(rsia_core::sandbox::SandboxTable::default()),
         ssh: None,
+        git: None,
         mcp: Some(
             serde_yaml_ng::from_str(
                 "servers:\n  - name: srv\n    command: [\"/bin/sh\"]\n    capabilities: [\"mcp_connect\"]\n",

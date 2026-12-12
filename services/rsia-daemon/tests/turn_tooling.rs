@@ -524,6 +524,7 @@ async fn the_turn_tooling_freezes_fifteen_parent_tools_in_id_order() {
             "fs.list",
             "fs.read",
             "fs.write",
+            "git.push",
             "shell.exec",
             "skill.manage",
             "ssh.exec",
@@ -541,8 +542,10 @@ async fn the_turn_tooling_freezes_fifteen_parent_tools_in_id_order() {
         "fs_list",
         "fs_write",
         "fs_edit",
+        "git_push",
         "shell_exec",
         "skill_manage",
+        "ssh_exec",
         "task_delegate",
         "todo_write",
     ] {

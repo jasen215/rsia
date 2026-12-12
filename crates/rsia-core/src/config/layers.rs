@@ -75,6 +75,7 @@ pub const DEPLOYMENT_TABLES: &[(&str, &[&str])] = &[
     ("session", &["idle_reclaim_secs"]),
     ("mcp", &["servers"]),
     ("ssh", &["hosts"]),
+    ("git", &["remotes"]),
     ("permissions", &["workspace_write", "external"]),
     ("channels", &["feishu", "telegram"]),
     (
@@ -213,7 +214,7 @@ pub fn deployment_layer_from_toml(text: &str) -> Result<Layer, ConfigError> {
             // `[channels]` and `[tui]` keep their authored shape and validate in
             // `channel.rs` / `tui.rs`.
             name @ ("agent" | "sandbox" | "mcp" | "permissions" | "channels" | "tui" | "cron"
-            | "goal" | "power" | "ssh") => {
+            | "goal" | "power" | "ssh" | "git") => {
                 let table = serde_yaml_ng::to_value(value)
                     .map_err(|error| ConfigError::invalid(name, error.to_string()))?;
                 deployment.insert(Value::String(name.to_owned()), table);

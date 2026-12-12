@@ -17,7 +17,7 @@
 //! | AC-8 | `channel_group_prompt.rs::a_group_turn_starts_with_the_sender_prefix_in_the_session_body`; `a_direct_turn_is_unchanged`; `channel_members.rs::label_is_sanitized_to_one_line` |
 //! | AC-9 | `channel_group_ingress.rs::the_backlog_survives_enqueue`; `channel_backlog.rs::dequeue_deletes_the_conversations_pending_rows`; `crates/rsia-core/tests/context_group_backlog.rs::backlog_is_rendered_as_a_snapshot_section` |
 //! | AC-10 | `ac_10_context_matches_direct` |
-//! | AC-11 | `ac_11_tools_match_direct_minus_two`; `channel_group_tools.rs::channel_group_tools_shrink_exactly_for_each_profile` |
+//! | AC-11 | `ac_11_tools_match_direct_minus_three`; `channel_group_tools.rs::channel_group_tools_shrink_exactly_for_each_profile` |
 //! | AC-12 | `channel_group_ingress.rs::a_non_owner_new_does_not_switch_the_session`; `a_mentioned_command_executes`; `channel_commands.rs::new_switches_the_conversation_session_and_keeps_the_old` |
 //! | AC-13 | `channel_group_ingress.rs::unbound_group_mention_writes_pending_without_reply`; `channel_pairing.rs::a_group_binding_is_created_with_its_profile_and_owner_member` |
 //! | AC-14 | `channel_pairing.rs::a_group_pending_has_no_code_and_lives_seven_days`; `expired_used_and_wrong_codes_are_rejected` |
@@ -29,7 +29,7 @@
 //! | AC-20 | `channel_group_prompt.rs::the_group_runtime_context_hides_absolute_paths`; `a_group_payload_round_trip_keeps_display_paths_in_the_rendered_candidates`; `the_group_runtime_context_adds_the_two_fixed_lines` |
 //! | AC-21 | `ac_21_established_topic_continues` |
 //! | AC-22 | `ac_22_group_approval_routes_to_owner_dm`; `ac_22_group_approval_hides_target_and_ignores_members`; `ac_22_group_approval_times_out`; `channel_approval.rs::channel_approval_times_out`; `a_channel_turn_freezes_the_300_second_timeout` |
-//! | AC-23 | `channel_group_tools.rs::channel_group_tools_shrink_exactly_for_each_profile`; `crates/rsia-core/tests/group_tool_scope.rs::inherit_removes_only_session_search_and_memory_write` |
+//! | AC-23 | `channel_group_tools.rs::channel_group_tools_shrink_exactly_for_each_profile`; `crates/rsia-core/tests/group_tool_scope.rs::inherit_removes_the_three_group_excluded_ids` |
 //! | AC-24 | `channel_group_tools.rs::channel_group_tools_shrink_exactly_for_each_profile`; `channel_group_tools.rs::a_dm_scope_row_does_not_narrow_the_turn` |
 //! | AC-25 | `channel_group_prompt.rs::memory_injection_off_removes_only_the_memory_segment` |
 //! | AC-26 | `ac_26_default_inherit` |
@@ -254,7 +254,7 @@ fn expected_inherit_tools(fixture: &Fixture) -> Vec<String> {
     let direct = start(fixture, fixture.session, false);
     let mut ids = tool_ids(&direct);
     drop(direct);
-    ids.retain(|id| id != "memory.write" && id != "session.search");
+    ids.retain(|id| id != "memory.write" && id != "session.search" && id != "git.push");
     ids
 }
 
@@ -627,7 +627,7 @@ fn ac_10_context_matches_direct() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn ac_11_tools_match_direct_minus_two() {
+fn ac_11_tools_match_direct_minus_three() {
     let fixture = Fixture::new(Vec::new());
     let session = group_session(
         &fixture,
@@ -652,19 +652,23 @@ fn ac_11_tools_match_direct_minus_two() {
         !group_ids.iter().any(|id| id == "session.search"),
         "session.search is removed from every group profile: {group_ids:?}"
     );
+    assert!(
+        !group_ids.iter().any(|id| id == "git.push"),
+        "git.push is removed from every group profile: {group_ids:?}"
+    );
 
     let removed: Vec<&String> = direct_ids
         .iter()
         .filter(|id| !group_ids.contains(id))
         .collect();
     assert!(
-        removed
-            .iter()
-            .all(|id| id.as_str() == "memory.write" || id.as_str() == "session.search"),
-        "the group removes only the two explicit ids: {removed:?}"
+        removed.iter().all(|id| id.as_str() == "memory.write"
+            || id.as_str() == "session.search"
+            || id.as_str() == "git.push"),
+        "the group removes only the three explicit ids: {removed:?}"
     );
     let mut expected = direct_ids;
-    expected.retain(|id| id != "memory.write" && id != "session.search");
+    expected.retain(|id| id != "memory.write" && id != "session.search" && id != "git.push");
     assert_eq!(group_ids, expected, "everything else is the DM set");
 }
 

@@ -74,6 +74,7 @@ use crate::turn::tooling_hooks::{
     GroupAuditFacts, TurnDispatchBudget,
 };
 
+mod git;
 mod group;
 mod policy;
 mod ssh;
@@ -191,6 +192,9 @@ pub enum ToolingError {
     /// The turn's tool-array token budget could not be computed.
     #[error("turn tool budget is invalid: {0}")]
     Budget(String),
+    /// The deployment's git remotes could not be resolved.
+    #[error("git remotes are invalid: {0}")]
+    GitRemotes(String),
 }
 
 impl ToolingError {
@@ -609,6 +613,9 @@ pub async fn build_turn_tooling(
     let roots = group::roots(deps.group_scope, &generation.roots);
     let mode = context.sandbox_mode();
 
+    let git = git::GitTooling::build(deps.deployment, &cwd, deps.client_env.clone(), deps.log)
+        .map_err(|error| ToolingError::GitRemotes(error.to_string()))?;
+
     let audit = Arc::new(DaemonSandboxAudit {
         log: Arc::clone(deps.log),
         turn_id: Some(context.turn_id()),
@@ -786,6 +793,7 @@ pub async fn build_turn_tooling(
         fs_hook,
         shell_hook,
         ssh.hook,
+        git.hook,
         authorization,
     ));
     let preconditions = Arc::new(DaemonPreExecution {
@@ -797,6 +805,7 @@ pub async fn build_turn_tooling(
         Arc::clone(&fs),
         Arc::clone(&shell),
         ssh.provider,
+        Arc::clone(&git.tool),
         Arc::clone(&skills),
         Arc::clone(deps.memory),
         Arc::clone(deps.todo_store),
@@ -970,6 +979,7 @@ mod tests {
         for error in [
             ToolingError::SpecMismatch,
             ToolingError::Registration("rejected".to_owned()),
+            ToolingError::GitRemotes("bad remote".to_owned()),
         ] {
             let object = error.to_error_object();
             assert_eq!(object.code_enum(), ErrorCode::InternalError);
