@@ -82,6 +82,7 @@ impl EstopState {
     pub fn status_view(&self) -> SecurityStatusView {
         let engaged = self.engaged;
         SecurityStatusView {
+            host_ssh: None,
             engaged,
             scope: self.scope(),
             since: engaged.then_some(self.engaged_at).flatten(),

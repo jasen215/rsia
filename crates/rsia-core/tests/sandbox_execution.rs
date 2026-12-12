@@ -2,7 +2,6 @@ mod support;
 
 use std::path::PathBuf;
 
-use rsia_core::sandbox::ssh_agent::HostSsh;
 use rsia_core::sandbox::{
     HostAuthor, Launcher, LauncherKind, NetworkEgress, RuleSet, SandboxBackend, SandboxHandle,
 };
@@ -595,23 +594,18 @@ fn ssh_probe_launcher(root: &std::path::Path) -> Launcher {
          printf 'auth=%s\\n' \"${SSH_AUTH_SOCK-}\"; \
          if [ -S \"$HOME/.a\" ]; then echo relay=present; else echo relay=absent; fi; \
          if [ -f \"$HOME/known_hosts\" ]; then echo known=present; else echo known=absent; fi; \
-         printf 'path=%s\\n' \"$PATH\"; \
          if [ -x \"$HOME/.rsia/bin/ssh\" ]; then echo wrapper=present; else echo wrapper=absent; fi; \
-         printf 'wrapper_body=%s\\n' \"$(sed -n '2p' \"$HOME/.rsia/bin/ssh\" 2>/dev/null)\"",
+         printf 'path=%s\\n' \"$PATH\"",
     )
 }
 
-fn host_ssh_assets(root: &std::path::Path) -> (HostSsh, std::os::unix::net::UnixListener) {
-    let agent = root.join("host-agent.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&agent).unwrap();
-    let known = root.join("host-known_hosts");
-    std::fs::write(&known, b"[example.com] ssh-ed25519 AAAA\n").unwrap();
-    (
-        HostSsh {
-            auth_sock: Some(agent),
-            known_hosts: Some(known),
-        },
-        listener,
+fn ssh_handle(root: &std::path::Path, ruleset: RuleSet, egress: NetworkEgress) -> SandboxHandle {
+    SandboxHandle::for_test(
+        SandboxBackend::Seatbelt,
+        ssh_probe_launcher(root),
+        ruleset,
+        root.join("data"),
+        egress,
     )
 }
 
@@ -632,22 +626,6 @@ async fn execute_with_proxy(
     handle.execute(request, &ctx).await
 }
 
-fn ssh_handle(
-    root: &std::path::Path,
-    ruleset: RuleSet,
-    egress: NetworkEgress,
-    host_ssh: HostSsh,
-) -> SandboxHandle {
-    SandboxHandle::for_test(
-        SandboxBackend::Seatbelt,
-        ssh_probe_launcher(root),
-        ruleset,
-        root.join("data"),
-        egress,
-    )
-    .with_host_ssh(std::sync::Arc::new(host_ssh))
-}
-
 fn probe_text(output: &rsia_extension::SandboxOutput) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -661,351 +639,47 @@ fn assert_disabled(text: &str) {
     assert!(text.contains("path=/usr/bin:/bin"), "{text}");
 }
 
-#[tokio::test]
-async fn workspace_write_proxy_with_ssh_assets_enables_the_ssh_command() {
-    let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("w");
+fn workspace_and_tool(root: &std::path::Path) -> (PathBuf, PathBuf) {
+    let workspace = root.join("w");
     std::fs::create_dir_all(&workspace).unwrap();
-    let tool = root.path().join("rsia");
+    let tool = root.join("rsia");
     std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-    let (host, _agent) = host_ssh_assets(root.path());
+    (workspace, tool)
+}
+
+#[tokio::test]
+async fn ssh_is_never_enabled_in_a_sandbox_execution() {
+    let root = tempfile::tempdir().unwrap();
+    let (workspace, tool) = workspace_and_tool(root.path());
     let handle = ssh_handle(
         root.path(),
         ssh_ruleset(workspace, Some(tool)),
         NetworkEgress::Proxy,
-        host,
     );
     let text = probe_text(&execute_with_proxy(&handle).await.unwrap());
-    let ssh = rsia_core::sandbox::ssh_agent::resolve_ssh(
-        Some(std::ffi::OsStr::new("/usr/bin:/bin")),
-        None,
-    )
-    .expect("a real ssh");
-    assert!(
-        text.contains(&format!("ssh={} -F /dev/null", ssh.display())),
-        "{text}"
-    );
-    assert!(text.contains("__sandbox-connect"), "{text}");
-    assert!(text.contains("relay=present"), "{text}");
-    assert!(text.contains("known=present"), "{text}");
-    assert!(text.contains("wrapper=present"), "{text}");
-    assert!(text.contains("/.rsia/bin:/usr/bin:/bin"), "{text}");
-    assert!(text.contains("__sandbox-ssh \"$@\""), "{text}");
-    let auth = text
-        .lines()
-        .find_map(|line| line.strip_prefix("auth="))
-        .unwrap();
-    assert!(auth.ends_with("/.a"), "{auth}");
+    assert_disabled(&text);
 }
 
 #[tokio::test]
-async fn read_only_disables_ssh() {
+async fn read_only_also_leaves_ssh_disabled() {
     let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("w");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let tool = root.path().join("rsia");
-    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-    let (host, _agent) = host_ssh_assets(root.path());
+    let (workspace, tool) = workspace_and_tool(root.path());
     let mut ruleset = ssh_ruleset(workspace, Some(tool));
     ruleset.mode = SandboxMode::ReadOnly;
-    let handle = ssh_handle(root.path(), ruleset, NetworkEgress::Proxy, host);
+    let handle = ssh_handle(root.path(), ruleset, NetworkEgress::Proxy);
     let text = probe_text(&execute_with_proxy(&handle).await.unwrap());
     assert_disabled(&text);
 }
 
 #[tokio::test]
-async fn deny_egress_disables_ssh() {
+async fn deny_egress_also_leaves_ssh_disabled() {
     let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("w");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let tool = root.path().join("rsia");
-    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-    let (host, _agent) = host_ssh_assets(root.path());
+    let (workspace, tool) = workspace_and_tool(root.path());
     let handle = ssh_handle(
         root.path(),
         ssh_ruleset(workspace, Some(tool)),
         NetworkEgress::Deny,
-        host,
     );
     let text = probe_text(&execute_with_proxy(&handle).await.unwrap());
     assert_disabled(&text);
-}
-
-#[tokio::test]
-async fn a_missing_host_agent_disables_ssh() {
-    let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("w");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let tool = root.path().join("rsia");
-    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-    let (mut host, _agent) = host_ssh_assets(root.path());
-    host.auth_sock = None;
-    let handle = ssh_handle(
-        root.path(),
-        ssh_ruleset(workspace, Some(tool)),
-        NetworkEgress::Proxy,
-        host,
-    );
-    let text = probe_text(&execute_with_proxy(&handle).await.unwrap());
-    assert_disabled(&text);
-}
-
-#[tokio::test]
-async fn a_non_socket_agent_path_disables_ssh() {
-    let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("w");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let tool = root.path().join("rsia");
-    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-    let (mut host, _agent) = host_ssh_assets(root.path());
-    let regular = root.path().join("regular-agent");
-    std::fs::write(&regular, b"not a socket").unwrap();
-    host.auth_sock = Some(regular);
-    let handle = ssh_handle(
-        root.path(),
-        ssh_ruleset(workspace, Some(tool)),
-        NetworkEgress::Proxy,
-        host,
-    );
-    let text = probe_text(&execute_with_proxy(&handle).await.unwrap());
-    assert_disabled(&text);
-}
-
-#[tokio::test]
-async fn a_missing_known_hosts_disables_ssh() {
-    let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("w");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let tool = root.path().join("rsia");
-    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-    let (mut host, _agent) = host_ssh_assets(root.path());
-    host.known_hosts = Some(root.path().join("missing-known_hosts"));
-    let handle = ssh_handle(
-        root.path(),
-        ssh_ruleset(workspace, Some(tool)),
-        NetworkEgress::Proxy,
-        host,
-    );
-    let text = probe_text(&execute_with_proxy(&handle).await.unwrap());
-    assert_disabled(&text);
-}
-
-#[tokio::test]
-async fn an_oversized_known_hosts_disables_ssh() {
-    let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("w");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let tool = root.path().join("rsia");
-    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-    let (mut host, _agent) = host_ssh_assets(root.path());
-    let big = root.path().join("big-known_hosts");
-    std::fs::write(&big, vec![b'a'; 1024 * 1024 + 1]).unwrap();
-    host.known_hosts = Some(big);
-    let handle = ssh_handle(
-        root.path(),
-        ssh_ruleset(workspace, Some(tool)),
-        NetworkEgress::Proxy,
-        host,
-    );
-    let text = probe_text(&execute_with_proxy(&handle).await.unwrap());
-    assert_disabled(&text);
-}
-
-#[tokio::test]
-async fn an_unusable_helper_path_disables_ssh() {
-    let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("w");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let tool = root.path().join("my rsia");
-    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-    let (host, _agent) = host_ssh_assets(root.path());
-    let handle = ssh_handle(
-        root.path(),
-        ssh_ruleset(workspace, Some(tool)),
-        NetworkEgress::Proxy,
-        host,
-    );
-    let text = probe_text(&execute_with_proxy(&handle).await.unwrap());
-    assert_disabled(&text);
-}
-
-#[tokio::test]
-async fn an_over_long_relay_path_disables_ssh() {
-    let root = tempfile::tempdir().unwrap();
-    let deep = root.path().join("d".repeat(100));
-    let workspace = deep.join("w");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let tool = root.path().join("rsia");
-    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-    let (host, _agent) = host_ssh_assets(root.path());
-    let handle = ssh_handle(
-        &deep,
-        ssh_ruleset(workspace, Some(tool)),
-        NetworkEgress::Proxy,
-        host,
-    );
-    let text = probe_text(&execute_with_proxy(&handle).await.unwrap());
-    assert_disabled(&text);
-}
-
-#[tokio::test]
-async fn the_relay_known_hosts_and_exec_directory_are_removed_after_execution() {
-    let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("w");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let tool = root.path().join("rsia");
-    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-    let (host, _agent) = host_ssh_assets(root.path());
-    let data = root.path().join("data");
-    let handle = SandboxHandle::for_test(
-        SandboxBackend::Seatbelt,
-        ssh_probe_launcher(root.path()),
-        ssh_ruleset(workspace, Some(tool)),
-        data.clone(),
-        NetworkEgress::Proxy,
-    )
-    .with_host_ssh(std::sync::Arc::new(host));
-    execute_with_proxy(&handle).await.unwrap();
-    let exec_root = data.join("tmp/exec");
-    let leftovers = std::fs::read_dir(&exec_root)
-        .map(|entries| entries.count())
-        .unwrap_or(0);
-    assert_eq!(leftovers, 0, "the exec directory must be removed");
-}
-
-#[tokio::test]
-async fn the_socket_and_exec_directory_are_removed_after_execution() {
-    let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("w");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let tool = root.path().join("rsia");
-    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-    let data = root.path().join("data");
-    let handle = SandboxHandle::for_test(
-        SandboxBackend::Seatbelt,
-        launcher_script(root.path(), "true"),
-        forwarding_ruleset(workspace, Some(tool)),
-        data.clone(),
-        NetworkEgress::Deny,
-    );
-    execute(&handle).await.unwrap();
-    let exec_root = data.join("tmp/exec");
-    assert!(
-        exec_root.exists(),
-        "the execution must have created the exec root"
-    );
-    let leftovers = std::fs::read_dir(&exec_root)
-        .map(|d| d.count())
-        .unwrap_or(0);
-    assert_eq!(leftovers, 0, "the exec directory must be removed");
-}
-
-fn replying_agent(path: &std::path::Path, reply: &'static [u8]) -> std::thread::JoinHandle<()> {
-    use std::io::{Read as _, Write as _};
-    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
-    std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut buffer = [0_u8; 4];
-        stream.read_exact(&mut buffer).unwrap();
-        stream.write_all(reply).unwrap();
-    })
-}
-
-fn agent_probe_launcher(root: &std::path::Path) -> Launcher {
-    let python = support::sandbox::program("python3");
-    launcher_script(
-        root,
-        &format!(
-            "printf 'sock=%s\\n' \"$SSH_AUTH_SOCK\"\n\
-             '{python}' -c 'import os,socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(os.environ[\"SSH_AUTH_SOCK\"]); s.sendall(b\"ping\"); sys.stdout.write(s.recv(4).decode())'\n"
-        ),
-    )
-}
-
-async fn execute_agent_probe(
-    handle: &SandboxHandle,
-    client_sock: Option<PathBuf>,
-) -> rsia_extension::SandboxOutput {
-    let limits = Limits::new(5_000, 4096);
-    let cancel = CancelToken::new();
-    let ctx = CallCtx::new(None, None, &limits, &cancel);
-    let mut request = SandboxRequest::new(vec!["/bin/sh".into(), "-c".into(), "true".into()], "/")
-        .with_client_env(ClientEnv {
-            path: None,
-            ssh_auth_sock: client_sock,
-        });
-    request.proxy = Some(ProxyEndpoint::new(
-        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        3128,
-    ));
-    handle.execute(request, &ctx).await.unwrap()
-}
-
-#[tokio::test]
-async fn the_session_socket_targets_the_relay_not_the_child() {
-    let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("w");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let tool = root.path().join("rsia");
-    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-    let host_sock = root.path().join("host-agent.sock");
-    let _host_thread = replying_agent(&host_sock, b"HOST");
-    let client_sock = root.path().join("client-agent.sock");
-    let client_thread = replying_agent(&client_sock, b"CLNT");
-    let known = root.path().join("host-known_hosts");
-    std::fs::write(&known, b"[example.com] ssh-ed25519 AAAA\n").unwrap();
-    let handle = SandboxHandle::for_test(
-        SandboxBackend::Seatbelt,
-        agent_probe_launcher(root.path()),
-        ssh_ruleset(workspace, Some(tool)),
-        root.path().join("data"),
-        NetworkEgress::Proxy,
-    )
-    .with_host_ssh(std::sync::Arc::new(HostSsh {
-        auth_sock: Some(host_sock.clone()),
-        known_hosts: Some(known),
-    }));
-    let output = execute_agent_probe(&handle, Some(client_sock)).await;
-    let text = String::from_utf8_lossy(&output.stdout);
-    assert!(text.contains("CLNT"), "{text}");
-    let sock = text
-        .lines()
-        .find_map(|line| line.strip_prefix("sock="))
-        .unwrap_or_default();
-    assert!(sock.ends_with("/.a"), "{sock}");
-    assert!(
-        !text.contains(&host_sock.display().to_string()),
-        "the host socket path must never reach the child: {text}"
-    );
-    client_thread.join().unwrap();
-}
-
-#[tokio::test]
-async fn a_client_socket_that_is_no_longer_a_socket_falls_back_to_the_daemon_agent() {
-    let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("w");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let tool = root.path().join("rsia");
-    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-    let host_sock = root.path().join("host-agent.sock");
-    let host_thread = replying_agent(&host_sock, b"HOST");
-    let client_sock = root.path().join("stale-client-agent");
-    std::fs::write(&client_sock, b"not a socket").unwrap();
-    let known = root.path().join("host-known_hosts");
-    std::fs::write(&known, b"[example.com] ssh-ed25519 AAAA\n").unwrap();
-    let handle = SandboxHandle::for_test(
-        SandboxBackend::Seatbelt,
-        agent_probe_launcher(root.path()),
-        ssh_ruleset(workspace, Some(tool)),
-        root.path().join("data"),
-        NetworkEgress::Proxy,
-    )
-    .with_host_ssh(std::sync::Arc::new(HostSsh {
-        auth_sock: Some(host_sock),
-        known_hosts: Some(known),
-    }));
-    let output = execute_agent_probe(&handle, Some(client_sock)).await;
-    let text = String::from_utf8_lossy(&output.stdout);
-    assert!(text.contains("HOST"), "{text}");
-    host_thread.join().unwrap();
 }

@@ -913,6 +913,7 @@ fn safe_defaults() -> DeploymentConfig {
         model: None,
         context_budget: None,
         sandbox: None,
+        ssh: None,
         mcp: None,
         permissions: None,
         channels: None,

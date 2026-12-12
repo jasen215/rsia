@@ -331,6 +331,7 @@ fn snapshot(model: Option<ModelDefault>, providers: Vec<ProviderConfig>) -> Publ
             model,
             context_budget: None,
             sandbox: None,
+            ssh: None,
             mcp: None,
             permissions: None,
             channels: None,

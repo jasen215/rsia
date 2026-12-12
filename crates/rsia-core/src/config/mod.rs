@@ -21,6 +21,7 @@ mod route;
 mod schema;
 mod secret_source;
 mod security_profile;
+mod ssh;
 mod store;
 mod tui;
 
@@ -89,6 +90,10 @@ pub(crate) use schema::{
 
 pub use secret_source::{SecretSource, is_valid_env_name, is_valid_provider_id};
 pub use security_profile::SecurityProfile;
+pub use ssh::{
+    ResolvedSshHost, SSH_HOST_ADDRESS_MAX_BYTES, SSH_HOST_TIMEOUT_MAX_MS, SSH_HOST_USER_MAX_BYTES,
+    SshHostConfig, SshProfileTable,
+};
 pub use store::{ConfigStore, LoadOutcome, resolve_layers};
 pub use tui::{TuiConfig, TuiKeybindings, TuiTheme};
 
@@ -146,6 +151,7 @@ pub fn load_deployment(root: &Path) -> Result<DeploymentConfig, ConfigError> {
     if let Some(goal) = &deployment.goal {
         goal.resolve()?;
     }
+    deployment.ssh_profiles()?;
     Ok(deployment)
 }
 

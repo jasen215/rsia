@@ -6,9 +6,11 @@
 
 use std::sync::Arc;
 
+use rsia_core::host_ssh::{capability_view, resolve_ssh};
 use rsia_core::memory::{memory_slice, snapshot_tokens};
 use rsia_core::sandbox::proxy::SessionProxy;
 use rsia_core::sandbox::status::{PROCESS_DEFAULT_POLICY, SESSION_POLICY_SNAPSHOT, insert_reason};
+use rsia_protocol::methods::views::HostCapabilityState;
 use rsia_protocol::{
     Ack, Capability, ClientCapabilitiesParams, DaemonHealthView, DomainError, ErrorCode,
     ErrorObject, LogSource, NetworkEgressView, NetworkProxyStatusView, RootMode, SandboxStatusView,
@@ -296,6 +298,24 @@ impl Handler for SecurityStatusHandler {
             let stored = self.shared.estop.snapshot();
             let mut view = stored.state.status_view();
             view.sandbox = sandbox_view(&self.shared, conn);
+            let profiles = self
+                .shared
+                .config
+                .snapshot()
+                .0
+                .deployment
+                .ssh_profiles()
+                .unwrap_or_default();
+            view.host_ssh = Some(capability_view(
+                Some(&profiles),
+                cfg!(unix),
+                resolve_ssh().is_some(),
+                if cfg!(unix) {
+                    HostCapabilityState::Available
+                } else {
+                    HostCapabilityState::Unavailable
+                },
+            ));
             view.mcp = self.shared.mcp.status_view();
             if let Some(turn) = self.shared.turn.as_ref() {
                 let workspace = conn
@@ -798,7 +818,20 @@ mod tests {
                 "engaged": true,
                 "scope": "global",
                 "reason": "operator",
-                "since": 1793232000000_i64
+                "since": 1793232000000_i64,
+                "host_ssh": {
+                    "host_git_ssh": "unavailable",
+                    "host_bare_ssh": "unavailable",
+                    "sandbox_git_https": "available",
+                    "sandbox_ssh": "denied",
+                    "execution_target": "host",
+                    "authentication_refs": ["host_identity_file"],
+                    "reasons": [
+                        "ssh_host_profile_missing",
+                        "git_https_provided_by_sandbox",
+                        "sandbox_ssh_denied_by_policy"
+                    ]
+                }
             })
         );
     }

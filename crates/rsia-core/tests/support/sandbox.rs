@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rsia_core::domain::WorkspaceRoot;
-use rsia_core::sandbox::ssh_agent::HostSsh;
 use rsia_core::sandbox::{
     HostAuthor, HostAuthorProbe, HostTools, Platform, PlatformInfo, SandboxConfig, SandboxPaths,
     SandboxService,
@@ -122,8 +121,7 @@ fn fixture_with_config_and_host_author(
         HostTools::default(),
     )
     .with_test_host_author(host_author)
-    .with_test_credential_gh(gh)
-    .with_test_host_ssh(Arc::new(HostSsh::default()));
+    .with_test_credential_gh(gh);
     Fixture {
         root,
         workspace,
@@ -147,21 +145,6 @@ pub fn fixture_with_forwarding(
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
     let service = fixture.service;
     fixture.service = service.with_test_cli(Some(cli)).with_test_credential_gh(gh);
-    fixture
-}
-
-/// A fixture whose SSH seam uses `host_ssh` and whose helper is `cli`.
-pub fn fixture_with_ssh(
-    platform: Platform,
-    config: SandboxConfig,
-    cli: std::path::PathBuf,
-    host_ssh: HostSsh,
-) -> Fixture {
-    let mut fixture = fixture_with_config(platform, config);
-    let service = fixture.service;
-    fixture.service = service
-        .with_test_cli(Some(cli))
-        .with_test_host_ssh(Arc::new(host_ssh));
     fixture
 }
 

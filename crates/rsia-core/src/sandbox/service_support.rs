@@ -15,7 +15,6 @@ use super::backend::{CandidateBuilder, SystemCandidateBuilder};
 use super::git::HostAuthorProbe;
 use super::launcher::{Launcher, LauncherKind, Locator, RejectReason};
 use super::platform::Platform;
-use super::ssh_agent::HostSshProbe;
 use super::{RuleSet, SandboxBackend, SandboxConfig, SandboxPaths};
 
 /// Builds the candidate builder for one configuration.
@@ -31,7 +30,6 @@ pub(super) trait BuilderFactory: Send + Sync {
         host_author: Arc<dyn HostAuthorProbe>,
         cli: Option<&Path>,
         credential_gh: Option<&Path>,
-        host_ssh: Arc<dyn HostSshProbe>,
     ) -> Arc<dyn CandidateBuilder>;
 }
 
@@ -61,7 +59,6 @@ impl BuilderFactory for SystemBuilders {
         host_author: Arc<dyn HostAuthorProbe>,
         cli: Option<&Path>,
         credential_gh: Option<&Path>,
-        host_ssh: Arc<dyn HostSshProbe>,
     ) -> Arc<dyn CandidateBuilder> {
         let supervisor = match config.network_egress {
             super::NetworkEgress::Proxy => cli.map(Path::to_path_buf),
@@ -76,7 +73,6 @@ impl BuilderFactory for SystemBuilders {
             supervisor,
             host_author,
             credential_gh: credential_gh.map(Path::to_path_buf),
-            host_ssh,
         })
     }
 }
@@ -91,7 +87,6 @@ impl BuilderFactory for FixedBuilderFactory {
         _host_author: Arc<dyn HostAuthorProbe>,
         _cli: Option<&Path>,
         _credential_gh: Option<&Path>,
-        _host_ssh: Arc<dyn HostSshProbe>,
     ) -> Arc<dyn CandidateBuilder> {
         Arc::clone(&self.0)
     }

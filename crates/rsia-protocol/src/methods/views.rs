@@ -431,6 +431,27 @@ pub struct ConfigApplyView {
     pub overridden_paths: Vec<String>,
 }
 
+/// One host or sandbox SSH capability state (spec 259 §9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostCapabilityState {
+    Available,
+    Unavailable,
+    Denied,
+}
+
+/// The SSH capability surface `security.status` reports (spec 259 §9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSshStatusView {
+    pub host_git_ssh: HostCapabilityState,
+    pub host_bare_ssh: HostCapabilityState,
+    pub sandbox_git_https: HostCapabilityState,
+    pub sandbox_ssh: HostCapabilityState,
+    pub execution_target: String,
+    pub authentication_refs: Vec<String>,
+    pub reasons: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecurityStatusView {
     pub engaged: bool,
@@ -441,6 +462,8 @@ pub struct SecurityStatusView {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxStatusView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ssh: Option<HostSshStatusView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<Vec<McpServerStatusView>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

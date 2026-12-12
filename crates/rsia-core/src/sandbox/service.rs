@@ -32,7 +32,6 @@ use super::service_support::{
     AlwaysLocator, BuilderFactory, FixedBuilderFactory, FixedLauncherLocator, SelfTestPassBuilder,
     SystemBuilders,
 };
-use super::ssh_agent::{HostSsh, HostSshProbe, SystemHostSshProbe};
 use super::status::{unprobed_view, view_of};
 use super::{HostTools, NoopAudit, ProbeReport, SandboxAuditSink, SandboxBackend, SandboxFacts};
 use crate::domain::WorkspaceRoot;
@@ -102,7 +101,6 @@ pub struct SandboxService {
     host_author: Arc<dyn HostAuthorProbe>,
     cli: Option<PathBuf>,
     credential_gh: Option<PathBuf>,
-    host_ssh: Arc<dyn HostSshProbe>,
     cheap: Mutex<Option<Arc<ProbeReport>>>,
     cache: ProbeCache,
     children: Mutex<HashMap<BlobRef, Arc<SandboxService>>>,
@@ -120,7 +118,6 @@ struct Seams {
     host_author: Arc<dyn HostAuthorProbe>,
     cli: Option<PathBuf>,
     credential_gh: Option<PathBuf>,
-    host_ssh: Arc<dyn HostSshProbe>,
 }
 
 impl SandboxService {
@@ -154,7 +151,6 @@ impl SandboxService {
                 host_author: Arc::new(SystemHostAuthorProbe::new(host_tools.git)),
                 cli,
                 credential_gh: host_tools.gh,
-                host_ssh: Arc::new(SystemHostSshProbe),
             },
         )
     }
@@ -178,7 +174,6 @@ impl SandboxService {
                 host_author: Arc::new(NoHostAuthorProbe),
                 cli: locate_supervisor(),
                 credential_gh: None,
-                host_ssh: Arc::new(HostSsh::default()),
             },
         )
     }
@@ -211,7 +206,6 @@ impl SandboxService {
                 host_author: Arc::new(NoHostAuthorProbe),
                 cli: locate_supervisor(),
                 credential_gh: None,
-                host_ssh: Arc::new(HostSsh::default()),
             },
         )
     }
@@ -244,7 +238,6 @@ impl SandboxService {
                 host_author: Arc::new(NoHostAuthorProbe),
                 cli: locate_supervisor(),
                 credential_gh: None,
-                host_ssh: Arc::new(HostSsh::default()),
             },
         )
     }
@@ -295,14 +288,6 @@ impl SandboxService {
         self
     }
 
-    /// Replace the host SSH paths on a service this test built.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn with_test_host_ssh(mut self, host_ssh: Arc<dyn HostSshProbe>) -> Self {
-        self.host_ssh = host_ssh;
-        self
-    }
-
     fn with_parts(
         config: SandboxConfig,
         paths: SandboxPaths,
@@ -322,7 +307,6 @@ impl SandboxService {
             host_author: seams.host_author,
             cli: seams.cli,
             credential_gh: seams.credential_gh,
-            host_ssh: seams.host_ssh,
             cheap: Mutex::new(None),
             cache: ProbeCache::new(),
             children: Mutex::new(HashMap::new()),
@@ -388,7 +372,6 @@ impl SandboxService {
                 host_author: Arc::clone(&self.host_author),
                 cli: self.cli.clone(),
                 credential_gh: self.credential_gh.clone(),
-                host_ssh: Arc::clone(&self.host_ssh),
             },
         ));
         let mut children = self
@@ -542,7 +525,6 @@ impl SandboxService {
             Arc::clone(&self.host_author),
             self.cli.as_deref(),
             self.credential_gh.as_deref(),
-            Arc::clone(&self.host_ssh),
         );
         let sandbox = builder
             .build(session.report.selected, &ruleset, &self.config)
@@ -598,7 +580,6 @@ impl SandboxService {
             Arc::clone(&self.host_author),
             self.cli.as_deref(),
             self.credential_gh.as_deref(),
-            Arc::clone(&self.host_ssh),
         );
         let result = full_probe(
             &self.config,
@@ -690,18 +671,10 @@ mod tests {
             PathBuf::from("/t/fake-bwrap"),
         )
         .with_test_cli(Some(PathBuf::from("/opt/rsia")))
-        .with_test_credential_gh(PathBuf::from("/opt/gh"))
-        .with_test_host_ssh(std::sync::Arc::new(crate::sandbox::ssh_agent::HostSsh {
-            auth_sock: Some(PathBuf::from("/t/agent.sock")),
-            known_hosts: Some(PathBuf::from("/t/known_hosts")),
-        }));
+        .with_test_credential_gh(PathBuf::from("/opt/gh"));
 
         assert_eq!(service.cli.as_deref(), Some(Path::new("/opt/rsia")));
         assert_eq!(service.credential_gh, Some(PathBuf::from("/opt/gh")));
-        assert_eq!(
-            service.host_ssh.probe().auth_sock,
-            Some(PathBuf::from("/t/agent.sock"))
-        );
     }
 
     fn probe_report(config: &SandboxConfig) -> ProbeReport {

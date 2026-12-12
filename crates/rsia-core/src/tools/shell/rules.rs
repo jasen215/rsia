@@ -384,6 +384,9 @@ pub fn hardline_script_with(
             ));
         }
         hardline_program(unwrapped, &mut findings);
+        if let Some(finding) = super::ssh_deny::check(segment, unwrapped, env.cwd) {
+            findings.push((RiskLevel::Deny, finding));
+        }
         check_find_exec(segment, policy, env, &mut findings);
     }
     for substitution in &script.substitutions {
@@ -435,6 +438,9 @@ fn check_find_exec(
         for inner_segment in &inner.segments {
             let unwrapped = unwrap_segment_in(inner_segment, policy, env);
             hardline_program(&unwrapped, findings);
+            if let Some(finding) = super::ssh_deny::check(inner_segment, &unwrapped, env.cwd) {
+                findings.push((RiskLevel::Deny, finding));
+            }
         }
     }
 }
