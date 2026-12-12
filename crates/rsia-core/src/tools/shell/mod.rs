@@ -17,6 +17,7 @@ pub mod precondition;
 pub mod provider;
 pub mod rules;
 pub mod safe_set;
+pub mod ssh_deny;
 pub mod tool;
 pub mod types;
 pub mod unwrap;

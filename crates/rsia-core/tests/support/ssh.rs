@@ -28,8 +28,12 @@ pub struct SshdFixture {
     pub known_hosts: PathBuf,
     /// The host agent socket.
     pub agent_sock: PathBuf,
+    /// The client identity the registered profile uses.
+    pub client_key: PathBuf,
+    /// The sshd host key the pinned known_hosts admits.
+    pub host_key: PathBuf,
     _sshd: Child,
-    _agent: Child,
+    _agent: Option<Child>,
     _created_user: CreatedUser,
 }
 
@@ -38,7 +42,7 @@ impl SshdFixture {
     #[must_use]
     pub fn host_ssh(&self) -> HostSsh {
         HostSsh {
-            auth_sock: Some(self.agent_sock.clone()),
+            auth_sock: self._agent.as_ref().map(|_| self.agent_sock.clone()),
             known_hosts: Some(self.known_hosts.clone()),
         }
     }
@@ -47,15 +51,19 @@ impl SshdFixture {
     ///
     /// `Drop` ignores both results, so a repeated kill and wait is harmless.
     pub fn stop_agent(&mut self) {
-        let _ = self._agent.kill();
-        let _ = self._agent.wait();
+        if let Some(mut agent) = self._agent.take() {
+            let _ = agent.kill();
+            let _ = agent.wait();
+        }
     }
 }
 
 impl Drop for SshdFixture {
     fn drop(&mut self) {
-        let _ = self._agent.kill();
-        let _ = self._agent.wait();
+        if let Some(mut agent) = self._agent.take() {
+            let _ = agent.kill();
+            let _ = agent.wait();
+        }
         let _ = self._sshd.kill();
         let _ = self._sshd.wait();
     }
@@ -132,6 +140,16 @@ fn spawn_agent(socket: &Path) -> Option<Child> {
 /// Start sshd and ssh-agent under `root`, or return `None` with a skip notice.
 #[must_use]
 pub fn start_sshd(root: &Path) -> Option<SshdFixture> {
+    start_sshd_inner(root, true)
+}
+
+/// Start sshd without an agent or a loaded identity.
+#[must_use]
+pub fn start_sshd_without_agent(root: &Path) -> Option<SshdFixture> {
+    start_sshd_inner(root, false)
+}
+
+fn start_sshd_inner(root: &Path, with_agent: bool) -> Option<SshdFixture> {
     let (user, created) = test_user()?;
     let created_account = created.is_some();
     let created_user = CreatedUser(created);
@@ -145,8 +163,13 @@ pub fn start_sshd(root: &Path) -> Option<SshdFixture> {
     let Some(ssh_keygen) = find("ssh-keygen", &["/usr/bin/ssh-keygen"]) else {
         return skip("ssh-keygen");
     };
-    let Some(ssh_add) = find("ssh-add", &["/usr/bin/ssh-add"]) else {
-        return skip("ssh-add");
+    let ssh_add = if with_agent {
+        let Some(path) = find("ssh-add", &["/usr/bin/ssh-add"]) else {
+            return skip("ssh-add");
+        };
+        Some(path)
+    } else {
+        None
     };
     let Some(sshd) = find(
         "sshd",
@@ -220,16 +243,21 @@ pub fn start_sshd(root: &Path) -> Option<SshdFixture> {
     }
 
     let agent_sock = root.join("agent.sock");
-    let mut agent_child = ChildGuard::new(spawn_agent(&agent_sock)?);
-    let added = Command::new(&ssh_add)
-        .arg(&client_key)
-        .env("SSH_AUTH_SOCK", &agent_sock)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if !added.is_ok_and(|status| status.success()) {
-        return skip("ssh-add");
-    }
+    let agent_child = if with_agent {
+        let mut child = ChildGuard::new(spawn_agent(&agent_sock)?);
+        let added = Command::new(ssh_add.as_deref()?)
+            .arg(&client_key)
+            .env("SSH_AUTH_SOCK", &agent_sock)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !added.is_ok_and(|status| status.success()) {
+            return skip("ssh-add");
+        }
+        Some(child.take())
+    } else {
+        None
+    };
 
     let known_hosts = root.join("known_hosts");
     let mut known = std::fs::File::create(&known_hosts).ok()?;
@@ -242,10 +270,31 @@ pub fn start_sshd(root: &Path) -> Option<SshdFixture> {
         log,
         known_hosts,
         agent_sock,
+        client_key,
+        host_key,
         _sshd: sshd_child.take(),
-        _agent: agent_child.take(),
+        _agent: agent_child,
         _created_user: created_user,
     })
+}
+
+/// A known_hosts file that pins a different host key.
+#[must_use]
+pub fn wrong_known_hosts(root: &Path, port: u16) -> Option<PathBuf> {
+    let ssh_keygen = find("ssh-keygen", &["/usr/bin/ssh-keygen"])?;
+    let key = root.join("wrong_key");
+    let status = Command::new(ssh_keygen)
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key)
+        .status();
+    if !status.is_ok_and(|status| status.success()) {
+        return None;
+    }
+    let public = std::fs::read_to_string(root.join("wrong_key.pub")).ok()?;
+    let known = root.join("wrong_known_hosts");
+    let mut file = std::fs::File::create(&known).ok()?;
+    writeln!(file, "[127.0.0.1]:{port} {}", public.trim_end()).ok()?;
+    Some(known)
 }
 
 /// One running `ssh-agent` with no identities loaded.

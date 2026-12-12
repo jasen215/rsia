@@ -8,6 +8,7 @@ pub mod delegation;
 pub mod domain;
 pub mod git;
 pub mod goal;
+pub mod host_ssh;
 pub mod memory;
 pub mod permissions;
 pub mod process;

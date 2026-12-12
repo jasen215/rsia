@@ -25,12 +25,12 @@ lint:
 # exactly one of the two groups below and write the reason; never mask an
 # environment dependency with a by-name exclusion again (p189 §3.1).
 # A. Real sandbox backends: nested bwrap/Seatbelt hangs on the runners.
-naked_backend := 'binary(sandbox_execution) or binary(sandbox_probe) or binary(sandbox_selftest) or binary(sandbox_shell) or binary(sandbox_root_read) or binary(sandbox_rebind) or binary(sandbox_runtime_linux) or binary(sandbox_runtime_macos) or binary(sandbox_credential_forwarding) or binary(sandbox_ssh) or binary(sandbox_ssh_git) or binary(sandbox_bare_ssh)'
+naked_backend := 'binary(sandbox_execution) or binary(sandbox_probe) or binary(sandbox_selftest) or binary(sandbox_shell) or binary(sandbox_root_read) or binary(sandbox_rebind) or binary(sandbox_runtime_linux) or binary(sandbox_runtime_macos) or binary(sandbox_credential_forwarding) or binary(sandbox_ssh)'
 # B. Loopback and session processes: the wrapper denies every IP, while the
 # MCP/OAuth/daemon acceptance suites need host loopback.
 # `mcp::{host,http,oauth}` is the loopback set; the other `mcp::*` tests are
 # pure unit tests and stay inside the wrapper (p189 §3.1).
-naked_loopback := 'binary(permission_acceptance) or binary(permission_rules) or binary(shell_user) or (package(rsia-daemon) & binary(turn_context_acceptance)) or binary(turn_tooling) or binary(sandbox_proxy) or binary(sandbox_proxy_upstream) or binary(sandbox_session_policies) or binary(sandbox_proxy_acceptance) or binary(sandbox_connect_cli) or binary(mcp_http) or binary(mcp_http_process) or binary(mcp_oauth) or binary(oauth_login) or binary(oauth_tokens) or binary(provider_oauth_cli) or test(delete_stops_the_sessions_proxy) or test(a_stalled_upstream_fails_the_handshake_bound) or test(security_status_uses_the_attached_sessions_snapshot) or test(a_second_ensure_returns_the_running_proxy) or test(/^mcp::(host|http|oauth)::/)'
+naked_loopback := 'binary(host_ssh_contract) or binary(permission_acceptance) or binary(permission_rules) or binary(shell_user) or (package(rsia-daemon) & binary(turn_context_acceptance)) or binary(turn_tooling) or binary(sandbox_proxy) or binary(sandbox_proxy_upstream) or binary(sandbox_session_policies) or binary(sandbox_proxy_acceptance) or binary(sandbox_connect_cli) or binary(mcp_http) or binary(mcp_http_process) or binary(mcp_oauth) or binary(oauth_login) or binary(oauth_tokens) or binary(provider_oauth_cli) or test(delete_stops_the_sessions_proxy) or test(a_stalled_upstream_fails_the_handshake_bound) or test(security_status_uses_the_attached_sessions_snapshot) or test(a_second_ensure_returns_the_running_proxy) or test(/^mcp::(host|http|oauth)::/)'
 naked := naked_backend + ' or ' + naked_loopback
 # The two phases are complements by construction. The test recipe and the gate
 # both consume these variables, so the gate validates the filters that run.

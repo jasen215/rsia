@@ -243,6 +243,7 @@ mod tests {
 
     fn status(egress: NetworkEgressView) -> SecurityStatusView {
         SecurityStatusView {
+            host_ssh: None,
             engaged: false,
             scope: EstopScope::Global,
             since: None,

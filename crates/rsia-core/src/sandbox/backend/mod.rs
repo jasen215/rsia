@@ -32,7 +32,6 @@ use super::env;
 use super::git::{self, HostAuthor, HostAuthorProbe};
 use super::launcher::{Launcher, Locator};
 use super::platform::Platform;
-use super::ssh_agent::{self, HostSsh, HostSshProbe};
 use super::{
     BackendCapabilities, NetworkEgress, NetworkOutbound, RejectReason, RuleSet, SandboxBackend,
     SandboxConfig, SandboxDimensions, ScratchTmp,
@@ -84,8 +83,6 @@ pub struct SystemCandidateBuilder {
     /// The host `gh` executable the credential listener queries, when one was
     /// resolved from the daemon's startup `PATH`.
     pub credential_gh: Option<PathBuf>,
-    /// The host SSH paths one execution may forward.
-    pub host_ssh: Arc<dyn HostSshProbe>,
 }
 
 impl CandidateBuilder for SystemCandidateBuilder {
@@ -121,7 +118,6 @@ impl CandidateBuilder for SystemCandidateBuilder {
                 supervisor: self.supervisor.clone(),
                 host_author: self.host_author.clone(),
                 credential_gh: self.credential_gh.clone(),
-                host_ssh: Arc::clone(&self.host_ssh),
             },
         )))
     }
@@ -178,17 +174,14 @@ pub struct SandboxHandle {
     /// The host `gh` executable the credential listener queries, when one was
     /// resolved.
     credential_gh: Option<PathBuf>,
-    /// The host SSH paths one execution may forward.
-    host_ssh: Arc<dyn HostSshProbe>,
 }
 
 /// The non-policy seams a handle carries: the supervisor executable, the host
-/// identity probe, the host `gh` executable, and the host SSH paths.
+/// identity probe, and the host `gh` executable.
 struct HandleSeams {
     supervisor: Option<PathBuf>,
     host_author: Arc<dyn HostAuthorProbe>,
     credential_gh: Option<PathBuf>,
-    host_ssh: Arc<dyn HostSshProbe>,
 }
 
 /// One execution's time and capture budget.
@@ -207,22 +200,10 @@ struct CredentialPlan {
     _forwarder: credential::CredentialForwarder,
 }
 
-/// One execution's SSH client, relay, and private known_hosts.
-struct SshPlan {
-    /// The finished `core.sshCommand` value.
-    command: String,
-    /// The absolute sandbox path of the agent relay.
-    auth_sock: String,
-    /// The absolute sandbox path of the private `ssh` wrapper directory.
-    bin_dir: String,
-    /// Keeps the relay alive for the execution; dropping it aborts.
-    _relay: ssh_agent::AgentRelay,
-}
-
 /// The `PATH` a sandboxed execution was requested with.
 ///
 /// The session's client value wins; otherwise the request's own environment
-/// supplies it. The resolver reads it to choose the real `ssh` the helper runs.
+/// supplies it.
 fn request_path(request: &SandboxRequest) -> Option<&str> {
     request
         .client_env
@@ -268,7 +249,6 @@ impl SandboxHandle {
             supervisor,
             host_author,
             credential_gh,
-            host_ssh,
         } = seams;
         Self {
             backend,
@@ -285,7 +265,6 @@ impl SandboxHandle {
             supervisor,
             host_author,
             credential_gh,
-            host_ssh,
         }
     }
 
@@ -304,14 +283,6 @@ impl SandboxHandle {
     #[must_use]
     pub fn with_host_author_probe(mut self, probe: Arc<dyn HostAuthorProbe>) -> Self {
         self.host_author = probe;
-        self
-    }
-
-    /// Attach the host SSH paths. A test hook.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn with_host_ssh(mut self, host_ssh: Arc<dyn HostSshProbe>) -> Self {
-        self.host_ssh = host_ssh;
         self
     }
 
@@ -353,7 +324,6 @@ impl SandboxHandle {
                 supervisor: None,
                 host_author: Arc::new(git::NoHostAuthorProbe),
                 credential_gh: None,
-                host_ssh: Arc::new(HostSsh::default()),
             },
         )
     }
@@ -378,7 +348,6 @@ impl SandboxHandle {
                 supervisor: None,
                 host_author: Arc::new(git::NoHostAuthorProbe),
                 credential_gh: None,
-                host_ssh: Arc::new(HostSsh::default()),
             },
         )
     }
@@ -415,14 +384,7 @@ impl SandboxHandle {
         })?;
         let sandbox_tmp = self.sandbox_tmp(&exec_dir)?;
         let credentials = self.credential_plan(&exec_dir).await;
-        let client_sock = request
-            .client_env
-            .as_ref()
-            .and_then(|env| env.ssh_auth_sock.as_deref());
         let path = request_path(&request);
-        let ssh = self
-            .ssh_plan(&exec_dir, &sandbox_tmp, client_sock, path)
-            .await;
         // The session's client PATH replaces any inherited value before the
         // sanitizer sees it. The sanitizer's redirects and passthrough table
         // still decide what else survives; only the value of PATH changes.
@@ -441,11 +403,7 @@ impl SandboxHandle {
             self.child_proxy_endpoint(&request),
             request.git_author.as_ref(),
             credentials.as_ref().map(|plan| plan.client.as_str()),
-            ssh.as_ref().map(|plan| env::SshEnv {
-                command: &plan.command,
-                auth_sock: &plan.auth_sock,
-                bin_dir: &plan.bin_dir,
-            }),
+            None,
         );
         let limits = ExecLimits {
             timeout_ms,
@@ -493,110 +451,6 @@ impl SandboxHandle {
         Some(CredentialPlan {
             client: credential::helper_value(tool),
             _forwarder: forwarder,
-        })
-    }
-
-    /// The SSH client, relay, and known_hosts this execution exposes, or `None`.
-    ///
-    /// SSH is derived, never configured: it requires Linux/macOS, a writable
-    /// workspace, proxy egress, a usable helper path, a resolvable `ssh`, a
-    /// host agent socket, a `known_hosts` copy that succeeds, and a written
-    /// wrapper. The session's client agent socket is preferred when it is still
-    /// a socket owned by this user; otherwise the daemon's own agent is used.
-    /// The requested `PATH` decides which real `ssh` the helper runs. Every
-    /// refusal leaves the execution running with `core.sshCommand=false`.
-    async fn ssh_plan(
-        &self,
-        exec_dir: &Path,
-        sandbox_tmp: &Path,
-        client_sock: Option<&Path>,
-        path: Option<&str>,
-    ) -> Option<SshPlan> {
-        if self.ruleset.mode != SandboxMode::WorkspaceWrite {
-            return None;
-        }
-        if self.network_egress != NetworkEgress::Proxy {
-            return None;
-        }
-        if !matches!(
-            self.backend,
-            SandboxBackend::Bubblewrap | SandboxBackend::Seatbelt
-        ) {
-            return None;
-        }
-        let Some(tool) = self.ruleset.tool.as_deref() else {
-            tracing::debug!(reason = "helper_path", "sandbox.ssh.disabled");
-            return None;
-        };
-        if !tool.is_file() {
-            tracing::debug!(reason = "helper_path", "sandbox.ssh.disabled");
-            return None;
-        }
-        let Some(ssh) = ssh_agent::resolve_ssh(path.map(std::ffi::OsStr::new), None) else {
-            tracing::debug!(reason = "ssh_missing", "sandbox.ssh.disabled");
-            return None;
-        };
-        let Some(command) = ssh_agent::command(tool, &ssh) else {
-            tracing::debug!(reason = "ssh_path", "sandbox.ssh.disabled");
-            return None;
-        };
-        let host = self.host_ssh.probe();
-        let host_sock = match client_sock.filter(|path| is_agent_socket(path)) {
-            Some(path) => path.to_path_buf(),
-            None => match host.auth_sock.clone() {
-                Some(path) if is_agent_socket(&path) => path,
-                Some(_) => {
-                    tracing::debug!(reason = "agent_unavailable", "sandbox.ssh.disabled");
-                    return None;
-                }
-                None => {
-                    tracing::debug!(reason = "agent_missing", "sandbox.ssh.disabled");
-                    return None;
-                }
-            },
-        };
-        let Some(source) = host.known_hosts else {
-            tracing::debug!(reason = "known_hosts_missing", "sandbox.ssh.disabled");
-            return None;
-        };
-        if !known_hosts_is_ready(&source) {
-            tracing::debug!(reason = "known_hosts_unavailable", "sandbox.ssh.disabled");
-            return None;
-        }
-        let socket = exec_dir.join(ssh_agent::SOCKET_NAME);
-        if !super::socket::path_fits(&socket) {
-            tracing::debug!(reason = "path_too_long", "sandbox.ssh.disabled");
-            return None;
-        }
-        let relay = match ssh_agent::spawn(&socket, host_sock).await {
-            Ok(relay) => relay,
-            Err(_) => {
-                tracing::debug!(reason = "relay_unavailable", "sandbox.ssh.disabled");
-                return None;
-            }
-        };
-        let dest = exec_dir.join(ssh_agent::KNOWN_HOSTS_NAME);
-        if ssh_agent::copy_known_hosts(&source, &dest).is_err() {
-            tracing::debug!(reason = "known_hosts_unavailable", "sandbox.ssh.disabled");
-            return None;
-        }
-        // The wrapper is written under the host `exec_dir`; `bin_dir` is the
-        // sandbox-visible path of that same directory.
-        if ssh_agent::write_wrapper(exec_dir, tool).is_err() {
-            tracing::debug!(reason = "wrapper_unavailable", "sandbox.ssh.disabled");
-            return None;
-        }
-        Some(SshPlan {
-            command,
-            auth_sock: sandbox_tmp
-                .join(ssh_agent::SOCKET_NAME)
-                .to_string_lossy()
-                .into_owned(),
-            bin_dir: sandbox_tmp
-                .join(ssh_agent::WRAPPER_DIR)
-                .to_string_lossy()
-                .into_owned(),
-            _relay: relay,
         })
     }
 
@@ -791,34 +645,6 @@ impl SandboxHandle {
             _ => Err(SandboxError::SandboxUnavailable),
         }
     }
-}
-
-/// Whether `path` is a Unix socket the relay can connect to.
-fn is_agent_socket(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        let Ok(canonical) = std::fs::canonicalize(path) else {
-            return false;
-        };
-        if super::client_env::is_forbidden_socket_name(&canonical) {
-            return false;
-        }
-        canonical.metadata().is_ok_and(|meta| {
-            super::client_env::metadata_is_socket(&meta)
-                && super::client_env::socket_metadata_is_owned_by(&meta, ssh_agent::current_uid())
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        false
-    }
-}
-
-/// Whether `path` is a regular file within the copy limit.
-fn known_hosts_is_ready(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.len() <= ssh_agent::MAX_KNOWN_HOSTS_BYTES)
 }
 
 impl Sandbox for SandboxHandle {
@@ -1252,16 +1078,5 @@ mod tests {
         );
         assert_eq!(exact_capture_totals(&exact, &missing), None);
         assert_eq!(exact_capture_totals(&missing, &exact), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_symlink_to_a_container_socket_is_not_an_agent_socket() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let docker = dir.path().join("docker.sock");
-        let _listener = std::os::unix::net::UnixListener::bind(&docker).expect("bind");
-        let link = dir.path().join("agent.sock");
-        std::os::unix::fs::symlink(&docker, &link).expect("symlink");
-        assert!(!is_agent_socket(&link));
     }
 }

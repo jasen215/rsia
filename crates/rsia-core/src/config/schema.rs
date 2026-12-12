@@ -231,6 +231,9 @@ pub struct DeploymentConfig {
     pub context_budget: Option<ContextBudgetTable>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<crate::sandbox::SandboxTable>,
+    /// The optional `[ssh]` table: operator-registered host profiles (spec 259 §5.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<super::ssh::SshProfileTable>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

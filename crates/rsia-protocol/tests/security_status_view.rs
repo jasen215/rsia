@@ -1,7 +1,7 @@
 use rsia_protocol::methods::views::{
-    BridgeStatusView, EnforcementView, McpServerState, McpServerStatusView, NetworkEgressView,
-    NetworkProxyStatusView, SandboxBackendView, SandboxDimensionsView, SandboxPreferenceView,
-    SandboxStatusView, ScratchTmpView,
+    BridgeStatusView, EnforcementView, HostCapabilityState, HostSshStatusView, McpServerState,
+    McpServerStatusView, NetworkEgressView, NetworkProxyStatusView, SandboxBackendView,
+    SandboxDimensionsView, SandboxPreferenceView, SandboxStatusView, ScratchTmpView,
 };
 use rsia_protocol::{
     ApprovalPolicy, SandboxMode, SecurityStatusView, SessionPostureView, Timestamp, WorkspaceTrust,
@@ -10,6 +10,7 @@ use rsia_protocol::{
 #[test]
 fn the_sandbox_field_is_omitted_when_absent() {
     let view = SecurityStatusView {
+        host_ssh: None,
         engaged: false,
         scope: rsia_protocol::EstopScope::Global,
         since: None,
@@ -146,6 +147,7 @@ fn an_absent_bridge_is_not_serialized() {
 #[test]
 fn the_mcp_field_is_omitted_when_absent_and_serializes_snake_case_when_present() {
     let absent = SecurityStatusView {
+        host_ssh: None,
         engaged: false,
         scope: rsia_protocol::EstopScope::Global,
         since: None,
@@ -158,6 +160,7 @@ fn the_mcp_field_is_omitted_when_absent_and_serializes_snake_case_when_present()
     assert!(!serde_json::to_string(&absent).unwrap().contains("mcp"));
 
     let present = SecurityStatusView {
+        host_ssh: None,
         mcp: Some(vec![McpServerStatusView {
             name: "github".into(),
             state: McpServerState::Starting,
@@ -194,6 +197,7 @@ fn a_server_needing_login_serializes_as_auth_required() {
 #[test]
 fn posture_is_omitted_when_absent() {
     let view = SecurityStatusView {
+        host_ssh: None,
         engaged: false,
         scope: rsia_protocol::EstopScope::Global,
         since: None,
@@ -209,6 +213,7 @@ fn posture_is_omitted_when_absent() {
 #[test]
 fn posture_roundtrips_the_frozen_values() {
     let view = SecurityStatusView {
+        host_ssh: None,
         engaged: false,
         scope: rsia_protocol::EstopScope::Global,
         since: None,
@@ -240,6 +245,7 @@ fn posture_roundtrips_the_frozen_values() {
 #[test]
 fn posture_reports_the_frozen_trust_and_old_payloads_default_untrusted() {
     let view = SecurityStatusView {
+        host_ssh: None,
         engaged: false,
         scope: rsia_protocol::EstopScope::Global,
         since: None,
@@ -275,4 +281,39 @@ fn an_old_status_payload_without_posture_still_deserializes() {
     let json = serde_json::json!({"engaged": false, "scope": "global"});
     let view: SecurityStatusView = serde_json::from_value(json).unwrap();
     assert_eq!(view.posture, None);
+}
+
+#[test]
+fn host_ssh_is_omitted_when_absent_and_uses_snake_case_when_present() {
+    let absent = SecurityStatusView {
+        host_ssh: None,
+        engaged: false,
+        scope: rsia_protocol::EstopScope::Global,
+        since: None,
+        reason: None,
+        sandbox: None,
+        mcp: None,
+        permissions: None,
+        posture: None,
+    };
+    let json = serde_json::to_value(&absent).unwrap();
+    assert!(json.get("host_ssh").is_none(), "{json}");
+
+    let mut present = absent;
+    present.host_ssh = Some(HostSshStatusView {
+        host_git_ssh: HostCapabilityState::Available,
+        host_bare_ssh: HostCapabilityState::Available,
+        sandbox_git_https: HostCapabilityState::Available,
+        sandbox_ssh: HostCapabilityState::Denied,
+        execution_target: "host".into(),
+        authentication_refs: vec!["host_identity_file".into()],
+        reasons: vec!["sandbox_ssh_denied_by_policy".into()],
+    });
+    let json = serde_json::to_value(&present).unwrap();
+    assert_eq!(json["host_ssh"]["host_git_ssh"], "available");
+    assert_eq!(json["host_ssh"]["sandbox_ssh"], "denied");
+    assert_eq!(json["host_ssh"]["execution_target"], "host");
+
+    let round: SecurityStatusView = serde_json::from_value(json).unwrap();
+    assert_eq!(round, present);
 }

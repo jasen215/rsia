@@ -1347,7 +1347,26 @@ mod tests {
             .dispatch("security.status", json!({}), &conn)
             .await
             .unwrap();
-        assert_eq!(status, json!({"engaged": false, "scope": "global"}));
+        assert_eq!(
+            status,
+            json!({
+                "engaged": false,
+                "scope": "global",
+                "host_ssh": {
+                    "host_git_ssh": "unavailable",
+                    "host_bare_ssh": "unavailable",
+                    "sandbox_git_https": "available",
+                    "sandbox_ssh": "denied",
+                    "execution_target": "host",
+                    "authentication_refs": ["host_identity_file"],
+                    "reasons": [
+                        "ssh_host_profile_missing",
+                        "git_https_provided_by_sandbox",
+                        "sandbox_ssh_denied_by_policy"
+                    ]
+                }
+            })
+        );
     }
 
     #[tokio::test]
