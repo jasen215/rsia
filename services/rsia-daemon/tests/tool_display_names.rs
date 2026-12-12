@@ -9,12 +9,13 @@ use rsia_core::tools::{builtin_tool_specs, meta_tool_specs};
 use rsia_ui_model::tool::display_name;
 
 /// The display names spec 239 §3.3 gives a summary row, one per tool.
-const KNOWN_DISPLAY_NAMES: [&str; 20] = [
+const KNOWN_DISPLAY_NAMES: [&str; 21] = [
     "read",
     "list",
     "write",
     "edit",
     "bash",
+    "ssh",
     "todo",
     "skill_manage",
     "memory_write",
@@ -40,7 +41,7 @@ fn every_registered_tool_maps_both_spellings_to_one_known_display_name() {
         .collect();
     assert_eq!(
         specs.len(),
-        20,
+        21,
         "the catalog and the display table must agree on size"
     );
 

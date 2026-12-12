@@ -12,6 +12,7 @@ pub mod registry;
 pub(crate) mod remediation;
 pub mod schema;
 pub mod shell;
+pub mod ssh;
 pub mod task;
 pub mod todo;
 pub mod turn;
@@ -30,6 +31,7 @@ pub use registry::{ToolRegistry, ToolView, VisibleTools};
 pub use schema::{
     ArgsViolation, SchemaViolation, validate_args, validate_call_args, validate_tool_schema,
 };
+pub use ssh::{SSH_EXEC_ID, SSH_EXEC_NAME, ssh_exec_spec};
 pub use task::{
     TASK_COMPLETE_DESCRIPTION, TASK_COMPLETE_DESCRIPTION_VERSION, TASK_COMPLETE_ID,
     TASK_COMPLETE_NAME, TASK_DELEGATE_DESCRIPTION, TASK_DELEGATE_DESCRIPTION_VERSION,

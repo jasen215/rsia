@@ -14,10 +14,13 @@ use rsia_core::tools::fs::FsToolProvider;
 use rsia_core::tools::goal::{GOAL_CREATE_ID, GOAL_READ_ID, GOAL_UPDATE_ID, GoalToolFacts};
 use rsia_core::tools::policy::ToolDispatch;
 use rsia_core::tools::shell::{SHELL_EXEC_ID, ShellToolProvider};
+use rsia_core::tools::ssh::{SSH_EXEC_ID, SshExecToolProvider};
 use rsia_core::tools::task::{TASK_COMPLETE_ID, TASK_DELEGATE_ID};
 use rsia_core::tools::todo::TODO_WRITE_ID;
 use rsia_core::tools::{META_DESCRIBE_ID, META_SEARCH_ID, TurnToolSet};
-use rsia_extension::{CallCtx, SeamFuture, SkillSnapshot, ToolCall, ToolError, ToolResult};
+use rsia_extension::{
+    CallCtx, SeamFuture, SkillSnapshot, ToolCall, ToolError, ToolProvider, ToolResult,
+};
 use rsia_protocol::{SessionId, ToolCallId};
 
 use crate::cron::CronService;
@@ -46,6 +49,7 @@ struct MetaDescribeArgs {
 pub(crate) struct BuiltinDispatch {
     pub(crate) fs: Arc<FsToolProvider>,
     pub(crate) shell: Arc<ShellToolProvider>,
+    pub(crate) ssh: Arc<SshExecToolProvider>,
     pub(crate) skills: Arc<SkillSnapshot>,
     pub(crate) memory: Arc<MemoryTool>,
     pub(crate) todo: Arc<TodoTool>,
@@ -67,6 +71,7 @@ impl BuiltinDispatch {
     pub(crate) fn new(
         fs: Arc<FsToolProvider>,
         shell: Arc<ShellToolProvider>,
+        ssh: Arc<SshExecToolProvider>,
         skills: Arc<SkillSnapshot>,
         memory_store: Arc<MemoryStore>,
         todo_store: Arc<TodoWriteStore>,
@@ -104,6 +109,7 @@ impl BuiltinDispatch {
         Self {
             fs,
             shell,
+            ssh,
             skills,
             memory,
             todo,
@@ -204,6 +210,7 @@ impl ToolDispatch for BuiltinDispatch {
             }
             match id {
                 SHELL_EXEC_ID => self.shell.invoke_with_roots(call, ctx, roots).await,
+                SSH_EXEC_ID => self.ssh.invoke(call, ctx).await,
                 MEMORY_WRITE_ID => self.memory.execute(call, ctx),
                 TODO_WRITE_ID => self.todo.execute(call, ctx),
                 GOAL_CREATE_ID | GOAL_READ_ID | GOAL_UPDATE_ID => self.goal.execute(call, ctx),

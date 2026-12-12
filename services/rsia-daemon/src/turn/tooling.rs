@@ -76,8 +76,11 @@ use crate::turn::tooling_hooks::{
 
 mod group;
 mod policy;
+mod ssh;
+mod visible;
 
 use self::policy::{DaemonPolicyHook, WriteAuthorizationGate};
+use self::visible::fresh_visible;
 use crate::workspace_lease::{RootLease, WorkspaceLeases};
 use crate::write_authorization::WriteAuthorizationService;
 
@@ -758,6 +761,8 @@ pub async fn build_turn_tooling(
     let shell_preconditions = ShellPreExecution::from_config(&shell_config);
     let shell = Arc::new(ShellToolProvider::new(shell_config));
 
+    let ssh = self::ssh::build(&deps, context, &generation.roots);
+
     let policy = turn_tool_policy(
         build,
         binding,
@@ -777,14 +782,21 @@ pub async fn build_turn_tooling(
         WorkspaceRoots::new(roots.clone()),
         PathDenySet::from_environment(deps.permissions.data_root(), deps.permissions.home()),
     ));
-    let hook = Arc::new(DaemonPolicyHook::new(fs_hook, shell_hook, authorization));
+    let hook = Arc::new(DaemonPolicyHook::new(
+        fs_hook,
+        shell_hook,
+        ssh.hook,
+        authorization,
+    ));
     let preconditions = Arc::new(DaemonPreExecution {
         shell: shell_preconditions,
+        ssh: ssh.precondition,
     });
     let skills = Arc::new(build.frozen.skills.clone());
     let dispatch = Arc::new(BuiltinDispatch::new(
         Arc::clone(&fs),
         Arc::clone(&shell),
+        ssh.provider,
         Arc::clone(&skills),
         Arc::clone(deps.memory),
         Arc::clone(deps.todo_store),
@@ -873,21 +885,6 @@ pub fn turn_tool_policy(
         deps.parent_tool_policy_hash.clone(),
         group_profile,
     )
-}
-
-/// Selects the builtin visible set through a throwaway registry.
-fn fresh_visible(view: &ToolView) -> Result<Vec<ToolSpec>, ToolingError> {
-    let host = Arc::new(rsia_extension::RegistrationHost::new(0));
-    let registry = ToolRegistry::new(host);
-    let _registration = registry
-        .register_provider(
-            "builtin",
-            Arc::new(BuiltinToolProvider::new(
-                rsia_core::tools::builtin_tool_specs(),
-            )),
-        )
-        .map_err(|error| ToolingError::Registration(error.to_string()))?;
-    Ok(registry.visible(view).specs)
 }
 
 #[cfg(test)]

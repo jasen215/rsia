@@ -23,8 +23,8 @@ fn the_five_cron_tools_are_builtin_and_visible() {
     let specs = builtin_tool_specs();
     assert_eq!(
         specs.len(),
-        18,
-        "thirteen former builtins plus five cron tools"
+        19,
+        "fourteen former builtins plus five cron tools"
     );
     let cron: Vec<_> = specs
         .iter()

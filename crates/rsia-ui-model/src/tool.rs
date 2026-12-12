@@ -18,12 +18,13 @@ use crate::project::ARGS_SUMMARY_MAX_BYTES;
 ///
 /// The order follows `builtin_tool_specs()` plus `meta_tool_specs()`
 /// (`crates/rsia-core/src/tools/builtin.rs`); correctness does not depend on it.
-const DISPLAY_NAMES: [(&str, &str); 20] = [
+const DISPLAY_NAMES: [(&str, &str); 21] = [
     ("fs_read", "read"),
     ("fs_list", "list"),
     ("fs_write", "write"),
     ("fs_edit", "edit"),
     ("shell_exec", "bash"),
+    ("ssh_exec", "ssh"),
     ("skill_manage", "skill_manage"),
     ("memory_write", "memory_write"),
     ("todo_write", "todo"),
@@ -90,6 +91,7 @@ pub fn args_summary(tool: &str, args: &Value) -> String {
         "read" => read_summary(args),
         "list" | "write" | "edit" => field_text(args, "path"),
         "bash" => bash_summary(args),
+        "ssh" => ssh_summary(args),
         "todo" => todo_summary(args),
         "skill_manage" => skill_summary(args),
         "memory_write" => field_text(args, "action"),
@@ -153,6 +155,27 @@ fn read_summary(args: &Value) -> String {
 
 fn bash_summary(args: &Value) -> String {
     crate::project::bash_command(args)
+}
+
+fn ssh_summary(args: &Value) -> String {
+    let host = string_field(args, "host").unwrap_or_default();
+    let command = args
+        .get("command")
+        .and_then(Value::as_array)
+        .map(|argv| {
+            argv.iter()
+                .take(2)
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    match (host.is_empty(), command.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => command,
+        (false, true) => host.to_string(),
+        (false, false) => format!("{host} {command}"),
+    }
 }
 
 fn skill_summary(args: &Value) -> String {
