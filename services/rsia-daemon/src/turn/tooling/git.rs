@@ -9,9 +9,18 @@ use rsia_core::tools::git::{
     GitPushArgs, GitPushAuditRecord, GitPushAuditSink, GitPushDecision, GitPushFreeze, GitPushTool,
 };
 use rsia_core::tools::policy::{Access, ApprovalContext, ApprovalNeed, ApprovalReason, PathCheck};
-use rsia_extension::{ClientEnv, ToolCall};
+use rsia_extension::{ClientEnv, GitAuthor, ToolCall};
+use rsia_protocol::AgentId;
 
 use crate::log::DaemonLog;
+
+/// The git identity configured for one agent, if any.
+pub(crate) fn agent_git_author(deployment: &DeploymentConfig, agent: AgentId) -> Option<GitAuthor> {
+    deployment
+        .agents
+        .get(&agent)
+        .and_then(|config| config.git_author.clone())
+}
 
 /// The approval reason code every `git.push` prompt carries.
 const GIT_PUSH_APPROVAL_CODE: &str = "git_push";

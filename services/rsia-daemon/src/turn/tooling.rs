@@ -42,8 +42,7 @@ use rsia_core::turn::{
 };
 use rsia_extension::tool::output::{RedactionMode, SourceKind};
 use rsia_extension::{
-    Capability, ClientEnv, GitAuthor, Limits, SeamFuture, ToolCall, ToolError, ToolId, ToolSource,
-    ToolSpec,
+    Capability, ClientEnv, Limits, SeamFuture, ToolCall, ToolError, ToolId, ToolSource, ToolSpec,
 };
 use rsia_protocol::{
     AgentId, ApprovalPolicy, BlobRef, ConversationKey, ErrorCode, ErrorObject, SessionId, TurnId,
@@ -75,11 +74,13 @@ use crate::turn::tooling_hooks::{
 };
 
 mod git;
+mod git_fetch;
 mod group;
 mod policy;
 mod ssh;
 mod visible;
 
+use self::git::agent_git_author;
 use self::policy::{DaemonPolicyHook, WriteAuthorizationGate};
 use self::visible::fresh_visible;
 use crate::workspace_lease::{RootLease, WorkspaceLeases};
@@ -87,14 +88,6 @@ use crate::write_authorization::WriteAuthorizationService;
 
 /// The approval timeout a client-origin turn freezes.
 const APPROVAL_TIMEOUT_MS: u64 = DEFAULT_APPROVAL_TIMEOUT_MS;
-
-/// The git identity configured for one agent, if any.
-fn agent_git_author(deployment: &DeploymentConfig, agent: AgentId) -> Option<GitAuthor> {
-    deployment
-        .agents
-        .get(&agent)
-        .and_then(|config| config.git_author.clone())
-}
 
 /// Everything the constructor reads from the daemon.
 pub struct ToolingDeps<'a> {
@@ -615,6 +608,7 @@ pub async fn build_turn_tooling(
 
     let git = git::GitTooling::build(deps.deployment, &cwd, deps.client_env.clone(), deps.log)
         .map_err(|error| ToolingError::GitRemotes(error.to_string()))?;
+    let git_fetch = git_fetch::build(&deps, &cwd, &roots, context.session_id())?;
 
     let audit = Arc::new(DaemonSandboxAudit {
         log: Arc::clone(deps.log),
@@ -794,11 +788,13 @@ pub async fn build_turn_tooling(
         shell_hook,
         ssh.hook,
         git.hook,
+        git_fetch.hook,
         authorization,
     ));
     let preconditions = Arc::new(DaemonPreExecution {
         shell: shell_preconditions,
         ssh: ssh.precondition,
+        git_fetch: git_fetch.pre,
     });
     let skills = Arc::new(build.frozen.skills.clone());
     let dispatch = Arc::new(BuiltinDispatch::new(
@@ -806,6 +802,7 @@ pub async fn build_turn_tooling(
         Arc::clone(&shell),
         ssh.provider,
         Arc::clone(&git.tool),
+        Arc::clone(&git_fetch.tool),
         Arc::clone(&skills),
         Arc::clone(deps.memory),
         Arc::clone(deps.todo_store),

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use rsia_core::context::skill_tool::SKILL_MANAGE_ID;
 use rsia_core::permissions::EffectiveRoots;
 use rsia_core::tools::fs::{FS_EDIT_ID, FS_WRITE_ID, FsRoots, write::FsWritePolicyHook};
-use rsia_core::tools::git::GIT_PUSH_ID;
+use rsia_core::tools::git::{GIT_FETCH_ID, GIT_PUSH_ID, GitFetchPolicyHook};
 use rsia_core::tools::policy::{
     ApprovalContext, ApprovalNeed, ApprovalReason, ApprovalRequestMeta, HookFacts, PathCheck,
     PolicyError, ToolPolicyHook,
@@ -216,6 +216,7 @@ pub(crate) struct DaemonPolicyHook {
     shell: ShellPolicyHook,
     ssh: SshExecPolicyHook,
     git: GitPolicyHook,
+    git_fetch: GitFetchPolicyHook,
     authorization: WriteAuthorizationGate,
 }
 
@@ -226,6 +227,7 @@ impl DaemonPolicyHook {
         shell: ShellPolicyHook,
         ssh: SshExecPolicyHook,
         git: GitPolicyHook,
+        git_fetch: GitFetchPolicyHook,
         authorization: WriteAuthorizationGate,
     ) -> Self {
         Self {
@@ -233,6 +235,7 @@ impl DaemonPolicyHook {
             shell,
             ssh,
             git,
+            git_fetch,
             authorization,
         }
     }
@@ -252,6 +255,7 @@ impl ToolPolicyHook for DaemonPolicyHook {
             SHELL_EXEC_ID => self.shell.approval_need(call, ctx),
             SSH_EXEC_ID => self.ssh.approval_need(call, ctx),
             GIT_PUSH_ID => self.git.approval_need(),
+            GIT_FETCH_ID => self.git_fetch.approval_need(call, ctx),
             _ => ApprovalNeed::NotRequired,
         }
     }
@@ -266,6 +270,7 @@ impl ToolPolicyHook for DaemonPolicyHook {
             SHELL_EXEC_ID => self.shell.path_checks(call, ctx),
             SSH_EXEC_ID => self.ssh.path_checks(call, ctx),
             GIT_PUSH_ID => self.git.path_checks(call),
+            GIT_FETCH_ID => self.git_fetch.path_checks(call, ctx),
             other => fs_path_checks(other, call).unwrap_or_default(),
         }
     }
@@ -301,6 +306,7 @@ impl ToolPolicyHook for DaemonPolicyHook {
                 command: None,
                 command_display: None,
             },
+            GIT_FETCH_ID => self.git_fetch.approval_context(call, ctx),
             _ => ApprovalContext::not_required(),
         }
     }
@@ -321,6 +327,7 @@ impl ToolPolicyHook for DaemonPolicyHook {
             SHELL_EXEC_ID => self.shell.approval_context_with_roots(call, ctx, roots),
             SSH_EXEC_ID => self.ssh.approval_context_with_roots(call, ctx, roots),
             GIT_PUSH_ID => self.git.approval_context(call, roots),
+            GIT_FETCH_ID => self.git_fetch.approval_context_with_roots(call, ctx, roots),
             _ => self.approval_context(call, ctx),
         }
     }
@@ -339,6 +346,12 @@ impl ToolPolicyHook for DaemonPolicyHook {
             GIT_PUSH_ID => HookFacts {
                 context: self.approval_context_with_roots(call, ctx, roots),
                 paths: self.path_checks(call, ctx),
+                containment: None,
+                rule_ids: Vec::new(),
+            },
+            GIT_FETCH_ID => HookFacts {
+                context: self.git_fetch.approval_context_with_roots(call, ctx, roots),
+                paths: self.git_fetch.path_checks(call, ctx),
                 containment: None,
                 rule_ids: Vec::new(),
             },
@@ -385,7 +398,10 @@ mod tests {
         FsToolConfig, ReadRecord, ReadRecordStore, ReadStoreError, SinkError, WriteLease,
         WriteLocks,
     };
-    use rsia_core::tools::git::{GitPushFreeze, GitPushTool, NoopGitPushAudit};
+    use rsia_core::tools::git::{
+        GitFetchFreeze, GitFetchTool, GitFetchToolConfig, GitPushFreeze, GitPushTool,
+        NoopGitFetchAudit, NoopGitPushAudit,
+    };
     use rsia_core::tools::output::default_policy;
     use rsia_core::tools::policy::{Access, PolicyClock};
     use rsia_core::tools::shell::{
@@ -658,17 +674,32 @@ mod tests {
             redaction: default_policy(SourceKind::Terminal, RedactionMode::Sentinel),
         };
         let git_tool = Arc::new(GitPushTool::new(
-            git_remotes,
+            git_remotes.clone(),
             gate.cwd.clone(),
             None,
             Arc::new(GitPushFreeze::default()),
             Arc::new(NoopGitPushAudit),
+        ));
+        let fetch_config = Arc::new(GitFetchToolConfig {
+            remotes: Arc::new(git_remotes),
+            cwd: gate.cwd.clone(),
+            git: Some(PathBuf::from("/usr/bin/git")),
+            ssh: Some(PathBuf::from("/usr/bin/ssh")),
+            platform_supported: true,
+            write_roots: vec![gate.cwd.clone()],
+            session_id: gate.session,
+            audit: Arc::new(NoopGitFetchAudit),
+        });
+        let git_fetch = Arc::new(GitFetchTool::new(
+            Arc::clone(&fetch_config),
+            Arc::new(GitFetchFreeze::default()),
         ));
         DaemonPolicyHook::new(
             FsWritePolicyHook::from_config(&fs_config),
             ShellPolicyHook::from_config(&shell_config),
             SshExecPolicyHook::from_config(Arc::new(ssh_config)),
             GitPolicyHook::new(git_tool),
+            rsia_core::tools::git::GitFetchPolicyHook::new(fetch_config, git_fetch),
             gate,
         )
     }

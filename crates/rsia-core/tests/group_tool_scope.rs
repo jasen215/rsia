@@ -33,6 +33,7 @@ fn visible_ids() -> Vec<ToolId> {
         "skill.manage",
         "memory.write",
         "todo.write",
+        "git.fetch",
         "git.push",
     ]
     .into_iter()
@@ -76,6 +77,7 @@ fn inherit_removes_the_three_group_excluded_ids() {
             "shell.exec",
             "skill.manage",
             "todo.write",
+            "git.fetch",
         ]
     );
 

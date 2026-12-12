@@ -14,6 +14,7 @@ use rsia_core::sandbox::{SandboxAuditEvent, SandboxAuditSink};
 use rsia_core::tools::fs::{
     FS_EDIT_ID, FS_LIST_ID, FS_READ_ID, FsEditArgs, FsListArgs, FsReadArgs,
 };
+use rsia_core::tools::git::{GIT_FETCH_ID, GitFetchPreExecution};
 use rsia_core::tools::policy::{
     Access, ApprovalAllowedFacts, ApprovalRequestFacts, DispatchBudget, PathCheck, PolicyClock,
     PolicyError, PolicyObserver, PreExecutionPolicy,
@@ -347,6 +348,7 @@ impl SshAuditSink for DaemonSshAuditSink {
 pub(crate) struct DaemonPreExecution {
     pub(crate) shell: ShellPreExecution,
     pub(crate) ssh: SshExecPreExecution,
+    pub(crate) git_fetch: GitFetchPreExecution,
 }
 
 impl PreExecutionPolicy for DaemonPreExecution {
@@ -359,6 +361,7 @@ impl PreExecutionPolicy for DaemonPreExecution {
         match call.tool_id.as_str() {
             SHELL_EXEC_ID => self.shell.check(call, spec, ctx),
             SSH_EXEC_ID => self.ssh.check(call, spec, ctx),
+            GIT_FETCH_ID => self.git_fetch.check(call, spec, ctx),
             _ => Ok(()),
         }
     }
@@ -373,6 +376,7 @@ impl PreExecutionPolicy for DaemonPreExecution {
         match call.tool_id.as_str() {
             SHELL_EXEC_ID => self.shell.check_with_roots(call, spec, ctx, roots),
             SSH_EXEC_ID => self.ssh.check_with_roots(call, spec, ctx, roots),
+            GIT_FETCH_ID => self.git_fetch.check_with_roots(call, spec, ctx, roots),
             _ => self.check(call, spec, ctx),
         }
     }
