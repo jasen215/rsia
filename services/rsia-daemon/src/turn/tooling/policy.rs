@@ -637,7 +637,7 @@ mod tests {
         trust: WorkspaceTrust,
         local_operator: bool,
         preset: &str,
-        git_remotes: BTreeMap<String, ResolvedGitRemote>,
+        git_remotes: BTreeMap<String, rsia_core::tools::git::HostGitRemote>,
     ) -> DaemonPolicyHook {
         let gate = world.gate(trust, local_operator, preset);
         let fs_config = FsToolConfig {
@@ -702,6 +702,64 @@ mod tests {
             rsia_core::tools::git::GitFetchPolicyHook::new(fetch_config, git_fetch),
             gate,
         )
+    }
+
+    fn discovered_remote() -> rsia_core::tools::git::HostGitRemote {
+        let endpoint = rsia_core::tools::git::GitEndpoint {
+            url: GitUrl {
+                text: "git@github.test:owner/repo.git".into(),
+                host: "github.test".into(),
+                port: 22,
+                user: "git".into(),
+                path: "owner/repo.git".into(),
+            },
+            destination: rsia_core::tools::git::GitDestination::Effective(
+                rsia_core::tools::git::SshDestination {
+                    alias: "github.test".into(),
+                    hostname: "github.com".into(),
+                    user: "git".into(),
+                    port: 2222,
+                    config_hash: "03ada86a".into(),
+                    home: PathBuf::from("/home/test"),
+                },
+            ),
+        };
+        rsia_core::tools::git::HostGitRemote::discovered(
+            "origin".into(),
+            rsia_core::tools::git::EndpointState::Ready(endpoint.clone()),
+            rsia_core::tools::git::EndpointState::Ready(endpoint),
+        )
+    }
+
+    #[test]
+    fn a_discovered_fetch_requires_approval_in_the_daemon_hook() {
+        let world = World::new(false);
+        let hook = daemon_hook_for(
+            &world,
+            WorkspaceTrust::Trusted,
+            true,
+            WORKSPACE_WRITE_SCOPE,
+            BTreeMap::from([("origin".into(), discovered_remote())]),
+        );
+        let ctx = turn_context();
+        let roots = effective_roots(&world);
+        let call = ToolCall::new(
+            ToolCallId::new(),
+            ToolId::new("git.fetch").expect("a static tool id"),
+            serde_json::json!({"operation": "fetch", "repo": ".", "remote": "origin"}),
+        );
+        let facts = hook.hook_facts(&call, &ctx, &roots);
+        assert!(
+            matches!(
+                facts.context.need,
+                ApprovalNeed::Required {
+                    rememberable: false,
+                    ..
+                }
+            ),
+            "{:?}",
+            facts.context.need
+        );
     }
 
     /// The workspace roots one `hook_facts` call carries.
@@ -1136,28 +1194,31 @@ mod tests {
                 .expect("the host git runs");
             assert!(status.success(), "git {args:?} failed");
         }
-        let remotes = BTreeMap::from([(
-            "origin".to_owned(),
-            ResolvedGitRemote {
-                id: "origin".into(),
-                url: GitUrl {
-                    text: "git@github.com:owner/repo.git".into(),
-                    host: "github.com".into(),
-                    port: 22,
-                    user: "git".into(),
-                    path: "owner/repo.git".into(),
+        let remotes = rsia_core::tools::git::merge_remotes(
+            BTreeMap::from([(
+                "origin".to_owned(),
+                ResolvedGitRemote {
+                    id: "origin".into(),
+                    url: GitUrl {
+                        text: "git@github.com:owner/repo.git".into(),
+                        host: "github.com".into(),
+                        port: 22,
+                        user: "git".into(),
+                        path: "owner/repo.git".into(),
+                    },
+                    ssh_host: ResolvedSshHost {
+                        id: "github".into(),
+                        address: "github.com".into(),
+                        user: "git".into(),
+                        port: 22,
+                        identity_file: PathBuf::from("/keys/id_ed25519"),
+                        known_hosts: PathBuf::from("/keys/known_hosts"),
+                        timeout_ms: 30_000,
+                    },
                 },
-                ssh_host: ResolvedSshHost {
-                    id: "github".into(),
-                    address: "github.com".into(),
-                    user: "git".into(),
-                    port: 22,
-                    identity_file: PathBuf::from("/keys/id_ed25519"),
-                    known_hosts: PathBuf::from("/keys/known_hosts"),
-                    timeout_ms: 30_000,
-                },
-            },
-        )]);
+            )]),
+            BTreeMap::new(),
+        );
         let hook = daemon_hook_for(
             &world,
             WorkspaceTrust::Untrusted,

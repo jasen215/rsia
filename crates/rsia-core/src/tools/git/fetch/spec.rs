@@ -20,7 +20,7 @@ pub struct GitFetchArgs {
     pub operation: String,
     /// The checkout root, or the destination of a clone.
     pub repo: String,
-    /// A configured remote id from `[git.remotes]`.
+    /// A configured or automatically discovered remote id.
     pub remote: String,
     /// The optional short branch name under `refs/heads/`.
     #[serde(default)]
@@ -115,13 +115,15 @@ pub fn git_fetch_spec() -> ToolSpec {
 
 /// The model-visible description.
 const DESCRIPTION: &str = "\
-Read a configured Git remote from the host over SSH. Use operation=fetch to \
+Read a Git remote from the host over SSH. Use operation=fetch to \
 fetch one branch into refs/remotes/<remote>/<branch>, operation=ls_remote to \
-list remote refs, or operation=clone to create a new checkout inside a \
-writable workspace root. The remote must be an id declared under [git.remotes]; \
-never pass a URL. The host uses the operator-registered SSH identity file and \
-does not use an agent, user SSH config, repository hooks, url.*.insteadOf, or \
-credential helpers. Push with git.push instead.";
+list remote refs, or operation=clone to create a checkout inside a writable \
+workspace root. The remote may be declared under [git.remotes] or discovered \
+from the repository and host OpenSSH config; never pass a URL. A declared \
+remote uses the operator-registered identity file. A discovered remote uses \
+the host OpenSSH config and needs per-call approval. Neither uses an agent, \
+hooks, url.*.insteadOf, or credential helpers. Push with git.push \
+instead.";
 
 #[cfg(test)]
 mod tests {

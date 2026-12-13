@@ -16,7 +16,8 @@ use rsia_core::domain::WorkspaceRoot;
 use rsia_core::host_ssh::resolve_ssh;
 use rsia_core::permissions::EffectiveRoots;
 use rsia_core::tools::git::{
-    GitFetchArgs, GitFetchFreeze, GitFetchTool, GitFetchToolConfig, NoopGitFetchAudit,
+    GitFetchArgs, GitFetchFreeze, GitFetchTool, GitFetchToolConfig, HostGitRemote,
+    NoopGitFetchAudit,
 };
 use rsia_extension::{CallCtx, CancelToken, Limits, ToolCall, ToolId, ToolResult};
 use rsia_protocol::{RootMode, SessionId, ToolCallId};
@@ -133,7 +134,7 @@ fn writable(workspace: &Path) -> EffectiveRoots {
 
 fn tool(remote: ResolvedGitRemote, cwd: &Path, temp_base: PathBuf) -> GitFetchTool {
     let config = Arc::new(GitFetchToolConfig {
-        remotes: Arc::new([(remote.id.clone(), remote)].into()),
+        remotes: Arc::new([(remote.id.clone(), HostGitRemote::configured(remote))].into()),
         cwd: cwd.to_path_buf(),
         git: Some(git()),
         ssh: resolve_ssh(),
@@ -350,7 +351,7 @@ async fn no_agent_or_key_content_reaches_the_environment_or_result() {
         },
     };
     let mut config = GitFetchToolConfig {
-        remotes: Arc::new([(remote.id.clone(), remote)].into()),
+        remotes: Arc::new([(remote.id.clone(), HostGitRemote::configured(remote))].into()),
         cwd: workspace.clone(),
         git: Some(git()),
         ssh: Some(fake),

@@ -12,15 +12,15 @@ use std::time::Instant;
 use rsia_extension::{CallCtx, ToolCall, ToolError, ToolResult};
 use rsia_protocol::ToolCallId;
 
-use crate::config::ResolvedGitRemote;
-use crate::host_ssh::{HostErrorCategory, HostExecutionStatus, git_ssh_command};
+use crate::host_ssh::{HostErrorCategory, HostExecutionStatus};
 use crate::permissions::EffectiveRoots;
 use crate::tools::git::plan::writable_roots;
+use crate::tools::git::remote::{GitDirection, GitEndpoint, HostGitRemote, RemoteRefusal};
 
 use super::audit::{GitFetchAuditRecord, GitFetchAuditSink};
 use super::exec::{RunError, fetch_environment, init_temp_gitdir, prepare_temp_layout};
 use super::plan::{
-    GIT_FETCH_FAILED, GIT_NOT_A_REPOSITORY, GIT_NOT_CONFIGURED, GIT_TARGET_EXISTS,
+    GIT_FETCH_FAILED, GIT_NOT_A_REPOSITORY, GIT_NOT_CONFIGURED, GIT_TARGET_EXISTS, GIT_UNSUPPORTED,
     GitFetchDecision, GitFetchError, GitFetchFreeze, GitFetchPlan, RepoAccess, parse_operation,
     resolve_clone_target, resolve_existing_repo, resolve_timeout, validate_branch_syntax,
 };
@@ -32,8 +32,8 @@ use super::spec::{GIT_FETCH_ID, GitFetchArgs, GitFetchOperation};
 
 /// Everything the tool needs from the daemon and session.
 pub struct GitFetchToolConfig {
-    /// The configured remotes, keyed by id.
-    pub remotes: Arc<std::collections::BTreeMap<String, ResolvedGitRemote>>,
+    /// The configured and discovered remotes, keyed by id.
+    pub remotes: Arc<std::collections::BTreeMap<String, HostGitRemote>>,
     /// The session working directory.
     pub cwd: PathBuf,
     /// The resolved Git program, when one was found.
@@ -144,13 +144,19 @@ impl GitFetchTool {
         {
             return GitFetchDecision::Refused(error);
         }
-        let timeout_ms = match resolve_timeout(args.timeout_ms, &remote.ssh_host) {
+        let endpoint = match remote.endpoint(GitDirection::Fetch) {
+            Ok(endpoint) => endpoint.clone(),
+            Err(refusal) => return GitFetchDecision::Refused(refusal_error(refusal)),
+        };
+        let timeout_ms = match resolve_timeout(args.timeout_ms, endpoint.timeout_ms()) {
             Ok(timeout) => timeout,
             Err(error) => return GitFetchDecision::Refused(error),
         };
         match resolve_clone_target(&self.config.cwd, roots, &args.repo) {
             Ok(repo) => GitFetchDecision::Planned(GitFetchPlan {
-                remote: remote.clone(),
+                remote_id: remote.id.clone(),
+                source: remote.source,
+                endpoint,
                 repo,
                 branch: args.branch.clone(),
                 timeout_ms,
@@ -221,6 +227,9 @@ impl GitFetchTool {
                 ssh_host: "-".into(),
                 repo: args.repo.clone(),
                 approval: "not_required",
+                source: "configured",
+                url: None,
+                discovery: None,
             };
             return Ok(self.finish_error(
                 call_id,
@@ -236,12 +245,44 @@ impl GitFetchTool {
                 started_at,
             ));
         };
+        let endpoint = match remote.endpoint(GitDirection::Fetch) {
+            Ok(endpoint) => endpoint,
+            Err(refusal) => {
+                let meta = Meta {
+                    operation: operation.as_str().into(),
+                    remote: remote.id.clone(),
+                    ssh_host: "-".into(),
+                    repo: args.repo.clone(),
+                    approval: "not_required",
+                    source: remote.source.as_str(),
+                    url: None,
+                    discovery: None,
+                };
+                return Ok(self.finish_error(
+                    call_id,
+                    ctx,
+                    meta,
+                    refusal_error(refusal),
+                    started,
+                    started_at,
+                ));
+            }
+        };
         let meta = Meta {
             operation: operation.as_str().into(),
             remote: remote.id.clone(),
-            ssh_host: remote.ssh_host.id.clone(),
+            ssh_host: endpoint.ssh_host_label().into(),
             repo: args.repo.clone(),
-            approval: "not_required",
+            approval: if remote.is_discovered() {
+                "required"
+            } else {
+                "not_required"
+            },
+            source: remote.source.as_str(),
+            url: endpoint
+                .discovery_facts()
+                .map(|_| endpoint.url.text.clone()),
+            discovery: endpoint.discovery_facts().cloned(),
         };
         if !self.config.platform_supported {
             return Ok(self.finish_error(
@@ -283,7 +324,7 @@ impl GitFetchTool {
                 return Ok(self.finish_error(call_id, ctx, meta, error, started, started_at));
             }
         };
-        let timeout_ms = match resolve_timeout(args.timeout_ms, &remote.ssh_host) {
+        let timeout_ms = match resolve_timeout(args.timeout_ms, endpoint.timeout_ms()) {
             Ok(timeout) => timeout,
             Err(error) => {
                 return Ok(self.finish_error(call_id, ctx, meta, error, started, started_at));
@@ -291,7 +332,7 @@ impl GitFetchTool {
         };
         let timeout_ms = timeout_ms.min(ctx.limits.timeout_ms.max(1));
         let write_roots = writable_roots(roots);
-        if let Some(error) = self.credential_error(remote, &write_roots) {
+        if let Some(error) = self.credential_error(endpoint, &write_roots) {
             return Ok(self.finish_error(call_id, ctx, meta, error, started, started_at));
         }
         let (Some(git), Some(ssh)) = (self.config.git.as_deref(), self.config.ssh.as_deref())
@@ -309,7 +350,7 @@ impl GitFetchTool {
                 started_at,
             ));
         };
-        let Some(ssh_command) = git_ssh_command(ssh, &remote.ssh_host) else {
+        let Some(ssh_command) = endpoint.ssh_command(ssh) else {
             return Ok(self.finish_error(
                 call_id,
                 ctx,
@@ -339,6 +380,7 @@ impl GitFetchTool {
                 match fetch_environment(
                     tmp.path(),
                     &ssh_command,
+                    endpoint.execution_home(tmp.path()),
                     host_path.as_deref(),
                     &self.allowed_protocols,
                     Some(&objects),
@@ -346,7 +388,7 @@ impl GitFetchTool {
                     Ok(environment) => {
                         run_fetch(
                             git,
-                            &remote.url.text,
+                            &endpoint.url.text,
                             &remote.id,
                             &repo,
                             branch,
@@ -364,6 +406,7 @@ impl GitFetchTool {
                 Ok(()) => match fetch_environment(
                     tmp.path(),
                     &ssh_command,
+                    endpoint.execution_home(tmp.path()),
                     host_path.as_deref(),
                     &self.allowed_protocols,
                     None,
@@ -371,7 +414,7 @@ impl GitFetchTool {
                     Ok(environment) => {
                         run_ls_remote(
                             git,
-                            &remote.url.text,
+                            &endpoint.url.text,
                             branch,
                             tmp.path(),
                             &environment,
@@ -403,17 +446,18 @@ impl GitFetchTool {
         started: Instant,
         started_at: u64,
     ) -> Result<ToolResult, ToolError> {
+        let remote = self.config.remotes.get(&args.remote);
         let mut meta = Meta {
             operation: "clone".into(),
             remote: args.remote.clone(),
-            ssh_host: self
-                .config
-                .remotes
-                .get(&args.remote)
-                .map(|remote| remote.ssh_host.id.clone())
-                .unwrap_or_else(|| "-".into()),
+            ssh_host: remote
+                .and_then(|remote| remote.endpoint(GitDirection::Fetch).ok())
+                .map_or_else(|| "-".into(), |endpoint| endpoint.ssh_host_label().into()),
             repo: args.repo.clone(),
             approval: "required",
+            source: remote.map_or("configured", |remote| remote.source.as_str()),
+            url: None,
+            discovery: None,
         };
         let Some(decision) = self.freeze.take(call_id) else {
             return Ok(self.finish_error(
@@ -449,8 +493,14 @@ impl GitFetchTool {
                 ));
             }
         };
-        meta.remote = plan.remote.id.clone();
-        meta.ssh_host = plan.remote.ssh_host.id.clone();
+        meta.remote = plan.remote_id.clone();
+        meta.ssh_host = plan.endpoint.ssh_host_label().into();
+        meta.source = plan.source.as_str();
+        meta.url = plan
+            .endpoint
+            .discovery_facts()
+            .map(|_| plan.endpoint.url.text.clone());
+        meta.discovery = plan.endpoint.discovery_facts().cloned();
         meta.repo = plan.repo.display().to_string();
         if !self.config.platform_supported {
             return Ok(self.finish_error(
@@ -529,7 +579,7 @@ impl GitFetchTool {
                 started_at,
             ));
         }
-        if let Some(error) = self.credential_error(&plan.remote, &write_roots) {
+        if let Some(error) = self.credential_error(&plan.endpoint, &write_roots) {
             return Ok(self.finish_error(call_id, ctx, meta, error, started, started_at));
         }
         let (Some(git), Some(ssh)) = (self.config.git.as_deref(), self.config.ssh.as_deref())
@@ -547,7 +597,7 @@ impl GitFetchTool {
                 started_at,
             ));
         };
-        let Some(ssh_command) = git_ssh_command(ssh, &plan.remote.ssh_host) else {
+        let Some(ssh_command) = plan.endpoint.ssh_command(ssh) else {
             return Ok(self.finish_error(
                 call_id,
                 ctx,
@@ -586,6 +636,7 @@ impl GitFetchTool {
             Ok(()) => match fetch_environment(
                 tmp.path(),
                 &ssh_command,
+                plan.endpoint.execution_home(tmp.path()),
                 std::env::var_os("PATH").as_deref(),
                 &self.allowed_protocols,
                 None,
@@ -636,26 +687,20 @@ impl GitFetchTool {
 
     fn credential_error(
         &self,
-        remote: &ResolvedGitRemote,
+        endpoint: &GitEndpoint,
         write_roots: &[PathBuf],
     ) -> Option<GitFetchError> {
-        let profile = &remote.ssh_host;
-        for check in [
-            profile.validate_files(),
-            profile.validate_outside(write_roots),
-        ] {
-            if let Err(error) = check {
-                return Some(
-                    GitFetchError::new(
-                        super::plan::GIT_CREDENTIAL_MISSING,
-                        HostErrorCategory::AuthenticationRequired,
-                        error.to_string(),
-                    )
-                    .field("ssh_host"),
-                );
-            }
-        }
-        None
+        endpoint
+            .validate_credentials(write_roots)
+            .err()
+            .map(|error| {
+                GitFetchError::new(
+                    super::plan::GIT_CREDENTIAL_MISSING,
+                    HostErrorCategory::AuthenticationRequired,
+                    error,
+                )
+                .field("ssh_host")
+            })
     }
 
     fn tempdir(&self) -> Result<tempfile::TempDir, GitFetchError> {
@@ -755,6 +800,7 @@ impl GitFetchTool {
 
     fn record_audit(&self, ctx: &CallCtx<'_>, meta: &Meta, outcome: &Outcome, started_at: u64) {
         let ended_at = now_ms();
+        let discovery = meta.discovery.as_ref();
         self.config.audit.record(&GitFetchAuditRecord {
             request_id: ctx
                 .tool_call_id
@@ -765,12 +811,23 @@ impl GitFetchTool {
             tool_id: GIT_FETCH_ID.into(),
             operation: meta.operation.clone(),
             remote: meta.remote.clone(),
+            source: meta.source.into(),
+            url: meta.url.clone(),
+            ssh_alias: discovery.map(|facts| facts.alias.clone()),
+            hostname: discovery.map(|facts| facts.hostname.clone()),
+            user: discovery.map(|facts| facts.user.clone()),
+            port: discovery.map(|facts| facts.port),
+            ssh_config_hash: discovery.map(|facts| facts.config_hash.clone()),
             ssh_host: meta.ssh_host.clone(),
             repo: meta.repo.clone(),
             branch: outcome.branch.clone(),
             commit: outcome.commit.clone(),
             approval: meta.approval.into(),
-            credential_ref: "host_identity_file".into(),
+            credential_ref: if discovery.is_some() {
+                "openssh_effective_config".into()
+            } else {
+                "host_identity_file".into()
+            },
             started_at,
             ended_at,
             duration_ms: outcome.duration_ms,
@@ -780,6 +837,15 @@ impl GitFetchTool {
             remote_outcome_unknown: outcome.remote_outcome_unknown,
         });
     }
+}
+
+fn refusal_error(refusal: &RemoteRefusal) -> GitFetchError {
+    let category = if refusal.code == GIT_UNSUPPORTED {
+        HostErrorCategory::Unsupported
+    } else {
+        HostErrorCategory::InvalidRequest
+    };
+    GitFetchError::new(refusal.code, category, refusal.message.clone()).field("remote")
 }
 
 fn error_result(
@@ -794,6 +860,9 @@ fn error_result(
         ssh_host: "-".into(),
         repo: "-".into(),
         approval: "not_required",
+        source: "configured",
+        url: None,
+        discovery: None,
     };
     ToolResult::new(call_id, render(&meta, &outcome), true)
 }

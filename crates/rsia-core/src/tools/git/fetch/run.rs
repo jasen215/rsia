@@ -7,6 +7,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use rsia_extension::CallCtx;
 
 use crate::host_ssh::{HostErrorCategory, HostExecutionStatus};
+use crate::tools::git::remote::SshDestination;
 
 use super::exec::{RunError, default_branch, repository_config, run_git};
 use super::plan::{GIT_FETCH_FAILED, GIT_NOT_A_REPOSITORY, GitFetchError, GitFetchPlan};
@@ -19,6 +20,9 @@ pub(super) struct Meta {
     pub(super) ssh_host: String,
     pub(super) repo: String,
     pub(super) approval: &'static str,
+    pub(super) source: &'static str,
+    pub(super) url: Option<String>,
+    pub(super) discovery: Option<SshDestination>,
 }
 
 /// One completed or failed request.
@@ -256,7 +260,7 @@ pub(super) async fn run_clone(
         args.push(std::ffi::OsString::from(branch));
     }
     args.push(std::ffi::OsString::from("--"));
-    args.push(std::ffi::OsString::from(&plan.remote.url.text));
+    args.push(std::ffi::OsString::from(&plan.endpoint.url.text));
     args.push(destination.as_os_str().to_owned());
     let capture = run_git(git, &args, tmp, environment, timeout_ms, ctx.cancel).await?;
     if capture.timed_out || capture.status != 0 {

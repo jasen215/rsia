@@ -1,18 +1,19 @@
 //! Daemon wiring for `git.fetch` (spec 260 §6).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use rsia_core::domain::WorkspaceRoot;
 use rsia_core::tools::git::{
     GitFetchAuditRecord, GitFetchAuditSink, GitFetchFreeze, GitFetchPolicyHook,
-    GitFetchPreExecution, GitFetchTool, GitFetchToolConfig,
+    GitFetchPreExecution, GitFetchTool, GitFetchToolConfig, HostGitRemote,
 };
 use rsia_protocol::{RootMode, SessionId};
 
 use crate::log::DaemonLog;
 
-use super::{ToolingDeps, ToolingError};
+use super::ToolingDeps;
 
 /// The `git.fetch` pieces one turn keeps alive.
 pub(super) struct GitFetchWiring {
@@ -27,16 +28,13 @@ pub(super) struct GitFetchWiring {
 /// Build the fetch config, tool, hook, and precondition.
 pub(super) fn build(
     deps: &ToolingDeps<'_>,
+    remotes: &BTreeMap<String, HostGitRemote>,
     cwd: &Path,
     roots: &[WorkspaceRoot],
     session_id: SessionId,
-) -> Result<GitFetchWiring, ToolingError> {
-    let remotes = deps
-        .deployment
-        .git_remotes()
-        .map_err(|error| ToolingError::GitRemotes(error.to_string()))?;
+) -> GitFetchWiring {
     let config = Arc::new(GitFetchToolConfig {
-        remotes: Arc::new(remotes),
+        remotes: Arc::new(remotes.clone()),
         cwd: cwd.to_path_buf(),
         git: rsia_core::tools::git::host_git(deps.client_env.as_ref()),
         ssh: rsia_core::host_ssh::resolve_ssh(),
@@ -57,7 +55,7 @@ pub(super) fn build(
     ));
     let hook = GitFetchPolicyHook::new(Arc::clone(&config), Arc::clone(&tool));
     let pre = GitFetchPreExecution::from_config(config);
-    Ok(GitFetchWiring { tool, hook, pre })
+    GitFetchWiring { tool, hook, pre }
 }
 
 /// Appends one secret-free `git.fetch` line per attempt.
@@ -96,6 +94,13 @@ mod tests {
             tool_id: "git.fetch".into(),
             operation: "fetch".into(),
             remote: "origin".into(),
+            source: "configured".into(),
+            url: None,
+            ssh_alias: None,
+            hostname: None,
+            user: None,
+            port: None,
+            ssh_config_hash: None,
             ssh_host: "local".into(),
             repo: "/workspace/repo".into(),
             branch: Some("main".into()),

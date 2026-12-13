@@ -12,7 +12,7 @@ use rsia_extension::tool::output::{
 };
 use tokio::process::Command;
 
-use crate::host_ssh::{HostErrorCategory, classify_ssh_failure, non_interactive_git_env};
+use crate::host_ssh::{HostErrorCategory, classify_ssh_failure, non_interactive_git_env_with_home};
 use crate::process::capture::CapturedStream;
 use crate::process::exec::{ProcessCapture, ProcessError};
 use crate::tools::output::{default_policy, process};
@@ -92,11 +92,12 @@ pub(crate) fn push_environment(
     plan: &GitPushPlan,
     ssh_command: &str,
     tmp: &Path,
+    home: &Path,
     host_path: Option<&OsStr>,
     allowed_protocols: &str,
 ) -> Result<Vec<(String, String)>, GitPushError> {
     let empty = tmp.join("empty");
-    let mut env = non_interactive_git_env(&empty, tmp, ssh_command);
+    let mut env = non_interactive_git_env_with_home(&empty, home, ssh_command);
     if let Some(path) = host_path {
         env.push(("PATH".into(), path.to_string_lossy().into_owned()));
     }
@@ -231,7 +232,7 @@ pub(crate) async fn run_push(
         .arg(format!("--git-dir={}", tmp.join("repo.git").display()))
         .arg("push")
         .arg("--porcelain")
-        .arg(&plan.remote.url.text)
+        .arg(&plan.endpoint.url.text)
         .arg(format!("{}:refs/heads/{}", plan.commit, plan.branch))
         .current_dir(tmp)
         .stdin(Stdio::null())
@@ -377,31 +378,38 @@ mod tests {
     use crate::process::capture::StreamCapture;
     use crate::process::exec::ProcessCapture;
     use crate::tools::git::plan::{GIT_CREDENTIAL_MISSING, GIT_PUSH_REJECTED, GitPushPlan};
+    use crate::tools::git::{GitDirection, HostGitRemote};
 
     fn plan() -> GitPushPlan {
+        let remote = HostGitRemote::configured(ResolvedGitRemote {
+            id: "origin".into(),
+            url: GitUrl {
+                text: "git@github.com:owner/repo.git".into(),
+                host: "github.com".into(),
+                port: 22,
+                user: "git".into(),
+                path: "owner/repo.git".into(),
+            },
+            ssh_host: ResolvedSshHost {
+                id: "github".into(),
+                address: "github.com".into(),
+                user: "git".into(),
+                port: 22,
+                identity_file: PathBuf::from("/keys/id_ed25519"),
+                known_hosts: PathBuf::from("/keys/known_hosts"),
+                timeout_ms: 30_000,
+            },
+        });
         GitPushPlan {
             repo: PathBuf::from("/workspace/repo"),
             git_dir: PathBuf::from("/workspace/repo/.git"),
             objects: PathBuf::from("/workspace/repo/.git/objects"),
-            remote: ResolvedGitRemote {
-                id: "origin".into(),
-                url: GitUrl {
-                    text: "git@github.com:owner/repo.git".into(),
-                    host: "github.com".into(),
-                    port: 22,
-                    user: "git".into(),
-                    path: "owner/repo.git".into(),
-                },
-                ssh_host: ResolvedSshHost {
-                    id: "github".into(),
-                    address: "github.com".into(),
-                    user: "git".into(),
-                    port: 22,
-                    identity_file: PathBuf::from("/keys/id_ed25519"),
-                    known_hosts: PathBuf::from("/keys/known_hosts"),
-                    timeout_ms: 30_000,
-                },
-            },
+            remote_id: "origin".into(),
+            source: remote.source,
+            endpoint: remote
+                .endpoint(GitDirection::Push)
+                .expect("the explicit endpoint is ready")
+                .clone(),
             branch: "agent/fix".into(),
             commit: "7b9954f4d90531de648538bb72a804e5f88174c1".into(),
         }
@@ -450,6 +458,7 @@ mod tests {
         let env = push_environment(
             &plan(),
             "ssh -F /dev/null",
+            Path::new("/tmp/push"),
             Path::new("/tmp/push"),
             Some(OsStr::new("/usr/bin")),
             "ssh",

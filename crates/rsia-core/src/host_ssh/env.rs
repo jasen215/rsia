@@ -13,6 +13,22 @@ pub fn non_interactive_git_env(
     home: &Path,
     ssh_command: &str,
 ) -> Vec<(String, String)> {
+    non_interactive_git_env_with_home(empty_config, home, ssh_command)
+}
+
+/// Build the fixed Git environment with an explicit HOME.
+///
+/// The explicit remote path passes its private temporary home. The discovered
+/// path passes the operator home that `ssh -G` resolved with, so OpenSSH reads
+/// the same configuration during execution. `GIT_CONFIG_GLOBAL`,
+/// `GIT_CONFIG_SYSTEM`, and `GIT_CONFIG_NOSYSTEM` still keep Git itself away
+/// from the user's Git configuration.
+#[must_use]
+pub fn non_interactive_git_env_with_home(
+    empty_config: &Path,
+    home: &Path,
+    ssh_command: &str,
+) -> Vec<(String, String)> {
     vec![
         ("GIT_TERMINAL_PROMPT".into(), "0".into()),
         ("GIT_ASKPASS".into(), String::new()),
@@ -39,6 +55,7 @@ mod tests {
     use std::path::Path;
 
     use super::non_interactive_git_env;
+    use super::non_interactive_git_env_with_home;
 
     #[test]
     fn non_interactive_git_env_is_exact() {
@@ -76,6 +93,27 @@ mod tests {
                 .find(|(key, _)| key == "GIT_ASKPASS")
                 .map(|(_, value)| value.as_str()),
             Some("")
+        );
+    }
+
+    #[test]
+    fn the_explicit_home_is_used_verbatim() {
+        let env = non_interactive_git_env_with_home(
+            Path::new("/tmp/empty"),
+            Path::new("/home/operator"),
+            "ssh",
+        );
+        assert_eq!(
+            env.iter()
+                .find(|(key, _)| key == "HOME")
+                .map(|(_, value)| value.as_str()),
+            Some("/home/operator")
+        );
+        assert_eq!(
+            env.iter()
+                .find(|(key, _)| key == "GIT_CONFIG_GLOBAL")
+                .map(|(_, value)| value.as_str()),
+            Some("/tmp/empty")
         );
     }
 }

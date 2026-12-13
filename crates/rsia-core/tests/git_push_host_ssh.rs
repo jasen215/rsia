@@ -18,7 +18,9 @@ use rsia_core::config::{GitUrl, ResolvedGitRemote, ResolvedSshHost};
 use rsia_core::domain::WorkspaceRoot;
 use rsia_core::host_ssh::resolve_ssh;
 use rsia_core::permissions::EffectiveRoots;
-use rsia_core::tools::git::{GitPushArgs, GitPushFreeze, GitPushTool, NoopGitPushAudit};
+use rsia_core::tools::git::{
+    GitPushArgs, GitPushFreeze, GitPushTool, HostGitRemote, NoopGitPushAudit,
+};
 use rsia_extension::{CallCtx, CancelToken, Limits, ToolCall, ToolId, ToolResult};
 use rsia_protocol::{RootMode, ToolCallId};
 use support::sandbox::git_program;
@@ -126,7 +128,7 @@ fn bare_repository(root: &Path) -> PathBuf {
 
 fn push_tool(remote: ResolvedGitRemote, cwd: &Path, ssh: PathBuf) -> GitPushTool {
     let mut remotes = BTreeMap::new();
-    remotes.insert("origin".to_owned(), remote);
+    remotes.insert("origin".to_owned(), HostGitRemote::configured(remote));
     GitPushTool::new(
         remotes,
         cwd.to_path_buf(),
