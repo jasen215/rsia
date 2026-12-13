@@ -157,6 +157,46 @@ fn a_child_tool_call_is_indented_and_marked() {
 }
 
 #[test]
+fn failed_tool_result_rows_are_dim_and_the_status_glyph_stays_red() {
+    use ratatui::style::{Color, Modifier};
+
+    let node = tool_card(
+        ToolStatus::Failed,
+        None,
+        "",
+        "first error\nsecond error",
+        false,
+        None,
+    );
+    for (detail, expanded, expected_rows) in [
+        (DetailLevel::Overview, false, vec!["first error"]),
+        (
+            DetailLevel::Details,
+            false,
+            vec!["first error", "second error"],
+        ),
+        (
+            DetailLevel::Overview,
+            true,
+            vec!["first error", "second error"],
+        ),
+    ] {
+        let lines = tool_lines(&node, detail, 80, expanded);
+        assert_eq!(lines.len(), expected_rows.len() + 1);
+        for (line, expected) in lines[1..].iter().zip(expected_rows) {
+            assert!(line.to_string().contains(expected));
+        }
+        assert_eq!(lines[0].spans[0].style.fg, Some(Color::Red));
+        assert!(!lines[0].spans[0].style.add_modifier.contains(Modifier::DIM));
+        for line in &lines[1..] {
+            for span in &line.spans {
+                assert!(span.style.add_modifier.contains(Modifier::DIM));
+            }
+        }
+    }
+}
+
+#[test]
 fn a_failed_call_never_shows_signed_even_with_a_receipt() {
     let node = failed_call_with_receipt();
     let text = rendered(&node, DetailLevel::Details);

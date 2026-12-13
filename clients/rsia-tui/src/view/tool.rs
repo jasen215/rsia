@@ -95,7 +95,12 @@ pub fn tool_lines(
     let total = result_summary.lines().count();
     let cap = body_cap(detail, *status, width, expanded).min(total);
     for row in result_summary.lines().take(cap) {
-        lines.push(card_line(format!("  {}", clean_text(row)), width));
+        let text = format!("  {}", clean_text(row));
+        lines.push(if *status == ToolStatus::Failed {
+            dim_card_line(text, width)
+        } else {
+            card_line(text, width)
+        });
     }
     let marker_allowed = detail == DetailLevel::All || (expanded && width >= MIN_CARD_WIDTH);
     if cap < total && marker_allowed {
@@ -295,6 +300,21 @@ fn card_line(text: String, width: u16) -> Line<'static> {
     } else {
         Line::from(truncate_chars(&text, width))
     }
+}
+
+fn dim_card_line(text: String, width: u16) -> Line<'static> {
+    let line = card_line(text, width);
+    Line::from(
+        line.spans
+            .into_iter()
+            .map(|span| {
+                Span::styled(
+                    span.content,
+                    span.style.add_modifier(ratatui::style::Modifier::DIM),
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn elapsed(millis: u64) -> String {
