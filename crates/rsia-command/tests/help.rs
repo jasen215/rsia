@@ -30,11 +30,6 @@ fn ac4_help_lists_every_command_with_usage_and_aliases() {
             .iter()
             .any(|line| line.contains("/permissions list|add|revoke ..."))
     );
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.contains("/skill <name> [instruction...]"))
-    );
     assert!(lines.iter().any(|line| line.contains("/effort")));
     assert!(lines.iter().any(|line| line.contains("/attach <path>")));
     assert!(
@@ -42,22 +37,8 @@ fn ac4_help_lists_every_command_with_usage_and_aliases() {
             .iter()
             .any(|line| line.contains("/trust  show or change workspace trust"))
     );
-    assert_eq!(lines.len(), 19);
-}
-
-#[test]
-fn ac4_skill_commands_are_grouped_under_their_own_header() {
-    let lines = command_help_lines();
-    let index = lines
-        .iter()
-        .position(|line| line == "skill")
-        .expect("skill header");
-    assert_eq!(lines[index - 1], "");
-    assert_eq!(
-        lines[index + 1],
-        "  /skill <name> [instruction...]  use a skill with an instruction"
-    );
-    assert_eq!(index + 1, lines.len() - 1);
+    assert_eq!(lines.len(), 16);
+    assert!(!lines.iter().any(|line| line.contains("/skill")));
 }
 
 #[test]

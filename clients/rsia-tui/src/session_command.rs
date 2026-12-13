@@ -316,7 +316,7 @@ impl SessionCommandSender {
         let _ = self.commands.send(SessionCommand::ReloadPage);
     }
 
-    /// Asks for the daemon's skill names, to seed `/skill`.
+    /// Asks for the daemon's skill names, to seed the skill-name cache.
     pub fn load_skills(&self) {
         let _ = self.commands.send(SessionCommand::LoadSkills);
     }
@@ -581,7 +581,7 @@ async fn run(
                     break;
                 }
                 // A fresh connection re-queries the skill names, so a
-                // transient attach-time failure does not refuse `/skill` for
+                // transient attach-time failure does not refuse a skill invocation for
                 // the whole session (spec 60.18 v1.8).
                 if reconnected
                     && let Some(notice) = skills_notice(&mut client).await
@@ -704,7 +704,7 @@ async fn skills_list(client: &mut ResumeClient) -> Result<Vec<String>, ClientErr
 /// One `skills.list` as a notice, or `None` on a transient failure.
 ///
 /// A permanent "no skills API" surfaces as [`SessionNotice::SkillsListed`] with
-/// `None`; a transient error says nothing so `/skill` keeps its last known
+/// `None`; a transient error says nothing so a skill invocation keeps its last known
 /// list.
 async fn models_list(
     client: &mut ResumeClient,

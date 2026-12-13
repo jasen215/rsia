@@ -81,7 +81,7 @@ use crate::approval::{
 };
 use crate::command::{
     CommandEffect, CommandModel, OwnedCommand, SessionTarget, decode_session_page,
-    effort_picker_data, execute, session_list_params,
+    effort_picker_data, execute, session_list_params, skill_prompt,
 };
 use crate::completion;
 use crate::copy::{
@@ -1410,7 +1410,7 @@ impl Running {
         if let Some(note) = startup_note {
             running.state.show_note(NoteKind::Paging, note);
         }
-        // One query at attach (and again on every reconnect) seeds `/skill`;
+        // One query at attach (and again on every reconnect) seeds the skill-name cache;
         // the daemon pushes nothing for skills.
         running.sender.load_skills();
         // Attach starts the loaded MCP count. The actor re-queries while a
@@ -3319,23 +3319,42 @@ fn submit_text(running: &mut Running, text: String) -> InputEffect {
             InputEffect::Command(OwnedCommand::from(parsed))
         }
         Ok(rsia_command::CommandInput::Literal(literal)) => send_text(running, literal.to_string()),
-        Ok(rsia_command::CommandInput::Text(text)) => match rsia_command::parse_bang(text) {
-            rsia_command::BangInput::Text => send_text(running, text.to_string()),
-            rsia_command::BangInput::Execute(command) => {
-                submit_shell(running, command.to_string(), text.to_string())
+        Ok(rsia_command::CommandInput::Text(text)) => {
+            let names = if running.state.skills_available {
+                running.state.skills.as_slice()
+            } else {
+                &[]
+            };
+            if let Some((name, rest)) = rsia_command::skill_invocation(text, names) {
+                let instruction = rest.trim();
+                if instruction.is_empty() {
+                    running.editor.set_text(format!("/{name} "));
+                    running.sync_draft();
+                    running
+                        .state
+                        .show_note(NoteKind::Info, "enter an instruction");
+                    return InputEffect::Draw;
+                }
+                return send_prompt(running, skill_prompt(&name, instruction), text.to_string());
             }
-            rsia_command::BangInput::Usage => {
-                running.state.show_note(NoteKind::Info, "Usage: !<command>");
-                InputEffect::Unchanged
+            match rsia_command::parse_bang(text) {
+                rsia_command::BangInput::Text => send_text(running, text.to_string()),
+                rsia_command::BangInput::Execute(command) => {
+                    submit_shell(running, command.to_string(), text.to_string())
+                }
+                rsia_command::BangInput::Usage => {
+                    running.state.show_note(NoteKind::Info, "Usage: !<command>");
+                    InputEffect::Unchanged
+                }
+                rsia_command::BangInput::ContextExcluded => {
+                    running.state.show_note(
+                        NoteKind::Info,
+                        "Context exclusion is not available; use !<command>.",
+                    );
+                    InputEffect::Unchanged
+                }
             }
-            rsia_command::BangInput::ContextExcluded => {
-                running.state.show_note(
-                    NoteKind::Info,
-                    "Context exclusion is not available; use !<command>.",
-                );
-                InputEffect::Unchanged
-            }
-        },
+        }
         Err(error) => {
             running.state.show_note(NoteKind::Error, error.to_string());
             InputEffect::Unchanged
@@ -3367,7 +3386,7 @@ fn send_text(running: &mut Running, text: String) -> InputEffect {
 
 /// Sends `prompt`, but keeps `recall` in history and strips it on receipt.
 ///
-/// `/skill` submits an expanded prompt while the editor holds the command line,
+/// A skill invocation submits an expanded prompt while the editor holds the command line,
 /// so the text to send and the text to recall are different.
 fn send_prompt(running: &mut Running, prompt: String, recall: String) -> InputEffect {
     if running.pending_submit.is_some() {
@@ -3493,7 +3512,6 @@ async fn run_owned_command(running: &mut Running, command: OwnedCommand) -> Inpu
             | CommandEffect::OpenModelPicker(_)
             | CommandEffect::SessionEffortSwitch { .. }
             | CommandEffect::SessionModelAliasSwitch { .. }
-            | CommandEffect::SetDraft { .. }
             | CommandEffect::SubmitPrompt { .. }
     );
     match effect {
@@ -3593,13 +3611,6 @@ async fn run_owned_command(running: &mut Running, command: OwnedCommand) -> Inpu
         }
         CommandEffect::Notice(text) => {
             running.state.show_note(NoteKind::Info, text);
-        }
-        CommandEffect::SetDraft { text, note } => {
-            running.editor.set_text(text);
-            running.sync_draft();
-            if let Some(note) = note {
-                running.state.show_note(NoteKind::Info, note);
-            }
         }
         CommandEffect::SubmitPrompt { prompt, recall } => {
             send_prompt(running, prompt, recall);
@@ -4550,7 +4561,7 @@ fn apply_notice(running: &mut Running, notice: SessionNotice) {
         }
         SessionNotice::SkillsListed(None) => {
             // The daemon has no skills API; the names retry on reconnect, so
-            // `/skill` has no names until then.
+            // `/<name>` has no names until then.
             running.state.skills_available = false;
         }
         SessionNotice::McpCountListed(count) => {
@@ -4576,7 +4587,7 @@ fn apply_notice(running: &mut Running, notice: SessionNotice) {
                     );
                     // The effective catalog depends on trust: a newly trusted
                     // checkout contributes its project root, so re-list for the
-                    // top bar and `/skill` (spec 251 §3.4).
+                    // top bar and `/<name>` (spec 251 §3.4).
                     running.sender.load_skills();
                 }
             };

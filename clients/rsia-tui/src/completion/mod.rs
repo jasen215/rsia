@@ -1,12 +1,12 @@
 //! The completion overlay (spec 61.5).
 //!
 //! This module owns the overlay's open predicate, the visible window, and the
-//! row renderer. It has four sources: `rsia_command::completions` for the
-//! command token at the start of the draft, `rsia_command::argument_completions`
-//! for a static or `/help` first argument, the cached skill names for `/skill`,
-//! and one shared file walk for `@`-mentions and `/attach`. Each is re-evaluated
-//! from the draft, cursor, and cache on every read, so the command table and the
-//! daemon's skill list stay the single sources of truth. Rows are
+//! row renderer. The command token is sourced from the static commands in
+//! `rsia_command::completions` plus the cached skill names; the other sources
+//! are `rsia_command::argument_completions` for a static or `/help` first
+//! argument and one shared file walk for `@`-mentions and `/attach`. Each is
+//! re-evaluated from the draft, cursor, and cache on every read, so the command
+//! table and the daemon's skill list stay the single sources of truth. Rows are
 //! [`OverlayItem`] values: a command descriptor, a skill name, an argument
 //! value, or a file path.
 
@@ -46,9 +46,6 @@ const DESCRIPTION_MIN_WIDTH: u16 = 40;
 /// The name column never grows past this many display columns.
 const NAME_COLUMN_MAX: usize = 12;
 
-/// The one-row empty state shown when `skills.list` returned nothing.
-const EMPTY_SKILLS: &str = "no available skills";
-
 /// `/attach`'s canonical name: the one command whose first argument is a file
 /// path rather than a table or command-name value.
 const ATTACH: &str = "attach";
@@ -73,26 +70,25 @@ pub(crate) enum OverlayItem {
 }
 
 impl OverlayItem {
-    /// The row's name column: `/name` for commands, the value for everything
-    /// else.
+    /// The row's name column: `/name` for commands and skills, the value for
+    /// everything else.
     fn label(&self) -> String {
         match self {
             Self::Command(descriptor) => format!("/{}", descriptor.name),
-            Self::Skill(value) | Self::Choice(value) | Self::File(value) => value.clone(),
+            Self::Skill(value) => format!("/{value}"),
+            Self::Choice(value) | Self::File(value) => value.clone(),
             Self::Effort { level, .. } => level.clone(),
         }
     }
 
-    /// The row's description; only commands and the current effort level have
-    /// one.
+    /// The row's description; only commands, skills, and the current effort
+    /// level have one.
     fn description(&self) -> Option<&'static str> {
         match self {
             Self::Command(descriptor) => Some(descriptor.description),
+            Self::Skill(_) => Some("use skill"),
             Self::Effort { current: true, .. } => Some("[current]"),
-            Self::Effort { current: false, .. }
-            | Self::Skill(_)
-            | Self::Choice(_)
-            | Self::File(_) => None,
+            Self::Effort { current: false, .. } | Self::Choice(_) | Self::File(_) => None,
         }
     }
 }
@@ -128,7 +124,7 @@ pub(crate) fn visible_height(view: &TuiState) -> usize {
     }
     LAST_AREA.get().map_or(0, |area| {
         let plan = crate::layout::plan(area, view);
-        row_count(view, &items(view), &plan)
+        window_height(items(view).len(), &plan)
     })
 }
 
@@ -156,21 +152,23 @@ pub(crate) fn byte_cursor(draft: &str, char_cursor: usize) -> usize {
         .map_or(draft.len(), |(byte, _)| byte)
 }
 
-/// The first `/skill` argument when the cursor sits inside it.
+/// The cached skill names that complete `prefix`.
 ///
-/// Skill completion only owns that one argument; a later argument or a
-/// command-level position is ordinary command-token input.
-fn skill_mode(view: &TuiState) -> Option<rsia_command::SkillParameter<'_>> {
-    let cursor = byte_cursor(&view.draft, view.draft_cursor);
-    let parameter = rsia_command::skill_parameter(&view.draft)?;
-    (parameter.range.start..=parameter.range.end)
-        .contains(&cursor)
-        .then_some(parameter)
-}
-
-/// Whether skill mode should show its one-row empty state instead of closing.
-fn empty_skills(view: &TuiState) -> bool {
-    skill_mode(view).is_some() && view.skills_available && view.skills.is_empty()
+/// A name that resolves as a static command or alias is never a skill row, so
+/// static commands always win. Matching folds ASCII case, like the resolver.
+/// The list keeps the cache's order.
+fn skill_rows(view: &TuiState, prefix: &str) -> Vec<OverlayItem> {
+    if !view.skills_available {
+        return Vec::new();
+    }
+    let prefix = prefix.to_ascii_lowercase();
+    view.skills
+        .iter()
+        .filter(|name| {
+            rsia_command::is_skill_candidate(name) && name.to_ascii_lowercase().starts_with(&prefix)
+        })
+        .map(|name| OverlayItem::Skill(name.clone()))
+        .collect()
 }
 
 /// The first argument of the draft's command when the cursor sits inside it.
@@ -220,12 +218,6 @@ pub(crate) fn items(view: &TuiState) -> Vec<OverlayItem> {
         let partial = &view.draft[range.start + 1..range.end];
         return file_rows(partial);
     }
-    if skill_mode(view).is_some() {
-        return rsia_command::skill_completions(&view.draft, cursor, &view.skills)
-            .into_iter()
-            .map(OverlayItem::Skill)
-            .collect();
-    }
     if let Some(rows) = effort_rows(view, cursor) {
         drop_file_walk();
         return rows;
@@ -242,11 +234,17 @@ pub(crate) fn items(view: &TuiState) -> Vec<OverlayItem> {
         return file_rows(parameter.token);
     }
     drop_file_walk();
-    rsia_command::completions(&view.draft, cursor)
+    let mut rows: Vec<OverlayItem> = rsia_command::completions(&view.draft, cursor)
         .matches
         .into_iter()
         .map(OverlayItem::Command)
-        .collect()
+        .collect();
+    // Skills are command-token candidates only: the draft must start with `/`
+    // and the cursor must sit before any separator.
+    if view.draft.starts_with('/') && cursor > 0 && !view.draft[..cursor].contains([' ', '\t']) {
+        rows.extend(skill_rows(view, &token(&view.draft)[1..]));
+    }
+    rows
 }
 
 /// The `@path` token containing `cursor`, as a byte range that includes the
@@ -347,23 +345,11 @@ fn window_height(len: usize, plan: &LayoutPlan) -> usize {
     len.min(COMPLETION_ROWS).min(available_rows(plan, anchor))
 }
 
-/// The row count, including the one-row skill empty state.
-fn row_count(view: &TuiState, found: &[OverlayItem], plan: &LayoutPlan) -> usize {
-    if found.is_empty() {
-        let available = available_rows(plan, composer_anchor(plan));
-        return usize::from(empty_skills(view) && !plan.too_small && available > 0);
-    }
-    window_height(found.len(), plan)
-}
-
 /// The plan-independent part of the open predicate.
 ///
 /// Input calls this before any layout work, so ordinary typing never pays for
 /// a `LayoutPlan` or a completion table scan.
 fn request_allows(view: &TuiState) -> bool {
-    if let Some(parameter) = skill_mode(view) {
-        return view.skills_available && token_allows(view, parameter.token);
-    }
     if let Some((_, parameter)) = command_argument(view) {
         return token_allows(view, parameter.token);
     }
@@ -398,9 +384,6 @@ fn open_with(view: &TuiState, plan: &LayoutPlan, found: &[OverlayItem]) -> bool 
     if mention_mode(&view.draft, byte_cursor(&view.draft, view.draft_cursor)).is_some() {
         return !found.is_empty();
     }
-    if skill_mode(view).is_some() {
-        return !found.is_empty() || empty_skills(view);
-    }
     if command_argument(view).is_some() {
         // Static, help, and attach rows never show an empty state; an exact
         // match or a missing prefix simply closes the overlay.
@@ -409,7 +392,14 @@ fn open_with(view: &TuiState, plan: &LayoutPlan, found: &[OverlayItem]) -> bool 
     if found.is_empty() {
         return false;
     }
-    if found.len() == 1 && token(&view.draft) == found[0].label() {
+    let current = token(&view.draft);
+    if found.iter().any(|item| match item {
+        OverlayItem::Command(descriptor) => current.strip_prefix('/') == Some(descriptor.name),
+        OverlayItem::Skill(name) => current
+            .strip_prefix('/')
+            .is_some_and(|typed| typed.eq_ignore_ascii_case(name)),
+        OverlayItem::Choice(_) | OverlayItem::File(_) | OverlayItem::Effort { .. } => false,
+    }) {
         return false;
     }
     true
@@ -462,7 +452,7 @@ fn overlay_rect_with(
     if !open_with(view, plan, found) {
         return None;
     }
-    let height = u16::try_from(row_count(view, found, plan))
+    let height = u16::try_from(window_height(found.len(), plan))
         .expect("the overlay height is at most COMPLETION_ROWS");
     if height == 0 {
         return None;
@@ -476,25 +466,30 @@ fn overlay_rect_with(
     ))
 }
 
-/// Replaces the argument token with `value`, appending one space when no
-/// separator already follows it. Returns false when the range no longer fits
-/// the editor text, which mirrors the draft.
-fn replace_argument(
-    editor: &mut Editor,
-    parameter: &rsia_command::SkillParameter<'_>,
-    value: &str,
-) -> bool {
-    if editor.text().get(parameter.range.clone()).is_none() {
+/// Replaces `range` in the editor with `value`, appending one space when no
+/// separator already follows the range. Returns false when the range no longer
+/// fits the editor text, which mirrors the draft.
+fn replace_range(editor: &mut Editor, range: std::ops::Range<usize>, value: &str) -> bool {
+    if editor.text().get(range.clone()).is_none() {
         return false;
     }
-    let followed_by_separator = editor.text()[parameter.range.end..].starts_with([' ', '\t']);
+    let followed_by_separator = editor.text()[range.end..].starts_with([' ', '\t']);
     let replacement = if followed_by_separator {
         value.to_string()
     } else {
         format!("{value} ")
     };
-    editor.replace_range(parameter.range.clone(), &replacement);
+    editor.replace_range(range, &replacement);
     true
+}
+
+/// Replaces the argument token with `value`, reusing [`replace_range`].
+fn replace_argument(
+    editor: &mut Editor,
+    parameter: &rsia_command::SkillParameter<'_>,
+    value: &str,
+) -> bool {
+    replace_range(editor, parameter.range.clone(), value)
 }
 
 /// Accepts the highlighted match (spec 61.5 §3.5).
@@ -518,18 +513,6 @@ pub(crate) fn accept(view: &TuiState, editor: &mut Editor) -> Option<String> {
         editor.replace_range(range, &format!("@{path} "));
         drop_file_walk();
         return Some(path.clone());
-    }
-    if let Some(parameter) = skill_mode(view) {
-        if !view.skills_available {
-            return None;
-        }
-        let OverlayItem::Skill(name) = found.get(selected)? else {
-            return None;
-        };
-        if !replace_argument(editor, &parameter, name) {
-            return None;
-        }
-        return Some(name.clone());
     }
     if let Some((descriptor, parameter)) = command_argument(view) {
         if descriptor.name == EFFORT {
@@ -555,6 +538,13 @@ pub(crate) fn accept(view: &TuiState, editor: &mut Editor) -> Option<String> {
         }
         return Some(value);
     }
+    if let Some(OverlayItem::Skill(name)) = found.get(selected) {
+        let text = format!("/{name}");
+        if !replace_range(editor, 0..token_end(editor.text()), &text) {
+            return None;
+        }
+        return Some(text);
+    }
     let OverlayItem::Command(descriptor) = found.get(selected)? else {
         return None;
     };
@@ -571,12 +561,9 @@ pub(crate) fn accept(view: &TuiState, editor: &mut Editor) -> Option<String> {
 
 /// Dismisses the overlay for the current command token, keeping the draft.
 pub(crate) fn dismiss(view: &mut TuiState) {
-    let suppressed = match skill_mode(view) {
-        Some(parameter) => parameter.token.to_string(),
-        None => match command_argument(view) {
-            Some((_, parameter)) => parameter.token.to_string(),
-            None => token(&view.draft).to_string(),
-        },
+    let suppressed = match command_argument(view) {
+        Some((_, parameter)) => parameter.token.to_string(),
+        None => token(&view.draft).to_string(),
     };
     view.completion.suppressed = Some(suppressed);
 }
@@ -604,17 +591,8 @@ fn lines_with(
     width: u16,
     height: usize,
 ) -> Vec<Line<'static>> {
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || found.is_empty() {
         return Vec::new();
-    }
-    if found.is_empty() {
-        if !empty_skills(view) {
-            return Vec::new();
-        }
-        return vec![Line::from(Span::styled(
-            EMPTY_SKILLS,
-            Style::default().add_modifier(Modifier::DIM),
-        ))];
     }
     let start = window_start(&view.completion, found.len(), height);
     let end = start.saturating_add(height).min(found.len());

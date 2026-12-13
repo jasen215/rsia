@@ -1752,8 +1752,8 @@ async fn enter_accepts_the_highlight_without_submitting() {
     assert_eq!(frame.draft, "/help ");
     assert!(harness.daemon.turn_requests().is_empty());
     assert!(!frame.text.contains("F1/Esc close"), "/help did not run");
-    // `/help ` now offers its first-argument candidates (as `/skill ` already
-    // did before 60.21); Esc dismisses that overlay so Enter submits the
+    // `/help ` now offers its first-argument candidates; Esc dismisses that
+    // overlay so Enter submits the
     // command instead of accepting the highlighted name.
     harness.press(KeyCode::Esc, KeyModifiers::NONE).await;
     harness.run_until_quiet().await;

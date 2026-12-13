@@ -1,41 +1,57 @@
-use rsia_command::{CommandInput, ParseError, parse};
+use rsia_command::skill_invocation;
 
-#[test]
-fn skill_needs_a_name() {
-    assert!(matches!(
-        parse("/skill").unwrap_err(),
-        ParseError::BadArguments { .. }
-    ));
-    assert!(matches!(
-        parse("/skill foo").unwrap(),
-        CommandInput::Command(_)
-    ));
+fn names(items: &[&str]) -> Vec<String> {
+    items.iter().map(|name| (*name).to_string()).collect()
 }
 
 #[test]
-fn skill_keeps_the_raw_remainder() {
-    let CommandInput::Command(parsed) = parse("/skill foo run cargo test -- --nocapture").unwrap()
-    else {
-        panic!("expected a command");
-    };
-    assert_eq!(parsed.args, ["foo", "run", "cargo", "test", "--nocapture"]);
-    assert_eq!(parsed.rest, " foo run cargo test -- --nocapture");
-}
-
-#[test]
-fn skill_with_repeated_spaces_keeps_them_in_the_remainder() {
-    let CommandInput::Command(parsed) = parse("/skill foo a  b   c").unwrap() else {
-        panic!("expected a command");
-    };
-    assert_eq!(parsed.rest, " foo a  b   c");
-}
-
-#[test]
-fn the_new_arity_and_category_render() {
-    assert_eq!(rsia_command::Arity::OneOrMore.as_str(), "one_or_more");
-    assert_eq!(rsia_command::Category::Skill.as_str(), "skill");
+fn ac1_returns_the_canonical_name_and_the_raw_remainder() {
     assert_eq!(
-        rsia_command::usage(rsia_command::find("skill").unwrap()),
-        "/skill <name> [instruction...]"
+        skill_invocation("/foo run a  b", &names(&["foo"])),
+        Some(("foo".to_string(), " run a  b"))
+    );
+}
+
+#[test]
+fn no_instruction_returns_an_empty_remainder() {
+    assert_eq!(
+        skill_invocation("/foo", &names(&["foo"])),
+        Some(("foo".to_string(), ""))
+    );
+}
+
+#[test]
+fn ac4_case_is_folded_and_escapes_paths_and_leading_space_are_rejected() {
+    assert_eq!(
+        skill_invocation("/FOO", &names(&["foo"])),
+        Some(("foo".to_string(), ""))
+    );
+    assert_eq!(skill_invocation("//foo", &names(&["foo"])), None);
+    assert_eq!(skill_invocation(" /foo", &names(&["foo"])), None);
+    assert_eq!(skill_invocation("/usr/bin", &names(&["foo"])), None);
+}
+
+#[test]
+fn only_a_whole_first_token_matches() {
+    assert_eq!(skill_invocation("/foobar", &names(&["foo"])), None);
+    assert_eq!(skill_invocation("/", &names(&["foo"])), None);
+    assert_eq!(
+        skill_invocation("/foo\tgo", &names(&["foo"])),
+        Some(("foo".to_string(), "\tgo"))
+    );
+}
+
+#[test]
+fn a_static_command_or_alias_name_stays_static() {
+    assert_eq!(skill_invocation("/help", &names(&["help"])), None);
+    assert_eq!(skill_invocation("/Help", &names(&["help"])), None);
+    assert_eq!(skill_invocation("/clear", &names(&["clear"])), None);
+}
+
+#[test]
+fn a_reserved_name_does_not_hide_a_later_real_match() {
+    assert_eq!(
+        skill_invocation("/foo", &names(&["help", "foo"])),
+        Some(("foo".to_string(), ""))
     );
 }
