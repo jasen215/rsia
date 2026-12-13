@@ -216,6 +216,7 @@ fn shared_from_document(
         turn: None,
         estop,
         sandbox,
+        host_probe: "unavailable: test".to_owned(),
         sandbox_proxy: Arc::new(rsia_daemon::sandbox_proxy::SandboxProxyRegistry::new(
             Arc::new(rsia_core::sandbox::NoopAudit),
         )),

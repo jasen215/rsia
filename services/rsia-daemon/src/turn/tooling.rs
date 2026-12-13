@@ -8,29 +8,20 @@
 //! A model tool call then runs `resolve` -> `validate` -> [`TurnTooling::invoke`],
 //! which hands it to the policy gate with the turn's dispatch budget.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use rsia_core::config::DeploymentConfig;
 use rsia_core::domain::{ResolvedWorkspace, SessionBinding, WorkspaceRoot};
 use rsia_core::permissions::OneShotRoot;
-use rsia_core::sandbox::proxy::SessionProxy;
-use rsia_core::sandbox::{NetworkOnDenied, SandboxAuditSink, SandboxService};
-use rsia_core::tools::fs::{
-    FsRoots, FsToolConfig, FsToolProvider, WriteLocks, write::FsWritePolicyHook,
-};
-use rsia_core::tools::output::default_policy;
+use rsia_core::sandbox::SandboxService;
+use rsia_core::tools::fs::WriteLocks;
 use rsia_core::tools::policy::ApprovalDenyReason;
 use rsia_core::tools::policy::GroupToolScope;
 use rsia_core::tools::policy::{
-    ApprovalRoute, DEFAULT_APPROVAL_TIMEOUT_MS, GateDeps, PathDenySet, RootsGuard, ToolGate,
-    ToolGateOutcome, ToolInvocation, ToolPolicy, WorkspaceRoots,
-};
-use rsia_core::tools::shell::{
-    ExecutorAudit, SandboxPromise, ShellPolicyHook, ShellPreExecution, ShellToolConfig,
-    ShellToolProvider,
+    DEFAULT_APPROVAL_TIMEOUT_MS, GateDeps, PathDenySet, RootsGuard, ToolGate, ToolGateOutcome,
+    ToolInvocation, ToolPolicy, WorkspaceRoots,
 };
 use rsia_core::tools::task::TASK_DELEGATE_ID;
 use rsia_core::tools::{
@@ -40,55 +31,47 @@ use rsia_core::tools::{
 use rsia_core::turn::{
     AbortCell, Clock, Meter, SessionMeter, remaining_wall_ms, session_limit_active,
 };
-use rsia_extension::tool::output::{RedactionMode, SourceKind};
 use rsia_extension::{
-    Capability, ClientEnv, Limits, SeamFuture, ToolCall, ToolError, ToolId, ToolSource, ToolSpec,
+    Capability, ClientEnv, Limits, SeamFuture, ToolCall, ToolError, ToolId, ToolSpec,
 };
 use rsia_protocol::{
-    AgentId, ApprovalPolicy, BlobRef, ConversationKey, ErrorCode, ErrorObject, SessionId, TurnId,
-    WorkspaceId,
+    AgentId, BlobRef, ConversationKey, ErrorCode, ErrorObject, SessionId, TurnId, WorkspaceId,
 };
 use rsia_runtime::TurnToolExecutor;
-use rsia_storage::{SqliteIndex, SqliteReadRecordStore};
+use rsia_storage::SqliteIndex;
 use thiserror::Error;
 
 use crate::approval::ApprovalHub;
-use crate::file_change::DaemonFileChangeSink;
 use crate::log::DaemonLog;
 use crate::mcp::{McpHost, McpToolProvider};
 use crate::memory::MemoryStore;
 use crate::permissions::{PermissionService, TurnPermissionEvaluator};
-use crate::sandbox_proxy::{
-    DaemonNetworkApprover, NetworkApproverGuard, NetworkTurnFacts, SandboxProxyRegistry,
-};
+use crate::sandbox_proxy::{NetworkApproverGuard, SandboxProxyRegistry};
 use crate::session_events::SessionEventWriter;
 use crate::subagent::TaskToolContext;
 use crate::todo::TodoWriteStore;
 use crate::turn::dispatch::BuiltinDispatch;
-use crate::turn::sandbox_policy::{command_policy, sandbox_capabilities};
-use crate::turn::sandbox_prep::{SandboxPrep, prepare_sandbox, unavailable};
-use crate::turn::sandbox_rebind::DaemonSandboxRebinder;
 use crate::turn::tooling_hooks::{
-    DaemonPolicyClock, DaemonPolicyObserver, DaemonPreExecution, DaemonSandboxAudit,
-    GroupAuditFacts, TurnDispatchBudget,
+    DaemonPolicyClock, DaemonPolicyObserver, DaemonPreExecution, GroupAuditFacts,
+    TurnDispatchBudget,
 };
 
-mod git;
+pub(super) mod git;
 mod git_discovery;
 mod git_fetch;
-mod group;
-mod policy;
+pub(super) mod group;
+pub(crate) mod policy;
 mod ssh;
 mod visible;
 
-use self::git::agent_git_author;
-use self::policy::{DaemonPolicyHook, WriteAuthorizationGate};
-use self::visible::fresh_visible;
-use crate::workspace_lease::{RootLease, WorkspaceLeases};
+use self::policy::DaemonPolicyHook;
+pub use self::policy::turn_tool_policy;
+use self::visible::validate_frozen;
+use crate::workspace_lease::WorkspaceLeases;
 use crate::write_authorization::WriteAuthorizationService;
 
 /// The approval timeout a client-origin turn freezes.
-const APPROVAL_TIMEOUT_MS: u64 = DEFAULT_APPROVAL_TIMEOUT_MS;
+pub(crate) const APPROVAL_TIMEOUT_MS: u64 = DEFAULT_APPROVAL_TIMEOUT_MS;
 
 /// Everything the constructor reads from the daemon.
 pub struct ToolingDeps<'a> {
@@ -119,6 +102,8 @@ pub struct ToolingDeps<'a> {
     pub lease_holder: SessionId,
     /// The root session whose approval cache this turn's policy shares.
     pub approval_root: SessionId,
+    /// The recorded host processes this turn's executor registers children in.
+    pub host_processes: Option<&'a Arc<rsia_core::process::identity::IdentityRegistry>>,
     /// A subagent-specific approval anchor, or `None` on the root path.
     pub approval_anchor: Option<u64>,
     /// The root's frozen tool policy hash approvals are keyed by.
@@ -531,39 +516,7 @@ pub async fn build_turn_tooling(
     view.excluded_tool_ids
         .extend(crate::goal::hidden_tool_ids(build.goal.enabled));
 
-    // A fresh registry selects `builtin_tool_specs()` exactly as the turn's
-    // context service did; any difference is a contract violation. The
-    // comparison is order-sensitive: `select_visible` filters by
-    // `view.capabilities` and sorts by `(source rank, ToolId)`. The meta tools
-    // are synthesized by selection, so they are the one deliberate exception
-    // to the builtin-subsequence check; every other frozen spec must be an MCP
-    // tool whose capabilities this session holds.
-    let expected = fresh_visible(&view)?;
-    let builtin_specs = rsia_core::tools::builtin_tool_specs();
-    let builtin_ids: BTreeSet<&str> = builtin_specs.iter().map(|spec| spec.id.as_str()).collect();
-    let mut frozen_builtins: Vec<ToolSpec> = Vec::new();
-    for spec in &build.frozen.tools {
-        if builtin_ids.contains(spec.id.as_str()) {
-            frozen_builtins.push(spec.clone());
-        } else if spec.id.as_str() == rsia_core::tools::META_SEARCH_ID
-            || spec.id.as_str() == rsia_core::tools::META_DESCRIBE_ID
-        {
-            continue;
-        } else if let ToolSource::Mcp { .. } = spec.source {
-            if !spec
-                .capabilities
-                .iter()
-                .all(|capability| view.capabilities.contains(capability))
-            {
-                return Err(ToolingError::SpecMismatch);
-            }
-        } else {
-            return Err(ToolingError::SpecMismatch);
-        }
-    }
-    if frozen_builtins != expected {
-        return Err(ToolingError::SpecMismatch);
-    }
+    let frozen_builtins = validate_frozen(&build.frozen.tools, &view)?;
 
     // The per-turn registry holds the frozen specs; the turn keeps its
     // registrations alive so the host cannot drop a tool mid-turn. Meta tools
@@ -613,157 +566,25 @@ pub async fn build_turn_tooling(
     let git = git::GitTooling::build(remotes.clone(), &cwd, deps.client_env.clone(), deps.log);
     let git_fetch = git_fetch::build(&deps, &remotes, &cwd, &roots, context.session_id());
 
-    let audit = Arc::new(DaemonSandboxAudit {
-        log: Arc::clone(deps.log),
-        turn_id: Some(context.turn_id()),
-        session_id: context.session_id(),
-        run_id: None,
+    let fs = crate::turn::fs_config::build(crate::turn::fs_config::FsSetup {
+        deps: &deps,
+        context,
+        roots: &roots,
+        cwd: &cwd,
+        role,
     });
-    let sandbox_audit: Arc<dyn SandboxAuditSink> = Arc::clone(&audit) as Arc<dyn SandboxAuditSink>;
+
     // The route is frozen before the proxy is prepared because the approval
     // seam a pending host needs is installed together with the proxy.
     let route = group::approval_route(&deps, context.session_id());
-    let network_egress_notified = Arc::new(AtomicBool::new(false));
-    let executor_audit = ExecutorAudit {
-        turn_id: Some(context.turn_id()),
-        session_id: context.session_id(),
-        profile: rsia_core::config::SecurityProfile::parse(context.permission_preset()),
-        network_egress_notified: Arc::clone(&network_egress_notified),
-        proxy_denied_notified: Arc::new(AtomicBool::new(false)),
-    };
-    let (session, executor, handle) = prepare_sandbox(SandboxPrep {
-        service: deps.sandbox,
+    let shell = crate::turn::shell_config::build(crate::turn::shell_config::ShellSetup {
+        deps: &deps,
+        context,
         roots: &roots,
+        cwd: &cwd,
         mode,
-        audit: sandbox_audit,
-        log: deps.log,
-        context: executor_audit.clone(),
-        registry: deps.sandbox_proxy,
-        deployment: deps.deployment,
     })
     .await;
-    // A proxy turn that asks on a denied host keeps one approver for the whole
-    // turn; the guard clears it when this tooling is dropped, so a later turn
-    // never sees a stale one (spec 45.5 §3.4).
-    // `never` means "do not ask": installing an approver would turn a network
-    // denial into a prompt the profile forbids. An `Unavailable` route has no
-    // one who can answer at turn start, so installing one would only mint a
-    // request nobody can serve (spec 240.2 §3.1).
-    let network_approver = match (
-        deps.sandbox
-            .config()
-            .policy
-            .as_ref()
-            .map(|policy| policy.on_denied),
-        handle.as_ref(),
-    ) {
-        (Some(NetworkOnDenied::Ask), Some(handle))
-            if context.approval_policy() != ApprovalPolicy::Never
-                && route != ApprovalRoute::Unavailable =>
-        {
-            Some(handle.install_approver(Arc::new(DaemonNetworkApprover::new(
-                Arc::clone(deps.approvals.broker()),
-                Arc::clone(&deps.clock),
-                Arc::clone(deps.log),
-                Arc::clone(deps.writer),
-                Arc::clone(&deps.meter),
-                NetworkTurnFacts {
-                    session_id: context.session_id(),
-                    root_session: deps.approval_root,
-                    agent_id: context.agent_id(),
-                    turn_id: context.turn_id(),
-                    route: route.clone(),
-                    approval_timeout_ms: if deps.approval_timeout_ms == 0 {
-                        APPROVAL_TIMEOUT_MS
-                    } else {
-                        deps.approval_timeout_ms
-                    },
-                    wall_limit_ms: context.budget_limits().wall_time_ms,
-                },
-            ))))
-        }
-        _ => None,
-    };
-    let proxy: Option<Arc<dyn SessionProxy>> = handle
-        .as_ref()
-        .map(|handle| Arc::clone(handle) as Arc<dyn SessionProxy>);
-
-    let fs_config = FsToolConfig {
-        roots: FsRoots::new(roots.clone()),
-        cwd: cwd.clone(),
-        session_id: context.session_id(),
-        workspace_id: context.workspace_id(),
-        store: Arc::new(SqliteReadRecordStore::new(Arc::clone(deps.index))),
-        clock: Arc::new(DaemonPolicyClock {
-            clock: Arc::clone(&deps.clock),
-        }),
-        redaction: default_policy(SourceKind::FileRead, RedactionMode::Sentinel),
-        lease: Arc::new(RootLease::new(Arc::clone(deps.leases), deps.lease_holder)),
-        notifier: Arc::new(DaemonFileChangeSink::new(
-            Arc::clone(deps.writer),
-            Arc::clone(deps.log),
-        )),
-        write_locks: Arc::clone(deps.write_locks),
-        missing_baseline_is_stale: role == rsia_protocol::PromptRole::Subagent,
-    };
-    let fs_hook = FsWritePolicyHook::from_config(&fs_config);
-    let authorization = WriteAuthorizationGate::new(
-        Arc::clone(deps.write_authorizations),
-        context.session_id(),
-        context.workspace_id(),
-        context.workspace_generation(),
-        context.workspace_trust(),
-        context.local_operator(),
-        context.permission_preset().to_owned(),
-        fs_config.roots.clone(),
-        fs_config.cwd.clone(),
-    );
-    let fs = Arc::new(FsToolProvider::new(fs_config));
-
-    let report = session.as_ref().map(|session| session.report.as_ref());
-    let capabilities = sandbox_capabilities(mode, report);
-    let promise = capabilities.summary();
-    // A promise of `Unavailable` must mean execution fails closed. A
-    // non-default `require_full_for` can permit a partial backend, so replace
-    // that executor here instead of letting it run behind a silent hook.
-    let executor = if promise == SandboxPromise::Unavailable {
-        unavailable()
-    } else {
-        executor
-    };
-    let session = if promise == SandboxPromise::Unavailable {
-        None
-    } else {
-        session
-    };
-    let rebind = Arc::new(DaemonSandboxRebinder {
-        service: Arc::clone(deps.sandbox),
-        session,
-        mode,
-        audit: Arc::clone(&audit),
-        context: executor_audit,
-        log: Arc::clone(deps.log),
-        proxy,
-    });
-    let shell_config = ShellToolConfig {
-        policy: command_policy(
-            &roots,
-            mode,
-            capabilities,
-            deps.permissions.defaults().workspace_write,
-        ),
-        cwd: cwd.clone(),
-        executor,
-        audit,
-        redaction: default_policy(SourceKind::Terminal, RedactionMode::Sentinel),
-        roots: roots.clone(),
-        rebind,
-        git_author: agent_git_author(deps.deployment, context.agent_id()),
-        client_env: deps.client_env.clone(),
-    };
-    let shell_hook = ShellPolicyHook::from_config(&shell_config);
-    let shell_preconditions = ShellPreExecution::from_config(&shell_config);
-    let shell = Arc::new(ShellToolProvider::new(shell_config));
 
     let ssh = self::ssh::build(&deps, context, &generation.roots);
 
@@ -787,22 +608,22 @@ pub async fn build_turn_tooling(
         PathDenySet::from_environment(deps.permissions.data_root(), deps.permissions.home()),
     ));
     let hook = Arc::new(DaemonPolicyHook::new(
-        fs_hook,
-        shell_hook,
+        fs.hook,
+        shell.hook,
         ssh.hook,
         git.hook,
         git_fetch.hook,
-        authorization,
+        fs.authorization,
     ));
     let preconditions = Arc::new(DaemonPreExecution {
-        shell: shell_preconditions,
+        shell: shell.precondition,
         ssh: ssh.precondition,
         git_fetch: git_fetch.pre,
     });
     let skills = Arc::new(build.frozen.skills.clone());
     let dispatch = Arc::new(BuiltinDispatch::new(
-        Arc::clone(&fs),
-        Arc::clone(&shell),
+        Arc::clone(&fs.provider),
+        Arc::clone(&shell.provider),
         ssh.provider,
         Arc::clone(&git.tool),
         Arc::clone(&git_fetch.tool),
@@ -858,42 +679,10 @@ pub async fn build_turn_tooling(
         approval_denied: deps.approval_denied,
         group_scope: deps.group_scope.cloned(),
         group_audit: deps.group_audit.cloned(),
-        _network_approver: network_approver,
+        _network_approver: shell.network_approver,
         _registration: registration,
         _mcp_registration: mcp_registration,
     })
-}
-
-/// The frozen permission facts one turn's policy is built from.
-///
-/// The task tools are never added to `always_ask`, so neither can prompt; on an
-/// `Always` policy the hook's `always_exempt` covers them instead. The approval
-/// scope (root, anchor, parent hash) comes from `deps`.
-#[must_use]
-pub fn turn_tool_policy(
-    build: &rsia_core::context::turn_context::TurnBuild,
-    binding: &SessionBinding,
-    deps: &ToolingDeps<'_>,
-    approval_route: ApprovalRoute,
-    group_profile: Option<rsia_protocol::GroupToolProfile>,
-) -> ToolPolicy {
-    ToolPolicy::new(
-        binding.preset_id,
-        binding.preset_generation,
-        deps.capabilities.to_vec(),
-        build.context.approval_policy(),
-        Vec::new(),
-        approval_route,
-        if deps.approval_timeout_ms == 0 {
-            APPROVAL_TIMEOUT_MS
-        } else {
-            deps.approval_timeout_ms
-        },
-        deps.approval_root,
-        deps.approval_anchor,
-        deps.parent_tool_policy_hash.clone(),
-        group_profile,
-    )
 }
 
 #[cfg(test)]
@@ -902,7 +691,8 @@ mod tests {
     use rsia_core::tools::policy::Access;
     use rsia_protocol::ToolCallId;
 
-    use super::{ErrorCode, ToolId, ToolingError, agent_git_author};
+    use super::git::agent_git_author;
+    use super::{ErrorCode, ToolId, ToolingError};
     use crate::turn::tooling_hooks::fs_path_checks;
 
     fn call(id: &str, args: serde_json::Value) -> rsia_extension::ToolCall {

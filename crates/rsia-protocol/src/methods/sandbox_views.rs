@@ -76,6 +76,18 @@ pub enum EnforcementView {
     Unavailable,
 }
 
+impl EnforcementView {
+    /// The stable `snake_case` spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Partial => "partial",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
 /// The egress policy the probe ran under.
 ///
 /// `allow` means IP egress was permitted, so the aggregate enforcement can be
@@ -89,6 +101,18 @@ pub enum NetworkEgressView {
     Allow,
     /// IP egress is confined to a loopback proxy endpoint.
     Proxy,
+}
+
+impl NetworkEgressView {
+    /// The stable `snake_case` spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Allow => "allow",
+            Self::Proxy => "proxy",
+        }
+    }
 }
 
 /// The host scratch policy the probe or a live execution reports (spec 178).

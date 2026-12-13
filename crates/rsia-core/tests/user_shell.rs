@@ -6,11 +6,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rsia_core::domain::WorkspaceRoot;
+use rsia_core::process::lifecycle::GroupKill;
 use rsia_core::tools::shell::{
     BINARY_OUTPUT_PLACEHOLDER, CommandCapture, CommandExecutor, CommandPolicy, ExecRequest,
-    MAX_CAPTURE_BYTES_PER_STREAM, NoopAudit, SHELL_MAX_OUTPUT_BYTES, SandboxCapabilities,
-    ShellError, ShellToolConfig, StreamCapture, TokioExecutor, UnavailableRebinder,
-    UserShellOutcome, default_env_passthrough, execute_user_shell,
+    ExecutionBackend, MAX_CAPTURE_BYTES_PER_STREAM, NoopAudit, SHELL_MAX_OUTPUT_BYTES,
+    SandboxCapabilities, ShellError, ShellToolConfig, StreamCapture, TokioExecutor,
+    UnavailableRebinder, UserShellOutcome, default_env_passthrough, execute_user_shell,
 };
 
 use rsia_core::tools::output::default_policy;
@@ -42,6 +43,9 @@ fn config(root: &TempDir, executor: Arc<dyn CommandExecutor>) -> ShellToolConfig
         rebind: Arc::new(UnavailableRebinder),
         git_author: None,
         client_env: None,
+        origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        execution: rsia_core::tools::shell::ExecutionBackend::Process,
+        policy_integrity: None,
     }
 }
 
@@ -112,6 +116,9 @@ impl CommandExecutor for Fake {
                 denied: self.denied,
                 denial_reason: None,
                 denied_hosts: Vec::new(),
+                backend: ExecutionBackend::Process,
+                started: true,
+                group_kill: GroupKill::Ok,
             }),
         };
         Box::pin(async move { result })
@@ -353,8 +360,12 @@ async fn the_session_client_env_reaches_the_user_shell_executor() {
 
 #[test]
 fn failed_builds_a_minimal_outcome() {
-    let outcome =
-        UserShellOutcome::failed(SandboxMode::WorkspaceWrite, "/ws", "sandbox_unavailable");
+    let outcome = UserShellOutcome::failed(
+        SandboxMode::WorkspaceWrite,
+        "/ws",
+        ExecutionBackend::Host,
+        "sandbox_unavailable",
+    );
     assert_eq!(outcome.exit_code, None);
     assert_eq!(outcome.duration_ms, 0);
     assert!(outcome.output_tail.is_empty());
@@ -364,4 +375,65 @@ fn failed_builds_a_minimal_outcome() {
     assert_eq!(outcome.error, Some("sandbox_unavailable"));
     assert_eq!(outcome.sandbox, SandboxMode::WorkspaceWrite);
     assert_eq!(outcome.cwd, "/ws");
+}
+
+/// An audit sink that keeps every event for inspection.
+#[derive(Default)]
+struct RecordingAudit {
+    events: Mutex<Vec<rsia_core::tools::shell::ShellAuditEvent>>,
+}
+
+impl rsia_core::tools::shell::ShellAuditSink for RecordingAudit {
+    fn record(&self, event: rsia_core::tools::shell::ShellAuditEvent) {
+        self.events.lock().expect("audit lock").push(event);
+    }
+}
+
+#[tokio::test]
+async fn a_user_shell_policy_write_is_audited_but_not_blocked() {
+    use rsia_core::tools::shell::{
+        ExecutionBackend, HostExecutor, PolicyPathSet, SIGTERM_GRACE_MS, ShellOrigin,
+    };
+    let temp = tempfile::tempdir().expect("temp");
+    let data = temp.path().join("data");
+    std::fs::create_dir_all(&data).expect("data root");
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let root = temp.path().to_path_buf();
+    let mut policy = CommandPolicy::new(vec![root.clone()], vec![root.clone()], Vec::new());
+    policy.capabilities = SandboxCapabilities::host();
+    policy.policy_paths = PolicyPathSet::from_environment(&data, &home);
+    policy.execution = ExecutionBackend::Host;
+    policy.origin = ShellOrigin::UserShell;
+    let audit = Arc::new(RecordingAudit::default());
+    let config = ShellToolConfig {
+        policy,
+        cwd: root,
+        executor: Arc::new(HostExecutor::new(SIGTERM_GRACE_MS, None)),
+        audit: Arc::clone(&audit) as Arc<dyn rsia_core::tools::shell::ShellAuditSink>,
+        redaction: redaction(),
+        roots: Vec::new(),
+        rebind: Arc::new(UnavailableRebinder),
+        git_author: None,
+        client_env: None,
+        origin: ShellOrigin::UserShell,
+        execution: ExecutionBackend::Host,
+        policy_integrity: None,
+    };
+    let outcome = execute_user_shell(
+        &config,
+        SandboxMode::WorkspaceWrite,
+        "touch data/config.toml",
+        CancelToken::new(),
+    )
+    .await;
+    assert_eq!(outcome.exit_code, Some(0), "{outcome:?}");
+    assert!(outcome.denial.is_none());
+    let events = audit.events.lock().expect("audit lock").clone();
+    let executed = events
+        .iter()
+        .find(|event| event.kind == rsia_core::tools::shell::ShellAuditKind::Executed)
+        .expect("the run is audited");
+    assert_eq!(executed.policy_writes.len(), 1, "{executed:?}");
+    assert_eq!(executed.backend, ExecutionBackend::Host);
 }

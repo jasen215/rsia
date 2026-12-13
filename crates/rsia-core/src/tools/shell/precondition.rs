@@ -61,6 +61,14 @@ impl ShellPreExecution {
             Err(ShellError::Blocked { verdict }) => {
                 self.audit.record(ShellAuditEvent {
                     kind: ShellAuditKind::Blocked,
+                    origin: policy.origin,
+                    backend: policy.execution,
+                    isolation: policy.execution.isolation().to_owned(),
+                    approval: super::audit::ApprovalDisclosure::NotRequired,
+                    started: false,
+                    group_kill: crate::process::lifecycle::GroupKill::Unobserved,
+                    policy_writes: Vec::new(),
+                    run_id: None,
                     level: verdict.level,
                     ruleset: verdict.ruleset.clone(),
                     rule_ids: verdict.rule_ids(),

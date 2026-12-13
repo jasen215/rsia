@@ -1,9 +1,11 @@
 //! Turning raw tool output into the bounded text a model sees.
 //!
-//! The pipeline is deliberate and ordered: validate the inputs, decode the raw
-//! bytes lossily, redact the whole captured window, then truncate the redacted
-//! text. Redacting before truncating is what keeps a secret that straddles a
-//! cut point from leaking either half.
+//! The pipeline is deliberate and ordered: validate the inputs, drop an
+//! incomplete UTF-8 prefix from a tail cut, decode the raw bytes lossily,
+//! redact the whole captured window, truncate the redacted text, then remove
+//! control and format characters from the final text. Redacting before
+//! truncating is what keeps a secret that straddles a cut point from leaking
+//! either half.
 //!
 //! This module owns the contract plumbing ([`process`], [`effective_max_bytes`])
 //! and re-exports the redaction primitive for callers that need it directly:
@@ -12,9 +14,11 @@
 mod decode;
 mod marker;
 mod redact;
+mod sanitize;
 mod truncate;
 
 pub use redact::{RedactedText, default_policy, redact};
+pub use sanitize::sanitize_terminal_text;
 
 use std::ops::Range;
 
@@ -24,7 +28,7 @@ use rsia_extension::tool::output::{
     TruncatedBy,
 };
 
-use decode::decode;
+use decode::{decode, trim_partial_utf8_prefix};
 
 /// Run the full output pipeline.
 ///
@@ -44,7 +48,13 @@ pub fn process(
         return Ok(empty_output(capture, policy));
     }
 
-    let decoded = decode(raw);
+    let trimmed = if capture.capture_truncated {
+        let trimmed = trim_partial_utf8_prefix(raw);
+        raw.len() - trimmed.len()
+    } else {
+        0
+    };
+    let decoded = decode(&raw[trimmed..]);
     let redacted = redact::redact(&decoded.text, policy)?;
     let effective = OutputLimits {
         retention: truncate::effective_retention(capture.edge, limits.retention),
@@ -65,7 +75,10 @@ pub fn process(
         bytes_kept_raw += decoded.raw_len_for(redacted.decoded_span(tail.clone()));
     }
 
-    let bytes_omitted = capture.bytes_seen.saturating_sub(bytes_kept_raw);
+    let bytes_omitted = capture
+        .bytes_seen
+        .saturating_sub(bytes_kept_raw)
+        .saturating_add(trimmed);
     let truncated = bytes_omitted > 0 || capture.capture_truncated;
     let truncated_by = truncated.then(|| {
         let mut reasons = Vec::new();
@@ -141,15 +154,23 @@ pub fn process(
             (header, omission, String::new())
         }
     };
-    let bytes_marker = header.len() + omission.len() + footer.len();
-
-    let mut text = String::with_capacity(bytes_marker + bytes_kept);
+    let mut text = String::with_capacity(header.len() + omission.len() + footer.len() + bytes_kept);
     text.push_str(&header);
     text.push_str(head_body);
     text.push_str(&omission);
     text.push_str(&footer);
     text.push_str(tail_body);
+    // Sanitization runs after truncation so a cut never turns an escape
+    // sequence into visible bracket text, and no offset arithmetic has to
+    // survive a second text transformation.
+    let text = sanitize::sanitize_terminal_text(&text);
     let bytes_returned = text.len();
+    // Sanitization can drop a control byte from the marker or the kept body.
+    // Report the marker at its assembled width, clamped to what survived, and
+    // derive the kept width from the returned text. The invariant
+    // `bytes_returned == bytes_kept + bytes_marker` stays exact.
+    let bytes_marker = (header.len() + omission.len() + footer.len()).min(bytes_returned);
+    let bytes_kept = bytes_returned - bytes_marker;
 
     let meta = ToolOutputMeta {
         bytes_seen: capture.bytes_seen,

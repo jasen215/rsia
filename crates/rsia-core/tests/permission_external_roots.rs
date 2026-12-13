@@ -15,10 +15,11 @@ use rsia_core::permissions::{
     EffectiveRoots, ExternalRoot, OneShotRoot, PathAccess, PermissionEffect, PermissionMatcher,
     PermissionRule, PermissionScope, PermissionSnapshot, RuleAuthor, external_roots,
 };
+use rsia_core::process::lifecycle::GroupKill;
 use rsia_core::tools::fs::{FsError, FsRoots};
 use rsia_core::tools::shell::{
-    CapturedStream, CommandCapture, CommandExecutor, CommandPolicy, ExecRequest, PathChecker,
-    SandboxRebinder, ShellAuditEvent, ShellAuditSink, ShellError, ShellToolConfig,
+    CapturedStream, CommandCapture, CommandExecutor, CommandPolicy, ExecRequest, ExecutionBackend,
+    PathChecker, SandboxRebinder, ShellAuditEvent, ShellAuditSink, ShellError, ShellToolConfig,
     ShellToolProvider,
 };
 use rsia_extension::{CallCtx, CancelToken, Limits, SeamFuture, ToolCall, ToolError, ToolId};
@@ -273,6 +274,9 @@ impl CommandExecutor for CountingExecutor {
                 denied: false,
                 denial_reason: None,
                 denied_hosts: Vec::new(),
+                backend: ExecutionBackend::Process,
+                started: true,
+                group_kill: GroupKill::Ok,
             })
         })
     }
@@ -313,6 +317,9 @@ fn a_one_shot_mount_that_the_backend_cannot_build_fails_closed() {
         rebind: Arc::new(FailingRebinder),
         git_author: None,
         client_env: None,
+        origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        execution: rsia_core::tools::shell::ExecutionBackend::Process,
+        policy_integrity: None,
     });
     let roots = EffectiveRoots::default().with_one_shot(&[OneShotRoot {
         path: dir.path().to_path_buf(),

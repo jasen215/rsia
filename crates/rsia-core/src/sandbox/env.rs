@@ -8,28 +8,11 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use thiserror::Error;
-
 use crate::process::env::PASSTHROUGH;
+pub use crate::process::env::{EnvError, is_sanitized, validate_passthrough};
 use rsia_extension::{GitAuthor, ProxyEndpoint};
 
 use super::roots::{TOOLCHAIN_HOME_VARS, toolchain_env_roots};
-
-/// Exact variable names removed from every sandboxed child.
-const SANITIZED_KEYS: &[&str] = &[
-    "SSH_AUTH_SOCK",
-    "DOCKER_HOST",
-    "DBUS_SESSION_BUS_ADDRESS",
-    "XDG_RUNTIME_DIR",
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-];
-
-/// Whole variable families removed from every sandboxed child.
-///
-/// `GIT_` is structural: a parent `GIT_DIR`, `GIT_WORK_TREE`, or `GIT_CONFIG_*`
-/// must never reach the child, even if a future passthrough change names one.
-const SANITIZED_PREFIXES: &[&str] = &["DYLD_", "GIT_", "RSIA_"];
 
 /// The redirects every child receives, in this fixed trailing order.
 const REDIRECTS: &[&str] = &[
@@ -81,39 +64,6 @@ const PROXY_KEYS: &[&str] = &[
 
 /// `NO_PROXY` is explicitly empty: any host in it would form a bypass.
 const NO_PROXY_KEYS: &[&str] = &["NO_PROXY", "no_proxy"];
-
-/// Whether one key belongs to the frozen sanitized set.
-///
-/// A passthrough list that names a sanitized key is a configuration error, not
-/// a silently ignored entry, so the shell path and the sandbox path cannot
-/// disagree about what a child receives.
-#[must_use]
-pub fn is_sanitized(key: &str) -> bool {
-    SANITIZED_KEYS.contains(&key)
-        || SANITIZED_PREFIXES
-            .iter()
-            .any(|prefix| key.starts_with(prefix))
-}
-
-/// Error for a passthrough allowlist that names a sanitized key.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("`{key}` is sanitized and cannot appear in the passthrough list")]
-pub struct EnvError {
-    /// The offending key.
-    pub key: String,
-}
-
-/// Reject a passthrough allowlist that names a sanitized key.
-///
-/// # Errors
-///
-/// Returns the first sanitized key in declaration order.
-pub fn validate_passthrough(keys: &[String]) -> Result<(), EnvError> {
-    match keys.iter().find(|key| is_sanitized(key)) {
-        Some(key) => Err(EnvError { key: key.clone() }),
-        None => Ok(()),
-    }
-}
 
 /// Rebuild the child environment from a cleaned passthrough list.
 ///

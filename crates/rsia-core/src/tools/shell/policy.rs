@@ -13,14 +13,15 @@ use super::env::build_env;
 use super::error::ShellError;
 use super::parse::{ParsedScript, Segment, literal_argv, parse_command};
 use super::paths::PathChecker;
+use super::policy_paths::PolicyPathKind;
 use super::rules::{
     OPAQUE_RULE_ID, PathArg, classify_program_at, classify_redirect, hardline_script_with,
     path_args, pipeline_findings_with,
 };
 use super::safe_set;
 use super::types::{
-    Access, CommandPolicy, DEFAULT_TIMEOUT_MS, Launch, MAX_PAYLOAD_DEPTH, Plan, RiskLevel,
-    RiskVerdict, SAFE_SINKS, ShellRequest, WriteApproval,
+    Access, CommandPolicy, DEFAULT_TIMEOUT_MS, ExecutionBackend, Launch, MAX_PAYLOAD_DEPTH, Plan,
+    RiskLevel, RiskVerdict, SAFE_SINKS, ShellRequest, WriteApproval,
 };
 use super::unwrap::{ProcessUnwrapEnv, UnwrapEnv, Unwrapped, UnwrappedKind, unwrap_segment_in};
 
@@ -146,6 +147,35 @@ pub fn evaluate(
             "every write asks for approval",
         );
     }
+    let policy_writes: Vec<String> = paths
+        .iter()
+        .filter(|arg| {
+            policy
+                .policy_paths
+                .classifies(Path::new(&arg.value), arg.access)
+                == PolicyPathKind::WritePolicyPath
+        })
+        .map(|arg| arg.value.clone())
+        .collect();
+    if !policy_writes.is_empty() {
+        match policy.origin {
+            super::types::ShellOrigin::Agent => {
+                if !matches!(verdict.level, RiskLevel::Deny) {
+                    verdict.add(
+                        RiskLevel::Confirm,
+                        "shell.policy_path.write",
+                        "the command writes a policy-carrying path",
+                    );
+                }
+            }
+            super::types::ShellOrigin::Cron => {
+                return Err(ShellError::Forbidden {
+                    message: "cron may not write a policy path".to_owned(),
+                });
+            }
+            super::types::ShellOrigin::UserShell => {}
+        }
+    }
     let verdict = verdict.finish();
     if verdict.level == RiskLevel::Deny {
         return Err(ShellError::Blocked { verdict });
@@ -180,6 +210,14 @@ pub fn evaluate(
     // as an external path.
     paths.retain(|arg| !SAFE_SINKS.iter().any(|sink| arg.value == *sink));
     if let Some(escalation) = &request.escalate {
+        // Escalation widens the sandbox's path roots. The host backend has no
+        // roots to widen: its filesystem access is the daemon user's own, so
+        // the field would silently mean nothing while looking like a grant.
+        if policy.execution == ExecutionBackend::Host {
+            return Err(ShellError::Forbidden {
+                message: "there is no sandbox to escalate".to_owned(),
+            });
+        }
         if !bounded(&policy.capabilities) {
             return Err(ShellError::InvalidParams {
                 field: "escalate".to_owned(),
@@ -254,6 +292,7 @@ pub fn evaluate(
         unwrapped: unwrapped.first().cloned(),
         paths,
         destructive_targets: destructive,
+        policy_writes,
     })
 }
 

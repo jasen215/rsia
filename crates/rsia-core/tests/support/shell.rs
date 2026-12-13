@@ -5,9 +5,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use rsia_core::process::lifecycle::GroupKill;
 use rsia_core::tools::shell::{
     CapturedStream, CommandCapture, CommandExecutor, CommandPolicy, DenialReason, ExecRequest,
-    SandboxCapabilities, ShellAuditEvent, ShellAuditSink, ShellError, ShellRequest, StreamCapture,
+    ExecutionBackend, SandboxCapabilities, ShellAuditEvent, ShellAuditSink, ShellError,
+    ShellRequest, StreamCapture,
 };
 
 use rsia_core::tools::output::default_policy;
@@ -138,6 +140,9 @@ impl CommandExecutor for RecordingExecutor {
                 denied,
                 denial_reason,
                 denied_hosts: Vec::new(),
+                backend: ExecutionBackend::Process,
+                started: true,
+                group_kill: GroupKill::Ok,
             })
         })
     }

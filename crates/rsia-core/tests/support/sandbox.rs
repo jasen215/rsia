@@ -307,6 +307,7 @@ pub async fn unsandboxed(argv: &[&str], cwd: &Path) -> i32 {
         unwrapped: None,
         paths: Vec::new(),
         destructive_targets: Vec::new(),
+        policy_writes: Vec::new(),
     };
     let capture = TokioExecutor::new()
         .execute(
@@ -315,6 +316,8 @@ pub async fn unsandboxed(argv: &[&str], cwd: &Path) -> i32 {
                 capture_max_bytes: 64 * 1024,
                 git_author: None,
                 client_env: None,
+                grace_ms: 2_000,
+                identity_registry: None,
             },
             rsia_extension::CancelToken::new(),
         )

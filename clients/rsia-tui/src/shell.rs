@@ -177,6 +177,10 @@ pub(crate) fn finished(state: &mut TuiState, payload: &Value) -> bool {
         .get("sandbox")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let backend = payload.get("backend").and_then(Value::as_str);
+    let isolation = payload.get("isolation").and_then(Value::as_str);
+    let group_kill = payload.get("group_kill").and_then(Value::as_str);
+    let started = payload.get("started").and_then(Value::as_bool);
     let output = payload
         .get("output_tail")
         .and_then(Value::as_str)
@@ -190,8 +194,18 @@ pub(crate) fn finished(state: &mut TuiState, payload: &Value) -> bool {
     if truncated {
         summary.push_str(" · output truncated");
     }
-    if sandbox == "danger_full_access" {
+    if backend == Some("host") {
+        summary.push_str(" · host, no isolation");
+    }
+    if isolation != Some("none") && sandbox == "danger_full_access" {
         summary.push_str(" · unsandboxed");
+    }
+    if let Some(group_kill) = group_kill.filter(|state| *state != "ok") {
+        summary.push_str(" · group kill ");
+        summary.push_str(group_kill);
+    }
+    if started == Some(false) {
+        summary.push_str(" · not started");
     }
     lines.push(summary);
     // The card takes its place at the transcript's current watermark, so every
@@ -466,6 +480,54 @@ mod tests {
         );
         let summary = state.notes[0].lines.last().unwrap();
         assert!(summary.ends_with(" · output truncated · unsandboxed"));
+    }
+
+    #[test]
+    fn a_host_card_says_host_and_no_isolation() {
+        let mut state = running("r1");
+        finished(
+            &mut state,
+            &json!({
+                "run_id": "r1",
+                "exit_code": 0,
+                "backend": "host",
+                "isolation": "none",
+                "group_kill": "ok",
+                "started": true
+            }),
+        );
+        let summary = state.notes[0].lines.last().unwrap();
+        assert!(summary.ends_with(" · host, no isolation"), "{summary}");
+        assert!(!summary.contains("sandbox"), "{summary}");
+    }
+
+    #[test]
+    fn a_degraded_group_kill_is_shown() {
+        let mut state = running("r1");
+        finished(
+            &mut state,
+            &json!({
+                "run_id": "r1",
+                "exit_code": 0,
+                "backend": "host",
+                "isolation": "none",
+                "group_kill": "degraded",
+                "started": true
+            }),
+        );
+        let summary = state.notes[0].lines.last().unwrap();
+        assert!(summary.ends_with(" · group kill degraded"), "{summary}");
+    }
+
+    #[test]
+    fn a_run_that_never_started_is_marked() {
+        let mut state = running("r1");
+        finished(
+            &mut state,
+            &json!({"run_id": "r1", "started": false, "error": "spawn_failed"}),
+        );
+        let summary = state.notes[0].lines.last().unwrap();
+        assert!(summary.ends_with(" · not started"), "{summary}");
     }
 
     #[test]

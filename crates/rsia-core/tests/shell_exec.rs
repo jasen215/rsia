@@ -30,6 +30,7 @@ fn argv_plan(argv: &[&str], cwd: &Path, timeout_ms: u64) -> Plan {
         unwrapped: None,
         paths: Vec::new(),
         destructive_targets: Vec::new(),
+        policy_writes: Vec::new(),
     }
 }
 
@@ -39,6 +40,8 @@ fn request(plan: Plan, capture_max_bytes: usize) -> ExecRequest {
         capture_max_bytes,
         git_author: None,
         client_env: None,
+        grace_ms: 2_000,
+        identity_registry: None,
     }
 }
 
@@ -95,6 +98,8 @@ async fn the_danger_full_access_shell_injects_the_agent_identity() {
                     email: "scout@rsia.invalid".to_owned(),
                 }),
                 client_env: None,
+                grace_ms: 2_000,
+                identity_registry: None,
             },
             CancelToken::new(),
         )
@@ -239,6 +244,9 @@ fn the_session_client_env_reaches_the_executor() {
             path: Some("/client/bin:/usr/bin".into()),
             ssh_auth_sock: Some("/var/run/agent.sock".into()),
         }),
+        origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        execution: rsia_core::tools::shell::ExecutionBackend::Process,
+        policy_integrity: None,
     };
     let limits = Limits::new(30_000, 64 * 1024);
     let cancel = CancelToken::new();

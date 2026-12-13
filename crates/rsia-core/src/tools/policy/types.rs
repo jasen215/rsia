@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::context::turn_context::TurnContext;
 use crate::permissions::{PermissionMatcher, PermissionScope};
+use crate::tools::shell::ExecutionBackend;
 
 use super::approval::ApprovalNotice;
 use super::error::PolicyError;
@@ -23,7 +24,7 @@ pub const DEFAULT_APPROVAL_TIMEOUT_MS: u64 = 60_000;
 pub const SUMMARY_MAX_BYTES: usize = 4096;
 
 /// At most this many pending approvals per session (spec 45 rule 13).
-pub const MAX_PENDING_APPROVALS_PER_SESSION: usize = 8;
+pub const MAX_PENDING_APPROVALS_PER_SESSION: usize = 5;
 
 /// Where this session's approval requests are routed (spec 45 §3).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +106,8 @@ pub struct ToolPolicy {
     pub approval_policy_hash: BlobRef,
     /// The frozen group posture, `None` for a client-origin turn (spec 110.2).
     pub group_profile: Option<GroupToolProfile>,
+    /// The execution backend approvals are bound to.
+    pub execution: ExecutionBackend,
 }
 
 impl ToolPolicy {
@@ -123,6 +126,7 @@ impl ToolPolicy {
         approval_anchor: Option<u64>,
         approval_policy_hash: BlobRef,
         group_profile: Option<GroupToolProfile>,
+        execution: ExecutionBackend,
     ) -> Self {
         Self {
             preset_id,
@@ -136,6 +140,7 @@ impl ToolPolicy {
             approval_anchor,
             approval_policy_hash,
             group_profile,
+            execution,
         }
     }
 
@@ -325,6 +330,8 @@ pub enum ApprovalDenyReason {
     Cancelled,
     NoApprover,
     RouteFailed,
+    /// The session already holds the maximum pending approvals.
+    TooManyPending,
 }
 
 impl ApprovalDenyReason {
@@ -337,6 +344,7 @@ impl ApprovalDenyReason {
             Self::Cancelled => "cancelled",
             Self::NoApprover => "no_approver",
             Self::RouteFailed => "route_failed",
+            Self::TooManyPending => "too_many_pending",
         }
     }
 }

@@ -382,14 +382,31 @@ pub struct CronConfig {
     pub shell: CronShellConfig,
 }
 
-/// The `[cron.shell]` table: process-type job defaults.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Which backend a cron shell job runs on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CronExecutionBackend {
+    /// The daemon's own user and environment.
+    #[default]
+    Host,
+    /// The process sandbox; requires an explicit selection.
+    Process,
+}
+
+/// The `[cron.shell]` table: shell job defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct CronShellConfig {
     /// The timeout a shell payload uses when it names none.
     pub default_timeout_seconds: u32,
     /// The delivered output size cap; the archive is never truncated by it.
     pub max_output_bytes: u32,
+    /// Which backend runs a shell job.
+    pub execution: CronExecutionBackend,
+    /// The host allowlist; empty means a host job fails closed.
+    pub allow_commands: Vec<String>,
+    /// Basenames always refused before the allowlist.
+    pub deny_commands: Vec<String>,
 }
 
 impl Default for CronShellConfig {
@@ -397,6 +414,9 @@ impl Default for CronShellConfig {
         Self {
             default_timeout_seconds: DEFAULT_CRON_SHELL_TIMEOUT_SECONDS,
             max_output_bytes: DEFAULT_CRON_SHELL_MAX_OUTPUT_BYTES,
+            execution: CronExecutionBackend::Host,
+            allow_commands: Vec::new(),
+            deny_commands: Vec::new(),
         }
     }
 }
@@ -484,8 +504,33 @@ impl CronConfig {
                 ),
             ));
         }
+        validate_command_list("cron.shell.allow_commands", &self.shell.allow_commands)?;
+        validate_command_list("cron.shell.deny_commands", &self.shell.deny_commands)?;
         Ok(())
     }
+}
+
+/// Rejects an empty, NUL-bearing, or duplicated command list entry.
+fn validate_command_list(field: &str, list: &[String]) -> Result<(), ConfigError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in list {
+        if entry.is_empty() {
+            return Err(ConfigError::invalid(
+                field,
+                "must not contain an empty entry",
+            ));
+        }
+        if entry.contains('\0') {
+            return Err(ConfigError::invalid(field, "must not contain a NUL byte"));
+        }
+        if !seen.insert(entry) {
+            return Err(ConfigError::invalid(
+                field,
+                format!("duplicate entry {entry:?}"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The top-level `[agent]` table: defaults shared by every Agent.

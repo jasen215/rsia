@@ -287,7 +287,7 @@ impl GitPushTool {
         .await
         {
             Ok(capture) => capture,
-            Err(ProcessError::Cancelled) => {
+            Err(ProcessError::Cancelled { .. }) => {
                 // A cancellation is not a git failure, so the audit row carries
                 // no error code.
                 self.audit.record(&audit_record(&plan, "failed", None));

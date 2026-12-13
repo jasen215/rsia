@@ -399,6 +399,7 @@ impl EchoToolExecutor {
             None,
             BlobRef::parse(&"0".repeat(64)).expect("a 64-digit hex blob ref is valid"),
             None,
+            rsia_core::tools::shell::ExecutionBackend::Process,
         );
         Self {
             spec,

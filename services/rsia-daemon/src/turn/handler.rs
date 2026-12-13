@@ -1366,6 +1366,7 @@ impl TurnStartHandler {
                     leases: &self.runtime.leases,
                     lease_holder: session,
                     approval_root: session,
+                    host_processes: Some(&self.runtime.host_processes),
                     approval_anchor: None,
                     parent_tool_policy_hash: build.context.tool_policy_hash().clone(),
                     write_locks: &self.runtime.write_locks,

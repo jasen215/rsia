@@ -35,6 +35,9 @@ fn config() -> (ShellToolConfig, tempfile::TempDir) {
         rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
         git_author: None,
         client_env: None,
+        origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        execution: rsia_core::tools::shell::ExecutionBackend::Process,
+        policy_integrity: None,
     };
     (config, fixture.temp)
 }
@@ -92,6 +95,7 @@ fn plan_with_findings(findings: Vec<RiskFinding>, expanded_argv: Option<Vec<Stri
         unwrapped: None,
         paths: Vec::new(),
         destructive_targets: Vec::new(),
+        policy_writes: Vec::new(),
     }
 }
 

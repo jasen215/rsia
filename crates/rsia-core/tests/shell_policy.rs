@@ -76,6 +76,29 @@ fn an_escalation_needs_bounded_files_and_network() {
 }
 
 #[test]
+fn an_escalation_is_refused_on_host() {
+    let fixture = fixture();
+    let outside = tempfile::tempdir().expect("an existing external directory");
+    let mut policy = fixture.policy.clone();
+    policy.capabilities = rsia_core::tools::shell::SandboxCapabilities::host();
+    policy.execution = rsia_core::tools::shell::ExecutionBackend::Host;
+    let error = evaluate(
+        &escalating(outside.path().to_str().expect("utf8"), Access::Read),
+        &policy,
+        &fixture.rw,
+        None,
+    )
+    .expect_err("the host backend has no sandbox roots");
+    assert!(
+        matches!(
+            &error,
+            ShellError::Forbidden { message } if message == "there is no sandbox to escalate"
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn an_escalation_with_both_access_is_invalid() {
     let fixture = fixture();
     let mut policy = fixture.policy;

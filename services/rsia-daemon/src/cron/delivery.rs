@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use rsia_core::cron::shell::{
-    is_silent, lossy, render_archive, render_failure, render_raw, render_wrapped,
-    truncate_for_delivery,
+    ShellArchiveFacts, is_silent, lossy, render_archive, render_failure, render_raw,
+    render_wrapped, truncate_for_delivery,
 };
 use rsia_core::cron::{CRON_ISOLATED_EXCLUDED_IDS, CRON_ISOLATED_EXCLUDED_PREFIXES, CRON_TOOL_IDS};
 use rsia_core::domain::SessionStatus;
@@ -202,9 +202,28 @@ impl ShellDelivery {
             outcome.status.unwrap_or(-1),
             outcome.timed_out,
             truncated,
+            ShellArchiveFacts {
+                backend: outcome.backend.as_str(),
+                isolation: outcome.isolation,
+                started: outcome.started,
+                group_kill: outcome.group_kill.as_str(),
+            },
             &outcome.stdout,
             &outcome.stderr,
         );
+        self.log.info(&format!(
+            "cron.shell run={} job={} backend={} isolation={} started={} group_kill={} status={} error={}",
+            run.id,
+            job.id,
+            outcome.backend.as_str(),
+            outcome.isolation,
+            outcome.started,
+            outcome.group_kill.as_str(),
+            outcome
+                .status
+                .map_or_else(|| "-".to_owned(), |status| status.to_string()),
+            outcome.error.as_deref().unwrap_or(""),
+        ));
         if let Err(error) = self.archive.write(job.id, run.id, &archive_bytes) {
             self.log.debug(&format!(
                 "cron.archive_failed job={} run={} error={error}",

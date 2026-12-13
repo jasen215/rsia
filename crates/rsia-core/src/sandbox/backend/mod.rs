@@ -717,7 +717,7 @@ fn sanitize_component(id: &str) -> String {
 fn map_process_error(error: ProcessError) -> SandboxError {
     match error {
         ProcessError::Spawn { .. } | ProcessError::Io { .. } => SandboxError::SandboxUnavailable,
-        ProcessError::Cancelled => SandboxError::Cancelled,
+        ProcessError::Cancelled { .. } => SandboxError::Cancelled,
     }
 }
 

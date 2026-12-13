@@ -1343,6 +1343,7 @@ impl TurnContextService {
             workspace_write_scope: None,
             workspace_write_expires_at: None,
             workspace_write_reason: None,
+            execution: None,
         };
         if let Some(service) = self.write_authorizations.as_ref() {
             view.workspace_write_scope =

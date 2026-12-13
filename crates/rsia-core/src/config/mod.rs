@@ -69,7 +69,7 @@ pub use route::{candidate_skip, plan_route};
 pub use schema::{
     AgentConfig, AgentDefaults, BudgetOverride, CRON_MAX_CONCURRENT_RUNS_MAX,
     CRON_MAX_CONCURRENT_RUNS_MIN, CRON_POLL_INTERVAL_MAX_MS, CRON_POLL_INTERVAL_MIN_MS,
-    CatalogTrust, Compat, ContextBudgetTable, CronConfig, CronShellConfig,
+    CatalogTrust, Compat, ContextBudgetTable, CronConfig, CronExecutionBackend, CronShellConfig,
     DEFAULT_CRON_MAX_CONCURRENT_RUNS, DEFAULT_CRON_POLL_INTERVAL_MS, DEFAULT_MCP_MAX_OUTPUT_BYTES,
     DEFAULT_MCP_TIMEOUT_MS, DEFAULT_ROUTE_ATTEMPTS, DEPLOYMENT_SCHEMA, DeploymentConfig,
     FEATURE_59_BUDGET_FIELDS, GoalConfig, MAX_MCP_CLIENT_ID_BYTES, MAX_MCP_INSTRUCTIONS_BYTES,

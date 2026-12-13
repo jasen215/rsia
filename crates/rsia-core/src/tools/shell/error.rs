@@ -33,10 +33,17 @@ pub enum ShellError {
         /// Why the profile refuses it.
         message: String,
     },
+    /// The policy baseline changed since this turn started.
+    PolicyChanged,
     /// An approval was required and denied.
     ApprovalDenied,
     /// No sandbox backend could enforce isolation.
     SandboxUnavailable,
+    /// An explicitly requested isolation backend is unavailable.
+    ExecutionBackendUnavailable {
+        /// A secret-free reason.
+        reason: String,
+    },
     /// The session proxy could not be started.
     SandboxProxyUnavailable,
     /// The session proxy exited during the command.
@@ -72,9 +79,11 @@ impl ShellError {
         match self {
             Self::InvalidParams { .. } => ErrorCode::InvalidParams,
             Self::Blocked { .. } => ErrorCode::CommandBlocked,
-            Self::Forbidden { .. } => ErrorCode::Forbidden,
+            Self::Forbidden { .. } | Self::PolicyChanged => ErrorCode::Forbidden,
             Self::ApprovalDenied => ErrorCode::ApprovalDenied,
-            Self::SandboxUnavailable => ErrorCode::SandboxUnavailable,
+            Self::SandboxUnavailable | Self::ExecutionBackendUnavailable { .. } => {
+                ErrorCode::SandboxUnavailable
+            }
             Self::SandboxProxyUnavailable | Self::SandboxProxyFailure => {
                 ErrorCode::SandboxUnavailable
             }
@@ -89,22 +98,30 @@ impl ShellError {
     pub fn details(&self) -> serde_json::Value {
         match self {
             Self::InvalidParams { field, message } => {
-                json!({ "field": field, "message": message })
+                json!({ "field": field, "message": message, "started": false })
             }
             Self::Blocked { verdict } => json!({
                 "ruleset": verdict.ruleset,
                 "level": verdict.level.as_str(),
                 "rule_ids": verdict.rule_ids(),
                 "findings": verdict.findings,
+                "started": false,
             }),
-            Self::Forbidden { message } => json!({ "message": message }),
+            Self::Forbidden { message } => json!({ "message": message, "started": false }),
             Self::ToolTimeout { timeout_ms } => json!({ "timeout_ms": timeout_ms }),
-            Self::Spawn { detail } | Self::Io { detail } | Self::Internal { detail } => {
-                json!({ "detail": detail })
+            Self::Spawn { detail } => json!({ "detail": detail, "started": false }),
+            Self::Io { detail } | Self::Internal { detail } => json!({ "detail": detail }),
+            Self::ExecutionBackendUnavailable { reason } => {
+                json!({ "reason": reason, "started": false })
             }
             Self::SandboxProxyUnavailable => json!({ "reason": "proxy_unavailable" }),
             Self::SandboxProxyFailure => json!({ "reason": "proxy_failure" }),
-            Self::ApprovalDenied | Self::SandboxUnavailable | Self::Cancelled => json!({}),
+            Self::PolicyChanged => json!({ "reason": "policy_changed", "started": false }),
+            Self::ApprovalDenied => json!({ "reason": "denied", "started": false }),
+            Self::SandboxUnavailable => {
+                json!({ "reason": "sandbox_unavailable", "started": false })
+            }
+            Self::Cancelled => json!({}),
         }
     }
 
@@ -119,11 +136,13 @@ impl ShellError {
                 |finding| format!("command blocked: {}", finding.reason),
             ),
             Self::Forbidden { message } => message.clone(),
+            Self::PolicyChanged => "policy files changed since the turn started".to_owned(),
             Self::Spawn { detail } => format!("failed to start the command: {detail}"),
             Self::Io { detail } => format!("command I/O failed: {detail}"),
             Self::Internal { detail } => format!("internal error: {detail}"),
             Self::ApprovalDenied
             | Self::SandboxUnavailable
+            | Self::ExecutionBackendUnavailable { .. }
             | Self::SandboxProxyUnavailable
             | Self::SandboxProxyFailure
             | Self::ToolTimeout { .. }

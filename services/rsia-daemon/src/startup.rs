@@ -52,7 +52,8 @@ use crate::config::{DAEMON_PROTOCOL_VERSION, DaemonRunConfig};
 use crate::connection::ConnectionSenders;
 use crate::cron::{
     CronEventAnnouncer, CronService, CronServiceDeps, CronShellArchive, DaemonCronDelivery,
-    SandboxShellExecutor, ShellDelivery, SystemSandboxGateway, TokioSleeper,
+    HostShellExecutor, SandboxShellExecutor, ShellDelivery, ShellExecutor, SystemSandboxGateway,
+    TokioSleeper,
 };
 use crate::error::StartupError;
 use crate::log::{DaemonLog, LogLevel, resolve_level};
@@ -313,13 +314,27 @@ pub async fn prepare_with_secrets(
         config.log_source_env.as_deref(),
         config.log_category_env.as_deref(),
     )?);
+    // Host children recorded by a previous run are identified by pid and
+    // start time before any signal is sent. This runs before the sandbox
+    // probe so orphan cleanup does not depend on a backend being available.
+    let host_processes =
+        Arc::new(rsia_core::process::identity::IdentityRegistry::for_data_root(&config.paths.root));
+    let reaped = host_processes.reap_recorded();
+    if let Some(detail) = &reaped.error {
+        log.warn(&format!("host.reap_unverified detail={detail}"));
+    } else {
+        log.info(&format!(
+            "host.reap reaped={} skipped={} unverified={}",
+            reaped.reaped, reaped.skipped, reaped.unverified
+        ));
+    }
     // The stop survives restarts: every request re-reads the same row. A row
     // that cannot be decoded is fail-closed to an engaged global stop, so
     // startup warns and keeps running instead of refusing to serve.
-    let estop = Arc::new(crate::estop::EstopService::new(
-        Arc::clone(&index),
-        Arc::new(SystemClock),
-    ));
+    let estop = Arc::new(
+        crate::estop::EstopService::new(Arc::clone(&index), Arc::new(SystemClock))
+            .with_reaper(Arc::clone(&host_processes) as Arc<dyn crate::estop::HostProcessReaper>),
+    );
     if let Some(detail) = estop.snapshot().degraded {
         log.warn(&format!(
             "security.state_unreadable fail_closed=engaged detail={detail}"
@@ -733,6 +748,7 @@ pub async fn prepare_with_secrets(
                         Arc::new(crate::turn::NoopInvalidator),
                     )),
                     sandbox: Arc::clone(&sandbox),
+                    host_processes: Arc::clone(&host_processes),
                     sandbox_proxy: Arc::clone(&sandbox_proxy),
                     leases: Arc::clone(&workspace_leases),
                     write_locks: Arc::new(rsia_core::tools::fs::WriteLocks::new()),
@@ -801,13 +817,32 @@ pub async fn prepare_with_secrets(
     let cron = match (turn.as_ref(), registry.as_ref(), cron_events) {
         (Some(runtime), Some(registry), Some(events)) => {
             let archive = Arc::new(CronShellArchive::new(&config.paths));
-            let shell_executor = Arc::new(SandboxShellExecutor::new(Arc::new(
-                SystemSandboxGateway::new(
-                    Arc::clone(&sandbox),
-                    Arc::clone(&sandbox_proxy),
-                    config.paths.clone(),
+            // The backend is a cold setting: an explicit `process` choice
+            // builds the sandbox executor, anything else builds the host
+            // executor. A host executor never falls back to the sandbox, and
+            // the sandbox path never falls back to the host.
+            let execution = config_service
+                .snapshot()
+                .0
+                .deployment
+                .cron
+                .as_ref()
+                .map(|cron| cron.shell.execution)
+                .unwrap_or_default();
+            let shell_executor: Arc<dyn ShellExecutor> = match execution {
+                rsia_core::config::CronExecutionBackend::Process => Arc::new(
+                    SandboxShellExecutor::new(Arc::new(SystemSandboxGateway::new(
+                        Arc::clone(&sandbox),
+                        Arc::clone(&sandbox_proxy),
+                        config.paths.clone(),
+                    ))),
                 ),
-            )));
+                rsia_core::config::CronExecutionBackend::Host => Arc::new(HostShellExecutor::new(
+                    config.paths.clone(),
+                    Arc::clone(&config_service),
+                    Some(Arc::clone(&host_processes)),
+                )),
+            };
             let shell_delivery = Arc::new(ShellDelivery::new(
                 shell_executor,
                 Arc::clone(&archive),
@@ -879,6 +914,7 @@ pub async fn prepare_with_secrets(
             }
         },
     };
+    let host_probe = probe_host(&config.paths.root).await;
     let shared = Arc::new(DaemonShared {
         paths: config.paths.clone(),
         started_at: Instant::now(),
@@ -899,6 +935,7 @@ pub async fn prepare_with_secrets(
         turn,
         estop,
         sandbox,
+        host_probe,
         sandbox_proxy,
         secrets,
         oauth,
@@ -1065,6 +1102,58 @@ fn host_tool_lines(tools: &HostTools, entries: usize) -> [String; 3] {
         format!("host.tool name=gh path={}", show(&tools.gh)),
         format!("host.tool name=git path={}", show(&tools.git)),
     ]
+}
+
+/// Runs the host executor's own construction path once at startup.
+///
+/// The probe uses the same `/bin/sh -c true`, environment model, cwd, and
+/// termination options a real host shell uses. A failure is reported, never
+/// treated as a daemon startup failure.
+async fn probe_host(cwd: &std::path::Path) -> String {
+    use rsia_core::tools::shell::{
+        CommandExecutor, CommandPolicy, EnvModel, ExecRequest, ExecutionBackend, HostExecutor,
+        SIGTERM_GRACE_MS, SandboxCapabilities, ShellOrigin, ShellRequest, evaluate,
+    };
+    let mut policy =
+        CommandPolicy::new(vec![cwd.to_path_buf()], vec![cwd.to_path_buf()], Vec::new());
+    policy.capabilities = SandboxCapabilities::host();
+    policy.execution = ExecutionBackend::Host;
+    policy.origin = ShellOrigin::Agent;
+    policy.env_model = EnvModel::Inherit;
+    let request = ShellRequest {
+        argv: Some(vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "true".to_owned(),
+        ]),
+        command: None,
+        cwd: Some(cwd.to_string_lossy().into_owned()),
+        timeout_ms: Some(5_000),
+        escalate: None,
+    };
+    let plan = match evaluate(&request, &policy, cwd, None) {
+        Ok(plan) => plan,
+        Err(error) => return format!("unavailable: {error:?}"),
+    };
+    let executor = HostExecutor::new(SIGTERM_GRACE_MS, None);
+    match executor
+        .execute(
+            ExecRequest {
+                plan,
+                capture_max_bytes: 1024,
+                git_author: None,
+                client_env: None,
+                grace_ms: SIGTERM_GRACE_MS,
+                identity_registry: None,
+            },
+            rsia_extension::CancelToken::new(),
+        )
+        .await
+    {
+        Ok(capture) if capture.status == 0 => "available".to_owned(),
+        Ok(capture) => format!("unavailable: exit {}", capture.status),
+        Err(error) => format!("unavailable: {error:?}"),
+    }
 }
 
 #[cfg(test)]

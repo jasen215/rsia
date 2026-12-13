@@ -455,6 +455,8 @@ pub struct HostSshStatusView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecurityStatusView {
     pub engaged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionStatusView>,
     pub scope: EstopScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<Timestamp>,
@@ -472,6 +474,32 @@ pub struct SecurityStatusView {
     /// query named a session that has frozen a turn (spec 240.1 §3.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posture: Option<SessionPostureView>,
+}
+
+/// Which execution backend serves a connection (spec 268 §8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionStatusView {
+    /// What the caller asked for: `host` or `process`.
+    pub requested: String,
+    /// What will actually run: `host` or the sandbox backend name.
+    pub backend: String,
+    /// Whether a requested backend fell back to another.
+    pub fallback: bool,
+    /// The isolation label: `none` for host.
+    pub isolation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gid: Option<u32>,
+    /// `unrestricted` for host, the egress policy otherwise.
+    pub network: String,
+    /// `host` for host, the mounted roots scope otherwise.
+    pub writable_scope: String,
+    /// The startup host probe result.
+    pub host_probe: String,
+    /// Why the backend was chosen or fell back.
+    #[serde(default)]
+    pub reasons: Vec<String>,
 }
 
 /// The effective values one session's latest frozen turn ran under
@@ -497,6 +525,9 @@ pub struct SessionPostureView {
     /// Why the workspace write is not authorized, when it is not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_write_reason: Option<String>,
+    /// Which backend this turn used, when the daemon knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionStatusView>,
 }
 
 /// The `workspace.write_authorization` result.

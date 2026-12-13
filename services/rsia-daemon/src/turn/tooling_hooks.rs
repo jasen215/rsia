@@ -184,8 +184,13 @@ impl PolicyObserver for DaemonPolicyObserver {
         } else {
             ApprovalStatus::Denied
         };
+        let timed_out = if expired {
+            " decision=timed_out approver=none"
+        } else {
+            ""
+        };
         self.log.line(&format!(
-            "approval.audit event={event_word} session={session_id} reason={} approval={} key={key}",
+            "approval.audit event={event_word} session={session_id} reason={} approval={} key={key}{timed_out}",
             facts.reason, facts.approval_id
         ));
         approval_history::append(
@@ -513,10 +518,17 @@ impl SandboxAuditSink for DaemonSandboxAudit {
 impl ShellAuditSink for DaemonSandboxAudit {
     fn record(&self, event: ShellAuditEvent) {
         self.log.line(&format!(
-            "shell.audit kind={:?} {} session={} level={} ruleset={} rule_ids={} fingerprint={}",
+            "shell.audit kind={:?} {} session={} origin={} backend={} isolation={} approval={} started={} group_kill={} run_id={} level={} ruleset={} rule_ids={} fingerprint={}",
             event.kind,
             turn_fields(self.turn_id, self.run_id),
             self.session_id,
+            event.origin.as_str(),
+            event.backend.as_str(),
+            event.isolation,
+            event.approval.as_str(),
+            event.started,
+            event.group_kill.as_str(),
+            event.run_id.as_deref().unwrap_or("-"),
             event.level.as_str(),
             event.ruleset,
             event.rule_ids.join(","),

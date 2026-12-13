@@ -10,9 +10,11 @@ pub mod error;
 pub mod exec;
 pub mod gitignore;
 pub mod hook;
+pub mod host;
 pub mod parse;
 pub mod paths;
 pub mod policy;
+pub mod policy_paths;
 pub mod precondition;
 pub mod provider;
 pub mod rules;
@@ -23,7 +25,9 @@ pub mod types;
 pub mod unwrap;
 pub mod user;
 
-pub use audit::{NoopAudit, ShellAuditEvent, ShellAuditKind, ShellAuditSink, fingerprint};
+pub use audit::{
+    ApprovalDisclosure, NoopAudit, ShellAuditEvent, ShellAuditKind, ShellAuditSink, fingerprint,
+};
 pub use capture::{
     CapturedStream, MergedCapture, STDERR_HEADER, STDOUT_HEADER, StreamCapture, merge_captures,
     sha256_hex,
@@ -37,12 +41,17 @@ pub use exec::{
 };
 pub use gitignore::gitignored;
 pub use hook::{ShellPolicyHook, approval_meta, approval_summary};
+pub use host::HostExecutor;
 pub use parse::{
     Operator, ParseError, ParsedScript, Redirect, RedirectKind, Segment, literal_argv,
     parse_command, split_pipeline, split_pipeline_ranges,
 };
 pub use paths::{PathChecker, normalize_lexical, resolve_candidate};
 pub use policy::{ClassifyContext, classify_request, classify_unwrapped, evaluate};
+pub use policy_paths::{
+    PolicyFingerprint, PolicyIntegrity, PolicyIntegrityState, PolicyPathKind, PolicyPathSet,
+    changed_fingerprints,
+};
 pub use precondition::ShellPreExecution;
 pub use provider::{
     SHELL_EXEC_ID, SHELL_EXEC_NAME, SHELL_MAX_OUTPUT_BYTES, ShellToolProvider, shell_exec_spec,
@@ -57,11 +66,12 @@ pub use tool::{
     execute_shell,
 };
 pub use types::{
-    Access, CommandPolicy, DEFAULT_MAX_COMMAND_BYTES, DEFAULT_TIMEOUT_MS, Launch,
-    MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES, MAX_PARSE_SEGMENTS, MAX_PAYLOAD_DEPTH,
-    MAX_WRAPPER_DEPTH, NetworkBoundary, Plan, RULESET_V1, RULESET_V2, RiskFinding, RiskLevel,
-    RiskVerdict, SAFE_SINKS, SandboxCapabilities, SandboxPromise, ShellEscalation, ShellRequest,
-    WriteApproval, default_env_passthrough,
+    Access, CommandPolicy, DEFAULT_MAX_COMMAND_BYTES, DEFAULT_TIMEOUT_MS, EnvModel,
+    ExecutionBackend, Launch, MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES,
+    MAX_PARSE_SEGMENTS, MAX_PAYLOAD_DEPTH, MAX_WRAPPER_DEPTH, NetworkBoundary, Plan, RULESET_V1,
+    RULESET_V2, RiskFinding, RiskLevel, RiskVerdict, SAFE_SINKS, SandboxCapabilities,
+    SandboxPromise, ShellEscalation, ShellOrigin, ShellRequest, WriteApproval,
+    default_env_passthrough,
 };
 pub use unwrap::{
     ProcessUnwrapEnv, UnwrapEnv, Unwrapped, UnwrappedKind, unwrap_segment, unwrap_segment_in,

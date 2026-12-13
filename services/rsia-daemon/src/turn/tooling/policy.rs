@@ -7,19 +7,22 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rsia_core::context::skill_tool::SKILL_MANAGE_ID;
+use rsia_core::context::turn_context::TurnBuild;
+use rsia_core::domain::SessionBinding;
 use rsia_core::permissions::EffectiveRoots;
 use rsia_core::tools::fs::{FS_EDIT_ID, FS_WRITE_ID, FsRoots, write::FsWritePolicyHook};
 use rsia_core::tools::git::{GIT_FETCH_ID, GIT_PUSH_ID, GitFetchPolicyHook};
 use rsia_core::tools::policy::{
-    ApprovalContext, ApprovalNeed, ApprovalReason, ApprovalRequestMeta, HookFacts, PathCheck,
-    PolicyError, ToolPolicyHook,
+    ApprovalContext, ApprovalNeed, ApprovalReason, ApprovalRequestMeta, ApprovalRoute, HookFacts,
+    PathCheck, PolicyError, ToolPolicy, ToolPolicyHook,
 };
 use rsia_core::tools::shell::{SHELL_EXEC_ID, ShellPolicyHook};
 use rsia_core::tools::ssh::{SSH_EXEC_ID, SshExecPolicyHook};
 use rsia_core::tools::task::{TASK_COMPLETE_ID, TASK_DELEGATE_ID};
 use rsia_extension::{Capability, ToolCall};
-use rsia_protocol::{SessionId, WorkspaceId, WorkspaceTrust};
+use rsia_protocol::{GroupToolProfile, SessionId, WorkspaceId, WorkspaceTrust};
 
+use super::{APPROVAL_TIMEOUT_MS, ToolingDeps};
 use crate::turn::tooling_hooks::fs_path_checks;
 use crate::write_authorization::{AuthorizationCheck, WriteAuthorizationService};
 
@@ -376,6 +379,43 @@ impl ToolPolicyHook for DaemonPolicyHook {
     }
 }
 
+/// The frozen permission facts one turn's policy is built from.
+///
+/// The task tools are never added to `always_ask`, so neither can prompt; on an
+/// `Always` policy the hook's `always_exempt` covers them instead. The approval
+/// scope (root, anchor, parent hash) comes from `deps`.
+#[must_use]
+pub fn turn_tool_policy(
+    build: &TurnBuild,
+    binding: &SessionBinding,
+    deps: &ToolingDeps<'_>,
+    approval_route: ApprovalRoute,
+    group_profile: Option<GroupToolProfile>,
+) -> ToolPolicy {
+    ToolPolicy::new(
+        binding.preset_id,
+        binding.preset_generation,
+        deps.capabilities.to_vec(),
+        build.context.approval_policy(),
+        Vec::new(),
+        approval_route,
+        if deps.approval_timeout_ms == 0 {
+            APPROVAL_TIMEOUT_MS
+        } else {
+            deps.approval_timeout_ms
+        },
+        deps.approval_root,
+        deps.approval_anchor,
+        deps.parent_tool_policy_hash.clone(),
+        group_profile,
+        if build.context.local_operator() {
+            rsia_core::tools::shell::ExecutionBackend::Host
+        } else {
+            rsia_core::tools::shell::ExecutionBackend::Process
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -663,6 +703,9 @@ mod tests {
             rebind: Arc::new(UnavailableRebinder),
             git_author: None,
             client_env: None,
+            origin: rsia_core::tools::shell::ShellOrigin::Agent,
+            execution: rsia_core::tools::shell::ExecutionBackend::Process,
+            policy_integrity: None,
         };
         let ssh_config = SshExecToolConfig {
             profiles: Arc::new(Default::default()),

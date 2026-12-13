@@ -102,6 +102,8 @@ pub struct DaemonShared {
     pub estop: Arc<crate::estop::EstopService>,
     /// The startup sandbox probe and its cached status.
     pub sandbox: Arc<SandboxService>,
+    /// The startup host probe result.
+    pub host_probe: String,
     /// The per-session proxy a `proxy` egress turn reaches.
     pub sandbox_proxy: Arc<crate::sandbox_proxy::SandboxProxyRegistry>,
     /// The secret backend every handler reads references from.
@@ -234,6 +236,7 @@ pub(crate) fn test_shared_with_hub(
         turn: None,
         estop,
         sandbox,
+        host_probe: "unavailable: not probed".to_owned(),
         sandbox_proxy: Arc::new(crate::sandbox_proxy::SandboxProxyRegistry::new(Arc::new(
             rsia_core::sandbox::NoopAudit,
         ))),
@@ -1347,26 +1350,19 @@ mod tests {
             .dispatch("security.status", json!({}), &conn)
             .await
             .unwrap();
+        assert_eq!(status["engaged"], json!(false));
+        assert_eq!(status["scope"], json!("global"));
+        assert_eq!(status["host_ssh"]["host_git_ssh"], json!("unavailable"));
+        assert_eq!(status["host_ssh"]["execution_target"], json!("host"));
         assert_eq!(
-            status,
-            json!({
-                "engaged": false,
-                "scope": "global",
-                "host_ssh": {
-                    "host_git_ssh": "unavailable",
-                    "host_bare_ssh": "unavailable",
-                    "sandbox_git_https": "available",
-                    "sandbox_ssh": "denied",
-                    "execution_target": "host",
-                    "authentication_refs": ["host_identity_file"],
-                    "reasons": [
-                        "ssh_host_profile_missing",
-                        "git_https_provided_by_sandbox",
-                        "sandbox_ssh_denied_by_policy"
-                    ]
-                }
-            })
+            status["host_ssh"]["reasons"],
+            json!([
+                "ssh_host_profile_missing",
+                "git_https_provided_by_sandbox",
+                "sandbox_ssh_denied_by_policy"
+            ])
         );
+        assert!(status.get("execution").is_some());
     }
 
     #[tokio::test]

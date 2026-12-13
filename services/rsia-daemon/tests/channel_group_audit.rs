@@ -251,6 +251,7 @@ impl Harness {
                 leases: &self.leases,
                 lease_holder: fixture.build.context.session_id(),
                 approval_root: fixture.build.context.session_id(),
+                host_processes: None,
                 approval_anchor: None,
                 parent_tool_policy_hash: fixture.build.context.tool_policy_hash().clone(),
                 write_locks: &self.write_locks,

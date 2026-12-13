@@ -25,6 +25,20 @@ impl Decoded {
     }
 }
 
+/// Remove a leading UTF-8 continuation prefix left by a bounded tail cut.
+///
+/// A tail window can start in the middle of a multi-byte character. Decoding
+/// that byte would emit `U+FFFD` for content the caller intentionally dropped,
+/// so the incomplete prefix is removed first.
+#[must_use]
+pub(crate) fn trim_partial_utf8_prefix(raw: &[u8]) -> &[u8] {
+    let start = raw
+        .iter()
+        .position(|byte| byte & 0b1100_0000 != 0b1000_0000)
+        .unwrap_or(raw.len());
+    &raw[start..]
+}
+
 /// Decode `raw`, replacing each invalid sequence with `U+FFFD`.
 pub(crate) fn decode(raw: &[u8]) -> Decoded {
     let mut text = String::with_capacity(raw.len());

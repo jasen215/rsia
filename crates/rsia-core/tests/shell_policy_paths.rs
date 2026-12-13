@@ -1,0 +1,157 @@
+//! Policy-carrying path classification (spec 268 §8).
+
+use rsia_core::tools::shell::{Access, PolicyPathKind, PolicyPathSet};
+
+fn set(temp: &tempfile::TempDir) -> PolicyPathSet {
+    let data = temp.path().join("data");
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&data).expect("data root");
+    std::fs::create_dir_all(&home).expect("home");
+    PolicyPathSet::from_environment(&data, &home)
+}
+
+#[test]
+fn a_write_below_the_data_root_is_a_policy_path() {
+    let temp = tempfile::tempdir().expect("temp");
+    let set = set(&temp);
+    let path = temp.path().join("data/config.toml");
+    assert_eq!(
+        set.classifies(&path, Access::Write),
+        PolicyPathKind::WritePolicyPath
+    );
+    assert_eq!(
+        set.classifies(&path, Access::Read),
+        PolicyPathKind::NotPolicy,
+        "reading policy is not a policy write"
+    );
+}
+
+#[test]
+fn a_write_below_dot_ssh_is_a_policy_path() {
+    let temp = tempfile::tempdir().expect("temp");
+    let ssh = temp.path().join("home/.ssh");
+    std::fs::create_dir_all(&ssh).expect("ssh dir");
+    let set = set(&temp);
+    assert_eq!(
+        set.classifies(&ssh.join("config"), Access::Write),
+        PolicyPathKind::WritePolicyPath
+    );
+}
+
+#[test]
+fn a_symlink_out_of_a_policy_root_is_not_a_policy_path() {
+    let temp = tempfile::tempdir().expect("temp");
+    let set = set(&temp);
+    let outside = temp.path().join("outside");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    let link = temp.path().join("data/link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    assert_eq!(
+        set.classifies(&link.join("file"), Access::Write),
+        PolicyPathKind::NotPolicy,
+        "a symlink escape resolves to its real target"
+    );
+}
+
+#[test]
+fn a_normal_workspace_write_is_not_a_policy_path() {
+    let temp = tempfile::tempdir().expect("temp");
+    let set = set(&temp);
+    let workspace = temp.path().join("workspace/src/main.rs");
+    assert_eq!(
+        set.classifies(&workspace, Access::Write),
+        PolicyPathKind::NotPolicy
+    );
+}
+
+#[test]
+fn an_agent_write_to_a_policy_path_needs_confirmation() {
+    use rsia_core::tools::shell::{CommandPolicy, RiskLevel, ShellOrigin, ShellRequest, evaluate};
+    let temp = tempfile::tempdir().expect("temp");
+    let data = temp.path().join("data");
+    std::fs::create_dir_all(&data).expect("data");
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    let mut policy = CommandPolicy::new(
+        vec![temp.path().to_path_buf()],
+        vec![temp.path().to_path_buf()],
+        Vec::new(),
+    );
+    policy.policy_paths = PolicyPathSet::from_environment(&data, &home);
+    policy.origin = ShellOrigin::Agent;
+    let request = ShellRequest {
+        argv: Some(vec![
+            "touch".to_owned(),
+            data.join("config.toml").to_string_lossy().into_owned(),
+        ]),
+        command: None,
+        cwd: None,
+        timeout_ms: None,
+        escalate: None,
+    };
+    let plan = evaluate(&request, &policy, temp.path(), None).expect("evaluation");
+    assert_eq!(plan.verdict.level, RiskLevel::Confirm);
+    assert_eq!(plan.policy_writes.len(), 1);
+    assert!(
+        plan.verdict
+            .rule_ids()
+            .iter()
+            .any(|rule| rule == "shell.policy_path.write")
+    );
+}
+
+#[test]
+fn a_request_cannot_choose_the_execution_backend() {
+    let error =
+        serde_json::from_value::<rsia_core::tools::shell::ShellRequest>(serde_json::json!({
+            "argv": ["true"],
+            "backend": "host"
+        }))
+        .expect_err("the request shape has no backend field");
+    assert!(error.to_string().contains("unknown field"), "{error}");
+}
+
+#[test]
+fn the_policy_baseline_covers_rule_files_but_not_runtime_state() {
+    let temp = tempfile::tempdir().expect("a temp root");
+    let data = temp.path().join(".rsia");
+    std::fs::create_dir_all(data.join("workspaces/ws-1")).expect("workspace dir");
+    std::fs::write(data.join("permissions.toml"), b"schema = 1\n").expect("user rules");
+    std::fs::write(
+        data.join("workspaces/ws-1/PERMISSIONS.toml"),
+        b"schema = 1\n",
+    )
+    .expect("project rules");
+    std::fs::write(data.join("daemon.log"), b"a runtime write").expect("a runtime file");
+    let set = rsia_core::tools::shell::PolicyPathSet::baseline_from_environment(&data, temp.path());
+    assert!(!set.roots().contains(&data));
+    assert!(!set.roots().iter().any(|root| root.ends_with("daemon.log")));
+    let baseline = set.fingerprints().expect("the baseline");
+    assert!(
+        baseline
+            .iter()
+            .any(|entry| entry.path.ends_with("permissions.toml"))
+    );
+    assert!(
+        baseline
+            .iter()
+            .any(|entry| entry.path.ends_with("workspaces/ws-1/PERMISSIONS.toml"))
+    );
+    assert!(
+        baseline
+            .iter()
+            .all(|entry| !entry.path.ends_with("daemon.log"))
+    );
+    // A project rule created after the baseline is still detected.
+    std::fs::create_dir_all(data.join("workspaces/ws-2")).expect("a new workspace dir");
+    std::fs::write(
+        data.join("workspaces/ws-2/PERMISSIONS.toml"),
+        b"schema = 2\n",
+    )
+    .expect("a new project rule");
+    let current = set.fingerprints_reusing(&baseline).expect("a fresh scan");
+    assert_ne!(baseline, current);
+}

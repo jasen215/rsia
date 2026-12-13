@@ -10,6 +10,7 @@ use rsia_protocol::{
 #[test]
 fn the_sandbox_field_is_omitted_when_absent() {
     let view = SecurityStatusView {
+        execution: None,
         host_ssh: None,
         engaged: false,
         scope: rsia_protocol::EstopScope::Global,
@@ -147,6 +148,7 @@ fn an_absent_bridge_is_not_serialized() {
 #[test]
 fn the_mcp_field_is_omitted_when_absent_and_serializes_snake_case_when_present() {
     let absent = SecurityStatusView {
+        execution: None,
         host_ssh: None,
         engaged: false,
         scope: rsia_protocol::EstopScope::Global,
@@ -160,6 +162,7 @@ fn the_mcp_field_is_omitted_when_absent_and_serializes_snake_case_when_present()
     assert!(!serde_json::to_string(&absent).unwrap().contains("mcp"));
 
     let present = SecurityStatusView {
+        execution: None,
         host_ssh: None,
         mcp: Some(vec![McpServerStatusView {
             name: "github".into(),
@@ -197,6 +200,7 @@ fn a_server_needing_login_serializes_as_auth_required() {
 #[test]
 fn posture_is_omitted_when_absent() {
     let view = SecurityStatusView {
+        execution: None,
         host_ssh: None,
         engaged: false,
         scope: rsia_protocol::EstopScope::Global,
@@ -213,6 +217,7 @@ fn posture_is_omitted_when_absent() {
 #[test]
 fn posture_roundtrips_the_frozen_values() {
     let view = SecurityStatusView {
+        execution: None,
         host_ssh: None,
         engaged: false,
         scope: rsia_protocol::EstopScope::Global,
@@ -222,6 +227,7 @@ fn posture_roundtrips_the_frozen_values() {
         mcp: None,
         permissions: None,
         posture: Some(SessionPostureView {
+            execution: None,
             profile: "workspace-write".into(),
             sandbox: SandboxMode::WorkspaceWrite,
             approval: ApprovalPolicy::Ask,
@@ -245,6 +251,7 @@ fn posture_roundtrips_the_frozen_values() {
 #[test]
 fn posture_reports_the_frozen_trust_and_old_payloads_default_untrusted() {
     let view = SecurityStatusView {
+        execution: None,
         host_ssh: None,
         engaged: false,
         scope: rsia_protocol::EstopScope::Global,
@@ -254,6 +261,7 @@ fn posture_reports_the_frozen_trust_and_old_payloads_default_untrusted() {
         mcp: None,
         permissions: None,
         posture: Some(SessionPostureView {
+            execution: None,
             profile: "read-only".into(),
             sandbox: SandboxMode::ReadOnly,
             approval: ApprovalPolicy::Ask,
@@ -286,6 +294,7 @@ fn an_old_status_payload_without_posture_still_deserializes() {
 #[test]
 fn host_ssh_is_omitted_when_absent_and_uses_snake_case_when_present() {
     let absent = SecurityStatusView {
+        execution: None,
         host_ssh: None,
         engaged: false,
         scope: rsia_protocol::EstopScope::Global,

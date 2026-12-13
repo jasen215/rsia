@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use rsia_extension::{CancelFuture, SeamFuture, ToolId};
 use rsia_protocol::{
@@ -19,6 +20,7 @@ use rsia_protocol::{
 use crate::permissions::{PathAccess, PermissionMatcher, PermissionScope};
 use crate::turn::{AbortCause, AbortCell};
 
+use super::super::cache::ApprovalKey;
 use super::super::clock::{PolicyClock, deadline_for};
 use super::super::types::{
     ApprovalDenyReason, ApprovalRequestMeta, ApprovalRoute, ApprovalSuggestion,
@@ -35,6 +37,18 @@ use super::types::{
 struct Pending {
     request: ApprovalRequest,
     cell: Arc<DecisionCell>,
+    /// When the waiting turn ended before the approver answered. The entry
+    /// stays for one handoff window so the answer is not lost.
+    abandoned_at: Option<Instant>,
+}
+
+/// How long an answer to an ended turn stays available to the next turn.
+const FOLLOWUP_TTL: Duration = Duration::from_secs(30);
+
+/// One decision that arrived after its turn ended.
+struct Followup {
+    outcome: ApprovalOutcome,
+    expires_at: Instant,
 }
 
 /// The read-only view of one pending approval a UI renders (spec 60.0 §4.3).
@@ -64,6 +78,7 @@ pub struct ApprovalBroker {
     router: Arc<ApprovalRouter>,
     sender: Arc<dyn ApprovalSender>,
     pending: Mutex<BTreeMap<ApprovalId, Pending>>,
+    followups: Mutex<BTreeMap<(SessionId, String), Followup>>,
 }
 
 impl ApprovalBroker {
@@ -74,6 +89,7 @@ impl ApprovalBroker {
             router,
             sender,
             pending: Mutex::new(BTreeMap::new()),
+            followups: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -104,9 +120,15 @@ impl ApprovalBroker {
         let approval_id = request.approval_id;
         let cell = Arc::new(DecisionCell::new());
         let mut pending = self.pending.lock().expect("approval broker poisoned");
+        pending.retain(|_, entry| match entry.abandoned_at {
+            None => true,
+            Some(at) => at.elapsed() < FOLLOWUP_TTL,
+        });
         let held = pending
             .values()
-            .filter(|entry| entry.request.session_id == request.session_id)
+            .filter(|entry| {
+                entry.request.session_id == request.session_id && entry.abandoned_at.is_none()
+            })
             .count();
         if held >= MAX_PENDING_APPROVALS_PER_SESSION {
             return Err(RegisterError::Conflict);
@@ -116,6 +138,7 @@ impl ApprovalBroker {
             Pending {
                 request,
                 cell: cell.clone(),
+                abandoned_at: None,
             },
         );
         Ok((approval_id, cell))
@@ -221,7 +244,11 @@ impl ApprovalBroker {
             ApprovalDecision::Allow => ApprovalOutcome::Allowed { grant },
             ApprovalDecision::Deny => ApprovalOutcome::Denied(deny_reason),
         };
-        entry.cell.resolve(outcome);
+        if entry.abandoned_at.is_some() {
+            self.record_followup(&entry.request, outcome.clone());
+        } else {
+            entry.cell.resolve(outcome);
+        }
 
         let payload = ApprovalDecidedPayload {
             approval_id,
@@ -232,6 +259,53 @@ impl ApprovalBroker {
             .send_decided(entry.request.notice, &entry.request.route, &payload);
 
         Ok(Responded { decision, remember })
+    }
+
+    /// Stores one decision for the next turn, when the key permits it.
+    fn record_followup(&self, request: &ApprovalRequest, outcome: ApprovalOutcome) {
+        let Some(key) = request.history.key else {
+            return;
+        };
+        let mut followups = self.followups.lock().expect("approval followups poisoned");
+        followups.retain(|_, entry| entry.expires_at > Instant::now());
+        followups.insert(
+            (request.session_id, key.hex()),
+            Followup {
+                outcome,
+                expires_at: Instant::now() + FOLLOWUP_TTL,
+            },
+        );
+    }
+
+    /// Takes the decision an ended turn left for `(session, key)`, once.
+    #[must_use]
+    pub fn take_followup(&self, session: SessionId, key: ApprovalKey) -> Option<ApprovalOutcome> {
+        let mut followups = self.followups.lock().expect("approval followups poisoned");
+        followups.retain(|_, entry| entry.expires_at > Instant::now());
+        followups
+            .remove(&(session, key.hex()))
+            .map(|entry| entry.outcome)
+    }
+
+    /// Marks a pending entry as abandoned by its turn without deciding it.
+    fn abandon_wait(&self, approval_id: ApprovalId) {
+        let mut pending = self.pending.lock().expect("approval broker poisoned");
+        if let Some(entry) = pending.get_mut(&approval_id) {
+            entry.abandoned_at = Some(Instant::now());
+        }
+    }
+
+    /// Marks every pending approval of `turn_id` as ended without a decision.
+    ///
+    /// An answer that arrives within the handoff window is kept for the next
+    /// matching call instead of being dropped (spec 268 §6.3).
+    pub fn end_turn(&self, turn_id: TurnId) {
+        let mut pending = self.pending.lock().expect("approval broker poisoned");
+        for entry in pending.values_mut() {
+            if entry.request.turn_id == turn_id {
+                entry.abandoned_at = Some(Instant::now());
+            }
+        }
     }
 
     /// The frozen metadata for one pending approval, when `responder` owns it.
@@ -368,6 +442,7 @@ impl ApprovalBroker {
             can_remember: Some(request.meta.rememberable),
             can_remember_session: can_remember_session.then_some(true),
             display: request.display.clone(),
+            execution: request.execution.clone(),
         };
         if let Err(error) = self
             .sender
@@ -424,7 +499,7 @@ impl ApprovalBroker {
             .lock()
             .expect("approval broker poisoned")
             .values()
-            .filter(|entry| entry.request.session_id == session)
+            .filter(|entry| entry.request.session_id == session && entry.abandoned_at.is_none())
             .count()
     }
 
@@ -439,7 +514,9 @@ impl ApprovalBroker {
             .lock()
             .expect("approval broker poisoned")
             .iter()
-            .filter(|(_, entry)| entry.request.session_id == session)
+            .filter(|(_, entry)| {
+                entry.request.session_id == session && entry.abandoned_at.is_none()
+            })
             .map(|(approval_id, entry)| PendingApprovalView {
                 approval_id: *approval_id,
                 tool_id: entry.request.tool_id.clone(),
@@ -534,7 +611,11 @@ impl Future for RequestFuture<'_> {
             } else {
                 ApprovalOutcome::Denied(ApprovalDenyReason::Timeout)
             };
-            this.broker.finish_wait(this.approval_id, outcome.clone());
+            if outcome == ApprovalOutcome::Denied(ApprovalDenyReason::Cancelled) {
+                this.broker.abandon_wait(this.approval_id);
+            } else {
+                this.broker.finish_wait(this.approval_id, outcome.clone());
+            }
             return Poll::Ready(outcome);
         }
         if let Poll::Ready(()) = Pin::new(&mut this.cancel).poll(cx) {
@@ -542,7 +623,11 @@ impl Future for RequestFuture<'_> {
                 Some(AbortCause::Estop) => ApprovalOutcome::Estop,
                 _ => ApprovalOutcome::Denied(ApprovalDenyReason::Cancelled),
             };
-            this.broker.finish_wait(this.approval_id, outcome.clone());
+            if outcome == ApprovalOutcome::Estop {
+                this.broker.finish_wait(this.approval_id, outcome.clone());
+            } else {
+                this.broker.abandon_wait(this.approval_id);
+            }
             return Poll::Ready(outcome);
         }
 
