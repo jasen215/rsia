@@ -31,7 +31,6 @@ fn ac1_the_table_is_in_the_fixed_60_1_order() {
             "copy",
             "attach",
             // C10 `/skills` retired (spec 60.18 v1.8); C11 keeps its number.
-            "skill",
             "effort",
             // C13 `/theme` (spec 60.22); C11 and C12 keep their numbers.
             "theme",
@@ -55,7 +54,6 @@ fn ac1_the_table_is_in_the_fixed_60_1_order() {
             Category::App,
             Category::View,
             Category::Session,
-            Category::Skill,
             Category::Config,
             Category::View,
             Category::Config,
@@ -115,7 +113,7 @@ fn ac1_help_copy_effort_theme_and_model_take_an_optional_argument() {
     for row in COMMANDS {
         let expected = match row.name {
             "help" | "copy" | "effort" | "theme" | "model" => Arity::OptionalOne,
-            "attach" | "skill" | "permissions" => Arity::OneOrMore,
+            "attach" | "permissions" => Arity::OneOrMore,
             _ => Arity::None,
         };
         assert_eq!(row.arity, expected, "{}", row.name);
@@ -126,7 +124,7 @@ fn ac1_help_copy_effort_theme_and_model_take_an_optional_argument() {
             .filter(|row| row.arity == Arity::OneOrMore)
             .map(|row| row.name)
             .collect::<Vec<_>>(),
-        ["permissions", "attach", "skill"]
+        ["permissions", "attach"]
     );
 }
 
@@ -163,7 +161,6 @@ fn ac1_usage_is_exact() {
             "/quit",
             "/copy [message|code]",
             "/attach <path>",
-            "/skill <name> [instruction...]",
             "/effort [off|low|medium|high]",
             "/theme [auto|dark|light]",
             "/trust",

@@ -1,8 +1,8 @@
-//! `/skill` and the fixed read preamble.
+//! Skill slash commands and the fixed read preamble.
 //!
-//! The command layer only decides what to do; the interactive loop applies the
-//! effect. These tests drive `execute` directly with a model whose skill list
-//! is already known, and drive the loop for the draft/history lifecycle.
+//! A visible skill is submitted as an ordinary prompt whose text is
+//! [`skill_prompt`]; these tests drive the interactive loop for the
+//! draft/history lifecycle.
 
 mod support;
 
@@ -10,46 +10,8 @@ use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use rsia_protocol::{ErrorCode, SessionId};
-use rsia_tui::command::{
-    CommandEffect, CommandError, CommandModel, OwnedCommand, execute, skill_prompt,
-};
-use rsia_tui::{
-    SessionCommandSender, SessionFactory, SessionNotice, TuiState, TuiView, spawn_session,
-};
-
-fn model(view: &TuiState) -> CommandModel<'_> {
-    CommandModel {
-        state: view,
-        replay_active: false,
-        client_id: rsia_protocol::ClientId::new(),
-        width: 60,
-    }
-}
-
-fn command(name: &str, args: &[&str], rest: &str, raw: &str) -> OwnedCommand {
-    OwnedCommand {
-        name: name.to_string(),
-        args: args.iter().map(|arg| (*arg).to_string()).collect(),
-        raw: raw.to_string(),
-        rest: rest.to_string(),
-    }
-}
-
-/// A sender backed by the fake daemon so query commands have a live actor.
-async fn sender_from(factory: &SessionFactory) -> SessionCommandSender {
-    let (mut client, _events) = factory.resume(SessionId::new(), 0);
-    client.connect().await.expect("connect");
-    let (sender, mut notices) = spawn_session(SessionId::new(), client, Duration::from_secs(1));
-    tokio::spawn(async move { while notices.recv().await.is_some() {} });
-    sender
-}
-
-fn view_with_skills(names: &[&str]) -> TuiView {
-    let mut view = support::view();
-    view.skills = names.iter().map(|name| (*name).to_string()).collect();
-    view.skills_available = true;
-    view
-}
+use rsia_tui::command::skill_prompt;
+use rsia_tui::{SessionNotice, spawn_session};
 
 #[test]
 fn the_prompt_is_the_exact_fixed_message() {
@@ -70,271 +32,9 @@ fn the_prompt_carries_the_fixed_read_preamble_and_raw_instruction() {
 }
 
 #[tokio::test]
-async fn skill_without_a_daemon_is_unavailable() {
-    // The list never arrived, so `/skill` refuses instead of guessing.
-    let (factory, _daemon) = support::fake_daemon::fake_with_page(0);
-    let sender = sender_from(&factory).await;
-    let view = support::view();
-    let result = execute(
-        command("skill", &["foo"], " foo", "/skill foo"),
-        &model(&view),
-        &sender,
-    )
-    .await;
-    assert_eq!(
-        result,
-        Err(CommandError::Unavailable(
-            "skill list unavailable; the daemon has no skills API".to_string()
-        ))
-    );
-}
-
-#[tokio::test]
-async fn skill_without_an_instruction_sets_the_draft() {
-    let (factory, _daemon) = support::fake_daemon::fake_with_page(0);
-    let sender = sender_from(&factory).await;
-    let view = view_with_skills(&["foo"]);
-    let effect = execute(
-        command("skill", &["foo"], " foo", "/skill foo"),
-        &model(&view),
-        &sender,
-    )
-    .await
-    .expect("a known skill");
-    assert_eq!(
-        effect,
-        CommandEffect::SetDraft {
-            text: "/skill foo ".to_string(),
-            note: Some("enter an instruction".to_string()),
-        }
-    );
-}
-
-#[tokio::test]
-async fn skill_with_an_instruction_submits_the_preamble_and_recalls_the_command() {
-    let (factory, _daemon) = support::fake_daemon::fake_with_page(0);
-    let sender = sender_from(&factory).await;
-    let view = view_with_skills(&["foo"]);
-    let effect = execute(
-        command(
-            "skill",
-            &["foo", "run", "a", "--", "b"],
-            " foo run  a -- b",
-            "/skill foo run  a -- b",
-        ),
-        &model(&view),
-        &sender,
-    )
-    .await
-    .expect("a known skill");
-    let CommandEffect::SubmitPrompt { prompt, recall } = effect else {
-        panic!("expected a submitted prompt, got {effect:?}");
-    };
-    assert!(prompt.starts_with("Use the skill \"foo\". Before acting, read it with"));
-    assert!(prompt.ends_with("run  a -- b"));
-    assert_eq!(recall, "/skill foo run  a -- b");
-}
-
-#[tokio::test]
-async fn an_uppercase_skill_sets_a_canonical_lowercase_draft() {
-    let (factory, _daemon) = support::fake_daemon::fake_with_page(0);
-    let sender = sender_from(&factory).await;
-    let view = view_with_skills(&["foo"]);
-    let effect = execute(
-        command("skill", &["FOO"], " FOO", "/skill FOO"),
-        &model(&view),
-        &sender,
-    )
-    .await
-    .expect("the name is matched case-insensitively");
-    assert_eq!(
-        effect,
-        CommandEffect::SetDraft {
-            text: "/skill foo ".to_string(),
-            note: Some("enter an instruction".to_string()),
-        }
-    );
-}
-
-#[tokio::test]
-async fn an_uppercase_skill_with_an_instruction_submits_the_canonical_name() {
-    let (factory, _daemon) = support::fake_daemon::fake_with_page(0);
-    let sender = sender_from(&factory).await;
-    let view = view_with_skills(&["foo"]);
-    let effect = execute(
-        command(
-            "skill",
-            &["FOO", "run", "tests"],
-            " FOO run tests",
-            "/skill FOO run tests",
-        ),
-        &model(&view),
-        &sender,
-    )
-    .await
-    .expect("the name is matched case-insensitively");
-    let CommandEffect::SubmitPrompt { prompt, .. } = effect else {
-        panic!("expected a submitted prompt, got {effect:?}");
-    };
-    assert!(prompt.contains("name=\"foo\""), "{prompt}");
-    assert!(prompt.ends_with("run tests"), "{prompt}");
-}
-
-#[tokio::test]
-async fn an_unknown_skill_is_refused_with_suggestions() {
-    let (factory, _daemon) = support::fake_daemon::fake_with_page(0);
-    let sender = sender_from(&factory).await;
-    let view = view_with_skills(&["foo", "foobar"]);
-    let result = execute(
-        command("skill", &["fo"], " fo", "/skill fo"),
-        &model(&view),
-        &sender,
-    )
-    .await;
-    let Err(CommandError::Unavailable(note)) = result else {
-        panic!("expected an unavailable note, got {result:?}");
-    };
-    assert_eq!(
-        note, "unknown skill: fo (did you mean: foo, foobar)",
-        "the parenthetical has no space before its close"
-    );
-    assert!(note.contains("unknown skill: fo"), "{note}");
-    assert!(note.contains("foo"), "{note}");
-    assert!(note.contains("foobar"), "{note}");
-}
-
-#[tokio::test]
-async fn an_unknown_skill_without_suggestions_omits_the_parenthetical() {
-    let (factory, _daemon) = support::fake_daemon::fake_with_page(0);
-    let sender = sender_from(&factory).await;
-    let view = view_with_skills(&["foo"]);
-    let result = execute(
-        command("skill", &["zzz"], " zzz", "/skill zzz"),
-        &model(&view),
-        &sender,
-    )
-    .await;
-    assert_eq!(
-        result,
-        Err(CommandError::Unavailable("unknown skill: zzz".to_string()))
-    );
-}
-
-#[tokio::test]
-async fn a_filtered_double_dash_is_not_treated_as_the_skill_name() {
-    let (factory, _daemon) = support::fake_daemon::fake_with_page(0);
-    let sender = sender_from(&factory).await;
-    let view = view_with_skills(&["foo"]);
-    // The parser drops a bare `--` from `args`, but the name comes from the
-    // raw first token, so `--` must not silently promote `foo` to the name.
-    let result = execute(
-        command("skill", &["foo"], " -- foo", "/skill -- foo"),
-        &model(&view),
-        &sender,
-    )
-    .await;
-    assert_eq!(
-        result,
-        Err(CommandError::Unavailable("unknown skill: --".to_string()))
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_loop_submits_a_skill_clears_and_recalls_the_command() {
-    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
-    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
-    harness.run_until_quiet().await;
-
-    harness.type_text("/skill foo run tests").await;
-    harness.enter().await;
-    harness
-        .wait_until("the skill turn", |_, daemon| {
-            !daemon.turn_requests().is_empty()
-        })
-        .await;
-
-    let text = &harness.daemon.turn_requests()[0].text;
-    assert!(
-        text.starts_with("Use the skill \"foo\". Before acting, read it with"),
-        "{text}"
-    );
-    assert!(
-        text.contains("skill_manage(action=\"read\", name=\"foo\")"),
-        "{text}"
-    );
-    assert!(text.ends_with("run tests"), "{text}");
-
-    // A receipt clears the command line, which is what history then recalls.
-    harness
-        .wait_until("the cleared editor", |frames, _| {
-            frames.last().is_some_and(|frame| frame.draft.is_empty())
-        })
-        .await;
-    harness.press(KeyCode::Up, KeyModifiers::NONE).await;
-    harness
-        .wait_until("the recalled command", |frames, _| {
-            frames
-                .last()
-                .is_some_and(|frame| frame.draft == "/skill foo run tests")
-        })
-        .await;
-    harness.close_input();
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_failed_skill_submit_keeps_the_command_line() {
-    let (factory, daemon) = support::fake_daemon::fake_failing_turn();
-    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
-    harness.run_until_quiet().await;
-
-    harness.type_text("/skill foo run tests").await;
-    harness.enter().await;
-    harness
-        .wait_until("the submit failure", |frames, _| {
-            frames
-                .last()
-                .is_some_and(|frame| frame.text.contains("submit failed"))
-        })
-        .await;
-    let last = harness.last_frame();
-    let draft = harness
-        .snapshot()
-        .last()
-        .map(|frame| frame.draft.clone())
-        .unwrap_or_default();
-    assert_eq!(
-        draft, "/skill foo run tests",
-        "a failed submit keeps the command line"
-    );
-    assert!(!last.is_empty());
-    harness.close_input();
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_unsupported_skills_list_refuses_a_later_skill() {
-    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
-    let daemon = daemon.with_skills_error(ErrorCode::NotImplemented);
-    // The attach-time `skills.list` fails, so `/skill` has no names to match.
-    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
-    harness.run_until_quiet().await;
-
-    harness.type_text("/skill foo run tests").await;
-    harness.enter().await;
-    harness
-        .wait_until("the refused skill", |frames, _| {
-            frames
-                .last()
-                .is_some_and(|frame| frame.text.contains("skill list unavailable"))
-        })
-        .await;
-    assert!(harness.daemon.turn_requests().is_empty());
-    harness.close_input();
-}
-
-#[tokio::test]
 async fn a_reconnect_requeries_the_skill_names() {
     // Spec 60.18 v1.8: the names load at attach and again on every reconnect,
-    // so a transient attach-time failure does not refuse `/skill` forever.
+    // so a transient attach-time failure does not refuse a skill invocation forever.
     let (factory, _daemon) = support::fake_daemon::fake_with_page(0);
     let (mut client, _events) = factory.resume(SessionId::new(), 0);
     client.connect().await.expect("connect");
@@ -349,4 +49,256 @@ async fn a_reconnect_requeries_the_skill_names() {
     assert!(matches!(reconnected, SessionNotice::Reconnected(_)));
     let requeried = notices.recv().await.expect("the re-queried list");
     assert!(matches!(requeried, SessionNotice::SkillsListed(Some(_))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn ac5_a_skill_slash_command_submits_the_expanded_prompt() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
+    harness.run_until_quiet().await;
+
+    harness.type_text("/foo run tests").await;
+    harness.enter().await;
+    harness
+        .wait_until("the skill turn", |_, daemon| {
+            !daemon.turn_requests().is_empty()
+        })
+        .await;
+
+    assert_eq!(
+        harness.daemon.turn_requests()[0].text,
+        skill_prompt("foo", "run tests")
+    );
+    harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
+async fn ac6_a_skill_without_an_instruction_becomes_a_draft() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
+    harness.run_until_quiet().await;
+
+    harness.type_text("/foo").await;
+    harness.enter().await;
+    harness
+        .wait_until("the draft", |frames, _| {
+            frames.last().is_some_and(|frame| frame.draft == "/foo ")
+        })
+        .await;
+
+    assert!(harness.last_frame().contains("enter an instruction"));
+    assert!(harness.daemon.turn_requests().is_empty());
+    harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_whitespace_only_instruction_becomes_a_draft() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
+    harness.run_until_quiet().await;
+
+    harness.type_text("/foo   ").await;
+    harness.enter().await;
+    harness
+        .wait_until("the draft", |frames, _| {
+            frames.last().is_some_and(|frame| frame.draft == "/foo ")
+        })
+        .await;
+    assert!(harness.daemon.turn_requests().is_empty());
+    harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_uppercase_skill_draft_uses_the_canonical_name() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
+    harness.run_until_quiet().await;
+
+    harness.type_text("/FOO").await;
+    harness.enter().await;
+    harness
+        .wait_until("the canonical draft", |frames, _| {
+            frames.last().is_some_and(|frame| frame.draft == "/foo ")
+        })
+        .await;
+    assert!(harness.daemon.turn_requests().is_empty());
+    harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_skill_submit_clears_and_recalls_the_command_line() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
+    harness.run_until_quiet().await;
+
+    harness.type_text("/foo run tests").await;
+    harness.enter().await;
+    harness
+        .wait_until("the skill turn", |_, daemon| {
+            !daemon.turn_requests().is_empty()
+        })
+        .await;
+    harness
+        .wait_until("the cleared editor", |frames, _| {
+            frames.last().is_some_and(|frame| frame.draft.is_empty())
+        })
+        .await;
+    harness.press(KeyCode::Up, KeyModifiers::NONE).await;
+    harness
+        .wait_until("the recalled command", |frames, _| {
+            frames
+                .last()
+                .is_some_and(|frame| frame.draft == "/foo run tests")
+        })
+        .await;
+    harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_spaces_survive_in_the_instruction() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
+    harness.run_until_quiet().await;
+
+    harness.type_text("/foo run  a  b").await;
+    harness.enter().await;
+    harness
+        .wait_until("the skill turn", |_, daemon| {
+            !daemon.turn_requests().is_empty()
+        })
+        .await;
+    assert_eq!(
+        harness.daemon.turn_requests()[0].text,
+        skill_prompt("foo", "run  a  b")
+    );
+    harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_uppercase_skill_name_submits_the_canonical_spelling() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
+    harness.run_until_quiet().await;
+
+    harness.type_text("/FOO run tests").await;
+    harness.enter().await;
+    harness
+        .wait_until("the skill turn", |_, daemon| {
+            !daemon.turn_requests().is_empty()
+        })
+        .await;
+
+    assert_eq!(
+        harness.daemon.turn_requests()[0].text,
+        skill_prompt("foo", "run tests")
+    );
+    harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_skill_named_like_a_static_command_never_shadows_it() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let daemon = daemon.with_skills(&["help", "foo"]);
+    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
+    harness.run_until_quiet().await;
+
+    harness.type_text("/help").await;
+    harness.enter().await;
+    harness
+        .wait_until("the help panel", |frames, _| {
+            frames
+                .last()
+                .is_some_and(|frame| frame.text.contains("F1/Esc close"))
+        })
+        .await;
+    assert!(harness.daemon.turn_requests().is_empty());
+
+    harness.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    harness.type_text("/Help").await;
+    harness.enter().await;
+    harness
+        .wait_until("the turn", |_, daemon| !daemon.turn_requests().is_empty())
+        .await;
+    assert_eq!(harness.daemon.turn_requests()[0].text, "/Help");
+    harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unavailable_skill_list_leaves_the_text_alone() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let daemon = daemon.with_skills_error(ErrorCode::NotImplemented);
+    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
+    harness.run_until_quiet().await;
+
+    harness.type_text("/foo run tests").await;
+    harness.enter().await;
+    harness
+        .wait_until("the turn", |_, daemon| !daemon.turn_requests().is_empty())
+        .await;
+    assert_eq!(harness.daemon.turn_requests()[0].text, "/foo run tests");
+    harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
+async fn ac9_unmatched_slash_tokens_stay_text() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
+    harness.run_until_quiet().await;
+
+    for input in ["/usr/bin", "/nope"] {
+        harness.type_text(input).await;
+        harness.enter().await;
+        harness
+            .wait_until("the turn", |_, daemon| {
+                daemon
+                    .turn_requests()
+                    .last()
+                    .is_some_and(|request| request.text == input)
+            })
+            .await;
+        assert_eq!(harness.daemon.turn_requests().last().unwrap().text, input);
+        harness
+            .wait_until("the cleared editor", |frames, _| {
+                frames.last().is_some_and(|frame| frame.draft.is_empty())
+            })
+            .await;
+    }
+
+    // A bare `/` opens the overlay; Esc dismisses it, so Enter sends the slash
+    // itself as ordinary text.
+    harness.type_text("/").await;
+    harness
+        .wait_until("the command overlay", |frames, _| {
+            frames
+                .last()
+                .is_some_and(|frame| frame.text.contains("› /help"))
+        })
+        .await;
+    harness.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    harness.enter().await;
+    harness
+        .wait_until("the slash turn", |_, daemon| {
+            daemon
+                .turn_requests()
+                .last()
+                .is_some_and(|request| request.text == "/")
+        })
+        .await;
+    assert_eq!(harness.daemon.turn_requests().last().unwrap().text, "/");
+    harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
+async fn ac10_the_removed_skill_command_is_plain_text() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
+    harness.run_until_quiet().await;
+
+    harness.type_text("/skill foo bar").await;
+    harness.enter().await;
+    harness
+        .wait_until("the turn", |_, daemon| !daemon.turn_requests().is_empty())
+        .await;
+    assert_eq!(harness.daemon.turn_requests()[0].text, "/skill foo bar");
+    harness.close_input();
 }

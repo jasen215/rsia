@@ -49,73 +49,80 @@ const AREA: ratatui::layout::Rect = ratatui::layout::Rect {
 };
 
 #[test]
-fn a_skill_argument_opens_the_overlay_with_names_only() {
-    let state = skill_view("/skill ", &["foo", "web"]);
-    let lines = overlay_lines(&state, 40, 8);
-    assert_eq!(lines[0].to_string(), "› foo");
-    assert_eq!(lines[1].to_string(), "  web");
-    assert!(!lines.iter().any(|line| line.to_string().contains('/')));
+fn skills_follow_static_commands_and_render_with_a_slash() {
+    let found = items(&skill_view("/", &["deploy"]));
+    assert_eq!(found.len(), 16);
+    assert!(matches!(found.first(), Some(OverlayItem::Command(row)) if row.name == "help"));
+    assert!(matches!(found.last(), Some(OverlayItem::Skill(name)) if name.as_str() == "deploy"));
+
+    let lines = overlay_lines(&skill_view("/de", &["deploy"]), 40, 8);
+    assert_eq!(lines[0].to_string().trim_end(), "› /deploy  use skill");
 }
 
 #[test]
-fn moving_the_skill_selection_swaps_the_gutter() {
-    let mut state = skill_view("/skill ", &["foo", "web"]);
-    state.completion.selected = 1;
-    let lines = overlay_lines(&state, 40, 8);
-    assert_eq!(lines[0].to_string(), "  foo");
-    assert_eq!(lines[1].to_string(), "› web");
+fn an_exact_skill_name_closes_the_overlay_and_a_second_argument_stays_closed() {
+    assert!(is_open(&skill_view("/dep", &["deploy"]), AREA));
+    assert!(!is_open(&skill_view("/deploy", &["deploy"]), AREA));
+    assert!(!is_open(&skill_view("/deploy run", &["deploy"]), AREA));
 }
 
 #[test]
-fn a_skill_prefix_filters_and_a_second_argument_closes() {
-    assert!(is_open(&skill_view("/skill f", &["foo", "web"]), AREA));
-    assert!(!is_open(&skill_view("/skill foo", &["foo"]), AREA));
-    assert!(!is_open(
-        &skill_view("/skill foo run", &["foo", "web"]),
-        AREA
-    ));
+fn skills_match_case_insensitively_and_an_exact_name_closes() {
+    assert_eq!(items(&skill_view("/DE", &["deploy"])).len(), 1);
+    assert!(!is_open(&skill_view("/DEPLOY", &["deploy"]), AREA));
 }
 
 #[test]
-fn an_empty_skill_list_renders_one_empty_state_row() {
-    let state = skill_view("/skill ", &[]);
-    let lines = overlay_lines(&state, 40, 8);
-    assert_eq!(lines.len(), 1);
-    assert!(lines[0].to_string().contains("no available skills"));
+fn an_exact_static_command_closes_even_with_a_longer_skill() {
+    assert!(!is_open(&skill_view("/help", &["helper"]), AREA));
 }
 
 #[test]
-fn accepting_a_skill_writes_the_name_and_a_trailing_space() {
-    let mut state = skill_view("/skill fo", &["foo", "web"]);
+fn accepting_a_skill_writes_the_slash_name_and_a_trailing_space() {
+    let mut state = skill_view("/de", &["deploy"]);
     let mut editor = crate::input::Editor::default();
-    editor.set_text("/skill fo".to_string());
-    let key = accept(&state, &mut editor).unwrap_or_default();
-    assert_eq!(editor.text(), "/skill foo ");
-    assert_eq!(key, "foo");
-    state.completion.suppressed = Some(key);
-    // The input loop mirrors the editor back through `sync_draft` first.
+    editor.set_text("/de".to_string());
+    assert_eq!(accept(&state, &mut editor).as_deref(), Some("/deploy"));
+    assert_eq!(editor.text(), "/deploy ");
     state.draft = editor.text().to_string();
     state.draft_cursor = editor.text().chars().count();
     assert!(!is_open(&state, AREA));
 }
 
 #[test]
-fn skill_suppression_is_the_exact_first_argument_token() {
-    let mut state = skill_view("/skill f", &["foo", "web"]);
-    dismiss(&mut state);
-    assert_eq!(state.completion.suppressed.as_deref(), Some("f"));
-    assert!(!is_open(&state, AREA));
-    state.draft = "/skill fo".to_string();
-    state.draft_cursor = 9;
-    assert!(is_open(&state, AREA));
+fn accepting_a_skill_preserves_an_existing_separator() {
+    let mut state = skill_view("/de foo", &["deploy"]);
+    state.draft_cursor = 3;
+    let mut editor = crate::input::Editor::default();
+    editor.set_text("/de foo".to_string());
+    assert_eq!(accept(&state, &mut editor).as_deref(), Some("/deploy"));
+    assert_eq!(editor.text(), "/deploy foo");
+}
 
-    let mut empty = skill_view("/skill ", &["foo", "web"]);
-    dismiss(&mut empty);
-    assert_eq!(empty.completion.suppressed.as_deref(), Some(""));
-    assert!(!is_open(&empty, AREA));
-    empty.draft = "/skill f".to_string();
-    empty.draft_cursor = 8;
-    assert!(is_open(&empty, AREA));
+#[test]
+fn a_skill_named_like_a_static_command_is_not_a_candidate() {
+    let found = items(&skill_view("/", &["help", "deploy"]));
+    assert!(
+        !found
+            .iter()
+            .any(|item| matches!(item, OverlayItem::Skill(name) if name.as_str() == "help"))
+    );
+    assert!(items(&skill_view("/he", &["help"])).len() == 1);
+}
+
+#[test]
+fn an_unavailable_or_empty_skill_list_adds_no_rows_or_empty_state() {
+    let mut unavailable = skill_view("/de", &["deploy"]);
+    unavailable.skills_available = false;
+    assert!(items(&unavailable).is_empty());
+
+    let empty = skill_view("/", &[]);
+    assert_eq!(items(&empty).len(), 15);
+    assert!(
+        !overlay_lines(&empty, 40, 8)
+            .iter()
+            .any(|line| line.to_string().contains("no available skills"))
+    );
 }
 
 #[test]

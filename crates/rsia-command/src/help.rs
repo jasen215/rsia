@@ -4,7 +4,7 @@
 //! line per command, and the per-command detail card shown by
 //! `/help <command>`. Both keep the table's order and English wording.
 
-use crate::table::{COMMANDS, Category, CommandDescriptor, Execution, resolve, usage};
+use crate::table::{COMMANDS, CommandDescriptor, Execution, resolve, usage};
 use std::sync::OnceLock;
 
 /// Indentation for every line under a header.
@@ -12,28 +12,16 @@ const INDENT: &str = "  ";
 
 /// The `commands` section of the `F1` help overlay: a header, then one line per
 /// visible command with usage, description, and aliases in parentheses.
-///
-/// [`Category::Skill`] rows get their own `skill` section after the generic
-/// commands, separated by one blank line, so skills read as a distinct family.
 pub fn command_help_lines() -> &'static [String] {
     static LINES: OnceLock<Vec<String>> = OnceLock::new();
     LINES.get_or_init(build_command_help_lines)
 }
 
 fn build_command_help_lines() -> Vec<String> {
-    let mut lines = Vec::with_capacity(COMMANDS.len() + 3);
+    let mut lines = Vec::with_capacity(COMMANDS.len() + 1);
     lines.push("commands".to_string());
-    for row in visible_rows().filter(|row| row.category != Category::Skill) {
+    for row in visible_rows() {
         lines.push(row_line(row));
-    }
-
-    let skill_rows: Vec<&CommandDescriptor> = visible_rows()
-        .filter(|row| row.category == Category::Skill)
-        .collect();
-    if !skill_rows.is_empty() {
-        lines.push(String::new());
-        lines.push(Category::Skill.as_str().to_string());
-        lines.extend(skill_rows.into_iter().map(row_line));
     }
     lines
 }
@@ -155,27 +143,9 @@ mod tests {
     #[test]
     fn every_visible_command_gets_one_line() {
         let lines = command_help_lines();
-        // One line per visible command, plus the `commands` header, the blank
-        // separator, and the `skill` header.
-        assert_eq!(lines.len(), COMMANDS.len() + 3);
+        // One line per visible command, plus the `commands` header.
+        assert_eq!(lines.len(), COMMANDS.len() + 1);
         assert_eq!(lines[0], "commands");
-    }
-
-    #[test]
-    fn skill_rows_form_their_own_section() {
-        let lines = command_help_lines();
-        let index = lines
-            .iter()
-            .position(|line| line == "skill")
-            .expect("skill header");
-        assert_eq!(lines[index - 1], "");
-        assert!(lines[index + 1].contains("/skill <name> [instruction...]"));
-        assert_eq!(lines.len(), index + 2);
-        assert!(
-            !lines[..index - 1]
-                .iter()
-                .any(|line| line.contains("/skill "))
-        );
     }
 
     #[test]

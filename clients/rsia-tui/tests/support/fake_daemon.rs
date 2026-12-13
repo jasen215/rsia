@@ -217,6 +217,8 @@ struct State {
     apply_requests: Mutex<Vec<Value>>,
     /// The coded error `skills.list` returns instead of an answer.
     skills_error: Mutex<Option<ErrorCode>>,
+    /// The names `skills.list` answers with; `None` answers `["foo"]`.
+    skills: Mutex<Option<Vec<String>>>,
     /// How many `skills.list` requests the daemon received.
     skills_list_requests: AtomicU32,
     /// The `mcp` rows `security.status` answers with; `None` answers `null`.
@@ -502,6 +504,18 @@ impl FakeDaemon {
             .skills_error
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(code);
+        self
+    }
+
+    /// Replaces the names `skills.list` answers with.
+    #[must_use]
+    pub fn with_skills(self, names: &[&str]) -> Self {
+        *self
+            .state
+            .skills
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) =
+            Some(names.iter().map(|name| (*name).to_string()).collect());
         self
     }
 
@@ -1307,6 +1321,7 @@ fn spawn(options: Options) -> (SessionFactory, FakeDaemon) {
         apply_error: Mutex::new(None),
         apply_requests: Mutex::new(Vec::new()),
         skills_error: Mutex::new(None),
+        skills: Mutex::new(None),
         skills_list_requests: AtomicU32::new(0),
         security_mcp: Mutex::new(None),
         security_error: Mutex::new(None),
@@ -1593,7 +1608,13 @@ async fn serve(stream: DuplexStream, state: Arc<State>) {
                     )
                     .await;
                 } else {
-                    respond(&mut write, id, json!({"names": ["foo"]})).await;
+                    let names = state
+                        .skills
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .clone()
+                        .unwrap_or_else(|| vec!["foo".to_string()]);
+                    respond(&mut write, id, json!({"names": names})).await;
                 }
             }
             "security.status" => {

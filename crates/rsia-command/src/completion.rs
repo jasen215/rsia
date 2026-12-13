@@ -74,36 +74,6 @@ pub fn argument_token<'a>(input: &'a str, command: &str) -> Option<SkillParamete
     })
 }
 
-/// Finds the first argument of `/skill`; a named wrapper around
-/// [`argument_token`].
-#[must_use]
-pub fn skill_parameter(input: &str) -> Option<SkillParameter<'_>> {
-    argument_token(input, "skill")
-}
-
-/// Skill names to offer for the first argument of `/skill`.
-///
-/// Returns nothing unless the input has a `/skill` argument and `cursor` sits
-/// inside it. Matching is case-insensitive on the typed argument; the returned
-/// names keep their canonical spelling, sorted and deduplicated.
-///
-/// A typed argument that already spells a skill name closes the overlay. When
-/// only the casing is off, the canonical spelling is offered alone rather than
-/// every longer name that shares the prefix.
-#[must_use]
-pub fn skill_completions(input: &str, cursor: usize, names: &[String]) -> Vec<String> {
-    let Some(parameter) = argument_token(input, "skill") else {
-        return Vec::new();
-    };
-    if !cursor_in_token(input, cursor, &parameter) {
-        return Vec::new();
-    }
-    let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
-    names.sort_unstable();
-    names.dedup();
-    matching_names(names, parameter.token)
-}
-
 /// The canonical name of the effort command.
 const EFFORT: &str = "effort";
 
@@ -340,36 +310,6 @@ mod tests {
     fn a_shared_prefix_shrinks_to_the_common_letters() {
         assert_eq!(common_prefix("status", "stop"), "st");
         assert_eq!(common_prefix("help", "new"), "");
-    }
-
-    #[test]
-    fn skill_parameter_requires_the_name_and_a_separator() {
-        assert!(skill_parameter("/skillfoo").is_none());
-        assert!(skill_parameter("/skill\tfoo").is_some());
-        // A bare `/skill ` has an empty argument at the end of the line.
-        let parameter = skill_parameter("/skill ").unwrap();
-        assert_eq!(parameter.token, "");
-        assert_eq!(parameter.range, 7..7);
-    }
-
-    #[test]
-    fn an_nbsp_right_after_skill_stays_in_the_name_token() {
-        let input = "/skill \u{a0}foo";
-        let parameter = skill_parameter(input).unwrap();
-        assert_eq!(parameter.token, "\u{a0}foo");
-        assert_eq!(parameter.range, 7..input.len());
-
-        // The NBSP keeps the token from matching, so no false completion appears.
-        let names = ["foo".to_string()];
-        assert!(skill_completions(input, input.len(), &names).is_empty());
-    }
-
-    #[test]
-    fn skill_completions_ignore_a_cursor_outside_the_argument() {
-        let names = ["foo".to_string()];
-        assert!(skill_completions("/skill foo bar", 13, &names).is_empty());
-        assert!(skill_completions("/help foo", 9, &names).is_empty());
-        assert_eq!(skill_completions("/skill f", 8, &names), ["foo"]);
     }
 
     fn levels() -> Vec<String> {

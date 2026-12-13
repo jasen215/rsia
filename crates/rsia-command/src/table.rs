@@ -54,7 +54,6 @@ pub enum Category {
     View,
     Config,
     App,
-    Skill,
 }
 
 impl Category {
@@ -66,7 +65,6 @@ impl Category {
             Category::View => "view",
             Category::Config => "config",
             Category::App => "app",
-            Category::Skill => "skill",
         }
     }
 }
@@ -258,19 +256,6 @@ pub const COMMANDS: &[CommandDescriptor] = &[
         execution: Execution::Protocol,
         hidden: false,
         category: Category::Session,
-    },
-    CommandDescriptor {
-        name: "skill",
-        aliases: &[],
-        description: "use a skill with an instruction",
-        argument_hint: Some("<name> [instruction...]"),
-        argument_choices: &[],
-        takes_argument: true,
-        arity: Arity::OneOrMore,
-        surfaces: &[Surface::Tui],
-        execution: Execution::Protocol,
-        hidden: false,
-        category: Category::Skill,
     },
     CommandDescriptor {
         name: "effort",

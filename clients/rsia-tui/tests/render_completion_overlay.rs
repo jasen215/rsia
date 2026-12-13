@@ -38,7 +38,7 @@ fn a_bare_slash_draws_eight_rows_with_the_first_selected() {
         !text.contains("/copy"),
         "matches past the window are absent"
     );
-    assert!(text.contains("1/16"));
+    assert!(text.contains("1/15"));
     assert!(
         !text.contains("show help for keys and commands |"),
         "the inline hint is gone"
@@ -89,11 +89,11 @@ fn a_long_description_truncates_before_the_count() {
     let mut view = open("/");
     view.completion.selected = 2;
     // The count rides the last visible row, so with the default window the
-    // long `/permissions` description and the `3/16` count share row 7.
+    // long `/permissions` description and the `3/15` count share row 7.
     view.completion.window_start = 0;
     let text = frame_text(&view, 42, 24);
     assert!(text.contains('…'));
-    assert!(text.lines().any(|line| line.ends_with("3/16")));
+    assert!(text.lines().any(|line| line.ends_with("3/15")));
 }
 
 #[test]
@@ -140,7 +140,7 @@ fn a_too_small_terminal_hides_the_overlay_and_restores_it() {
 fn the_count_tracks_the_selection_and_the_window() {
     let mut view = open("/");
     view.completion.selected = 3;
-    assert!(frame_text(&view, 80, 24).contains("4/16"));
+    assert!(frame_text(&view, 80, 24).contains("4/15"));
     view.completion.window_start = 1;
     let text = frame_text(&view, 80, 24);
     assert!(text.contains("› /todos"));
@@ -167,23 +167,67 @@ fn a_status_only_frame_keeps_the_overlay_rect() {
 }
 
 #[test]
-fn skill_rows_are_names_only() {
-    let text = frame_text(&open_skills("/skill ", &["consolidate", "deploy"]), 80, 24);
-    assert!(text.contains("› consolidate"));
-    assert!(text.contains("  deploy"));
-    assert!(!text.contains("/deploy"));
-    assert!(!text.contains("/consolidate"));
+fn skill_rows_follow_the_static_commands_and_carry_a_description() {
+    let text = frame_text(&open_skills("/d", &["deploy"]), 80, 24);
+    assert!(text.contains("› /deploy"));
+    assert!(text.contains("use skill"));
 }
 
 #[test]
-fn an_empty_skill_list_renders_the_empty_state_row() {
-    let text = frame_text(&open_skills("/skill ", &[]), 80, 24);
-    assert!(text.contains("no available skills"));
+fn an_uppercase_prefix_still_shows_the_skill_row() {
+    let text = frame_text(&open_skills("/DE", &["deploy"]), 80, 24);
+    assert!(text.contains("› /deploy"));
 }
 
 #[test]
-fn an_unavailable_skill_list_draws_nothing() {
-    let mut view = open_skills("/skill ", &["deploy"]);
+fn an_exact_static_command_with_a_longer_skill_is_closed() {
+    let view = open_skills("/help", &["helper"]);
+    assert_eq!(overlay_rect(&view, Rect::new(0, 0, 80, 24)), None);
+}
+
+#[test]
+fn the_total_count_includes_skills() {
+    let text = frame_text(&open_skills("/", &["deploy"]), 80, 24);
+    assert!(text.contains("1/16"));
+}
+
+#[test]
+fn both_families_are_reachable_in_the_same_list() {
+    let mut view = open_skills("/", &["consolidate", "deploy"]);
+    view.completion.selected = 16;
+    view.completion.window_start = 9;
+    let text = frame_text(&view, 80, 24);
+    assert!(text.contains("/consolidate"));
+    assert!(text.contains("› /deploy"));
+}
+
+#[test]
+fn an_unavailable_skill_list_adds_no_rows() {
+    let mut view = open_skills("/d", &["deploy"]);
     view.skills_available = false;
-    assert!(!frame_text(&view, 80, 24).contains("› deploy"));
+    assert!(!frame_text(&view, 80, 24).contains("/deploy"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn accepting_a_skill_row_writes_the_slash_name_without_submitting() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
+    harness.run_until_quiet().await;
+
+    harness.type_text("/fo").await;
+    harness
+        .wait_until("the skill row", |frames, _| {
+            frames
+                .last()
+                .is_some_and(|frame| frame.text.contains("› /foo"))
+        })
+        .await;
+    harness.enter().await;
+    harness
+        .wait_until("the accepted draft", |frames, _| {
+            frames.last().is_some_and(|frame| frame.draft == "/foo ")
+        })
+        .await;
+    assert!(harness.daemon.turn_requests().is_empty());
+    harness.close_input();
 }

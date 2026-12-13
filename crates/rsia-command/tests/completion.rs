@@ -9,44 +9,6 @@ fn theme_offers_auto_dark_and_light() {
     assert_eq!(rsia_command::argument_completions("/theme d", 8), ["dark"]);
 }
 
-#[test]
-fn skill_parameter_finds_the_first_argument() {
-    let param = rsia_command::skill_parameter("/skill fo").unwrap();
-    assert_eq!(param.token, "fo");
-    assert_eq!(param.range, 7..9);
-    assert!(rsia_command::skill_parameter("/skill").is_none());
-    assert_eq!(
-        rsia_command::skill_parameter("/skill  foo bar")
-            .unwrap()
-            .token,
-        "foo"
-    );
-}
-
-#[test]
-fn skill_completions_filter_by_prefix_and_close_on_a_unique_full_match() {
-    let names = vec!["foo".to_string(), "foobar".to_string(), "web".to_string()];
-    assert_eq!(
-        rsia_command::skill_completions("/skill ", 7, &names),
-        ["foo", "foobar", "web"]
-    );
-    assert_eq!(
-        rsia_command::skill_completions("/skill f", 8, &names),
-        ["foo", "foobar"]
-    );
-    assert!(rsia_command::skill_completions("/skill foo", 10, &names).is_empty());
-    assert_eq!(
-        rsia_command::skill_completions("/skill FOO", 10, &names),
-        ["foo"]
-    );
-    assert!(rsia_command::skill_completions("/skill foo ", 11, &names).is_empty());
-    // A cursor inside the first argument still completes even when a second argument exists.
-    assert_eq!(
-        rsia_command::skill_completions("/skill fo x", 7, &names),
-        ["foo", "foobar"]
-    );
-}
-
 fn names(input: &str) -> Vec<&'static str> {
     completions(input, input.len())
         .matches
@@ -71,15 +33,13 @@ fn ac16_completion_lists_canonical_names_in_table_order() {
             "quit",
             "copy",
             "attach",
-            "skill",
             "effort",
             "theme",
             "trust",
             "write-auth"
         ]
     );
-    assert_eq!(names("/s"), ["status", "skill"]);
-    assert_eq!(names("/sk"), ["skill"]);
+    assert_eq!(names("/s"), ["status"]);
     assert_eq!(names("/re"), ["resume"]);
     assert_eq!(names("/p"), ["permissions"]);
     assert!(names("/z").is_empty());
@@ -146,7 +106,7 @@ fn ac16_a_complete_argument_taking_name_gets_one_space() {
 #[test]
 fn ac16_lists_every_match_without_a_cap() {
     let completion = completions("/", 1);
-    assert_eq!(completion.matches.len(), 16);
+    assert_eq!(completion.matches.len(), 15);
     assert!(completions("/", 0).matches.is_empty());
     assert_eq!(names("/he"), ["help"]);
 }
@@ -226,7 +186,6 @@ fn help_offers_only_visible_canonical_names() {
             "quit",
             "copy",
             "attach",
-            "skill",
             "effort",
             "theme",
             "trust",

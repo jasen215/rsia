@@ -41,14 +41,14 @@ pub mod card;
 
 pub use card::{config_panel_lines, error_card, status_panel_lines};
 
-/// The fixed preamble every `/skill` submission starts with.
+/// The fixed preamble every skill invocation starts with.
 ///
 /// The placeholder keeps the sentence identical for every skill; [`skill_prompt`]
 /// substitutes the name in both places.
 pub const SKILL_READ_PREFIX: &str = "Use the skill \"{name}\". Before acting, read it with\n\
      skill_manage(action=\"read\", name=\"{name}\").\n\n";
 
-/// The user message `/skill <name> <instruction>` submits.
+/// The user message a skill invocation submits.
 #[must_use]
 pub fn skill_prompt(name: &str, instruction: &str) -> String {
     format!(
@@ -98,13 +98,6 @@ pub enum CommandEffect {
     Copy { text: String, format: CopyFormat },
     /// Show a one-line status note.
     Notice(String),
-    /// Put `/skill <name> ` in the editor and show an optional note.
-    SetDraft {
-        /// The exact editor text.
-        text: String,
-        /// The one-line status note, if any.
-        note: Option<String>,
-    },
     /// Prepare and upload one local file for the next message.
     Attach {
         /// The validated file, ready for the actor to upload.
@@ -218,7 +211,6 @@ pub async fn execute(
             Ok(CommandEffect::Exit)
         }
         "copy" => execute_copy(&command.args, model),
-        "skill" => execute_skill(&command, model),
         "attach" => execute_attach(&command, model),
         "resume" => execute_resume(model, sender).await,
         "new" => execute_new(model, sender).await,
@@ -402,75 +394,6 @@ async fn execute_permissions(
             }))
         }
     }
-}
-
-/// `/skill <name> [instruction...]`: submit the prompt, or ask for one.
-///
-/// The typed name is lower-cased before it is matched against the canonical
-/// cached names; a miss names up to three near matches. The instruction is the
-/// raw text after the name, so repeated spaces and `--` reach the model
-/// unchanged.
-fn execute_skill(
-    command: &OwnedCommand,
-    model: &CommandModel<'_>,
-) -> Result<CommandEffect, CommandError> {
-    require_attached(model)?;
-    if !model.state.skills_available {
-        return Err(CommandError::Unavailable(
-            "skill list unavailable; the daemon has no skills API".to_string(),
-        ));
-    }
-    let Some(parameter) = rsia_command::skill_parameter(&command.raw) else {
-        return Err(CommandError::BadArguments(
-            "/skill <name> [instruction...]".to_string(),
-        ));
-    };
-    let typed = parameter.token.to_ascii_lowercase();
-    let Some(name) = model
-        .state
-        .skills
-        .iter()
-        .find(|name| **name == typed)
-        .cloned()
-    else {
-        let suggestions = suggest_skills(&model.state.skills, &typed);
-        if suggestions.is_empty() {
-            return Err(CommandError::Unavailable(format!("unknown skill: {typed}")));
-        }
-        return Err(CommandError::Unavailable(format!(
-            "unknown skill: {typed} (did you mean: {})",
-            suggestions.join(", ")
-        )));
-    };
-    let instruction = command.raw[parameter.range.end..].trim();
-    if instruction.is_empty() {
-        return Ok(CommandEffect::SetDraft {
-            text: format!("/skill {name} "),
-            note: Some("enter an instruction".to_string()),
-        });
-    }
-    Ok(CommandEffect::SubmitPrompt {
-        prompt: skill_prompt(&name, instruction),
-        recall: command.raw.clone(),
-    })
-}
-
-/// Up to three names nearest `typed`, longest common prefix first, then name.
-fn suggest_skills<'a>(names: &'a [String], typed: &str) -> Vec<&'a str> {
-    let mut matches: Vec<(usize, &str)> = names
-        .iter()
-        .filter_map(|name| {
-            let lower = name.to_ascii_lowercase();
-            let common = lower
-                .chars()
-                .zip(typed.chars())
-                .take_while(|(left, right)| left == right)
-                .count();
-            (common > 0).then_some((common, name.as_str()))
-        })
-        .collect();
-    matches.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(right.1)));
-    matches.into_iter().take(3).map(|(_, name)| name).collect()
 }
 
 /// `/new`: create one session in the current agent and workspace, then switch.

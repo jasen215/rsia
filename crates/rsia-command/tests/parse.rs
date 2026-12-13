@@ -47,6 +47,11 @@ fn ac2_unknown_names_are_text() {
 }
 
 #[test]
+fn ac2_a_skill_shaped_token_is_still_text_without_names() {
+    assert_eq!(parse("/foo").unwrap(), CommandInput::Text("/foo"));
+}
+
+#[test]
 fn ac2_double_slash_is_a_literal_escape() {
     assert!(matches!(
         parse("//help").unwrap(),
