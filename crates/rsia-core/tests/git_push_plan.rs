@@ -11,13 +11,13 @@ use rsia_core::domain::WorkspaceRoot;
 use rsia_core::permissions::EffectiveRoots;
 use rsia_core::tools::git::{
     GIT_INVALID_BRANCH, GIT_NOT_A_REPOSITORY, GIT_PATH_OUTSIDE_WORKSPACE, GIT_UNKNOWN_COMMIT,
-    GitPushDecision, GitPushFreeze, GitPushPlan,
+    GitPushDecision, GitPushFreeze, GitPushPlan, HostGitRemote,
 };
 use rsia_protocol::{RootMode, ToolCallId};
 use support::sandbox::git_program;
 
-fn remote() -> ResolvedGitRemote {
-    ResolvedGitRemote {
+fn remote() -> HostGitRemote {
+    HostGitRemote::configured(ResolvedGitRemote {
         id: "origin".into(),
         url: GitUrl {
             text: "git@github.com:owner/repo.git".into(),
@@ -35,7 +35,7 @@ fn remote() -> ResolvedGitRemote {
             known_hosts: PathBuf::from("/keys/known_hosts"),
             timeout_ms: 30_000,
         },
-    }
+    })
 }
 
 fn writable(path: &Path) -> EffectiveRoots {

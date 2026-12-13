@@ -13,7 +13,7 @@ use rsia_core::domain::WorkspaceRoot;
 use rsia_core::permissions::EffectiveRoots;
 use rsia_core::tools::git::{
     GitFetchArgs, GitFetchAuditRecord, GitFetchFreeze, GitFetchTool, GitFetchToolConfig,
-    NoopGitFetchAudit,
+    HostGitRemote, NoopGitFetchAudit,
 };
 use rsia_extension::{CallCtx, CancelToken, Limits, ToolCall, ToolId, ToolResult};
 use rsia_protocol::{RootMode, SessionId, ToolCallId};
@@ -158,7 +158,7 @@ fn tool(
 ) -> (GitFetchTool, Arc<GitFetchFreeze>) {
     let freeze = Arc::new(GitFetchFreeze::default());
     let config = Arc::new(GitFetchToolConfig {
-        remotes: Arc::new([(remote.id.clone(), remote)].into()),
+        remotes: Arc::new([(remote.id.clone(), HostGitRemote::configured(remote))].into()),
         cwd: cwd.to_path_buf(),
         git: Some(git_path),
         ssh: Some(PathBuf::from("/usr/bin/ssh")),
@@ -601,6 +601,13 @@ fn audit_records_are_secret_free() {
         tool_id: "git.fetch".into(),
         operation: "fetch".into(),
         remote: "origin".into(),
+        source: "configured".into(),
+        url: None,
+        ssh_alias: None,
+        hostname: None,
+        user: None,
+        port: None,
+        ssh_config_hash: None,
         ssh_host: "local".into(),
         repo: "/workspace/repo".into(),
         branch: Some("main".into()),

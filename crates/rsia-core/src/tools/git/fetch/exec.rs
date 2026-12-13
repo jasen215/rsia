@@ -12,7 +12,7 @@ use std::process::Stdio;
 use rsia_extension::CancelToken;
 use tokio::process::Command;
 
-use crate::host_ssh::{HostErrorCategory, classify_ssh_failure, non_interactive_git_env};
+use crate::host_ssh::{HostErrorCategory, classify_ssh_failure, non_interactive_git_env_with_home};
 use crate::process::exec::{ProcessCapture, ProcessError};
 use crate::tools::git::exec::{bounded_text, quote_alternates};
 
@@ -44,12 +44,13 @@ pub(crate) enum RunError {
 pub(crate) fn fetch_environment(
     tmp: &Path,
     ssh_command: &str,
+    home: &Path,
     host_path: Option<&OsStr>,
     allowed_protocols: &str,
     object_directory: Option<&Path>,
 ) -> Result<Vec<(String, String)>, GitFetchError> {
     let empty = tmp.join("empty");
-    let mut env = non_interactive_git_env(&empty, tmp, ssh_command);
+    let mut env = non_interactive_git_env_with_home(&empty, home, ssh_command);
     if let Some(path) = host_path {
         env.push(("PATH".into(), path.to_string_lossy().into_owned()));
     }
@@ -324,6 +325,7 @@ mod tests {
         let env = fetch_environment(
             Path::new("/tmp/fetch"),
             "ssh -F /dev/null",
+            Path::new("/tmp/fetch"),
             Some(std::ffi::OsStr::new("/usr/bin")),
             "ssh",
             Some(Path::new("/workspace/repo/.git/objects")),

@@ -15,8 +15,7 @@ use std::sync::Arc;
 use rsia_extension::{CallCtx, ClientEnv, ToolCall, ToolError, ToolResult};
 use rsia_protocol::ToolCallId;
 
-use crate::config::ResolvedGitRemote;
-use crate::host_ssh::{git_ssh_command, resolve_ssh};
+use crate::host_ssh::resolve_ssh;
 use crate::permissions::EffectiveRoots;
 use crate::process::exec::ProcessError;
 use crate::sandbox::HostTools;
@@ -27,6 +26,7 @@ use super::plan::{
     GIT_PUSH_REJECTED, GitPushAuditRecord, GitPushAuditSink, GitPushDecision, GitPushError,
     GitPushFreeze, GitPushPlan, verify_repo, writable_roots,
 };
+use super::remote::HostGitRemote;
 use super::spec::{GIT_PUSH_MAX_OUTPUT_BYTES, GitPushArgs};
 
 /// The floor for the local `git init` step, independent of the SSH timeout.
@@ -34,7 +34,7 @@ const LOCAL_INIT_TIMEOUT_MS: u64 = 30_000;
 
 /// The host-side `git.push` tool (spec 258 §3.2-§3.7).
 pub struct GitPushTool {
-    remotes: Arc<BTreeMap<String, ResolvedGitRemote>>,
+    remotes: Arc<BTreeMap<String, HostGitRemote>>,
     cwd: PathBuf,
     freeze: Arc<GitPushFreeze>,
     audit: Arc<dyn GitPushAuditSink>,
@@ -48,7 +48,7 @@ impl GitPushTool {
     /// Build the tool from the resolved remotes and the session context.
     #[must_use]
     pub fn new(
-        remotes: BTreeMap<String, ResolvedGitRemote>,
+        remotes: BTreeMap<String, HostGitRemote>,
         cwd: PathBuf,
         client_env: Option<ClientEnv>,
         freeze: Arc<GitPushFreeze>,
@@ -203,18 +203,12 @@ impl GitPushTool {
             ));
         }
         let write_roots = writable_roots(roots);
-        let credential_checks = [
-            plan.remote.ssh_host.validate_files(),
-            plan.remote.ssh_host.validate_outside(&write_roots),
-        ];
-        for check in credential_checks {
-            if let Err(error) = check {
-                return Ok(self.fail(
-                    call_id,
-                    &plan,
-                    GitPushError::new(GIT_CREDENTIAL_MISSING, error.to_string()).field("ssh_host"),
-                ));
-            }
+        if let Err(error) = plan.endpoint.validate_credentials(&write_roots) {
+            return Ok(self.fail(
+                call_id,
+                &plan,
+                GitPushError::new(GIT_CREDENTIAL_MISSING, error).field("ssh_host"),
+            ));
         }
         let Some(git) = self.git.as_deref() else {
             return Ok(self.fail(
@@ -230,7 +224,7 @@ impl GitPushTool {
                 GitPushError::new(GIT_PUSH_FAILED, "the host SSH client was not found"),
             ));
         };
-        let Some(ssh_command) = git_ssh_command(ssh, &plan.remote.ssh_host) else {
+        let Some(ssh_command) = plan.endpoint.ssh_command(ssh) else {
             return Ok(self.fail(
                 call_id,
                 &plan,
@@ -259,7 +253,7 @@ impl GitPushTool {
                 ));
             }
         };
-        let init_timeout = local_init_timeout(plan.remote.ssh_host.timeout_ms);
+        let init_timeout = local_init_timeout(plan.endpoint.timeout_ms());
         if let Err(error) = exec::init_temp_gitdir(git, tmp.path(), init_timeout, ctx.cancel).await
         {
             if ctx.cancel.is_cancelled() {
@@ -275,6 +269,7 @@ impl GitPushTool {
             &plan,
             &ssh_command,
             tmp.path(),
+            plan.endpoint.execution_home(tmp.path()),
             host_path.as_deref(),
             &self.allowed_protocols,
         ) {
@@ -286,7 +281,7 @@ impl GitPushTool {
             &plan,
             tmp.path(),
             &environment,
-            plan.remote.ssh_host.timeout_ms,
+            plan.endpoint.timeout_ms(),
             ctx.cancel.clone(),
         )
         .await
@@ -378,8 +373,14 @@ fn audit_record(
     code: Option<&'static str>,
 ) -> GitPushAuditRecord {
     GitPushAuditRecord {
-        remote: plan.remote.id.clone(),
-        ssh_host: plan.remote.ssh_host.id.clone(),
+        remote: plan.remote_id.clone(),
+        ssh_host: plan.endpoint.ssh_host_label().to_owned(),
+        source: plan.source.as_str(),
+        url: plan
+            .endpoint
+            .discovery_facts()
+            .map(|_| plan.endpoint.url.text.clone()),
+        discovery: plan.endpoint.discovery_facts().cloned(),
         branch: plan.branch.clone(),
         commit: plan.commit.clone(),
         status,
@@ -401,8 +402,8 @@ fn push_output(
     code: Option<&'static str>,
 ) -> String {
     let mut output = serde_json::Map::new();
-    output.insert("remote".into(), plan.remote.id.clone().into());
-    output.insert("url".into(), plan.remote.url.text.clone().into());
+    output.insert("remote".into(), plan.remote_id.clone().into());
+    output.insert("url".into(), plan.endpoint.url.text.clone().into());
     output.insert("branch".into(), plan.branch.clone().into());
     output.insert("commit".into(), plan.commit.clone().into());
     output.insert("status".into(), status.into());
@@ -416,6 +417,7 @@ fn push_output(
 
 #[cfg(test)]
 mod tests {
+    use super::super::remote::GitDirection;
     use super::*;
 
     #[test]
@@ -426,29 +428,35 @@ mod tests {
 
     #[test]
     fn a_push_result_names_every_contract_field() {
+        let remote = HostGitRemote::configured(crate::config::ResolvedGitRemote {
+            id: "origin".into(),
+            url: crate::config::GitUrl {
+                text: "git@github.com:owner/repo.git".into(),
+                host: "github.com".into(),
+                port: 22,
+                user: "git".into(),
+                path: "owner/repo.git".into(),
+            },
+            ssh_host: crate::config::ResolvedSshHost {
+                id: "github".into(),
+                address: "github.com".into(),
+                user: "git".into(),
+                port: 22,
+                identity_file: PathBuf::from("/keys/id"),
+                known_hosts: PathBuf::from("/keys/known"),
+                timeout_ms: 30_000,
+            },
+        });
         let plan = GitPushPlan {
             repo: PathBuf::from("/workspace/repo"),
             git_dir: PathBuf::from("/workspace/repo/.git"),
             objects: PathBuf::from("/workspace/repo/.git/objects"),
-            remote: crate::config::ResolvedGitRemote {
-                id: "origin".into(),
-                url: crate::config::GitUrl {
-                    text: "git@github.com:owner/repo.git".into(),
-                    host: "github.com".into(),
-                    port: 22,
-                    user: "git".into(),
-                    path: "owner/repo.git".into(),
-                },
-                ssh_host: crate::config::ResolvedSshHost {
-                    id: "github".into(),
-                    address: "github.com".into(),
-                    user: "git".into(),
-                    port: 22,
-                    identity_file: PathBuf::from("/keys/id"),
-                    known_hosts: PathBuf::from("/keys/known"),
-                    timeout_ms: 30_000,
-                },
-            },
+            remote_id: "origin".into(),
+            source: remote.source,
+            endpoint: remote
+                .endpoint(GitDirection::Push)
+                .expect("the explicit endpoint is ready")
+                .clone(),
             branch: "agent/fix".into(),
             commit: "7b9954f4d90531de648538bb72a804e5f88174c1".into(),
         };

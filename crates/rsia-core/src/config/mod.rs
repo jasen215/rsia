@@ -53,7 +53,7 @@ pub use effort_profiles::{
 };
 pub use env::{ENV_PATHS, apply_env, env_name};
 pub use files::{read_prose, read_user};
-pub use git::{GitConfig, GitRemoteConfig, GitUrl, ResolvedGitRemote};
+pub use git::{GitConfig, GitRemoteConfig, GitUrl, ResolvedGitRemote, parse_git_url};
 pub use layers::{
     ConfigRequest, DEPLOYMENT_TABLES, Layer, LayerSet, builtin_layer, deployment_layer_from_toml,
     read_deployment, read_layer_set,

@@ -7,16 +7,16 @@ use std::sync::{Mutex, PoisonError};
 
 use rsia_protocol::{RootMode, ToolCallId};
 
-use crate::config::{ResolvedGitRemote, ResolvedSshHost};
 use crate::git::checkout_root;
 use crate::host_ssh::HostErrorCategory;
 use crate::permissions::EffectiveRoots;
 use crate::permissions::roots::canonical_root;
+use crate::tools::git::remote::{GitDestination, GitEndpoint, RemoteSource};
 
 use super::spec::GitFetchOperation;
 pub use crate::tools::git::plan::{
     AUTHENTICATION_REQUIRED, GIT_CREDENTIAL_MISSING, GIT_INVALID_BRANCH, GIT_NOT_A_REPOSITORY,
-    GIT_NOT_CONFIGURED, GIT_PATH_OUTSIDE_WORKSPACE, HOST_KEY_REJECTED,
+    GIT_NOT_CONFIGURED, GIT_PATH_OUTSIDE_WORKSPACE, GIT_UNSUPPORTED, HOST_KEY_REJECTED,
 };
 
 /// The operation is not one of `fetch`, `ls_remote`, or `clone`.
@@ -94,8 +94,12 @@ impl GitFetchError {
 /// One approved clone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitFetchPlan {
-    /// The configured remote.
-    pub remote: ResolvedGitRemote,
+    /// The remote id.
+    pub remote_id: String,
+    /// Where the remote came from.
+    pub source: RemoteSource,
+    /// The fetch endpoint.
+    pub endpoint: GitEndpoint,
     /// The canonical, still-absent clone target.
     pub repo: PathBuf,
     /// The optional branch.
@@ -108,12 +112,33 @@ impl GitFetchPlan {
     /// The approval summary the operator sees.
     #[must_use]
     pub fn approval_summary(&self) -> String {
+        if let Some(destination) = self.endpoint.discovery_facts() {
+            return format!(
+                "clone into {} remote {} url {} ssh {} -> {}:{} user {} source {}",
+                self.repo.display(),
+                self.remote_id,
+                self.endpoint.url.text,
+                destination.alias,
+                destination.hostname,
+                destination.port,
+                destination.user,
+                RemoteSource::Discovered.as_str()
+            );
+        }
+        if let GitDestination::Profile(profile) = &self.endpoint.destination {
+            return format!(
+                "clone {} into {} from {} (ssh_host={})",
+                self.endpoint.url.text,
+                self.repo.display(),
+                self.remote_id,
+                profile.id
+            );
+        }
         format!(
-            "clone {} into {} from {} (ssh_host={})",
-            self.remote.url.text,
+            "clone {} into {} from {}",
+            self.endpoint.url.text,
             self.repo.display(),
-            self.remote.id,
-            self.remote.ssh_host.id
+            self.remote_id
         )
     }
 }
@@ -315,18 +340,15 @@ pub fn resolve_clone_target(
     }
 }
 
-/// Bound a request timeout by the host profile.
+/// Bound a request timeout by the remote endpoint.
 ///
 /// # Errors
 ///
 /// Returns `invalid_request` with field `"timeout_ms"` for zero or a value
-/// above the profile bound.
-pub fn resolve_timeout(
-    requested: Option<u64>,
-    profile: &ResolvedSshHost,
-) -> Result<u64, GitFetchError> {
+/// above the endpoint limit.
+pub fn resolve_timeout(requested: Option<u64>, max_ms: u64) -> Result<u64, GitFetchError> {
     let Some(timeout_ms) = requested else {
-        return Ok(profile.timeout_ms);
+        return Ok(max_ms);
     };
     if timeout_ms == 0 {
         return Err(GitFetchError::new(
@@ -336,14 +358,11 @@ pub fn resolve_timeout(
         )
         .field("timeout_ms"));
     }
-    if timeout_ms > profile.timeout_ms {
+    if timeout_ms > max_ms {
         return Err(GitFetchError::new(
             "invalid_request",
             HostErrorCategory::InvalidRequest,
-            format!(
-                "timeout_ms must not exceed the profile limit {}",
-                profile.timeout_ms
-            ),
+            format!("timeout_ms must not exceed the limit {max_ms}"),
         )
         .field("timeout_ms"));
     }
@@ -444,9 +463,6 @@ fn validate_git_storage(repo: &Path, matching: &[PathBuf]) -> Result<(), GitFetc
 #[cfg(test)]
 mod tests {
     use super::{GIT_INVALID_OPERATION, parse_operation, resolve_timeout, validate_branch_syntax};
-    use crate::config::ResolvedSshHost;
-    use std::path::PathBuf;
-
     #[test]
     fn push_is_not_a_fetch_operation() {
         assert_eq!(
@@ -491,23 +507,14 @@ mod tests {
     }
 
     #[test]
-    fn a_timeout_is_bounded_by_the_profile() {
-        let profile = ResolvedSshHost {
-            id: "local".into(),
-            address: "127.0.0.1".into(),
-            user: "git".into(),
-            port: 22,
-            identity_file: PathBuf::from("/keys/id"),
-            known_hosts: PathBuf::from("/keys/known_hosts"),
-            timeout_ms: 30_000,
-        };
-        assert_eq!(resolve_timeout(None, &profile).unwrap(), 30_000);
+    fn a_timeout_is_bounded_by_the_endpoint() {
+        assert_eq!(resolve_timeout(None, 30_000).unwrap(), 30_000);
         assert_eq!(
-            resolve_timeout(Some(0), &profile).unwrap_err().field,
+            resolve_timeout(Some(0), 30_000).unwrap_err().field,
             Some("timeout_ms")
         );
         assert_eq!(
-            resolve_timeout(Some(30_001), &profile).unwrap_err().field,
+            resolve_timeout(Some(30_001), 30_000).unwrap_err().field,
             Some("timeout_ms")
         );
     }

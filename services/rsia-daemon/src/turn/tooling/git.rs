@@ -1,12 +1,14 @@
 //! The daemon's approval and audit wiring for `git.push` (spec 258 §3.6).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use rsia_core::config::{ConfigError, DeploymentConfig};
+use rsia_core::config::DeploymentConfig;
 use rsia_core::permissions::EffectiveRoots;
 use rsia_core::tools::git::{
     GitPushArgs, GitPushAuditRecord, GitPushAuditSink, GitPushDecision, GitPushFreeze, GitPushTool,
+    HostGitRemote,
 };
 use rsia_core::tools::policy::{Access, ApprovalContext, ApprovalNeed, ApprovalReason, PathCheck};
 use rsia_extension::{ClientEnv, GitAuthor, ToolCall};
@@ -32,15 +34,15 @@ pub(crate) struct GitTooling {
 }
 
 impl GitTooling {
-    /// Resolve the deployment's remotes and build both halves.
+    /// Build both halves from the turn's merged remotes.
     pub(crate) fn build(
-        deployment: &DeploymentConfig,
+        remotes: BTreeMap<String, HostGitRemote>,
         cwd: &Path,
         client_env: Option<ClientEnv>,
         log: &Arc<DaemonLog>,
-    ) -> Result<Self, ConfigError> {
+    ) -> Self {
         let tool = Arc::new(GitPushTool::new(
-            deployment.git_remotes()?,
+            remotes,
             cwd.to_path_buf(),
             client_env,
             Arc::new(GitPushFreeze::default()),
@@ -49,7 +51,7 @@ impl GitTooling {
             }),
         ));
         let hook = GitPolicyHook::new(Arc::clone(&tool));
-        Ok(Self { tool, hook })
+        Self { tool, hook }
     }
 }
 
@@ -132,19 +134,7 @@ pub(crate) struct DaemonGitPushAudit {
 
 impl GitPushAuditSink for DaemonGitPushAudit {
     fn record(&self, record: &GitPushAuditRecord) {
-        let mut line = format!(
-            "git.push remote={} ssh_host={} branch={} commit={} status={}",
-            record.remote,
-            record.ssh_host,
-            record.branch,
-            record.short_commit(),
-            record.status
-        );
-        if let Some(code) = record.code {
-            line.push_str(" code=");
-            line.push_str(code);
-        }
-        self.log.info(&line);
+        self.log.info(&record.line());
     }
 }
 
@@ -226,7 +216,7 @@ mod tests {
 
         let remotes = std::collections::BTreeMap::from([(
             "origin".to_owned(),
-            ResolvedGitRemote {
+            rsia_core::tools::git::HostGitRemote::configured(ResolvedGitRemote {
                 id: "origin".into(),
                 url: GitUrl {
                     text: "git@github.com:owner/repo.git".into(),
@@ -244,7 +234,7 @@ mod tests {
                     known_hosts: PathBuf::from("/keys/known_hosts"),
                     timeout_ms: 30_000,
                 },
-            },
+            }),
         )]);
         let freeze = Arc::new(GitPushFreeze::default());
         let tool = Arc::new(rsia_core::tools::git::GitPushTool::new(
@@ -368,6 +358,9 @@ mod tests {
         audit.record(&GitPushAuditRecord {
             remote: "origin".into(),
             ssh_host: "github".into(),
+            source: "configured",
+            url: None,
+            discovery: None,
             branch: "agent/fix".into(),
             commit: "7b9954f4d90531de648538bb72a804e5f88174c1".into(),
             status: "pushed",
@@ -377,7 +370,7 @@ mod tests {
         let text = std::fs::read_to_string(log.path()).expect("the daemon log is readable");
         assert!(
             text.contains(
-                "git.push remote=origin ssh_host=github branch=agent/fix commit=7b9954f4d905 status=pushed"
+                "git.push remote=origin source=configured ssh_host=github branch=agent/fix commit=7b9954f4d905 status=pushed"
             ),
             "{text}"
         );

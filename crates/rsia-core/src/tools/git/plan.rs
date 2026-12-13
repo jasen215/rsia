@@ -15,13 +15,16 @@ use std::time::{Duration, Instant};
 
 use rsia_protocol::{RootMode, ToolCallId};
 
-use crate::config::ResolvedGitRemote;
 use crate::git::checkout_root;
 use crate::permissions::EffectiveRoots;
 use crate::permissions::roots::canonical_root;
 
+use super::remote::{GitDestination, GitDirection, HostGitRemote, RemoteSource, SshDestination};
+
 /// The remote id or SSH profile is not configured.
 pub const GIT_NOT_CONFIGURED: &str = "git_not_configured";
+/// The remote URL is not a host SSH URL or the platform has no SSH client.
+pub const GIT_UNSUPPORTED: &str = "unsupported";
 /// The identity file or known-hosts file is unusable.
 pub const GIT_CREDENTIAL_MISSING: &str = "git_credential_missing";
 /// The repository path is outside every writable root.
@@ -112,8 +115,12 @@ pub struct GitPushPlan {
     pub git_dir: PathBuf,
     /// The absolute object store, shared by linked worktrees.
     pub objects: PathBuf,
-    /// The configured remote.
-    pub remote: ResolvedGitRemote,
+    /// The remote id.
+    pub remote_id: String,
+    /// Where the remote came from.
+    pub source: RemoteSource,
+    /// The push endpoint.
+    pub endpoint: super::remote::GitEndpoint,
     /// The short branch name under `refs/heads/`.
     pub branch: String,
     /// The frozen 40- or 64-hex commit id.
@@ -137,10 +144,16 @@ impl GitPushPlan {
         git: &Path,
         cwd: &Path,
         roots: &EffectiveRoots,
-        remote: &ResolvedGitRemote,
+        remote: &HostGitRemote,
         branch: &str,
         repo: &str,
     ) -> Result<Self, GitPushError> {
+        let endpoint = remote
+            .endpoint(GitDirection::Push)
+            .map_err(|refusal| {
+                GitPushError::new(refusal.code, refusal.message.clone()).field("remote")
+            })?
+            .clone();
         let repo = resolve_repo(cwd, roots, repo)?;
         let (git_dir, objects) = freeze_paths(git, &repo)?;
         let commit = freeze_commit(git, &git_dir, &repo)?;
@@ -149,7 +162,9 @@ impl GitPushPlan {
             repo,
             git_dir,
             objects,
-            remote: remote.clone(),
+            remote_id: remote.id.clone(),
+            source: remote.source,
+            endpoint,
             branch: branch.to_owned(),
             commit,
         })
@@ -164,13 +179,35 @@ impl GitPushPlan {
     /// The one-line approval summary the operator sees.
     #[must_use]
     pub fn approval_summary(&self) -> String {
+        if let Some(destination) = self.endpoint.discovery_facts() {
+            return format!(
+                "push remote {} url {} ssh {} -> {}:{} user {} source {} branch {} commit {}",
+                self.remote_id,
+                self.endpoint.url.text,
+                destination.alias,
+                destination.hostname,
+                destination.port,
+                destination.user,
+                RemoteSource::Discovered.as_str(),
+                self.branch,
+                self.short_commit()
+            );
+        }
+        if let GitDestination::Profile(profile) = &self.endpoint.destination {
+            return format!(
+                "push {} {} to refs/heads/{} ({}, ssh_host={})",
+                self.endpoint.url.text,
+                self.short_commit(),
+                self.branch,
+                self.repo.display(),
+                profile.id
+            );
+        }
         format!(
-            "push {} {} to refs/heads/{} ({}, ssh_host={})",
-            self.remote.url.text,
+            "push {} {} to refs/heads/{}",
+            self.endpoint.url.text,
             self.short_commit(),
-            self.branch,
-            self.repo.display(),
-            self.remote.ssh_host.id
+            self.branch
         )
     }
 }
@@ -224,10 +261,16 @@ impl GitPushFreeze {
 /// One audit row for a push attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitPushAuditRecord {
-    /// The configured remote id.
+    /// The remote id.
     pub remote: String,
-    /// The SSH profile id.
+    /// The SSH profile id, or the alias for a discovered remote.
     pub ssh_host: String,
+    /// `configured` or `git-remote+ssh-g`.
+    pub source: &'static str,
+    /// The effective URL, present for a discovered remote.
+    pub url: Option<String>,
+    /// The discovered destination facts, present for a discovered remote.
+    pub discovery: Option<SshDestination>,
     /// The pushed branch.
     pub branch: String,
     /// The frozen commit id.
@@ -244,6 +287,56 @@ impl GitPushAuditRecord {
     pub fn short_commit(&self) -> &str {
         self.commit.get(..12).unwrap_or(self.commit.as_str())
     }
+
+    /// Render the attempt as one secret-free line.
+    #[must_use]
+    pub fn line(&self) -> String {
+        let mut line = format!(
+            "git.push remote={} source={} ssh_host={}",
+            sanitize(&self.remote),
+            self.source,
+            sanitize(&self.ssh_host)
+        );
+        if let Some(url) = &self.url {
+            line.push_str(" url=");
+            line.push_str(&sanitize(url));
+        }
+        if let Some(destination) = &self.discovery {
+            line.push_str(&format!(
+                " ssh_alias={} hostname={} user={} port={} ssh_config_hash={}",
+                sanitize(&destination.alias),
+                sanitize(&destination.hostname),
+                sanitize(&destination.user),
+                destination.port,
+                sanitize(&destination.config_hash)
+            ));
+        }
+        line.push_str(&format!(
+            " branch={} commit={} status={}",
+            sanitize(&self.branch),
+            self.short_commit(),
+            self.status
+        ));
+        if let Some(code) = self.code {
+            line.push_str(" code=");
+            line.push_str(code);
+        }
+        line
+    }
+}
+
+/// Keep one value on one line and out of the log's field grammar.
+fn sanitize(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || ch.is_whitespace() || ch == '=' {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect()
 }
 
 /// The sink that records push attempts.
@@ -643,13 +736,17 @@ mod tests {
     #[cfg(unix)]
     use std::time::Instant;
 
+    use super::super::remote::{
+        EndpointState, GitDestination, GitEndpoint, HostGitRemote, RemoteRefusal, RemoteSource,
+        SshDestination,
+    };
     use super::*;
     use crate::config::{GitUrl, ResolvedSshHost};
 
     const COMMIT: &str = "7b9954f4d90531de648538bb72a804e5f88174c1";
 
-    fn remote() -> ResolvedGitRemote {
-        ResolvedGitRemote {
+    fn remote() -> HostGitRemote {
+        HostGitRemote::configured(crate::config::ResolvedGitRemote {
             id: "origin".into(),
             url: GitUrl {
                 text: "git@github.com:owner/repo.git".into(),
@@ -667,6 +764,27 @@ mod tests {
                 known_hosts: PathBuf::from("/keys/known_hosts"),
                 timeout_ms: 30_000,
             },
+        })
+    }
+
+    fn discovered_endpoint(url: &str) -> GitEndpoint {
+        GitEndpoint {
+            url: GitUrl {
+                text: url.into(),
+                host: "github.test".into(),
+                port: 22,
+                user: "git".into(),
+                path: "owner/repo.git".into(),
+            },
+            destination: GitDestination::Effective(SshDestination {
+                alias: "github.test".into(),
+                hostname: "github.com".into(),
+                user: "git".into(),
+                port: 2222,
+                config_hash: "03ada86a40fb6f5fa5257b397069bc3c11e049defa239c196389d5133550c064"
+                    .into(),
+                home: PathBuf::from("/home/operator"),
+            }),
         }
     }
 
@@ -675,9 +793,24 @@ mod tests {
             repo: PathBuf::from("/workspace/repo"),
             git_dir: PathBuf::from("/workspace/repo/.git"),
             objects: PathBuf::from("/workspace/repo/.git/objects"),
-            remote: remote(),
+            remote_id: "origin".into(),
+            source: RemoteSource::Configured,
+            endpoint: remote().endpoint(GitDirection::Push).unwrap().clone(),
             branch: "agent/fix".into(),
             commit: commit.into(),
+        }
+    }
+
+    fn discovered_plan() -> GitPushPlan {
+        GitPushPlan {
+            repo: PathBuf::from("/workspace/repo"),
+            git_dir: PathBuf::from("/workspace/repo/.git"),
+            objects: PathBuf::from("/workspace/repo/.git/objects"),
+            remote_id: "origin".into(),
+            source: RemoteSource::Discovered,
+            endpoint: discovered_endpoint("git@github.test:owner/repo.git"),
+            branch: "agent/fix".into(),
+            commit: COMMIT.into(),
         }
     }
 
@@ -692,6 +825,45 @@ mod tests {
             plan(COMMIT).approval_summary(),
             "push git@github.com:owner/repo.git 7b9954f4d905 to refs/heads/agent/fix (/workspace/repo, ssh_host=github)"
         );
+    }
+
+    #[test]
+    fn a_discovered_push_summary_names_the_effective_destination() {
+        let summary = discovered_plan().approval_summary();
+        for expected in [
+            "remote origin",
+            "url git@github.test:owner/repo.git",
+            "ssh github.test -> github.com:2222",
+            "user git",
+            "source git-remote+ssh-g",
+            "branch agent/fix",
+            "commit 7b9954f4d905",
+        ] {
+            assert!(summary.contains(expected), "missing {expected}: {summary}");
+        }
+    }
+
+    #[test]
+    fn a_refused_push_endpoint_is_returned_before_the_checkout_is_read() {
+        let remote = HostGitRemote::discovered(
+            "origin".into(),
+            EndpointState::Ready(discovered_endpoint("git@github.test:owner/repo.git")),
+            EndpointState::Refused(RemoteRefusal {
+                code: GIT_UNSUPPORTED,
+                message: "https is not a host SSH URL".into(),
+            }),
+        );
+        let error = GitPushPlan::resolve(
+            Path::new("/usr/bin/git"),
+            Path::new("/workspace"),
+            &EffectiveRoots::default(),
+            &remote,
+            "main",
+            "repo",
+        )
+        .unwrap_err();
+        assert_eq!(error.code, GIT_UNSUPPORTED);
+        assert_eq!(error.field, Some("remote"));
     }
 
     #[test]
@@ -759,12 +931,48 @@ mod tests {
         let record = GitPushAuditRecord {
             remote: "origin".into(),
             ssh_host: "github".into(),
+            source: RemoteSource::Configured.as_str(),
+            url: None,
+            discovery: None,
             branch: "agent/fix".into(),
             commit: COMMIT.into(),
             status: "pushed",
             code: None,
         };
         NoopGitPushAudit.record(&record);
+    }
+
+    #[test]
+    fn a_discovered_push_audit_line_carries_the_url_and_hash() {
+        let endpoint = discovered_endpoint("git@github.test:owner/repo.git");
+        let record = GitPushAuditRecord {
+            remote: "origin".into(),
+            ssh_host: "github.test".into(),
+            source: RemoteSource::Discovered.as_str(),
+            url: Some(endpoint.url.text.clone()),
+            discovery: endpoint.discovery_facts().cloned(),
+            branch: "agent/fix".into(),
+            commit: COMMIT.into(),
+            status: "pushed",
+            code: None,
+        };
+        let line = record.line();
+        for expected in [
+            "remote=origin",
+            "source=git-remote+ssh-g",
+            "url=git@github.test:owner/repo.git",
+            "ssh_alias=github.test",
+            "hostname=github.com",
+            "user=git",
+            "port=2222",
+            "ssh_config_hash=03ada86a40fb6f5fa5257b397069bc3c11e049defa239c196389d5133550c064",
+            "status=pushed",
+        ] {
+            assert!(line.contains(expected), "missing {expected}: {line}");
+        }
+        for secret in ["PRIVATE KEY", "identity_file", "known_hosts"] {
+            assert!(!line.contains(secret), "leaked {secret}: {line}");
+        }
     }
 
     #[cfg(unix)]

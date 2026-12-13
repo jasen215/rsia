@@ -74,6 +74,7 @@ use crate::turn::tooling_hooks::{
 };
 
 mod git;
+mod git_discovery;
 mod git_fetch;
 mod group;
 mod policy;
@@ -606,9 +607,11 @@ pub async fn build_turn_tooling(
     let roots = group::roots(deps.group_scope, &generation.roots);
     let mode = context.sandbox_mode();
 
-    let git = git::GitTooling::build(deps.deployment, &cwd, deps.client_env.clone(), deps.log)
+    let remotes = git_discovery::merged_remotes(deps.deployment, deps.client_env.as_ref(), &cwd)
+        .await
         .map_err(|error| ToolingError::GitRemotes(error.to_string()))?;
-    let git_fetch = git_fetch::build(&deps, &cwd, &roots, context.session_id())?;
+    let git = git::GitTooling::build(remotes.clone(), &cwd, deps.client_env.clone(), deps.log);
+    let git_fetch = git_fetch::build(&deps, &remotes, &cwd, &roots, context.session_id());
 
     let audit = Arc::new(DaemonSandboxAudit {
         log: Arc::clone(deps.log),

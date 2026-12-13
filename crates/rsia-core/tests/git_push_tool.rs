@@ -14,7 +14,7 @@ use rsia_core::domain::WorkspaceRoot;
 use rsia_core::permissions::EffectiveRoots;
 use rsia_core::tools::git::{
     GIT_PUSH_REJECTED, GitPushArgs, GitPushAuditRecord, GitPushAuditSink, GitPushFreeze,
-    GitPushTool, NoopGitPushAudit,
+    GitPushTool, HostGitRemote, NoopGitPushAudit,
 };
 use rsia_extension::{CallCtx, CancelToken, Limits, ToolCall, ToolError, ToolId, ToolResult};
 use rsia_protocol::{RootMode, ToolCallId};
@@ -160,7 +160,7 @@ fn tool_with_audit(
         },
     };
     let mut remotes = BTreeMap::new();
-    remotes.insert("origin".to_owned(), remote);
+    remotes.insert("origin".to_owned(), HostGitRemote::configured(remote));
     GitPushTool::new(
         remotes,
         cwd.to_path_buf(),

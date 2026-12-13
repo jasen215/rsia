@@ -20,7 +20,7 @@ pub const GIT_PUSH_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 pub struct GitPushArgs {
     /// The repository path relative to the session working directory.
     pub repo: String,
-    /// The configured remote id from `[git.remotes]`.
+    /// The configured or automatically discovered remote id.
     pub remote: String,
     /// The short branch name under `refs/heads/`.
     pub branch: String,
@@ -66,7 +66,7 @@ pub fn git_push_spec() -> ToolSpec {
 
 /// The model-visible description (spec 258 §3.2).
 const DESCRIPTION: &str = "\
-Push one branch to a configured remote from the host over SSH. Pass the repository as a path relative to the session working directory; it must be a checkout root inside a writable workspace root. The remote must be an id declared under [git.remotes], and the branch must be a short branch name under refs/heads/, never a tag, a remote-tracking ref, or a name starting with '-'. The commit to push is frozen when approval is requested. Every push needs explicit approval and cannot be remembered; use shell.exec for any other git operation.";
+Push one branch to a Git remote from the host over SSH. The repository must be a checkout root in a writable workspace root. The remote may be declared under [git.remotes] or discovered from the repository and host OpenSSH config; the branch must be a short name under refs/heads/, never a tag, a remote-tracking ref, or one starting with '-'. The commit and destination are frozen at approval. Every push needs explicit approval and cannot be remembered; a discovered remote uses the host OpenSSH config. Use shell.exec for other Git work.";
 
 #[cfg(test)]
 mod tests {

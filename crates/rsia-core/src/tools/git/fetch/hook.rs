@@ -1,9 +1,10 @@
 //! Daemon-facing approval and precondition hooks for `git.fetch`
 //! (spec 260 §5-§6).
 //!
-//! Fetch and ls-remote never prompt. Clone prompts once per call and cannot be
-//! remembered. The precondition refuses an unsafe request before the tool can
-//! spawn Git or create a directory.
+//! An explicit remote prompts only for clone. A discovered remote prompts for
+//! fetch, ls-remote, and clone, and no prompt can be remembered. The
+//! precondition refuses an unsafe request before the tool can spawn Git or
+//! create a directory.
 
 use std::sync::Arc;
 
@@ -13,6 +14,10 @@ use rsia_protocol::{ErrorCode, WorkspaceTrust};
 use crate::config::SecurityProfile;
 use crate::context::turn_context::TurnContext;
 use crate::permissions::EffectiveRoots;
+use crate::tools::git::plan::GIT_UNSUPPORTED;
+use crate::tools::git::remote::{
+    GitDestination, GitDirection, GitEndpoint, HostGitRemote, RemoteRefusal, RemoteSource,
+};
 use crate::tools::policy::{
     Access, ApprovalContext, ApprovalNeed, ApprovalReason, PathCheck, PolicyError,
     PreExecutionPolicy, ToolPolicyHook,
@@ -26,8 +31,10 @@ use super::plan::{
 use super::spec::{GIT_FETCH_ID, GitFetchArgs, GitFetchOperation};
 use super::tool::{GitFetchTool, GitFetchToolConfig};
 
-/// The approval reason code every clone prompt carries.
+/// The approval reason code an explicit clone prompt carries.
 pub const GIT_FETCH_CLONE_APPROVAL_CODE: &str = "git_fetch_clone";
+/// The approval reason code a discovered fetch or ls-remote prompt carries.
+pub const GIT_FETCH_DISCOVERED_APPROVAL_CODE: &str = "git_fetch_discovered";
 
 /// Routes `git.fetch` approval and path checks to the fetch tool.
 pub struct GitFetchPolicyHook {
@@ -48,15 +55,34 @@ impl GitFetchPolicyHook {
         let Some(args) = parse_args(call) else {
             return ApprovalNeed::NotRequired;
         };
-        if parse_operation(&args.operation) != Ok(GitFetchOperation::Clone) {
+        let Ok(operation) = parse_operation(&args.operation) else {
+            return ApprovalNeed::NotRequired;
+        };
+        let Some(remote) = self.config.remotes.get(&args.remote) else {
+            return ApprovalNeed::NotRequired;
+        };
+        if remote.is_discovered() {
+            let Ok(endpoint) = remote.endpoint(GitDirection::Fetch) else {
+                return ApprovalNeed::NotRequired;
+            };
+            return required_with_code(
+                GIT_FETCH_DISCOVERED_APPROVAL_CODE,
+                &discovered_summary(operation, &args.repo, remote, endpoint),
+            )
+            .need;
+        }
+        if operation != GitFetchOperation::Clone {
             return ApprovalNeed::NotRequired;
         }
-        let Some(remote) = self.config.remotes.get(&args.remote) else {
+        let Ok(endpoint) = remote.endpoint(GitDirection::Fetch) else {
+            return ApprovalNeed::NotRequired;
+        };
+        let GitDestination::Profile(profile) = &endpoint.destination else {
             return ApprovalNeed::NotRequired;
         };
         required(&format!(
             "clone {} into {} from {} (ssh_host={})",
-            remote.url.text, args.repo, remote.id, remote.ssh_host.id
+            endpoint.url.text, args.repo, remote.id, profile.id
         ))
         .need
     }
@@ -83,7 +109,22 @@ impl GitFetchPolicyHook {
         let Some(args) = parse_args(call) else {
             return ApprovalContext::not_required();
         };
-        if parse_operation(&args.operation) != Ok(GitFetchOperation::Clone) {
+        let Ok(operation) = parse_operation(&args.operation) else {
+            return ApprovalContext::not_required();
+        };
+        let Some(remote) = self.config.remotes.get(&args.remote) else {
+            return ApprovalContext::not_required();
+        };
+        if remote.is_discovered() && operation != GitFetchOperation::Clone {
+            let Ok(endpoint) = remote.endpoint(GitDirection::Fetch) else {
+                return ApprovalContext::not_required();
+            };
+            return required_with_code(
+                GIT_FETCH_DISCOVERED_APPROVAL_CODE,
+                &discovered_summary(operation, &args.repo, remote, endpoint),
+            );
+        }
+        if operation != GitFetchOperation::Clone {
             return ApprovalContext::not_required();
         }
         match self.tool.freeze(call.id, &args, roots) {
@@ -213,33 +254,37 @@ impl GitFetchPreExecution {
                 }),
             ));
         };
+        let endpoint = remote
+            .endpoint(GitDirection::Fetch)
+            .map_err(refusal_error)?;
         if let Some(branch) = &args.branch {
             validate_branch_syntax(branch).map_err(map_fetch_error)?;
         }
-        resolve_timeout(args.timeout_ms, &remote.ssh_host).map_err(map_fetch_error)?;
-        remote
-            .ssh_host
-            .validate_outside(&self.config.write_roots)
-            .map_err(|error| {
+        resolve_timeout(args.timeout_ms, endpoint.timeout_ms()).map_err(map_fetch_error)?;
+        if let GitDestination::Profile(profile) = &endpoint.destination {
+            profile
+                .validate_outside(&self.config.write_roots)
+                .map_err(|error| {
+                    PolicyError::pre_execution(
+                        ErrorCode::Forbidden,
+                        error.to_string(),
+                        serde_json::json!({
+                            "category": "policy_denied",
+                            "field": "ssh_host",
+                        }),
+                    )
+                })?;
+            profile.validate_files().map_err(|error| {
                 PolicyError::pre_execution(
-                    ErrorCode::Forbidden,
+                    ErrorCode::ToolFailed,
                     error.to_string(),
                     serde_json::json!({
-                        "category": "policy_denied",
+                        "category": "git_credential_missing",
                         "field": "ssh_host",
                     }),
                 )
             })?;
-        remote.ssh_host.validate_files().map_err(|error| {
-            PolicyError::pre_execution(
-                ErrorCode::ToolFailed,
-                error.to_string(),
-                serde_json::json!({
-                    "category": "git_credential_missing",
-                    "field": "ssh_host",
-                }),
-            )
-        })?;
+        }
         if operation != GitFetchOperation::LsRemote {
             if trust != WorkspaceTrust::Trusted {
                 return Err(PolicyError::pre_execution(
@@ -304,16 +349,63 @@ fn parse_args(call: &ToolCall) -> Option<GitFetchArgs> {
 }
 
 fn required(summary: &str) -> ApprovalContext {
+    required_with_code(GIT_FETCH_CLONE_APPROVAL_CODE, summary)
+}
+
+fn required_with_code(code: &str, summary: &str) -> ApprovalContext {
     ApprovalContext {
         need: ApprovalNeed::Required {
             reason: ApprovalReason {
-                code: GIT_FETCH_CLONE_APPROVAL_CODE.into(),
+                code: code.into(),
                 summary: summary.into(),
             },
             rememberable: false,
         },
         ..ApprovalContext::not_required()
     }
+}
+
+fn discovered_summary(
+    operation: GitFetchOperation,
+    repo: &str,
+    remote: &HostGitRemote,
+    endpoint: &GitEndpoint,
+) -> String {
+    let Some(destination) = endpoint.discovery_facts() else {
+        return format!("{} remote {}", operation.as_str(), remote.id);
+    };
+    let prefix = if operation == GitFetchOperation::Clone {
+        format!("clone into {repo}")
+    } else {
+        operation.as_str().to_owned()
+    };
+    format!(
+        "{prefix} remote {} url {} ssh {} -> {}:{} user {} source {}",
+        remote.id,
+        endpoint.url.text,
+        destination.alias,
+        destination.hostname,
+        destination.port,
+        destination.user,
+        RemoteSource::Discovered.as_str()
+    )
+}
+
+fn refusal_error(refusal: &RemoteRefusal) -> PolicyError {
+    let (code, category) = if refusal.code == GIT_UNSUPPORTED {
+        (ErrorCode::ToolFailed, "unsupported")
+    } else {
+        (ErrorCode::Forbidden, "invalid_request")
+    };
+    PolicyError::pre_execution(
+        code,
+        refusal.message.clone(),
+        serde_json::json!({
+            "category": category,
+            "field": "remote",
+            "code": refusal.code,
+        }),
+    )
 }
 
 fn map_fetch_error(error: GitFetchError) -> PolicyError {
@@ -346,6 +438,9 @@ mod tests {
     use crate::config::{GitUrl, ResolvedGitRemote, ResolvedSshHost};
     use crate::domain::WorkspaceRoot;
     use crate::permissions::EffectiveRoots;
+    use crate::tools::git::remote::{
+        EndpointState, GitDestination, GitEndpoint, HostGitRemote, SshDestination,
+    };
     use crate::tools::git::{GitFetchFreeze, GitFetchTool, GitFetchToolConfig, NoopGitFetchAudit};
     use crate::tools::policy::{ApprovalNeed, PolicyError};
     use rsia_extension::{ToolCall, ToolId};
@@ -376,7 +471,6 @@ mod tests {
     fn fixture() -> Fixture {
         let temp = tempfile::tempdir().expect("a temporary directory");
         let root = std::fs::canonicalize(temp.path()).expect("a canonical path");
-        std::fs::create_dir_all(root.join("repo/.git/objects")).expect("a checkout");
         let (identity, known) = credentials(&root);
         let remote = ResolvedGitRemote {
             id: "origin".into(),
@@ -397,8 +491,55 @@ mod tests {
                 timeout_ms: 30_000,
             },
         };
+        fixture_with(
+            temp,
+            root,
+            BTreeMap::from([("origin".into(), HostGitRemote::configured(remote))]),
+        )
+    }
+
+    fn discovered_fixture() -> Fixture {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let root = std::fs::canonicalize(temp.path()).expect("a canonical path");
+        let endpoint = GitEndpoint {
+            url: GitUrl {
+                text: "git@github.test:owner/repo.git".into(),
+                host: "github.test".into(),
+                port: 22,
+                user: "git".into(),
+                path: "owner/repo.git".into(),
+            },
+            destination: GitDestination::Effective(SshDestination {
+                alias: "github.test".into(),
+                hostname: "github.com".into(),
+                user: "git".into(),
+                port: 2222,
+                config_hash: "03ada86a".into(),
+                home: root.clone(),
+            }),
+        };
+        fixture_with(
+            temp,
+            root,
+            BTreeMap::from([(
+                "origin".into(),
+                HostGitRemote::discovered(
+                    "origin".into(),
+                    EndpointState::Ready(endpoint.clone()),
+                    EndpointState::Ready(endpoint),
+                ),
+            )]),
+        )
+    }
+
+    fn fixture_with(
+        temp: tempfile::TempDir,
+        root: PathBuf,
+        remotes: BTreeMap<String, HostGitRemote>,
+    ) -> Fixture {
+        std::fs::create_dir_all(root.join("repo/.git/objects")).expect("a checkout");
         let config = Arc::new(GitFetchToolConfig {
-            remotes: Arc::new(BTreeMap::from([("origin".into(), remote)])),
+            remotes: Arc::new(remotes),
             cwd: root.clone(),
             git: Some(PathBuf::from("/usr/bin/git")),
             ssh: Some(PathBuf::from("/usr/bin/ssh")),
@@ -496,6 +637,74 @@ mod tests {
             .hook
             .approval_context_with_roots_for(&call, &roots(&fixture.root));
         assert_eq!(context.need, ApprovalNeed::NotRequired);
+    }
+
+    #[test]
+    fn every_operation_on_a_discovered_remote_requires_approval() {
+        let fixture = discovered_fixture();
+        for operation in ["fetch", "ls_remote", "clone"] {
+            let call = call(serde_json::json!({
+                "operation": operation,
+                "repo": "repo",
+                "remote": "origin"
+            }));
+            let context = fixture.hook.approval_context_for(&call);
+            assert!(
+                matches!(
+                    context.need,
+                    ApprovalNeed::Required {
+                        rememberable: false,
+                        ..
+                    }
+                ),
+                "{operation}: {:?}",
+                context.need
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_fetch_still_needs_no_approval() {
+        let fixture = fixture();
+        for operation in ["fetch", "ls_remote"] {
+            let call = call(serde_json::json!({
+                "operation": operation,
+                "repo": "repo",
+                "remote": "origin"
+            }));
+            assert_eq!(
+                fixture.hook.approval_need_for(&call),
+                ApprovalNeed::NotRequired
+            );
+        }
+    }
+
+    #[test]
+    fn a_discovered_fetch_summary_names_the_effective_destination() {
+        let fixture = discovered_fixture();
+        let call = call(serde_json::json!({
+            "operation": "fetch",
+            "repo": "repo",
+            "remote": "origin"
+        }));
+        let ApprovalNeed::Required { reason, .. } = fixture.hook.approval_context_for(&call).need
+        else {
+            panic!("expected approval");
+        };
+        assert_eq!(reason.code, "git_fetch_discovered");
+        for expected in [
+            "remote origin",
+            "url git@github.test:owner/repo.git",
+            "ssh github.test -> github.com:2222",
+            "user git",
+            "source git-remote+ssh-g",
+        ] {
+            assert!(
+                reason.summary.contains(expected),
+                "missing {expected}: {}",
+                reason.summary
+            );
+        }
     }
 
     #[test]

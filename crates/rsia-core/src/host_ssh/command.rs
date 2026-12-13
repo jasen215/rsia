@@ -85,6 +85,20 @@ pub fn git_ssh_command(ssh: &Path, profile: &ResolvedSshHost) -> Option<String> 
     ))
 }
 
+/// The fixed string Git receives for a discovered alias.
+///
+/// OpenSSH reads the operator's normal system/user configuration. This string
+/// only adds the non-interactive safety floor; it deliberately omits `-F`,
+/// identity options, known-hosts options, and the destination, user, and port
+/// that Git appends from the effective URL.
+#[must_use]
+pub fn discovered_git_ssh_command(ssh: &Path) -> Option<String> {
+    let ssh = quoted_path(ssh)?;
+    Some(format!(
+        "{ssh} -T -o BatchMode=yes -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes -o PermitLocalCommand=no -o ControlMaster=no -o ControlPath=none"
+    ))
+}
+
 /// Quote one shell word with POSIX single quotes.
 ///
 /// Control characters make a value unrepresentable in the fixed command and
@@ -152,7 +166,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::Path;
 
-    use super::{git_ssh_command, posix_quote, ssh_exec_argv};
+    use super::{discovered_git_ssh_command, git_ssh_command, posix_quote, ssh_exec_argv};
     use crate::config::ResolvedSshHost;
 
     fn profile(identity: &str, known: &str) -> ResolvedSshHost {
@@ -285,5 +299,32 @@ mod tests {
         assert_eq!(argv[dash + 1], OsString::from("github.com"));
         assert_eq!(argv[dash + 2], OsString::from("-L 1:2:3"));
         assert_eq!(argv.iter().filter(|arg| *arg == "-L 1:2:3").count(), 1);
+    }
+
+    #[test]
+    fn the_discovered_git_ssh_command_has_the_safety_floor_and_no_profile_options() {
+        let command = discovered_git_ssh_command(Path::new("/usr/bin/ssh")).unwrap();
+        for required in [
+            "BatchMode=yes",
+            "ForwardAgent=no",
+            "ForwardX11=no",
+            "ClearAllForwardings=yes",
+            "PermitLocalCommand=no",
+            "ControlMaster=no",
+            "ControlPath=none",
+        ] {
+            assert!(command.contains(required), "{required}: {command}");
+        }
+        for absent in [
+            "-F /dev/null",
+            " -i ",
+            "UserKnownHostsFile",
+            "IdentityAgent",
+            " -p ",
+            " -l ",
+            "github.com",
+        ] {
+            assert!(!command.contains(absent), "{absent}: {command}");
+        }
     }
 }

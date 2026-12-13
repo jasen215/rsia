@@ -20,6 +20,20 @@ pub struct GitFetchAuditRecord {
     pub operation: String,
     /// The configured remote id.
     pub remote: String,
+    /// `configured` or `discovered`.
+    pub source: String,
+    /// The effective URL, when the remote was discovered.
+    pub url: Option<String>,
+    /// The SSH host alias, when the remote was discovered.
+    pub ssh_alias: Option<String>,
+    /// The resolved hostname, when the remote was discovered.
+    pub hostname: Option<String>,
+    /// The resolved user, when the remote was discovered.
+    pub user: Option<String>,
+    /// The resolved port, when the remote was discovered.
+    pub port: Option<u16>,
+    /// The SSH config hash, when the remote was discovered.
+    pub ssh_config_hash: Option<String>,
     /// The SSH profile id.
     pub ssh_host: String,
     /// The repository path or clone target.
@@ -53,13 +67,21 @@ impl GitFetchAuditRecord {
     #[must_use]
     pub fn line(&self) -> String {
         format!(
-            "event=git_fetch request_id={} session_id={} turn_id={} tool={} operation={} remote={} ssh_host={} repo={} branch={} commit={} approval={} credential_ref={} status={} error={} code={} started_at={} ended_at={} duration_ms={} remote_outcome_unknown={}\n",
+            "event=git_fetch request_id={} session_id={} turn_id={} tool={} operation={} remote={} source={} url={} ssh_alias={} hostname={} user={} port={} ssh_config_hash={} ssh_host={} repo={} branch={} commit={} approval={} credential_ref={} status={} error={} code={} started_at={} ended_at={} duration_ms={} remote_outcome_unknown={}\n",
             sanitize(&self.request_id),
             sanitize(&self.session_id),
             sanitize(self.turn_id.as_deref().unwrap_or("-")),
             sanitize(&self.tool_id),
             sanitize(&self.operation),
             sanitize(&self.remote),
+            sanitize(&self.source),
+            sanitize_optional(self.url.as_deref()),
+            sanitize_optional(self.ssh_alias.as_deref()),
+            sanitize_optional(self.hostname.as_deref()),
+            sanitize_optional(self.user.as_deref()),
+            self.port
+                .map_or_else(|| "-".into(), |port| port.to_string()),
+            sanitize_optional(self.ssh_config_hash.as_deref()),
             sanitize(&self.ssh_host),
             sanitize(&self.repo),
             sanitize(self.branch.as_deref().unwrap_or("-")),
@@ -104,6 +126,10 @@ fn sanitize(value: &str) -> String {
         .collect()
 }
 
+fn sanitize_optional(value: Option<&str>) -> String {
+    sanitize(value.unwrap_or("-"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{GitFetchAuditRecord, sanitize};
@@ -118,6 +144,13 @@ mod tests {
             tool_id: "git.fetch".into(),
             operation: "fetch".into(),
             remote: "origin".into(),
+            source: "configured".into(),
+            url: None,
+            ssh_alias: None,
+            hostname: None,
+            user: None,
+            port: None,
+            ssh_config_hash: None,
             ssh_host: "local".into(),
             repo: "/workspace/repo".into(),
             branch: Some("main".into()),
@@ -141,5 +174,52 @@ mod tests {
     #[test]
     fn equals_whitespace_and_controls_cannot_break_a_field() {
         assert_eq!(sanitize("a=b c\n"), "a_b_c_");
+    }
+
+    #[test]
+    fn a_discovered_fetch_audit_line_carries_the_effective_destination() {
+        let record = GitFetchAuditRecord {
+            request_id: "req".into(),
+            session_id: "session".into(),
+            turn_id: None,
+            tool_id: "git.fetch".into(),
+            operation: "fetch".into(),
+            remote: "origin".into(),
+            source: "git-remote+ssh-g".into(),
+            url: Some("git@github.test:owner/repo.git".into()),
+            ssh_alias: Some("github.test".into()),
+            hostname: Some("github.com".into()),
+            user: Some("git".into()),
+            port: Some(2222),
+            ssh_config_hash: Some(
+                "03ada86a40fb6f5fa5257b397069bc3c11e049defa239c196389d5133550c064".into(),
+            ),
+            ssh_host: "github.test".into(),
+            repo: "/workspace/repo".into(),
+            branch: Some("main".into()),
+            commit: None,
+            approval: "required".into(),
+            credential_ref: "openssh_effective_config".into(),
+            started_at: 1,
+            ended_at: 2,
+            duration_ms: 1,
+            status: HostExecutionStatus::Succeeded,
+            error: None,
+            code: None,
+            remote_outcome_unknown: false,
+        };
+        let line = record.line();
+        for expected in [
+            "source=git-remote+ssh-g",
+            "url=git@github.test:owner/repo.git",
+            "ssh_alias=github.test",
+            "hostname=github.com",
+            "user=git",
+            "port=2222",
+            "ssh_config_hash=03ada86a40fb6f5fa5257b397069bc3c11e049defa239c196389d5133550c064",
+        ] {
+            assert!(line.contains(expected), "missing {expected}: {line}");
+        }
+        assert!(!line.contains("PRIVATE KEY"), "{line}");
     }
 }
