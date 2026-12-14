@@ -562,7 +562,7 @@ pub async fn prepare_with_secrets(
     // under the data root and reports no socket.
     let sandbox_proxy = Arc::new(proxy_registry(&log, bridge_socket_root(&config.paths.root)));
     log.line(&format!(
-        "sandbox probe selected={} enforcement={}",
+        "sandbox startup probe selected={} enforcement={} (full probe on the first sandboxed turn)",
         sandbox.selected_str(),
         sandbox.enforcement_str()
     ));

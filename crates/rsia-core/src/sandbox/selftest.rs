@@ -57,7 +57,12 @@ const NETWORK_PROXY_DENIAL: &str = "selftest_proxy_denial";
 const NETWORK_PROXY_BYPASS: &str = "selftest_proxy_bypass";
 
 /// The host a proxy must refuse; `.invalid` never resolves.
-const PROXY_PROBE_HOST: &str = "rsia-probe.invalid";
+///
+/// The proxy matcher reserves this host in its deny list, so it is refused
+/// with a fixed 403 and is never put to an approver. The probe runs with a
+/// two-second ceiling; an `ask` prompt would outlive it and fail the probe
+/// while a human was still deciding.
+pub(crate) const PROXY_PROBE_HOST: &str = "rsia-probe.invalid";
 
 /// The loopback round-trip script, shared with the runtime acceptance test.
 ///

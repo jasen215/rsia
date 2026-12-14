@@ -53,8 +53,19 @@ fn a_suffix_matches_the_apex_and_every_subdomain() {
 fn a_hostname_outside_the_allowlist_is_refused_without_resolving() {
     let matcher = matcher(&["github.com"], &[]);
     assert_eq!(
-        matcher.decide("rsia-probe.invalid", &[]),
+        matcher.decide("outside.example", &[]),
         ProxyDecision::Denied(ProxyDenialReason::Allowlist)
+    );
+}
+
+#[test]
+fn the_selftest_probe_host_is_reserved_and_never_asked() {
+    // The deny list wins even when the operator explicitly allows the host,
+    // so the probe gets a definite 403 under both `deny` and `ask` policies.
+    let matcher = matcher(&["rsia-probe.invalid"], &[]);
+    assert_eq!(
+        matcher.decide("rsia-probe.invalid", &[]),
+        ProxyDecision::Denied(ProxyDenialReason::Denylist)
     );
 }
 
