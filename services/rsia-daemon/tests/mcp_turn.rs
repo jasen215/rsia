@@ -326,11 +326,14 @@ impl Harness {
 async fn wait_ready(host: &Arc<McpHost>, name: &str) {
     let deadline = tokio::time::Instant::now() + POLL;
     loop {
-        let state = host
+        let row = host
             .status_view()
-            .and_then(|view| view.into_iter().find(|server| server.name == name))
-            .map(|server| server.state);
-        let last = format!("{state:?}");
+            .and_then(|view| view.into_iter().find(|server| server.name == name));
+        let state = row.as_ref().map(|server| server.state);
+        let last = format!(
+            "{state:?} error={:?}",
+            row.as_ref().and_then(|server| server.error.clone())
+        );
         if state == Some(rsia_protocol::McpServerState::Ready) {
             return;
         }
