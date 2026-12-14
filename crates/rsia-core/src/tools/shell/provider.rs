@@ -10,8 +10,7 @@ use rsia_extension::{
 use crate::permissions::EffectiveRoots;
 
 use super::tool::{ShellToolConfig, execute_shell};
-use super::types::DEFAULT_TIMEOUT_MS;
-use super::types::ShellRequest;
+use super::types::{DEFAULT_TIMEOUT_MS, ExecutionBackend, ShellRequest};
 
 /// Internal identifier of `shell.exec`.
 pub const SHELL_EXEC_ID: &str = "shell.exec";
@@ -97,10 +96,12 @@ impl ShellToolProvider {
     /// Runs `call` with the roots the gate computed for this invocation.
     ///
     /// When the invocation mounts an external or one-shot root the command
-    /// policy is rebuilt to grant those roots and the sandbox is rebuilt
-    /// through [`SandboxRebinder`]. A rebind that yields no executor fails the
-    /// call closed with [`ToolError::SandboxUnavailable`]; it never falls back
-    /// to an executor that would not enforce the mount.
+    /// policy is rebuilt to grant those roots. The process backend also
+    /// rebuilds its sandbox through [`SandboxRebinder`]; a rebind that yields no
+    /// executor fails the call closed with [`ToolError::SandboxUnavailable`] and
+    /// never falls back to an executor that would not enforce the mount. The
+    /// host backend has no sandbox to rebuild: it keeps its executor and still
+    /// runs under the rebuilt policy.
     pub fn invoke_with_roots<'a>(
         &'a self,
         call: ToolCall,
@@ -122,19 +123,30 @@ impl ShellToolProvider {
     }
 
     /// The config this invocation runs under.
+    ///
+    /// With no invocation mounts the frozen config is used unchanged. With
+    /// mounts the command policy is rebuilt first, so every backend sees the
+    /// same roots the gate computed. The host backend has no sandbox to
+    /// rebuild and keeps its executor; the process backend rebinds and fails
+    /// closed when no executor comes back.
     async fn config_for(&self, roots: &EffectiveRoots) -> Result<ShellToolConfig, ToolError> {
         let mounts = roots.mounts();
         if mounts.is_empty() {
             return Ok(self.config.clone());
         }
-        let executor = match self.config.rebind.rebind(&roots.workspace, &mounts).await {
-            Ok(Some(executor)) => executor,
-            Ok(None) | Err(_) => return Err(ToolError::SandboxUnavailable),
-        };
         let mut config = self.config.clone();
         config.policy = self.config.policy.for_invocation(roots);
-        config.executor = executor;
-        config.roots = roots.workspace.clone();
+        match self.config.execution {
+            // The host backend has no sandbox to rebuild. It keeps the
+            // executor the turn built and runs under the rebuilt policy.
+            ExecutionBackend::Host => {}
+            ExecutionBackend::Process => {
+                config.executor = match self.config.rebind.rebind(&roots.workspace, &mounts).await {
+                    Ok(Some(executor)) => executor,
+                    Ok(None) | Err(_) => return Err(ToolError::SandboxUnavailable),
+                };
+            }
+        }
         Ok(config)
     }
 }
