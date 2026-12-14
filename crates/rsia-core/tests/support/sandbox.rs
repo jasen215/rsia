@@ -318,6 +318,7 @@ pub async fn unsandboxed(argv: &[&str], cwd: &Path) -> i32 {
                 client_env: None,
                 grace_ms: 2_000,
                 identity_registry: None,
+                call_id: None,
             },
             rsia_extension::CancelToken::new(),
         )

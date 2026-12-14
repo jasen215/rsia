@@ -101,6 +101,8 @@ pub async fn execute_user_shell(
         timeout_ms: None,
         escalate: None,
     };
+    let policy = config.policy.for_call(None);
+    let writable = policy.writable_fingerprint();
     let cwd = config.cwd.display().to_string();
     // A user shell is the operator's own action: a moved baseline is recorded,
     // not turned into a refusal. The next agent call fails closed on the same
@@ -119,10 +121,10 @@ pub async fn execute_user_shell(
             level: super::types::RiskLevel::Deny,
             ruleset: RULESET_V2.to_owned(),
             rule_ids: vec!["shell.policy.changed".to_owned()],
-            fingerprint: fingerprint(&request, &config.cwd, RULESET_V2),
+            fingerprint: fingerprint(&request, &config.cwd, RULESET_V2, &writable),
         });
     }
-    let plan = match evaluate(&request, &config.policy, &config.cwd, None) {
+    let plan = match evaluate(&request, &policy, &config.cwd, None) {
         Ok(plan) => plan,
         Err(ShellError::Blocked { verdict }) => {
             config.audit.record(ShellAuditEvent {
@@ -138,7 +140,7 @@ pub async fn execute_user_shell(
                 level: verdict.level,
                 ruleset: verdict.ruleset.clone(),
                 rule_ids: verdict.rule_ids(),
-                fingerprint: fingerprint(&request, &config.cwd, RULESET_V2),
+                fingerprint: fingerprint(&request, &config.cwd, RULESET_V2, &writable),
             });
             let denial = verdict.findings.first().map_or_else(
                 || "command blocked".to_owned(),
@@ -175,7 +177,7 @@ pub async fn execute_user_shell(
         level: plan.verdict.level,
         ruleset: plan.verdict.ruleset.clone(),
         rule_ids: plan.verdict.rule_ids(),
-        fingerprint: fingerprint(&request, &config.cwd, RULESET_V2),
+        fingerprint: fingerprint(&request, &config.cwd, RULESET_V2, &writable),
     });
 
     let started = Instant::now();
@@ -190,6 +192,7 @@ pub async fn execute_user_shell(
                 client_env: config.client_env.clone(),
                 grace_ms: super::exec::SIGTERM_GRACE_MS,
                 identity_registry: None,
+                call_id: None,
             },
             cancel,
         )

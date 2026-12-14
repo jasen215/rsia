@@ -59,6 +59,7 @@ impl HostExecutor {
             client_env: _,
             grace_ms,
             identity_registry,
+            call_id: _,
         } = request;
         let mut command = match &plan.launch {
             Launch::Argv(argv) if argv.is_empty() => {

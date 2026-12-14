@@ -21,6 +21,7 @@ use thiserror::Error;
 use super::config::SandboxConfig;
 use super::env::EnvView;
 use super::roots;
+use super::writable;
 use crate::domain::WorkspaceRoot;
 use crate::permissions::{CREDENTIAL_PATHS, ExternalRoot};
 
@@ -182,16 +183,11 @@ impl RuleSet {
         env: &dyn EnvView,
         tool: Option<&Path>,
     ) -> Result<Self, ProbeError> {
-        let writable = !matches!(mode, SandboxMode::ReadOnly);
         let mut read = Vec::new();
-        let mut write = Vec::new();
 
         for root in workspace_roots {
             let canonical = canonicalize(&root.path, "sandbox.roots")?;
             read.push(canonical.clone());
-            if writable && root.mode == RootMode::Rw {
-                write.push(canonical);
-            }
         }
         for path in &config.extra_read_paths {
             let canonical = canonicalize(path, "sandbox.extra_read_paths")?;
@@ -208,10 +204,9 @@ impl RuleSet {
             read.push(canonical);
         }
         for path in &config.extra_write_paths {
-            let canonical = canonicalize(path, "sandbox.extra_write_paths")?;
-            if writable {
-                write.push(canonical);
-            }
+            // Validated here even in `ReadOnly`, so a malformed operator root
+            // is still a configuration error rather than a silent no-op.
+            let _ = canonicalize(path, "sandbox.extra_write_paths")?;
         }
         for root in external {
             // The rule path is already canonical and is used verbatim: a
@@ -223,12 +218,7 @@ impl RuleSet {
                 continue;
             };
             match root.mode {
-                RootMode::Rw => {
-                    if writable {
-                        write.push(path.clone());
-                    }
-                    read.push(path);
-                }
+                RootMode::Rw => read.push(path),
                 RootMode::Ro => read.push(path),
             }
         }
@@ -241,13 +231,14 @@ impl RuleSet {
         read.extend(optional_canonical(roots::system_baseline()));
         read.extend(optional_canonical(roots::version_manager_roots(env)));
         dedupe(&mut read);
-        dedupe(&mut write);
+        let write =
+            writable::write_roots(workspace_roots, &config.extra_write_paths, external, mode);
 
         Ok(Self {
             read,
             write,
             deny: build_deny(env, paths),
-            temp_root: paths.data_root.join("tmp"),
+            temp_root: writable::exec_base(&paths.data_root),
             mode,
             tool,
         })
@@ -336,7 +327,7 @@ impl RuleSet {
 /// matches. Every other symlink grants nothing and is audited and skipped.
 /// Anything else is audited and skipped too: the rule stays listed but grants
 /// no mount.
-fn usable_external_root(path: &Path) -> Option<PathBuf> {
+pub(crate) fn usable_external_root(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         tracing::warn!(
             path = %path.display(),
@@ -448,12 +439,12 @@ fn optional_canonical(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 /// Canonicalize one path, returning `None` when it does not exist.
-fn canonical_if_present(path: &Path) -> Option<PathBuf> {
+pub(crate) fn canonical_if_present(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok()
 }
 
 /// Drop later duplicates while preserving order.
-fn dedupe(paths: &mut Vec<PathBuf>) {
+pub(crate) fn dedupe(paths: &mut Vec<PathBuf>) {
     let mut seen = HashSet::new();
     paths.retain(|path| seen.insert(path.clone()));
 }

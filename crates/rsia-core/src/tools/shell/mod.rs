@@ -32,7 +32,9 @@ pub use capture::{
     CapturedStream, MergedCapture, STDERR_HEADER, STDOUT_HEADER, StreamCapture, merge_captures,
     sha256_hex,
 };
-pub use containment::{bounded, containable, leading_kind};
+pub use containment::{
+    bounded, containable, containable_interpreter, files_enforced, leading_kind,
+};
 pub use env::build_env;
 pub use error::ShellError;
 pub use exec::{

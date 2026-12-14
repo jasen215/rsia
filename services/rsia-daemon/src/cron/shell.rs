@@ -423,6 +423,7 @@ impl ShellExecutor for HostShellExecutor {
                         client_env: None,
                         grace_ms: SHELL_TERMINATE_GRACE_MS,
                         identity_registry: self.host_processes.as_ref().map(Arc::clone),
+                        call_id: None,
                     },
                     request.cancel,
                 )

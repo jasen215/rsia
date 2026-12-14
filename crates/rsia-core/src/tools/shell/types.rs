@@ -10,7 +10,9 @@ use std::path::PathBuf;
 use rsia_protocol::{RootMode, SandboxMode};
 use serde::{Deserialize, Serialize};
 
+use crate::domain::WorkspaceRoot;
 use crate::permissions::{EffectiveRoots, ExternalRoot, RiskKind};
+use crate::sandbox::writable::EffectiveWritableRoots;
 
 use super::rules::PathArg;
 use super::unwrap::Unwrapped;
@@ -560,6 +562,8 @@ pub struct CommandPolicy {
     pub max_command_bytes: usize,
     /// Paths whose contents decide authorization or sandbox policy.
     pub policy_paths: super::policy_paths::PolicyPathSet,
+    /// The effective writable-root snapshot this policy was built from.
+    pub writable: EffectiveWritableRoots,
 }
 
 impl CommandPolicy {
@@ -570,6 +574,21 @@ impl CommandPolicy {
         write_roots: Vec<PathBuf>,
         read_only_roots: Vec<PathBuf>,
     ) -> Self {
+        let workspace: Vec<WorkspaceRoot> = write_roots
+            .iter()
+            .map(|path| WorkspaceRoot {
+                path: path.clone(),
+                mode: RootMode::Rw,
+                primary: false,
+            })
+            .collect();
+        let writable = EffectiveWritableRoots::resolve(
+            &workspace,
+            SandboxMode::WorkspaceWrite,
+            &[],
+            &[],
+            None,
+        );
         Self {
             workspace_only: true,
             read_roots,
@@ -591,6 +610,7 @@ impl CommandPolicy {
             env_model: EnvModel::Whitelist,
             max_command_bytes: DEFAULT_MAX_COMMAND_BYTES,
             policy_paths: super::policy_paths::PolicyPathSet::default(),
+            writable,
         }
     }
 
@@ -626,7 +646,72 @@ impl CommandPolicy {
                 }
             }
         }
+        let workspace: Vec<WorkspaceRoot> = self
+            .writable
+            .workspace
+            .iter()
+            .map(|path| WorkspaceRoot {
+                path: path.clone(),
+                mode: RootMode::Rw,
+                primary: false,
+            })
+            .collect();
+        self.writable = EffectiveWritableRoots::resolve(
+            &workspace,
+            self.sandbox_mode,
+            &self.writable.extra,
+            external,
+            self.writable.private_temp.clone(),
+        );
+        self.write_roots = self.writable.write_roots();
         self
+    }
+
+    /// Apply the turn's effective writable-root snapshot.
+    #[must_use]
+    pub fn with_writable(mut self, writable: EffectiveWritableRoots) -> Self {
+        self.write_roots = writable.write_roots();
+        self.writable = writable;
+        self
+    }
+
+    /// This call's view: the invocation roots, plus its private temp directory.
+    #[must_use]
+    pub fn for_call(&self, call_id: Option<&rsia_protocol::ToolCallId>) -> Self {
+        let mut next = self.clone();
+        if let Some(temp) = next.writable.private_temp.as_ref() {
+            let host = temp.host_for(call_id);
+            if !next.write_roots.contains(&host) {
+                next.write_roots.push(host.clone());
+            }
+            next.temp_roots = vec![host];
+        }
+        next
+    }
+
+    /// The digest of this policy view, including its per-call private temp.
+    #[must_use]
+    pub fn writable_fingerprint(&self) -> String {
+        let mut writes: Vec<String> = self
+            .write_roots
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        writes.sort();
+        let mut temps: Vec<String> = self
+            .temp_roots
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        temps.sort();
+        let material = serde_json::json!({
+            "snapshot": self.writable.fingerprint,
+            "writes": writes,
+            "temps": temps,
+        });
+        crate::context::blob_of(crate::context::canonical_json(&material).as_bytes())
+            .as_str()
+            .to_owned()
     }
 
     /// This invocation's view: workspace roots plus the rule mounts.

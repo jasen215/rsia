@@ -10,7 +10,6 @@ use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rsia_extension::{
     CallCtx, ProxyEndpoint, Sandbox, SandboxCaptureTotals, SandboxEnforcement, SandboxError,
@@ -362,7 +361,7 @@ impl SandboxHandle {
         grace_ms: u64,
         cancel: rsia_extension::CancelToken,
     ) -> Result<SandboxOutput, SandboxError> {
-        let exec_dir = self.data_root.join("tmp").join("exec").join(call_id);
+        let exec_dir = super::writable::exec_base(&self.data_root).join(call_id);
         // Armed first: a failure after the directory exists must still remove it.
         let _guard = ExecDir(exec_dir.clone());
         create_private_dir(&exec_dir).map_err(|error| {
@@ -653,7 +652,7 @@ impl Sandbox for SandboxHandle {
         req: SandboxRequest,
         ctx: &CallCtx<'_>,
     ) -> SeamFuture<'_, Result<SandboxOutput, SandboxError>> {
-        let call_id = call_id(ctx);
+        let call_id = super::writable::exec_component(ctx.tool_call_id.as_ref());
         let timeout_ms = ctx.limits.timeout_ms;
         let max_output_bytes = ctx.limits.max_output_bytes;
         let grace_ms = ctx.limits.terminate_grace_ms;
@@ -667,50 +666,6 @@ impl Sandbox for SandboxHandle {
     fn enforcement(&self) -> SandboxEnforcement {
         self.dimensions.enforcement()
     }
-}
-
-/// A counter that makes the id of a call without a tool-call id unique.
-static EXEC_NONCE: AtomicU64 = AtomicU64::new(0);
-
-/// The private directory name for one call.
-fn call_id(ctx: &CallCtx<'_>) -> String {
-    let Some(id) = &ctx.tool_call_id else {
-        return nonce_id();
-    };
-    let sanitized = sanitize_component(&id.to_string());
-    if sanitized.is_empty() {
-        nonce_id()
-    } else {
-        sanitized
-    }
-}
-
-/// The nonce name for a call that has no usable tool-call id.
-fn nonce_id() -> String {
-    format!(
-        "{}-{}",
-        std::process::id(),
-        EXEC_NONCE.fetch_add(1, Ordering::Relaxed)
-    )
-}
-
-/// Constrain a call id to one safe path component: `[A-Za-z0-9-]`.
-///
-/// `ToolCallId` is a ULID today and cannot carry a separator, but the exec
-/// directory must not depend on that: every other byte, including `_` and `.`,
-/// is encoded as `_XX` so the component can never be `.`, `..`, or contain a
-/// path separator. `_` itself is encoded, which keeps the encoding injective.
-fn sanitize_component(id: &str) -> String {
-    let mut out = String::with_capacity(id.len());
-    for byte in id.bytes() {
-        if byte.is_ascii_alphanumeric() || byte == b'-' {
-            out.push(char::from(byte));
-        } else {
-            out.push('_');
-            out.push_str(&format!("{byte:02x}"));
-        }
-    }
-    out
 }
 
 /// Map a process failure onto the sandbox error a caller sees.
@@ -945,7 +900,7 @@ mod tests {
     #[test]
     fn the_exec_dir_component_never_carries_a_separator_or_dot_segment() {
         for hostile in ["../../etc/passwd", "..", ".", "a/b", "/", "id\0"] {
-            let component = super::sanitize_component(hostile);
+            let component = super::super::writable::sanitize_component(hostile);
             assert!(
                 component
                     .bytes()
@@ -961,14 +916,14 @@ mod tests {
 
     #[test]
     fn the_exec_dir_component_encoding_is_injective() {
-        assert_eq!(super::sanitize_component("Ab-9"), "Ab-9");
+        assert_eq!(super::super::writable::sanitize_component("Ab-9"), "Ab-9");
         // `_` is encoded too, so a literal escape sequence cannot collide.
         assert_ne!(
-            super::sanitize_component("a/b"),
-            super::sanitize_component("a_2fb")
+            super::super::writable::sanitize_component("a/b"),
+            super::super::writable::sanitize_component("a_2fb")
         );
         let ulid = rsia_protocol::ToolCallId::new().to_string();
-        assert_eq!(super::sanitize_component(&ulid), ulid);
+        assert_eq!(super::super::writable::sanitize_component(&ulid), ulid);
     }
 
     #[test]

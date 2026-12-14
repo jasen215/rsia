@@ -1145,6 +1145,7 @@ async fn probe_host(cwd: &std::path::Path) -> String {
                 client_env: None,
                 grace_ms: SIGTERM_GRACE_MS,
                 identity_registry: None,
+                call_id: None,
             },
             rsia_extension::CancelToken::new(),
         )

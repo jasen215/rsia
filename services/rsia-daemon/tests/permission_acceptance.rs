@@ -363,9 +363,10 @@ async fn ac_19_clearing_the_exact_cache_keeps_the_project_rule() {
     let mut turns = tool_turn(call.clone());
     turns.extend(tool_turn(call.clone()));
     turns.extend(tool_turn(call));
-    // The exact-argument cache needs a prompt to answer. `FilesOnly` keeps the
-    // interpreter a `Confirm`; `Enforced` containment would suppress it.
-    let mut fixture = Fixture::new_with_sandbox_config(turns, files_only_sandbox());
+    // The exact-argument cache needs a prompt to answer. `workspace_write =
+    // "ask"` lifts the contained call to `WriteApproval::All`.
+    let mut fixture = Fixture::new(turns);
+    ask_for_every_workspace_write(&fixture).await;
     let conn = accepting_conn(&fixture).await;
 
     // An unrelated project rule proves the file survives the cache reset.
@@ -448,7 +449,8 @@ async fn ac_13_a_remembered_approval_does_not_leak_to_another_session() {
     let mut turns = tool_turn(call.clone());
     turns.extend(tool_turn(call));
     // See `ac_19_clearing_the_exact_cache_keeps_the_project_rule`.
-    let mut fixture = Fixture::new_with_sandbox_config(turns, files_only_sandbox());
+    let mut fixture = Fixture::new(turns);
+    ask_for_every_workspace_write(&fixture).await;
     let first = accepting_conn(&fixture).await;
 
     let (params, _) = user_message("run the script");
@@ -1175,9 +1177,10 @@ async fn ac_3_a_contained_interpreter_logs_allowed_and_bumps_the_counter() {
     assert!(suppressed >= 1, "{status}");
 }
 
-/// AC-6: a `FilesOnly` probe keeps the interpreter a `Confirm` prompt.
+/// AC-6: a `FilesOnly` probe contains an interpreter because the file axis
+/// holds; network is policy, not a containment prerequisite.
 #[tokio::test]
-async fn ac_6_files_only_keeps_the_interpreter_prompt() {
+async fn ac_6_files_only_contains_the_interpreter_without_an_approval() {
     let call = tool_call("shell_exec", json!({"argv": ["python3", "-c", "print(1)"]}));
     let mut fixture = Fixture::new_with_sandbox_config(tool_turn(call), files_only_sandbox());
     let conn = accepting_conn(&fixture).await;
@@ -1188,10 +1191,6 @@ async fn ac_6_files_only_keeps_the_interpreter_prompt() {
         .handle(params, &RequestMeta::default(), &conn)
         .await
         .expect("the turn starts");
-    let requested = next_method(&mut fixture, "approval.requested").await;
-    let approval_id: ApprovalId =
-        serde_json::from_value(requested.params["payload"]["approval_id"].clone())
-            .expect("an approval id");
 
     // Prove the promise: files are fully isolated while egress is allowed, the
     // two facts `sandbox_capabilities` summarizes as `FilesOnly` (spec 139).
@@ -1201,17 +1200,29 @@ async fn ac_6_files_only_keeps_the_interpreter_prompt() {
         .expect("the turn ran a full probe");
     assert_eq!(view.network_egress, Some(NetworkEgressView::Allow));
     assert_eq!(view.dimensions.files, EnforcementView::Full);
+    let notices = drain_until(&mut fixture, "turn.finished").await;
     assert!(
-        log_lines(&fixture)
-            .join("\n")
-            .contains("approval.audit event=request"),
-        "the `FilesOnly` gate asks"
+        !notices
+            .iter()
+            .any(|notice| notice.method == "approval.requested"),
+        "the file axis contains the interpreter without a prompt"
     );
-
-    respond(&fixture, &conn, approval_id, "deny", None, false)
-        .await
-        .expect("the denial resolves the prompt");
-    let _ = next_method(&mut fixture, "turn.finished").await;
+    let log = log_lines(&fixture).join("\n");
+    let allowed = log
+        .lines()
+        .find(|line| line.contains("approval.audit event=allowed"))
+        .unwrap_or_else(|| panic!("an allowed line; log:\n{log}"));
+    assert!(allowed.contains("containment=files_only"), "{allowed}");
+    assert!(allowed.contains("reason=contained"), "{allowed}");
+    assert!(
+        allowed.ends_with("capabilities=files:full,network:open"),
+        "{allowed}"
+    );
+    let executed = log
+        .lines()
+        .find(|line| line.contains("shell.audit kind=Executed"))
+        .unwrap_or_else(|| panic!("an executed line; log:\n{log}"));
+    assert!(executed.contains("level=contained"), "{executed}");
 }
 
 /// AC-7: `workspace_write = "ask"` lifts the call to `WriteApproval::All`
@@ -1220,11 +1231,7 @@ async fn ac_6_files_only_keeps_the_interpreter_prompt() {
 async fn ac_7_workspace_write_ask_keeps_the_interpreter_prompt() {
     let call = tool_call("shell_exec", json!({"argv": ["python3", "-c", "print(1)"]}));
     let mut fixture = Fixture::new(tool_turn(call));
-    let config_file = fixture.paths.root.join("config.toml");
-    let mut config = std::fs::read_to_string(&config_file).expect("the deployment document");
-    config.push_str("\n[permissions]\nworkspace_write = \"ask\"\n");
-    std::fs::write(&config_file, config).expect("the deployment document is writable");
-    apply_config(&fixture).await;
+    ask_for_every_workspace_write(&fixture).await;
     assert_eq!(
         fixture.runtime.permissions.defaults().workspace_write,
         rsia_core::permissions::WorkspaceWriteDefault::Ask,
@@ -1266,6 +1273,69 @@ async fn ac_7_workspace_write_ask_keeps_the_interpreter_prompt() {
         .await
         .expect("the denial resolves the prompt");
     let _ = next_method(&mut fixture, "turn.finished").await;
+}
+
+/// Set `workspace_write = "ask"` and publish it to the running permission
+/// service, so a contained call still asks.
+async fn ask_for_every_workspace_write(fixture: &Fixture) {
+    let config_file = fixture.paths.root.join("config.toml");
+    let mut config = std::fs::read_to_string(&config_file).expect("the deployment document");
+    config.push_str("\n[permissions]\nworkspace_write = \"ask\"\n");
+    std::fs::write(&config_file, config).expect("the deployment document is writable");
+    apply_config(fixture).await;
+}
+
+/// AC-3: an interpreter may no longer prompt for its identity, but a declared
+/// external write still asks before the call runs and mounts only that root.
+#[tokio::test]
+async fn an_interpreter_escalation_still_asks_and_mounts_only_the_grant() {
+    let outside = tempfile::Builder::new()
+        .prefix("rsia-274-")
+        .tempdir_in("/tmp")
+        .expect("an external directory");
+    let outside = std::fs::canonicalize(outside.path()).expect("canonical");
+    let call = tool_call(
+        "shell_exec",
+        json!({
+            "argv": ["python3", "-c", "print(1)"],
+            "escalate": {"root": outside.display().to_string(), "access": "write"}
+        }),
+    );
+    let mut fixture = Fixture::new_with_sandbox_config(tool_turn(call), proxy_sandbox());
+    let conn = accepting_conn(&fixture).await;
+    let (params, _) = user_message("write it");
+    fixture
+        .handler()
+        .handle(params, &RequestMeta::default(), &conn)
+        .await
+        .expect("the turn starts");
+    let requested = next_method(&mut fixture, "approval.requested").await;
+    let approval_id: ApprovalId =
+        serde_json::from_value(requested.params["payload"]["approval_id"].clone())
+            .expect("an approval id");
+    respond_body(&fixture, &conn, approval_id, json!({"grant": "once"}))
+        .await
+        .expect("an allow-once answers the prompt");
+    let _ = next_method(&mut fixture, "turn.finished").await;
+
+    let lines = log_lines(&fixture);
+    let log = lines.join("\n");
+    let decided = lines
+        .iter()
+        .find(|line| line.contains("approval.audit event=decided"))
+        .unwrap_or_else(|| panic!("a decided line; log:\n{log}"));
+    assert!(
+        decided.contains(&format!("one_shot={}:rw", outside.display())),
+        "the allow-once mounts only the declared write root: {decided}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("shell.audit kind=Executed"))
+            .count(),
+        1,
+        "no daemon rerun: {log}"
+    );
 }
 
 /// AC-2/AC-12: under `FilesOnly + proxy` a shell pipeline is contained, sends

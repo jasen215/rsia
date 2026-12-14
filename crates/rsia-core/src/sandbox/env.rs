@@ -18,6 +18,8 @@ use super::roots::{TOOLCHAIN_HOME_VARS, toolchain_env_roots};
 const REDIRECTS: &[&str] = &[
     "HOME",
     "TMPDIR",
+    "TMP",
+    "TEMP",
     "XDG_CACHE_HOME",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",

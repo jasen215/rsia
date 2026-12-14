@@ -143,6 +143,8 @@ pub fn execute_shell<'a>(
     ctx: &'a CallCtx<'_>,
 ) -> SeamFuture<'a, Result<ToolResult, ToolError>> {
     Box::pin(async move {
+        let policy = config.policy.for_call(Some(&call_id));
+        let writable = policy.writable_fingerprint();
         if let Some(changed) = changed_policy_paths(config.policy_integrity.as_deref()) {
             config.audit.record(ShellAuditEvent {
                 kind: ShellAuditKind::PolicyChanged,
@@ -157,12 +159,12 @@ pub fn execute_shell<'a>(
                 level: RiskLevel::Deny,
                 ruleset: RULESET_V2.to_owned(),
                 rule_ids: vec!["shell.policy.changed".to_owned()],
-                fingerprint: fingerprint(&args, &config.cwd, RULESET_V2),
+                fingerprint: fingerprint(&args, &config.cwd, RULESET_V2, &writable),
             });
             return Ok(ShellError::PolicyChanged.into_tool_result(call_id));
         }
         let deadline = (ctx.limits.timeout_ms != u64::MAX).then_some(ctx.limits.timeout_ms);
-        let plan = match evaluate(&args, &config.policy, &config.cwd, deadline) {
+        let plan = match evaluate(&args, &policy, &config.cwd, deadline) {
             Ok(plan) => plan,
             Err(ShellError::Blocked { verdict }) => {
                 config.audit.record(ShellAuditEvent {
@@ -178,7 +180,7 @@ pub fn execute_shell<'a>(
                     level: verdict.level,
                     ruleset: verdict.ruleset.clone(),
                     rule_ids: verdict.rule_ids(),
-                    fingerprint: fingerprint(&args, &config.cwd, RULESET_V2),
+                    fingerprint: fingerprint(&args, &config.cwd, RULESET_V2, &writable),
                 });
                 return Ok(ShellError::Blocked { verdict }.into_tool_result(call_id));
             }
@@ -199,7 +201,7 @@ pub fn execute_shell<'a>(
             level: plan.verdict.level,
             ruleset: plan.verdict.ruleset.clone(),
             rule_ids: plan.verdict.rule_ids(),
-            fingerprint: fingerprint(&args, &config.cwd, RULESET_V2),
+            fingerprint: fingerprint(&args, &config.cwd, RULESET_V2, &writable),
         });
         let risk = RiskSummary {
             level: plan.verdict.level.as_str().to_owned(),
@@ -217,6 +219,7 @@ pub fn execute_shell<'a>(
                     client_env: config.client_env.clone(),
                     grace_ms: super::exec::SIGTERM_GRACE_MS,
                     identity_registry: None,
+                    call_id: Some(call_id),
                 },
                 ctx.cancel.clone(),
             )
@@ -257,7 +260,7 @@ pub fn execute_shell<'a>(
                 };
                 // The hint is only actionable when `escalate` would be
                 // accepted, which is the same predicate (spec 45.9 §3.7).
-                if bounded(&config.policy.capabilities)
+                if bounded(&policy.capabilities)
                     && capture.denial_reason != Some(super::exec::DenialReason::ProxyDenied)
                 {
                     format!("{base} {ESCALATE_GUIDANCE}")

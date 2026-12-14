@@ -34,6 +34,7 @@ fn request(plan: Plan) -> ExecRequest {
         client_env: None,
         grace_ms: 2_000,
         identity_registry: None,
+        call_id: None,
     }
 }
 

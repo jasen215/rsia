@@ -8,7 +8,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 
+use rsia_core::domain::WorkspaceRoot;
 use rsia_core::permissions::{ExternalDefault, PermissionDefaults};
+use rsia_core::sandbox::SandboxBackend;
+use rsia_core::sandbox::writable::{EffectiveWritableRoots, PrivateTempRoot};
 use rsia_core::tools::policy::{
     Access, ApprovalBroker, ApprovalCache, ApprovalDenyReason, ApprovalGrant, ApprovalNeed,
     ApprovalNotice, ApprovalRouter, DenialBreaker, GateDeps, PathCheck, PathDenySet, PathGuard,
@@ -23,7 +26,9 @@ use rsia_core::turn::AbortCell;
 use rsia_extension::{
     CallCtx, Limits, SeamFuture, ToolCall, ToolError, ToolId, ToolResult, ToolSpec,
 };
-use rsia_protocol::{ApprovalAction, ApprovalPolicy, ErrorCode, RootMode, Timestamp, ToolCallId};
+use rsia_protocol::{
+    ApprovalAction, ApprovalPolicy, ErrorCode, RootMode, SandboxMode, Timestamp, ToolCallId,
+};
 use serde_json::json;
 use support::fs::FixedClock;
 use support::gate_fixtures::FixedPermissions;
@@ -140,6 +145,89 @@ fn an_enforced_inline_interpreter_does_not_prompt() {
 }
 
 #[test]
+fn a_files_only_inline_interpreter_does_not_prompt() {
+    let (mut config, _temp) = config();
+    config.policy.capabilities = SandboxCapabilities::files_only_allow();
+    let hook = ShellPolicyHook::from_config(&config);
+    assert_eq!(
+        hook.approval_need(
+            &call(json!({"argv": ["python3", "-c", "print(1)"]})),
+            &turn_context()
+        ),
+        ApprovalNeed::NotRequired
+    );
+}
+
+#[test]
+fn a_host_interpreter_still_requires_approval() {
+    let (mut config, _temp) = config();
+    config.policy.capabilities = SandboxCapabilities::host();
+    let hook = ShellPolicyHook::from_config(&config);
+    assert!(matches!(
+        hook.approval_need(
+            &call(json!({"argv": ["python3", "-c", "print(1)"]})),
+            &turn_context()
+        ),
+        ApprovalNeed::Required { .. }
+    ));
+}
+
+#[test]
+fn the_hook_uses_the_same_per_call_policy_and_fingerprint() {
+    let (mut config, temp) = config();
+    let data = temp.path().join("data");
+    let roots = [WorkspaceRoot {
+        path: config.cwd.clone(),
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let writable = EffectiveWritableRoots::resolve(
+        &roots,
+        SandboxMode::WorkspaceWrite,
+        &[],
+        &[],
+        PrivateTempRoot::for_backend(SandboxBackend::Seatbelt, &data),
+    );
+    let private = writable.private_temp.clone().expect("a private temp");
+    config.policy = config.policy.with_writable(writable);
+    let hook = ShellPolicyHook::from_config(&config);
+    let id_a = ToolCallId::new();
+    let id_b = ToolCallId::new();
+    let call_a = ToolCall::new(
+        id_a,
+        ToolId::new("shell.exec").unwrap(),
+        json!({"argv": ["python3", "-c", "print(1)"]}),
+    );
+    let call_b = ToolCall::new(
+        id_b,
+        ToolId::new("shell.exec").unwrap(),
+        json!({"argv": ["python3", "-c", "print(1)"]}),
+    );
+    let facts_a = hook.hook_facts(
+        &call_a,
+        &turn_context(),
+        &rsia_core::permissions::EffectiveRoots::default(),
+    );
+    let facts_b = hook.hook_facts(
+        &call_b,
+        &turn_context(),
+        &rsia_core::permissions::EffectiveRoots::default(),
+    );
+    assert_ne!(
+        facts_a.containment.unwrap().fingerprint,
+        facts_b.containment.unwrap().fingerprint,
+        "each call's private temp enters the audit fingerprint"
+    );
+
+    let policy_a = config.policy.for_call(Some(&id_a));
+    let host_a = private.host_for(Some(&id_a));
+    let host_b = private.host_for(Some(&id_b));
+    assert!(policy_a.write_roots.contains(&host_a));
+    assert!(!policy_a.write_roots.contains(&host_b));
+    assert_eq!(policy_a.temp_roots, vec![host_a]);
+}
+
+#[test]
 fn an_enforced_contained_verdict_reports_a_suppressed_prompt() {
     let (mut config, _temp) = config();
     config.policy.capabilities = SandboxCapabilities::enforced();
@@ -201,7 +289,12 @@ fn the_approval_summary_carries_level_ruleset_and_rule_ids() {
     let plan =
         rsia_core::tools::shell::evaluate(&request, &config.policy, &config.cwd, None).unwrap();
     assert_eq!(plan.verdict.level, RiskLevel::Confirm);
-    let summary = approval_summary(&plan.verdict, &request, &config.cwd);
+    let summary = approval_summary(
+        &plan.verdict,
+        &request,
+        &config.cwd,
+        &config.policy.writable_fingerprint(),
+    );
     assert!(summary.contains("level=confirm"));
     assert!(summary.contains("rsia.shell.risk.v2"));
     assert!(summary.contains("shell.risk.destructive"));

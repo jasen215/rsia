@@ -36,6 +36,7 @@ pub mod ssh_agent;
 pub mod status;
 pub mod text;
 pub mod types;
+pub mod writable;
 
 pub use audit::{NoopAudit, SandboxAuditEvent, SandboxAuditKind, SandboxAuditSink};
 pub use backend::{CandidateBuilder, SandboxHandle, SystemCandidateBuilder};

@@ -71,7 +71,7 @@ fn roots_follow_the_mode_and_the_spec_mapping() {
     assert!(set.write.contains(&std::fs::canonicalize(&rw).unwrap()));
     assert!(!set.write.contains(&std::fs::canonicalize(&ro).unwrap()));
     assert!(set.read.contains(&std::fs::canonicalize(&ro).unwrap()));
-    assert_eq!(set.temp_root, paths.data_root.join("tmp"));
+    assert_eq!(set.temp_root, paths.data_root.join("tmp/exec"));
 }
 
 #[test]
@@ -258,12 +258,17 @@ fn sanitize_drops_the_frozen_secret_and_runtime_variables() {
             "PATH",
             "HOME",
             "TMPDIR",
+            "TMP",
+            "TEMP",
             "XDG_CACHE_HOME",
             "XDG_CONFIG_HOME",
             "XDG_DATA_HOME"
         ]
     );
     assert_eq!(env_value(&output, "HOME"), Some("/sandbox/tmp"));
+    for key in ["TMPDIR", "TMP", "TEMP"] {
+        assert_eq!(env_value(&output, key), Some("/sandbox/tmp"), "{key}");
+    }
 }
 
 #[test]
