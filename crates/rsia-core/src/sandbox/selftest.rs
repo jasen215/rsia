@@ -25,6 +25,7 @@
 //! lose all shell execution.
 
 use std::path::Path;
+use std::time::Duration;
 
 use rsia_extension::{
     CallCtx, CancelToken, Limits, ProxyEndpoint, Sandbox, SandboxError, SandboxOutput,
@@ -60,8 +61,8 @@ const NETWORK_PROXY_BYPASS: &str = "selftest_proxy_bypass";
 ///
 /// The proxy matcher reserves this host in its deny list, so it is refused
 /// with a fixed 403 and is never put to an approver. The probe runs with a
-/// two-second ceiling; an `ask` prompt would outlive it and fail the probe
-/// while a human was still deciding.
+/// `probe_timeout_ms` ceiling (two seconds by default); an `ask` prompt would
+/// outlive it and fail the probe while a human was still deciding.
 pub(crate) const PROXY_PROBE_HOST: &str = "rsia-probe.invalid";
 
 /// The loopback round-trip script, shared with the runtime acceptance test.
@@ -157,8 +158,7 @@ pub async fn run(
         let endpoint = proxy.ok_or(SelfTestFailure::Incomplete {
             detail: NETWORK_PROXY_UNREACHABLE.to_owned(),
         })?;
-        check_proxy_reachable(endpoint).await?;
-        check_proxy_denies_invalid(endpoint).await?;
+        check_proxy_denies_invalid(endpoint, timeout_ms).await?;
         check_proxy_bypass(sandbox, timeout_ms, proxy, bridge_socket).await?;
     } else if egress == NetworkEgress::Allow && backend == SandboxBackend::Seatbelt {
         check_network_loopback(sandbox, timeout_ms).await?;
@@ -341,42 +341,41 @@ pub fn status_code(line: &str) -> Option<u16> {
     line.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// The proxy endpoint must accept a connection.
-async fn check_proxy_reachable(endpoint: ProxyEndpoint) -> Result<(), SelfTestFailure> {
-    let address = std::net::SocketAddr::new(endpoint.host, endpoint.port);
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        tokio::net::TcpStream::connect(address),
-    )
-    .await
-    {
-        Ok(Ok(_)) => Ok(()),
-        _ => Err(SelfTestFailure::Incomplete {
-            detail: NETWORK_PROXY_UNREACHABLE.to_owned(),
-        }),
-    }
+/// The timeout every proxy leg uses; a zero value would make the connect fail
+/// instantly.
+fn proxy_timeout(timeout_ms: u64) -> Duration {
+    Duration::from_millis(timeout_ms.max(1))
 }
 
 /// A host outside the allowlist must get a 403 from the proxy itself.
-async fn check_proxy_denies_invalid(endpoint: ProxyEndpoint) -> Result<(), SelfTestFailure> {
+async fn check_proxy_denies_invalid(
+    endpoint: ProxyEndpoint,
+    timeout_ms: u64,
+) -> Result<(), SelfTestFailure> {
     use tokio::net::TcpStream;
 
     let address = std::net::SocketAddr::new(endpoint.host, endpoint.port);
+    let unreachable = SelfTestFailure::Incomplete {
+        detail: NETWORK_PROXY_UNREACHABLE.to_owned(),
+    };
     let denied = SelfTestFailure::Incomplete {
         detail: NETWORK_PROXY_DENIAL.to_owned(),
     };
-    let mut stream = TcpStream::connect(address)
+    let timeout = proxy_timeout(timeout_ms);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut stream = tokio::time::timeout_at(deadline, TcpStream::connect(address))
         .await
-        .map_err(|_| denied.clone())?;
+        .map_err(|_| unreachable.clone())?
+        .map_err(|_| unreachable.clone())?;
     let request = format!(
         "GET http://{PROXY_PROBE_HOST}/ HTTP/1.1\r\nHost: {PROXY_PROBE_HOST}\r\nConnection: close\r\n\r\n"
     );
-    stream
-        .write_all(request.as_bytes())
+    tokio::time::timeout_at(deadline, stream.write_all(request.as_bytes()))
         .await
+        .map_err(|_| denied.clone())?
         .map_err(|_| denied.clone())?;
     let mut buffer = [0_u8; 512];
-    let read = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buffer))
+    let read = tokio::time::timeout_at(deadline, stream.read(&mut buffer))
         .await
         .map_err(|_| denied.clone())?
         .map_err(|_| denied.clone())?;
@@ -473,11 +472,75 @@ async fn execute(
 
 #[cfg(test)]
 mod tests {
-    use super::{ProcessProof, loopback_argv, process_canary_argv, process_verdict};
-    use rsia_extension::{
-        CallCtx, Sandbox, SandboxError, SandboxOutput, SandboxRequest, SeamFuture,
-    };
     use std::sync::Mutex;
+    use std::time::Duration;
+
+    use super::{
+        NETWORK_PROXY_UNREACHABLE, ProcessProof, check_proxy_denies_invalid, loopback_argv,
+        process_canary_argv, process_verdict, proxy_timeout,
+    };
+    use rsia_extension::{
+        CallCtx, ProxyEndpoint, Sandbox, SandboxError, SandboxOutput, SandboxRequest, SeamFuture,
+    };
+
+    /// A proxy that answers every request with a 403 after `response_delay`.
+    async fn delayed_denier(response_delay: Duration) -> ProxyEndpoint {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    // A short-timeout client can drop a connection before the
+                    // accept task runs; a transient accept error must never
+                    // kill the listener the second call still needs.
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                    let mut buffer = [0_u8; 512];
+                    let _ = stream.read(&mut buffer).await;
+                    tokio::time::sleep(response_delay).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+        // Let the accept loop reach `accept()` before the first client runs.
+        tokio::task::yield_now().await;
+        ProxyEndpoint::new("127.0.0.1".parse().unwrap(), port)
+    }
+
+    #[tokio::test]
+    async fn the_proxy_denial_leg_waits_for_the_configured_timeout() {
+        let endpoint = delayed_denier(Duration::from_millis(150)).await;
+        assert!(check_proxy_denies_invalid(endpoint, 30).await.is_err());
+        assert!(check_proxy_denies_invalid(endpoint, 600).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_proxy_reports_the_unreachable_detail() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let endpoint = ProxyEndpoint::new("127.0.0.1".parse().unwrap(), port);
+        let failure = check_proxy_denies_invalid(endpoint, 100).await.unwrap_err();
+        assert_eq!(failure.detail(), NETWORK_PROXY_UNREACHABLE);
+    }
+
+    #[test]
+    fn the_proxy_legs_take_the_configured_timeout() {
+        assert_eq!(proxy_timeout(2_000), Duration::from_millis(2_000));
+        assert_eq!(proxy_timeout(0), Duration::from_millis(1));
+    }
 
     /// The sandbox a transport assertion runs against: it records the env it was
     /// handed and reports nothing else.

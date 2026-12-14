@@ -25,12 +25,23 @@ use rsia_protocol::{RootMode, SandboxMode};
 /// `/proc` is reachable through the root bind under bwrap 0.11's userns
 /// path), so the cache tests pin the backend with this launcher instead of
 /// depending on the host's sandbox.
-fn fake_bwrap_launcher(root: &std::path::Path) -> std::path::PathBuf {
+fn fake_bwrap_launcher(
+    root: &std::path::Path,
+    fail_marker: Option<&std::path::Path>,
+) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = root.join("fake-bwrap");
+    let fail_check = fail_marker.map_or_else(String::new, |marker| {
+        format!(
+            "    if [ -e '{}' ]; then echo \"cat: $1: Operation not permitted\" >&2; exit 1; fi\n",
+            marker.display()
+        )
+    });
     std::fs::write(
         &path,
-        "#!/bin/sh\n# Emulated bwrap semantics for the selftest's canaries: --version answers\n# with a parseable version, the process canary is isolated, the denied\n# canary is refused in the denial dialect, and the allow canary reads. The\n# payload program (/bin/cat or /bin/kill) is located in the argument list;\n# everything before it is the emulated bwrap flag set.\ncase \"$1\" in\n  --version)\n    echo \"bubblewrap 0.9.0\"\n    exit 0\n    ;;\nesac\ni=0\nprog=\"\"\nprog_idx=0\nfor arg in \"$@\"; do\n  i=$((i + 1))\n  case \"$arg\" in /bin/cat|/bin/kill) prog=\"$arg\"; prog_idx=$i; break;; esac\ndone\n[ -n \"$prog\" ] || exit 1\nshift \"$prog_idx\"\ncase \"$prog\" in\n  /bin/kill)\n    echo \"kill: no such process\" >&2\n    exit 1\n    ;;\n  /bin/cat)\n    target=\"$1\"\n    case \"$target\" in\n      *denied.txt*)\n        echo \"cat: $target: Permission denied\" >&2\n        exit 1\n        ;;\n      /proc/*)\n        echo \"cat: $target: No such file or directory\" >&2\n        exit 1\n        ;;\n      *)\n        exec /bin/cat \"$target\"\n        ;;\n    esac\n    ;;\nesac\n",
+        format!(
+            "#!/bin/sh\n# Emulated bwrap semantics for the selftest's canaries: --version answers\n# with a parseable version, the process canary is isolated, the denied\n# canary is refused in the denial dialect, and the allow canary reads. The\n# payload program (/bin/cat or /bin/kill) is located in the argument list;\n# everything before it is the emulated bwrap flag set.\ncase \"$1\" in\n  --version)\n    echo \"bubblewrap 0.9.0\"\n    exit 0\n    ;;\nesac\ni=0\nprog=\"\"\nprog_idx=0\nfor arg in \"$@\"; do\n  i=$((i + 1))\n  case \"$arg\" in /bin/cat|/bin/kill) prog=\"$arg\"; prog_idx=$i; break;; esac\ndone\n[ -n \"$prog\" ] || exit 1\nshift \"$prog_idx\"\ncase \"$prog\" in\n  /bin/kill)\n    echo \"kill: no such process\" >&2\n    exit 1\n    ;;\n  /bin/cat)\n{fail_check}    target=\"$1\"\n    case \"$target\" in\n      *denied.txt*)\n        echo \"cat: $target: Permission denied\" >&2\n        exit 1\n        ;;\n      /proc/*)\n        echo \"cat: $target: No such file or directory\" >&2\n        exit 1\n        ;;\n      *)\n        exec /bin/cat \"$target\"\n        ;;\n    esac\n    ;;\nesac\n",
+        ),
     )
     .expect("write the fake launcher");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
@@ -40,7 +51,7 @@ fn fake_bwrap_launcher(root: &std::path::Path) -> std::path::PathBuf {
 #[test]
 fn the_fake_launcher_reports_proc_as_absent() {
     let root = tempfile::tempdir().unwrap();
-    let launcher = fake_bwrap_launcher(root.path());
+    let launcher = fake_bwrap_launcher(root.path(), None);
     let pid = std::process::id();
     for target in [format!("/proc/{pid}/cmdline"), "/proc/1/cmdline".to_owned()] {
         let output = std::process::Command::new(&launcher)
@@ -65,6 +76,10 @@ fn the_fake_launcher_reports_proc_as_absent() {
 }
 
 fn service(root: &std::path::Path) -> SandboxService {
+    service_with_launcher(root, fake_bwrap_launcher(root, None))
+}
+
+fn service_with_launcher(root: &std::path::Path, launcher: std::path::PathBuf) -> SandboxService {
     SandboxService::for_test_with_launcher(
         SandboxConfig::default(),
         SandboxPaths {
@@ -77,7 +92,7 @@ fn service(root: &std::path::Path) -> SandboxService {
             os: "linux".into(),
             container: None,
         },
-        fake_bwrap_launcher(root),
+        launcher,
     )
 }
 
@@ -704,4 +719,48 @@ fn an_unprobed_service_reports_its_requested_policy() {
         Some("covers_shell_only")
     );
     assert_eq!(view.enforcement, EnforcementView::Unavailable);
+}
+
+#[tokio::test]
+async fn an_expired_failed_probe_recovers_on_the_next_prepare() {
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    let roots = workspace(root.path(), "w");
+    let fail_marker = root.path().join("fail-selftest");
+    std::fs::write(&fail_marker, "fail").unwrap();
+    let service = service_with_launcher(
+        root.path(),
+        fake_bwrap_launcher(root.path(), Some(&fail_marker)),
+    )
+    .with_test_failed_probe_ttl(Duration::from_millis(1000));
+
+    let first = service
+        .prepare(&roots, SandboxMode::WorkspaceWrite)
+        .await
+        .unwrap();
+    assert_eq!(first.report.selected, SandboxBackend::None);
+    assert_eq!(service.probe_count(), 1);
+
+    let second = service
+        .prepare(&roots, SandboxMode::WorkspaceWrite)
+        .await
+        .unwrap();
+    assert_eq!(second.report.selected, SandboxBackend::None);
+    assert_eq!(
+        service.probe_count(),
+        1,
+        "within the TTL the failure is served"
+    );
+
+    std::fs::remove_file(&fail_marker).unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    let third = service
+        .prepare(&roots, SandboxMode::WorkspaceWrite)
+        .await
+        .unwrap();
+    assert_eq!(third.report.selected, SandboxBackend::Bubblewrap);
+    assert!(third.sandbox.is_some());
+    assert_eq!(service.probe_count(), 2);
 }

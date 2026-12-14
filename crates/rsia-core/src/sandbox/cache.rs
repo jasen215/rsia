@@ -10,12 +10,13 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rsia_protocol::{BlobRef, SandboxMode};
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::service::SandboxSession;
-use super::{BackendPreference, Platform, ProbeError, ProbeReport, SandboxConfig};
+use super::{BackendPreference, Platform, ProbeError, ProbeReport, SandboxBackend, SandboxConfig};
 use crate::domain::WorkspaceRoot;
 
 /// The identity of one cached probe.
@@ -60,6 +61,8 @@ impl ProbeKey {
 struct Cached {
     key: ProbeKey,
     session: SandboxSession,
+    /// `Some` only for a failed report; `None` means the entry never expires.
+    retry_at: Option<Instant>,
 }
 
 /// The most recent completed probe, tagged with the mode it ran under.
@@ -73,16 +76,33 @@ pub(crate) struct ProbeCache {
     entry: AsyncMutex<Option<Cached>>,
     latest: Mutex<Option<Latest>>,
     dirty: AtomicBool,
+    failed_ttl: Duration,
 }
+
+/// How long a probe that selected no sandbox may be served before a retry.
+const FAILED_REPORT_TTL: Duration = Duration::from_secs(60);
 
 impl ProbeCache {
     /// An empty cache.
     pub(crate) fn new() -> Self {
+        Self::with_failed_ttl(FAILED_REPORT_TTL)
+    }
+
+    /// An empty cache that retries a failed report after `failed_ttl`.
+    ///
+    /// A test seam; production always uses [`FAILED_REPORT_TTL`].
+    pub(crate) fn with_failed_ttl(failed_ttl: Duration) -> Self {
         Self {
             entry: AsyncMutex::new(None),
             latest: Mutex::new(None),
             dirty: AtomicBool::new(false),
+            failed_ttl,
         }
+    }
+
+    /// Change the failed-report TTL without discarding cached state.
+    pub(crate) fn set_failed_ttl(&mut self, failed_ttl: Duration) {
+        self.failed_ttl = failed_ttl;
     }
 
     /// Return the cached session for `key`, or run `probe` under the lock.
@@ -109,6 +129,9 @@ impl ProbeCache {
         }
         if let Some(cached) = entry.as_ref()
             && cached.key == key
+            && cached
+                .retry_at
+                .is_none_or(|retry_at| Instant::now() < retry_at)
         {
             return Ok(cached.session.clone());
         }
@@ -123,14 +146,20 @@ impl ProbeCache {
             return Ok(session);
         }
         self.store_latest(key.mode, Arc::clone(&session.report));
+        let retry_at = failed_report_retry_at(&session.report, self.failed_ttl);
         *entry = Some(Cached {
             key,
             session: session.clone(),
+            retry_at,
         });
         Ok(session)
     }
 
     /// The report of the cached session, if a probe has completed.
+    ///
+    /// This is a last-completed-probe snapshot: a failed report stays visible
+    /// after its retry deadline until the next prepare replaces it. The
+    /// deadline permits a re-probe; it does not invalidate the status fact.
     pub(crate) fn latest(&self) -> Option<Arc<ProbeReport>> {
         self.latest_entry().map(|latest| Arc::clone(&latest.report))
     }
@@ -139,7 +168,8 @@ impl ProbeCache {
     ///
     /// A report from another mode describes a different ruleset, so it cannot
     /// speak for this one; the caller gets `None` rather than a mislabelled
-    /// fact set.
+    /// fact set. A failed report past its retry deadline is still the last
+    /// completed fact; the deadline only lets the next prepare replace it.
     pub(crate) fn latest_for(&self, mode: SandboxMode) -> Option<Arc<ProbeReport>> {
         if self.dirty.load(Ordering::Acquire) {
             return None;
@@ -178,5 +208,278 @@ impl ProbeCache {
 
     fn clear_latest(&self) {
         *self.lock_latest() = None;
+    }
+}
+
+/// When a report that selected no sandbox becomes eligible for another probe.
+///
+/// An explicit `backend = none` is the requested answer, not a failure, so it
+/// never retries. A successful report keeps the existing cache semantics.
+fn failed_report_retry_at(report: &ProbeReport, failed_ttl: Duration) -> Option<Instant> {
+    let failed =
+        report.selected == SandboxBackend::None && report.requested != BackendPreference::None;
+    failed.then(|| Instant::now() + failed_ttl)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use rsia_extension::SandboxEnforcement;
+    use rsia_protocol::{SandboxMode, Timestamp};
+
+    use super::{ProbeCache, ProbeKey};
+    use crate::sandbox::{
+        BackendPreference, NetworkEgress, Platform, ProbeReport, SandboxBackend, SandboxConfig,
+        SandboxDimensions, SandboxSession,
+    };
+
+    fn report(
+        requested: BackendPreference,
+        selected: SandboxBackend,
+        config: &SandboxConfig,
+    ) -> ProbeReport {
+        ProbeReport {
+            requested,
+            selected,
+            enforcement: if selected == SandboxBackend::None {
+                SandboxEnforcement::Unavailable
+            } else {
+                SandboxEnforcement::Partial
+            },
+            dimensions: SandboxDimensions::full(),
+            attempts: Vec::new(),
+            fallback: false,
+            abi: None,
+            kernel: None,
+            platform: "linux".to_owned(),
+            probed_at: Timestamp::from_millis(0),
+            config_hash: config.hash(),
+            network_egress: NetworkEgress::Deny,
+            bridge: None,
+        }
+    }
+
+    fn session(report: ProbeReport) -> SandboxSession {
+        SandboxSession {
+            report: Arc::new(report),
+            sandbox: None,
+        }
+    }
+
+    fn key(config: &SandboxConfig) -> ProbeKey {
+        ProbeKey::new(Platform::Linux, config, &[], SandboxMode::WorkspaceWrite)
+    }
+
+    fn failed(config: &SandboxConfig) -> ProbeReport {
+        report(BackendPreference::Auto, SandboxBackend::None, config)
+    }
+
+    fn recovered(config: &SandboxConfig) -> ProbeReport {
+        report(BackendPreference::Auto, SandboxBackend::Seatbelt, config)
+    }
+
+    #[tokio::test]
+    async fn a_failed_report_is_served_until_its_ttl_expires() {
+        let config = SandboxConfig::default();
+        let cache = ProbeCache::with_failed_ttl(Duration::from_millis(500));
+        let key = key(&config);
+        let probes = AtomicUsize::new(0);
+        let failure = session(failed(&config));
+
+        let first = cache
+            .get_or_probe(key.clone(), || async {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Ok(failure.clone())
+            })
+            .await
+            .unwrap();
+        assert_eq!(first.report.selected, SandboxBackend::None);
+
+        let second = cache
+            .get_or_probe(key, || async {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Ok(session(recovered(&config)))
+            })
+            .await
+            .unwrap();
+        assert_eq!(second.report.selected, SandboxBackend::None);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_expired_failed_report_is_probed_again_and_replaced() {
+        let config = SandboxConfig::default();
+        let cache = ProbeCache::with_failed_ttl(Duration::from_millis(500));
+        let key = key(&config);
+        let probes = AtomicUsize::new(0);
+
+        cache
+            .get_or_probe(key.clone(), || async {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Ok(session(failed(&config)))
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        let recovered = cache
+            .get_or_probe(key.clone(), || async {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Ok(session(recovered(&config)))
+            })
+            .await
+            .unwrap();
+        assert_eq!(recovered.report.selected, SandboxBackend::Seatbelt);
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+
+        let cached = cache
+            .get_or_probe(key, || async {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Ok(session(failed(&config)))
+            })
+            .await
+            .unwrap();
+        assert_eq!(cached.report.selected, SandboxBackend::Seatbelt);
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_still_failing_report_restarts_its_ttl() {
+        let config = SandboxConfig::default();
+        let cache = ProbeCache::with_failed_ttl(Duration::from_millis(500));
+        let key = key(&config);
+        let probes = AtomicUsize::new(0);
+
+        cache
+            .get_or_probe(key.clone(), || async {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Ok(session(failed(&config)))
+            })
+            .await
+            .unwrap();
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        cache
+            .get_or_probe(key.clone(), || async {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Ok(session(failed(&config)))
+            })
+            .await
+            .unwrap();
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+
+        cache
+            .get_or_probe(key.clone(), || async {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Ok(session(recovered(&config)))
+            })
+            .await
+            .unwrap();
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        cache
+            .get_or_probe(key, || async {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Ok(session(recovered(&config)))
+            })
+            .await
+            .unwrap();
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_successful_report_is_not_reprobed_after_the_ttl() {
+        let config = SandboxConfig::default();
+        let cache = ProbeCache::with_failed_ttl(Duration::from_millis(10));
+        let key = key(&config);
+        let probes = AtomicUsize::new(0);
+
+        cache
+            .get_or_probe(key.clone(), || async {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Ok(session(recovered(&config)))
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let cached = cache
+            .get_or_probe(key, || async {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Ok(session(failed(&config)))
+            })
+            .await
+            .unwrap();
+        assert_eq!(cached.report.selected, SandboxBackend::Seatbelt);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_explicit_none_report_is_not_reprobed_after_the_ttl() {
+        let config = SandboxConfig::default();
+        let cache = ProbeCache::with_failed_ttl(Duration::from_millis(10));
+        let key = key(&config);
+        let probes = AtomicUsize::new(0);
+        let explicit = session(report(
+            BackendPreference::None,
+            SandboxBackend::None,
+            &config,
+        ));
+
+        cache
+            .get_or_probe(key.clone(), || async {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Ok(explicit.clone())
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let cached = cache
+            .get_or_probe(key, || async {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Ok(session(recovered(&config)))
+            })
+            .await
+            .unwrap();
+        assert_eq!(cached.report.selected, SandboxBackend::None);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_expired_failure_is_probed_once_by_concurrent_callers() {
+        let config = SandboxConfig::default();
+        let cache = ProbeCache::with_failed_ttl(Duration::from_millis(500));
+        let key = key(&config);
+        let probes = AtomicUsize::new(0);
+
+        cache
+            .get_or_probe(key.clone(), || async {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Ok(session(failed(&config)))
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        probes.store(0, Ordering::SeqCst);
+
+        let first = cache.get_or_probe(key.clone(), || async {
+            probes.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok(session(recovered(&config)))
+        });
+        let second = cache.get_or_probe(key, || async {
+            probes.fetch_add(1, Ordering::SeqCst);
+            Ok(session(recovered(&config)))
+        });
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(first.unwrap().report.selected, SandboxBackend::Seatbelt);
+        assert_eq!(second.unwrap().report.selected, SandboxBackend::Seatbelt);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
     }
 }
