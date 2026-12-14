@@ -225,7 +225,6 @@ pub fn execute_shell<'a>(
             Ok(capture) => capture,
             Err(ShellError::ToolTimeout { .. }) => return Err(ToolError::ToolTimeout),
             Err(ShellError::Cancelled) => return Err(ToolError::Cancelled),
-            Err(ShellError::SandboxUnavailable) => return Err(ToolError::SandboxUnavailable),
             Err(error) => return Ok(error.into_tool_result(call_id)),
         };
 

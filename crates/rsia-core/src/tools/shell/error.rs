@@ -38,7 +38,10 @@ pub enum ShellError {
     /// An approval was required and denied.
     ApprovalDenied,
     /// No sandbox backend could enforce isolation.
-    SandboxUnavailable,
+    SandboxUnavailable {
+        /// The probe facts behind the refusal.
+        diagnosis: crate::sandbox::SandboxUnavailableDiagnosis,
+    },
     /// An explicitly requested isolation backend is unavailable.
     ExecutionBackendUnavailable {
         /// A secret-free reason.
@@ -81,7 +84,7 @@ impl ShellError {
             Self::Blocked { .. } => ErrorCode::CommandBlocked,
             Self::Forbidden { .. } | Self::PolicyChanged => ErrorCode::Forbidden,
             Self::ApprovalDenied => ErrorCode::ApprovalDenied,
-            Self::SandboxUnavailable | Self::ExecutionBackendUnavailable { .. } => {
+            Self::SandboxUnavailable { .. } | Self::ExecutionBackendUnavailable { .. } => {
                 ErrorCode::SandboxUnavailable
             }
             Self::SandboxProxyUnavailable | Self::SandboxProxyFailure => {
@@ -118,9 +121,15 @@ impl ShellError {
             Self::SandboxProxyFailure => json!({ "reason": "proxy_failure" }),
             Self::PolicyChanged => json!({ "reason": "policy_changed", "started": false }),
             Self::ApprovalDenied => json!({ "reason": "denied", "started": false }),
-            Self::SandboxUnavailable => {
-                json!({ "reason": "sandbox_unavailable", "started": false })
-            }
+            Self::SandboxUnavailable { diagnosis } => json!({
+                "class": diagnosis.class.as_str(),
+                "reasons": diagnosis.reasons,
+                "missing": diagnosis
+                    .missing
+                    .iter()
+                    .map(|dimension| dimension.as_str())
+                    .collect::<Vec<_>>(),
+            }),
             Self::Cancelled => json!({}),
         }
     }
@@ -141,7 +150,7 @@ impl ShellError {
             Self::Io { detail } => format!("command I/O failed: {detail}"),
             Self::Internal { detail } => format!("internal error: {detail}"),
             Self::ApprovalDenied
-            | Self::SandboxUnavailable
+            | Self::SandboxUnavailable { .. }
             | Self::ExecutionBackendUnavailable { .. }
             | Self::SandboxProxyUnavailable
             | Self::SandboxProxyFailure

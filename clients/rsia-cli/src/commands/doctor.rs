@@ -740,7 +740,9 @@ fn check_sandbox(
     }
     let status = match sandbox.enforcement {
         EnforcementView::Full => CheckStatus::Ok,
-        EnforcementView::Partial | EnforcementView::Unavailable => CheckStatus::Warn,
+        EnforcementView::Partial => CheckStatus::Warn,
+        EnforcementView::Unavailable if is_not_yet_probed(&sandbox.reasons) => CheckStatus::Ok,
+        EnforcementView::Unavailable => CheckStatus::Warn,
     };
     Check {
         name,
@@ -951,17 +953,42 @@ fn sandbox_detail(
 /// turn runs the self-test. A completed probe that failed names its attempt
 /// detail, which is the only actionable identifier the status view carries.
 fn sandbox_unavailable_detail(reasons: &[String]) -> String {
-    if reasons
-        .iter()
-        .any(|reason| reason == "not_probed" || reason == "selftest_pending")
-    {
-        return "not self-tested yet; the next sandboxed turn runs the self-test; shell only"
-            .to_string();
+    if reasons.iter().any(|reason| reason == "not_probed") {
+        return "no probe has run yet; shell only".to_owned();
     }
-    let mut detail = "unavailable; install bubblewrap (Linux) or check sandbox-exec (macOS); \
-                      shell only; other backends are deferred to spec 53.1"
-        .to_string();
-    let attempts: Vec<&str> = reasons
+    if is_not_yet_probed(reasons) {
+        return "not self-tested yet; the next sandboxed turn runs the self-test; shell only"
+            .to_owned();
+    }
+    let ids = failure_ids(reasons);
+    if ids.iter().any(|id| id.starts_with("launcher_")) {
+        return format!(
+            "launcher problem: {}; install bubblewrap (Linux) or check sandbox-exec (macOS); \
+             shell only; other backends are deferred to spec 53.1",
+            ids.join(", ")
+        );
+    }
+    if ids.iter().any(|id| id.starts_with("selftest_")) {
+        return format!("self-test failed: {}; shell only", ids.join(", "));
+    }
+    if ids.is_empty() {
+        return "unavailable; shell only; other backends are deferred to spec 53.1".to_owned();
+    }
+    format!("reasons: {}; shell only", ids.join(", "))
+}
+
+/// Whether no probe has classified this configuration yet.
+fn is_not_yet_probed(reasons: &[String]) -> bool {
+    reasons.iter().any(|reason| reason == "not_probed")
+        || (reasons.iter().any(|reason| reason == "selftest_pending")
+            && !failure_ids(reasons)
+                .iter()
+                .any(|id| id.starts_with("selftest_")))
+}
+
+/// The reasons that describe an attempt, without bookkeeping entries.
+fn failure_ids(reasons: &[String]) -> Vec<&str> {
+    reasons
         .iter()
         .map(String::as_str)
         .filter(|reason| {
@@ -973,14 +1000,11 @@ fn sandbox_unavailable_detail(reasons: &[String]) -> String {
                     | "auto_none"
                     | "selected_none"
                     | "configured_none"
+                    | "selftest_pending"
+                    | "not_probed"
             ) && !reason.starts_with("proxy_bridge_unavailable: ")
         })
-        .collect();
-    if !attempts.is_empty() {
-        detail.push_str("; ");
-        detail.push_str(&attempts.join("; "));
-    }
-    detail
+        .collect()
 }
 
 /// Read `security.status` once and share the error wording between checks.
@@ -1537,7 +1561,7 @@ mod tests {
             "none",
             &["not_probed".to_owned(), "covers_shell_only".to_owned()],
         );
-        assert!(detail.contains("not self-tested yet"), "{detail}");
+        assert!(detail.contains("no probe has run yet"), "{detail}");
         assert!(!detail.contains("install bubblewrap"), "{detail}");
     }
 
@@ -1573,6 +1597,26 @@ mod tests {
         );
         assert!(detail.contains("selftest_proxy_denial"), "{detail}");
         assert!(!detail.contains("selected_none"), "{detail}");
+    }
+
+    #[test]
+    fn a_launcher_failure_names_the_install_hint() {
+        let detail = sandbox_detail(
+            EnforcementView::Unavailable,
+            Some(NetworkEgressView::Deny),
+            None,
+            "none",
+            &[
+                "launcher_missing: bwrap was not found".to_owned(),
+                "selected_none".to_owned(),
+                "covers_shell_only".to_owned(),
+            ],
+        );
+        assert!(
+            detail.contains("launcher problem: launcher_missing"),
+            "{detail}"
+        );
+        assert!(detail.contains("install bubblewrap"), "{detail}");
     }
 
     #[test]

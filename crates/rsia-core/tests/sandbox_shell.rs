@@ -304,7 +304,10 @@ async fn a_runner_fault_is_sandbox_unavailable_and_not_denied() {
         executor_audit(),
     )
     .unwrap();
-    assert_eq!(run(&executor).await, Err(ShellError::SandboxUnavailable));
+    assert!(matches!(
+        run(&executor).await,
+        Err(ShellError::SandboxUnavailable { .. })
+    ));
 }
 
 #[tokio::test]
@@ -330,7 +333,10 @@ async fn a_launcher_failure_marker_is_sandbox_unavailable_not_a_command_result()
         executor_audit(),
     )
     .unwrap();
-    assert_eq!(run(&executor).await, Err(ShellError::SandboxUnavailable));
+    assert!(matches!(
+        run(&executor).await,
+        Err(ShellError::SandboxUnavailable { .. })
+    ));
 }
 
 #[tokio::test]
@@ -539,7 +545,7 @@ fn a_required_backend_that_is_unavailable_refuses_construction() {
         Arc::new(rsia_core::sandbox::NoopAudit),
         executor_audit(),
     );
-    assert!(matches!(result, Err(ShellError::SandboxUnavailable)));
+    assert!(matches!(result, Err(ShellError::SandboxUnavailable { .. })));
 }
 
 #[derive(Default)]

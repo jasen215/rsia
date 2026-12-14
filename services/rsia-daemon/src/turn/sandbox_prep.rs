@@ -7,6 +7,7 @@ use rsia_core::domain::WorkspaceRoot;
 use rsia_core::sandbox::proxy::SessionProxy;
 use rsia_core::sandbox::{
     NetworkEgress, ProbeReport, ProxySession, SandboxAuditSink, SandboxService, SandboxSession,
+    SandboxUnavailableDiagnosis, diagnose,
 };
 use rsia_core::tools::shell::{CommandExecutor, ExecutorAudit, SandboxExecutor};
 use rsia_protocol::{LogSource, SandboxMode, SessionId, TurnId};
@@ -23,7 +24,7 @@ pub(super) struct SandboxPrep<'a> {
     pub(super) roots: &'a [WorkspaceRoot],
     pub(super) mode: SandboxMode,
     pub(super) audit: Arc<dyn SandboxAuditSink>,
-    pub(super) log: &'a DaemonLog,
+    pub(super) log: Arc<DaemonLog>,
     pub(super) context: ExecutorAudit,
     pub(super) registry: &'a SandboxProxyRegistry,
     /// The deployment whose provider, MCP, and channel URLs feed the derived
@@ -53,26 +54,44 @@ pub(super) async fn prepare_sandbox(
     let handle = if config.network_egress == NetworkEgress::Proxy {
         let Some(policy) = config.policy.as_ref() else {
             sandbox_unavailable(
-                prep.log,
+                prep.log.as_ref(),
                 scope_session,
                 scope_turn,
                 "proxy_unavailable",
                 "missing network policy",
             );
-            return (None, unavailable(), None);
+            return (
+                None,
+                unavailable(
+                    Arc::clone(&prep.log),
+                    scope_session,
+                    scope_turn,
+                    diagnose(None, config, prep.mode),
+                ),
+                None,
+            );
         };
         let effective = effective_policy(policy, prep.deployment);
         match prep.registry.ensure(prep.context.session_id, &effective) {
             Ok(handle) => Some(handle),
             Err(error) => {
                 sandbox_unavailable(
-                    prep.log,
+                    prep.log.as_ref(),
                     scope_session,
                     scope_turn,
                     "proxy_unavailable",
                     error,
                 );
-                return (None, unavailable(), None);
+                return (
+                    None,
+                    unavailable(
+                        Arc::clone(&prep.log),
+                        scope_session,
+                        scope_turn,
+                        diagnose(None, config, prep.mode),
+                    ),
+                    None,
+                );
             }
         }
     } else {
@@ -120,19 +139,43 @@ pub(super) async fn prepare_sandbox(
                     // what failed.
                     let attempts = probe_attempts(&session.report);
                     sandbox_unavailable(
-                        prep.log,
+                        prep.log.as_ref(),
                         scope_session,
                         scope_turn,
                         "executor_refused",
                         format!("{error:?} attempts=[{attempts}]"),
                     );
-                    (None, unavailable(), handle)
+                    (
+                        None,
+                        unavailable(
+                            Arc::clone(&prep.log),
+                            scope_session,
+                            scope_turn,
+                            diagnose(Some(session.report.as_ref()), config, prep.mode),
+                        ),
+                        handle,
+                    )
                 }
             }
         }
         Err(error) => {
-            sandbox_unavailable(prep.log, scope_session, scope_turn, "prepare_failed", error);
-            (None, unavailable(), handle)
+            sandbox_unavailable(
+                prep.log.as_ref(),
+                scope_session,
+                scope_turn,
+                "prepare_failed",
+                error,
+            );
+            (
+                None,
+                unavailable(
+                    Arc::clone(&prep.log),
+                    scope_session,
+                    scope_turn,
+                    diagnose(None, config, prep.mode),
+                ),
+                handle,
+            )
         }
     }
 }
@@ -193,8 +236,18 @@ fn sandbox_unavailable(
 }
 
 /// The closed state: a sandbox that never runs anything.
-pub(super) fn unavailable() -> Arc<dyn CommandExecutor> {
-    Arc::new(UnavailableExecutor)
+pub(super) fn unavailable(
+    log: Arc<DaemonLog>,
+    session: SessionId,
+    turn: Option<TurnId>,
+    diagnosis: SandboxUnavailableDiagnosis,
+) -> Arc<dyn CommandExecutor> {
+    Arc::new(UnavailableExecutor {
+        diagnosis,
+        log,
+        session,
+        turn,
+    })
 }
 
 #[cfg(test)]

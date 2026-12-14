@@ -107,6 +107,19 @@ pub enum SandboxDimension {
     Process,
 }
 
+impl SandboxDimension {
+    /// The `snake_case` spelling used in diagnostics and records.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Network => "network",
+            Self::Sockets => "sockets",
+            Self::Process => "process",
+        }
+    }
+}
+
 /// How well one dimension is isolated.
 ///
 /// The comparison order is `Full > Partial > Unavailable`, so a caller can ask

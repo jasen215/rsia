@@ -164,7 +164,16 @@ fn every_shell_error_maps_to_a_frozen_code() {
             "command_blocked",
         ),
         (ShellError::ApprovalDenied, "approval_denied"),
-        (ShellError::SandboxUnavailable, "sandbox_unavailable"),
+        (
+            ShellError::SandboxUnavailable {
+                diagnosis: rsia_core::sandbox::diagnose(
+                    None,
+                    &rsia_core::sandbox::SandboxConfig::default(),
+                    rsia_protocol::SandboxMode::WorkspaceWrite,
+                ),
+            },
+            "sandbox_unavailable",
+        ),
         (ShellError::ToolTimeout { timeout_ms: 5 }, "tool_timeout"),
         (ShellError::Spawn { detail: "x".into() }, "tool_failed"),
         (ShellError::Io { detail: "x".into() }, "tool_failed"),
@@ -190,6 +199,21 @@ fn the_spec_passes_the_p44_schema_rules_and_is_code_execute() {
     assert_eq!(spec.name, "shell_exec");
     assert_eq!(spec.capabilities, vec![Capability::CodeExecute]);
     assert_eq!(spec.source, rsia_extension::ToolSource::Builtin);
+}
+
+#[test]
+fn a_sandbox_refusal_carries_its_diagnosis() {
+    let diagnosis = rsia_core::sandbox::diagnose(
+        None,
+        &rsia_core::sandbox::SandboxConfig::default(),
+        rsia_protocol::SandboxMode::WorkspaceWrite,
+    );
+    let result = ShellError::SandboxUnavailable { diagnosis }.into_tool_result(ToolCallId::new());
+    let value: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+    assert_eq!(value["error"]["code"], "sandbox_unavailable");
+    assert_eq!(value["error"]["details"]["class"], "not_probed");
+    assert_eq!(value["error"]["details"]["reasons"][0], "not_probed");
+    assert_eq!(value["error"]["details"]["missing"], serde_json::json!([]));
 }
 
 #[test]

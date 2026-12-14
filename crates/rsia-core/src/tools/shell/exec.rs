@@ -37,7 +37,7 @@ use crate::sandbox::config::{NetworkEgress, SandboxConfig};
 use crate::sandbox::env::validate_passthrough;
 use crate::sandbox::proxy::{ProxyDenial, SessionProxy};
 use crate::sandbox::types::{BackendPreference, ProbeReport, SandboxBackend};
-use crate::sandbox::{GateOutcome, gate};
+use crate::sandbox::{GateOutcome, SandboxUnavailableDiagnosis, diagnose, gate};
 
 pub use crate::process::exec::SIGTERM_GRACE_MS;
 
@@ -249,6 +249,8 @@ pub struct SandboxExecutor {
     audit: Arc<dyn SandboxAuditSink>,
     context: ExecutorAudit,
     requested: BackendPreference,
+    /// The diagnosis every refusal from this executor carries.
+    unavailable: SandboxUnavailableDiagnosis,
 }
 
 /// The turn identity and once-per-turn latch the sandbox audit needs.
@@ -286,13 +288,16 @@ impl SandboxExecutor {
         audit: Arc<dyn SandboxAuditSink>,
         context: ExecutorAudit,
     ) -> Result<Self, ShellError> {
+        let unavailable = diagnose(Some(report.as_ref()), config, mode);
         let executor = match gate::check(
             &report,
             config,
             crate::tools::shell::provider::SHELL_EXEC_ID,
             mode,
         ) {
-            GateOutcome::Refused { .. } => Err(ShellError::SandboxUnavailable),
+            GateOutcome::Refused { .. } => Err(ShellError::SandboxUnavailable {
+                diagnosis: unavailable.clone(),
+            }),
             GateOutcome::PermittedUnavailable => {
                 audit.record(SandboxAuditEvent {
                     kind: SandboxAuditKind::AllowUnavailable,
@@ -312,6 +317,7 @@ impl SandboxExecutor {
                     audit: Arc::clone(&audit),
                     context: context.clone(),
                     requested: report.requested,
+                    unavailable,
                 })
             }
             GateOutcome::Permitted => match sandbox {
@@ -324,8 +330,11 @@ impl SandboxExecutor {
                     audit: Arc::clone(&audit),
                     context: context.clone(),
                     requested: report.requested,
+                    unavailable,
                 }),
-                None => Err(ShellError::SandboxUnavailable),
+                None => Err(ShellError::SandboxUnavailable {
+                    diagnosis: unavailable.clone(),
+                }),
             },
         }?;
         emit_network_egress_audit(&report, config, &context, audit.as_ref());
@@ -348,7 +357,9 @@ impl SandboxExecutor {
             return fallback.execute(request, cancel).await;
         }
         let Some(sandbox) = &self.sandbox else {
-            return Err(ShellError::SandboxUnavailable);
+            return Err(ShellError::SandboxUnavailable {
+                diagnosis: self.unavailable.clone(),
+            });
         };
         if self.network_egress == NetworkEgress::Proxy && self.proxy.is_none() {
             return Err(ShellError::SandboxProxyUnavailable);
@@ -393,7 +404,7 @@ impl SandboxExecutor {
         let output = sandbox
             .execute(sandbox_request, &ctx)
             .await
-            .map_err(|error| map_sandbox_error(error, plan.timeout_ms))?;
+            .map_err(|error| map_sandbox_error(error, plan.timeout_ms, &self.unavailable))?;
         if self.network_egress == NetworkEgress::Proxy
             && self
                 .proxy
@@ -410,7 +421,9 @@ impl SandboxExecutor {
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let classified = classify(self.backend, output.status, &output.stderr);
         if matches!(classified, Classified::RunnerFault { .. }) {
-            return Err(ShellError::SandboxUnavailable);
+            return Err(ShellError::SandboxUnavailable {
+                diagnosis: self.unavailable.clone(),
+            });
         }
         if let Classified::Spawn { detail } = classified {
             return Err(ShellError::Spawn { detail });
@@ -556,11 +569,17 @@ fn unavailable_reasons(report: &ProbeReport) -> Vec<String> {
     reasons
 }
 
-fn map_sandbox_error(error: SandboxError, timeout_ms: u64) -> ShellError {
+fn map_sandbox_error(
+    error: SandboxError,
+    timeout_ms: u64,
+    diagnosis: &SandboxUnavailableDiagnosis,
+) -> ShellError {
     match error {
         SandboxError::SandboxTimeout => ShellError::ToolTimeout { timeout_ms },
         SandboxError::Cancelled => ShellError::Cancelled,
-        SandboxError::SandboxUnavailable => ShellError::SandboxUnavailable,
+        SandboxError::SandboxUnavailable => ShellError::SandboxUnavailable {
+            diagnosis: diagnosis.clone(),
+        },
         SandboxError::ProxyUnavailable => ShellError::SandboxProxyUnavailable,
         SandboxError::ProxyFailure => ShellError::SandboxProxyFailure,
         SandboxError::InternalError => ShellError::Internal {

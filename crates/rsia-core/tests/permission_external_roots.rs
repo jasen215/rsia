@@ -291,7 +291,15 @@ impl SandboxRebinder for FailingRebinder {
         _workspace_roots: &'a [WorkspaceRoot],
         _external: &'a [ExternalRoot],
     ) -> SeamFuture<'a, Result<Option<Arc<dyn CommandExecutor>>, ShellError>> {
-        Box::pin(async { Err(ShellError::SandboxUnavailable) })
+        Box::pin(async {
+            Err(ShellError::SandboxUnavailable {
+                diagnosis: rsia_core::sandbox::diagnose(
+                    None,
+                    &rsia_core::sandbox::SandboxConfig::default(),
+                    rsia_protocol::SandboxMode::WorkspaceWrite,
+                ),
+            })
+        })
     }
 }
 
