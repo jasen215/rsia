@@ -895,10 +895,11 @@ impl Fixture {
         connections.install_attachments(Arc::clone(&attachment_hub));
         let secret_store = Arc::new(InMemorySecretStore::new());
         let secrets: Arc<dyn SecretStore> = Arc::clone(&secret_store) as Arc<dyn SecretStore>;
-        let permissions = Arc::new(rsia_daemon::PermissionService::new(
+        let permissions = Arc::new(rsia_daemon::PermissionService::new_with_home(
             paths.root.clone(),
             paths.workspaces.clone(),
             Arc::clone(&config),
+            paths.root.join("home"),
         ));
         permissions.attach_connections(Arc::clone(&connections));
         // The handler recomputes capabilities from this registry while the
@@ -930,6 +931,8 @@ impl Fixture {
         let blob_reader = Arc::new(rsia_daemon::attachment::AttachmentBlobReader::new(
             Arc::clone(&attachments),
         ));
+        let host_processes =
+            Arc::new(rsia_core::process::identity::IdentityRegistry::for_data_root(&paths.root));
         let runtime = Arc::new(TurnRuntime {
             context,
             events,
@@ -975,6 +978,7 @@ impl Fixture {
                 Arc::new(NoopInvalidator),
             )),
             sandbox: Arc::clone(&sandbox),
+            host_processes,
             sandbox_proxy: Arc::clone(&sandbox_proxy),
             leases: Arc::clone(&leases),
             write_locks: Arc::new(rsia_core::tools::fs::WriteLocks::new()),
@@ -1385,6 +1389,7 @@ impl Fixture {
                 Arc::new(SystemClock),
             )),
             sandbox: Arc::clone(&self.sandbox),
+            host_probe: "unavailable: test".to_owned(),
             sandbox_proxy: Arc::clone(&self.sandbox_proxy),
             secrets: Arc::clone(&self.secrets),
             oauth: Arc::new(rsia_provider::oauth::OAuthTokenManager::disabled()),
@@ -1615,6 +1620,7 @@ pub fn pending_request(session: SessionId, agent: AgentId) -> ApprovalRequest {
         meta: rsia_core::tools::policy::ApprovalRequestMeta::default(),
         display: None,
         cwd: std::path::PathBuf::from("/ws"),
+        execution: None,
     }
 }
 

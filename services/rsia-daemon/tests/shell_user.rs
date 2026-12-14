@@ -60,7 +60,7 @@ fn profile_session(fixture: &Fixture, profile: &str) -> SessionId {
 async fn ac3_a_read_only_session_shell_uses_the_session_profile() {
     let mut fixture = Fixture::new_with_sandbox_config(Vec::new(), danger_full_access_sandbox());
     let session = profile_session(&fixture, "read-only");
-    let conn = fixture.conn_for(session);
+    let conn = fixture.conn_for(session).with_local_operator();
     let handler = exec_handler(&fixture);
     start_run(&conn, &handler, "printf ok").await;
     let finished = fixture.notification("shell.user_finished").await;
@@ -125,7 +125,7 @@ async fn a_run_creates_no_turn_or_message_events() {
     let mut fixture = danger_fixture();
     let before = fixture.events();
     let handler = exec_handler(&fixture);
-    let conn = fixture.conn();
+    let conn = fixture.conn().with_local_operator();
 
     start_run(&conn, &handler, "printf hi").await;
     let finished = fixture.notification("shell.user_finished").await;
@@ -159,7 +159,7 @@ async fn the_next_model_request_does_not_contain_the_command_or_output() {
     );
     fixture.set_preset_sandbox("danger_full_access");
     let handler = exec_handler(&fixture);
-    let conn = fixture.conn();
+    let conn = fixture.conn().with_local_operator();
 
     start_run(&conn, &handler, "echo UNIQUE_SHELL_TOKEN").await;
     let finished = fixture.notification("shell.user_finished").await;
@@ -184,7 +184,7 @@ async fn the_next_model_request_does_not_contain_the_command_or_output() {
 async fn the_finished_payload_carries_every_field() {
     let mut fixture = danger_fixture();
     let handler = exec_handler(&fixture);
-    let conn = fixture.conn();
+    let conn = fixture.conn().with_local_operator();
 
     start_run(&conn, &handler, "printf 'a\\nb\\n'").await;
     let finished = fixture.notification("shell.user_finished").await;
@@ -210,7 +210,7 @@ async fn a_second_run_while_one_is_running_is_a_conflict() {
     let mut fixture = danger_fixture();
     let exec = exec_handler(&fixture);
     let canceler = cancel_handler(&fixture);
-    let conn = fixture.conn();
+    let conn = fixture.conn().with_local_operator();
     let session = fixture.session;
 
     let first = start_run(&conn, &exec, "sleep 5").await;
@@ -234,7 +234,7 @@ async fn cancel_ends_the_process_and_reports_cancelled() {
     let mut fixture = danger_fixture();
     let exec = exec_handler(&fixture);
     let canceler = cancel_handler(&fixture);
-    let conn = fixture.conn();
+    let conn = fixture.conn().with_local_operator();
     let session = fixture.session;
 
     let run_id = start_run(&conn, &exec, "sleep 30").await;
@@ -265,7 +265,7 @@ async fn cancel_ends_the_process_and_reports_cancelled() {
 async fn the_deadline_ends_a_long_command() {
     let mut fixture = danger_fixture();
     let handler = exec_handler(&fixture);
-    let conn = fixture.conn();
+    let conn = fixture.conn().with_local_operator();
 
     start_run(&conn, &handler, "sleep 999").await;
     // The fixture's default wait is 10s; this run ends at the fixed 120s
@@ -295,28 +295,27 @@ async fn the_deadline_ends_a_long_command() {
 }
 
 #[tokio::test]
-async fn workspace_write_denial_is_reported_not_executed() {
+async fn a_hardline_command_is_refused_not_executed() {
     let mut fixture = Fixture::new(Vec::new());
     let handler = exec_handler(&fixture);
-    let conn = fixture.conn();
+    let conn = fixture.conn().with_local_operator();
 
-    start_run(&conn, &handler, "touch /tmp/rsia-user-shell-outside").await;
+    start_run(&conn, &handler, "sudo true").await;
     let finished = fixture.notification("shell.user_finished").await;
     let payload = &finished.params["payload"];
     assert!(
         payload["denial"].as_str().is_some(),
-        "the sandbox denial is reported, got {payload}"
+        "the refusal is reported, got {payload}"
     );
-    assert_ne!(payload["exit_code"], json!(0));
-    assert_eq!(payload["error"], Value::Null);
-    assert!(!Path::new("/tmp/rsia-user-shell-outside").exists());
+    assert_eq!(payload["error"], json!("command_blocked"));
+    assert_eq!(payload["started"], json!(false));
 }
 
 #[tokio::test]
 async fn the_outcome_carries_the_sandbox_mode() {
     let mut fixture = danger_fixture();
     let handler = exec_handler(&fixture);
-    let conn = fixture.conn();
+    let conn = fixture.conn().with_local_operator();
 
     start_run(&conn, &handler, "printf ok").await;
     let finished = fixture.notification("shell.user_finished").await;
@@ -329,7 +328,7 @@ async fn the_outcome_carries_the_sandbox_mode() {
 async fn the_audit_line_names_user_shell_and_no_turn() {
     let mut fixture = danger_fixture();
     let handler = exec_handler(&fixture);
-    let conn = fixture.conn();
+    let conn = fixture.conn().with_local_operator();
 
     let run_id = start_run(&conn, &handler, "printf TOKEN_AUDIT_14").await;
     let _ = fixture.notification("shell.user_finished").await;
@@ -371,7 +370,7 @@ async fn no_event_or_file_is_left_after_a_run() {
     let tmp_before = files_under(&fixture.paths.tmp);
     let sessions_before = files_under(&fixture.paths.sessions);
     let handler = exec_handler(&fixture);
-    let conn = fixture.conn();
+    let conn = fixture.conn().with_local_operator();
 
     start_run(&conn, &handler, "printf hi").await;
     let _ = fixture.notification("shell.user_finished").await;
@@ -390,7 +389,7 @@ async fn the_finished_notice_reaches_only_the_originating_connection() {
     let (other_queue, mut other_inbound) = NotificationQueue::channel();
     fixture.connections.register(2, other_queue.clone());
     let other = fixture.conn_with(2, other_queue);
-    let origin = fixture.conn();
+    let origin = fixture.conn().with_local_operator();
 
     start_run(&origin, &handler, "printf hi").await;
     let finished = fixture.notification("shell.user_finished").await;
@@ -409,7 +408,7 @@ async fn the_finished_notice_reaches_only_the_originating_connection() {
 async fn shutting_the_connection_down_ends_the_run_without_a_notice() {
     let mut fixture = danger_fixture();
     let handler = exec_handler(&fixture);
-    let conn = fixture.conn();
+    let conn = fixture.conn().with_local_operator();
 
     start_run(&conn, &handler, "sleep 30").await;
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -476,13 +475,12 @@ async fn ac3_a_user_shell_run_never_installs_a_network_approver() {
         .on_denied = NetworkOnDenied::Ask;
     let mut fixture = Fixture::new_with_sandbox_config(Vec::new(), config);
     let session = fixture.session;
-    let conn = fixture.conn();
+    let conn = fixture.conn().with_local_operator();
     let handler = exec_handler(&fixture);
     let _run = start_run(&conn, &handler, "printf ok").await;
     let _ = fixture.notification("shell.user_finished").await;
-    let handle = fixture
-        .sandbox_proxy
-        .get(session)
-        .expect("the proxy was prepared");
-    assert!(!handle.has_approver());
+    assert!(
+        fixture.sandbox_proxy.get(session).is_none(),
+        "a host run prepares no proxy"
+    );
 }

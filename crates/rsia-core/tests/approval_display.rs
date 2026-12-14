@@ -225,6 +225,7 @@ fn display_command_carries_the_whole_exec_vehicle_payload() {
         unwrapped: None,
         paths: Vec::new(),
         destructive_targets: Vec::new(),
+        policy_writes: Vec::new(),
     };
     let raw = plan.launch.display_command();
     assert!(raw.contains("rm -rf /Users/alice"));

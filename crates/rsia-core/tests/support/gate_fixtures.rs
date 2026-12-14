@@ -592,6 +592,7 @@ fn policy_with_caps_and_policy(
         None,
         ctx.tool_policy_hash().clone(),
         None,
+        rsia_core::tools::shell::ExecutionBackend::Process,
     )
 }
 

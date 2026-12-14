@@ -547,6 +547,7 @@ fn payload(id: ApprovalId) -> ApprovalRequestedPayload {
             action: ApprovalAction::WriteFile,
             target: "/Users/x/secret".to_string(),
         }),
+        execution: None,
     }
 }
 
@@ -1377,6 +1378,7 @@ fn approval_request(
         meta,
         display: None,
         cwd: std::path::PathBuf::from("/work"),
+        execution: None,
     }
 }
 
@@ -1655,6 +1657,7 @@ async fn degraded_channel_fails_closed() {
         meta: ApprovalRequestMeta::default(),
         display: None,
         cwd: std::path::PathBuf::from("/work"),
+        execution: None,
     };
     let outcome = hub
         .broker()

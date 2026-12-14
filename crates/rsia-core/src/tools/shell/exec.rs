@@ -22,11 +22,13 @@ use tokio::process::Command;
 
 use super::capture::CapturedStream;
 use super::error::ShellError;
-use super::types::{Launch, Plan};
+use super::types::{ExecutionBackend, Launch, Plan};
 use crate::config::SecurityProfile;
 use crate::domain::WorkspaceRoot;
 use crate::permissions::ExternalRoot;
-use crate::process::exec::{self, ProcessError};
+use crate::process::exec::{self, ProcessError, ProcessRunOptions};
+use crate::process::identity::IdentityRegistry;
+use crate::process::lifecycle::GroupKill;
 use crate::sandbox::audit::{SandboxAuditEvent, SandboxAuditKind, SandboxAuditSink};
 use crate::sandbox::bridge::BRIDGE_SOCKET_ENV;
 use crate::sandbox::classify::{Classified, classify};
@@ -51,6 +53,10 @@ pub struct ExecRequest {
     pub git_author: Option<GitAuthor>,
     /// The client environment of the session this execution belongs to.
     pub client_env: Option<ClientEnv>,
+    /// The SIGTERM grace this execution must use.
+    pub grace_ms: u64,
+    /// The registry that records a host child for orphan recovery.
+    pub identity_registry: Option<Arc<IdentityRegistry>>,
 }
 
 /// The status and bounded streams of one finished command.
@@ -72,6 +78,12 @@ pub struct CommandCapture {
     pub denial_reason: Option<DenialReason>,
     /// The deduplicated hosts the proxy refused, capped by the executor.
     pub denied_hosts: Vec<String>,
+    /// Which backend ran the command.
+    pub backend: ExecutionBackend,
+    /// Whether a process was actually started.
+    pub started: bool,
+    /// What the termination attempt observed.
+    pub group_kill: GroupKill,
 }
 
 /// The policy that denied a command.
@@ -194,12 +206,16 @@ async fn run(request: ExecRequest, cancel: CancelToken) -> Result<CommandCapture
         command.envs(crate::sandbox::git::agent_env(author));
     }
 
-    let capture = exec::run(
+    let capture = exec::run_with_options(
         &mut command,
-        plan.timeout_ms,
+        ProcessRunOptions {
+            timeout_ms: plan.timeout_ms,
+            grace_ms: request.grace_ms.max(SIGTERM_GRACE_MS),
+            max_bytes: request.capture_max_bytes,
+            parent_death_signal: true,
+            identity_registry: None,
+        },
         cancel,
-        request.capture_max_bytes,
-        2_000,
     )
     .await
     .map_err(map_process_error)?;
@@ -212,6 +228,9 @@ async fn run(request: ExecRequest, cancel: CancelToken) -> Result<CommandCapture
         denied: false,
         denial_reason: None,
         denied_hosts: Vec::new(),
+        backend: ExecutionBackend::Process,
+        started: true,
+        group_kill: capture.group_kill,
     })
 }
 
@@ -339,6 +358,8 @@ impl SandboxExecutor {
             capture_max_bytes,
             git_author,
             client_env,
+            grace_ms: _,
+            identity_registry: _,
         } = request;
         validate_env(&plan.env)?;
 
@@ -427,6 +448,9 @@ impl SandboxExecutor {
             denied,
             denial_reason,
             denied_hosts,
+            backend: ExecutionBackend::Process,
+            started: true,
+            group_kill: GroupKill::Ok,
         })
     }
 }
@@ -545,11 +569,11 @@ fn map_sandbox_error(error: SandboxError, timeout_ms: u64) -> ShellError {
     }
 }
 
-fn map_process_error(error: ProcessError) -> ShellError {
+pub(crate) fn map_process_error(error: ProcessError) -> ShellError {
     match error {
         ProcessError::Spawn { detail } => ShellError::Spawn { detail },
         ProcessError::Io { detail } => ShellError::Io { detail },
-        ProcessError::Cancelled => ShellError::Cancelled,
+        ProcessError::Cancelled { .. } => ShellError::Cancelled,
     }
 }
 

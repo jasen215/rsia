@@ -70,9 +70,9 @@ fn another_session_cannot_answer_and_the_original_stays_pending() {
 }
 
 #[test]
-fn the_ninth_pending_is_a_conflict() {
+fn a_sixth_pending_approval_is_a_conflict() {
     let (broker, _sender, session, agent) = fixture();
-    for _ in 0..8 {
+    for _ in 0..5 {
         broker
             .register(pending_request(session, agent.clone()))
             .unwrap();

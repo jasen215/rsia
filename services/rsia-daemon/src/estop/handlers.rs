@@ -99,10 +99,16 @@ impl Handler for SecurityEstopHandler {
             // The scope may name a session or agent that does not exist: the
             // document is written anyway, because a stop is not a lookup and a
             // later matching session must still see it.
-            let outcome = self
-                .shared
-                .estop
-                .engage(&scope, &params.reason, &actor)
+            let estop = Arc::clone(&self.shared.estop);
+            let engage_scope = scope.clone();
+            let engage_reason = params.reason.clone();
+            let engage_actor = actor.clone();
+            let engage = tokio::task::spawn_blocking(move || {
+                estop.engage_state(&engage_scope, &engage_reason, &engage_actor)
+            });
+            let outcome = engage
+                .await
+                .map_err(|error| internal(&self.shared.log, "security.estop join", error))?
                 .map_err(|error| internal(&self.shared.log, "security.estop write", error))?;
             if outcome.changed {
                 let at = outcome.state.engaged_at;
@@ -117,6 +123,25 @@ impl Handler for SecurityEstopHandler {
                 );
                 announce(&self.shared, true, &scope, &params.reason);
                 self.cancel_covered(&scope);
+                // The host reap waits for TERM and KILL grace per orphan. Do
+                // it after the covered work is cancelled and without holding
+                // the response.
+                let estop = Arc::clone(&self.shared.estop);
+                let log = Arc::clone(&self.shared.log);
+                tokio::spawn(async move {
+                    if let Ok(Some(report)) =
+                        tokio::task::spawn_blocking(move || estop.reap()).await
+                    {
+                        if let Some(detail) = &report.error {
+                            log.warn(&format!("host.reap_unverified detail={detail}"));
+                        } else {
+                            log.info(&format!(
+                                "host.reap reaped={} skipped={} unverified={}",
+                                report.reaped, report.skipped, report.unverified
+                            ));
+                        }
+                    }
+                });
             }
             encode(Ack {
                 accepted: true,

@@ -158,6 +158,7 @@ fn cron_shell_defaults_and_ranges_are_fixed() {
         CronShellConfig {
             default_timeout_seconds: 300,
             max_output_bytes: 65_536,
+            ..CronShellConfig::default()
         }
     );
     let error = load_deployment_from("[cron.shell]\ndefault_timeout_seconds = 29\n")
@@ -166,6 +167,27 @@ fn cron_shell_defaults_and_ranges_are_fixed() {
     let error =
         load_deployment_from("[cron.shell]\nmax_output_bytes = 0\n").expect_err("0 is rejected");
     assert_eq!(error.field(), Some("cron.shell.max_output_bytes"));
+    assert_eq!(
+        CronShellConfig::default().execution,
+        rsia_core::config::CronExecutionBackend::Host
+    );
+}
+
+#[test]
+fn a_cron_command_list_entry_must_be_unique_and_nonempty() {
+    for (document, field) in [
+        (
+            "[cron.shell]\nallow_commands = [\"git\", \"git\"]\n",
+            "cron.shell.allow_commands",
+        ),
+        (
+            "[cron.shell]\ndeny_commands = [\"\"]\n",
+            "cron.shell.deny_commands",
+        ),
+    ] {
+        let error = load_deployment_from(document).expect_err("the list is rejected");
+        assert_eq!(error.field(), Some(field));
+    }
 }
 
 #[test]
@@ -176,6 +198,7 @@ fn the_shell_keys_are_hot_paths() {
         shell: CronShellConfig {
             default_timeout_seconds: 600,
             max_output_bytes: 1_024,
+            ..CronShellConfig::default()
         },
         ..baseline.clone()
     };

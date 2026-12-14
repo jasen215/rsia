@@ -196,6 +196,61 @@ fn global_sandbox_view(shared: &DaemonShared) -> Option<SandboxStatusView> {
     view
 }
 
+/// Which backend serves `conn` (spec 268 §8).
+///
+/// A local operator sees the host backend. A channel connection sees the
+/// process sandbox the probe selected; it never claims host isolation.
+fn execution_view(
+    shared: &DaemonShared,
+    conn: &ConnectionContext,
+) -> rsia_protocol::methods::views::ExecutionStatusView {
+    let (uid, gid) = rsia_core::process::identity::current_uid_gid();
+    if conn.is_local_operator() {
+        return rsia_protocol::methods::views::ExecutionStatusView {
+            requested: "host".to_owned(),
+            backend: "host".to_owned(),
+            fallback: false,
+            isolation: "none".to_owned(),
+            uid,
+            gid,
+            network: "unrestricted".to_owned(),
+            writable_scope: "host".to_owned(),
+            host_probe: shared.host_probe.clone(),
+            reasons: Vec::new(),
+        };
+    }
+    let sandbox = sandbox_view(shared, conn);
+    let requested = "process".to_owned();
+    match sandbox {
+        Some(view) => rsia_protocol::methods::views::ExecutionStatusView {
+            requested,
+            backend: view.selected.as_str().to_owned(),
+            fallback: view.fallback,
+            isolation: view.enforcement.as_str().to_owned(),
+            uid,
+            gid,
+            network: view
+                .network_egress
+                .map_or_else(|| "policy".to_owned(), |egress| egress.as_str().to_owned()),
+            writable_scope: "workspace roots".to_owned(),
+            host_probe: "not used".to_owned(),
+            reasons: view.reasons,
+        },
+        None => rsia_protocol::methods::views::ExecutionStatusView {
+            requested,
+            backend: "process".to_owned(),
+            fallback: false,
+            isolation: "unavailable".to_owned(),
+            uid,
+            gid,
+            network: "policy".to_owned(),
+            writable_scope: "workspace roots".to_owned(),
+            host_probe: "not used".to_owned(),
+            reasons: vec!["the sandbox status is unavailable".to_owned()],
+        },
+    }
+}
+
 /// Workspace ids whose `MEMORY.md` exceeds the injectable memory slice.
 ///
 /// A missing `workspace_list.json` or `MEMORY.md` contributes nothing. A
@@ -298,6 +353,7 @@ impl Handler for SecurityStatusHandler {
             let stored = self.shared.estop.snapshot();
             let mut view = stored.state.status_view();
             view.sandbox = sandbox_view(&self.shared, conn);
+            view.execution = Some(execution_view(&self.shared, conn));
             let profiles = self
                 .shared
                 .config
@@ -340,6 +396,9 @@ impl Handler for SecurityStatusHandler {
                 view.posture = turn.context.latest_posture(session).map_err(|error| {
                     internal(&self.shared.log, "security.status posture", error)
                 })?;
+                if let Some(posture) = view.posture.as_mut() {
+                    posture.execution = view.execution.clone();
+                }
             }
             serde_json::to_value(view)
                 .map_err(|error| internal(&self.shared.log, "security.status encode", error))
@@ -795,6 +854,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_local_status_reports_the_host_backend() {
+        let index = SqliteIndex::open_in_memory().unwrap();
+        let handler = SecurityStatusHandler::new(shared(index));
+        let conn = context().with_local_operator();
+        let status = handler
+            .handle(json!({}), &RequestMeta::default(), &conn)
+            .await
+            .unwrap();
+        assert_eq!(status["execution"]["requested"], json!("host"));
+        assert_eq!(status["execution"]["backend"], json!("host"));
+        assert_eq!(status["execution"]["isolation"], json!("none"));
+        assert_eq!(status["execution"]["fallback"], json!(false));
+        assert_eq!(status["execution"]["network"], json!("unrestricted"));
+        assert_eq!(status["execution"]["writable_scope"], json!("host"));
+    }
+
+    #[tokio::test]
+    async fn a_host_status_never_claims_a_sandbox_boundary() {
+        let index = SqliteIndex::open_in_memory().unwrap();
+        let handler = SecurityStatusHandler::new(shared(index));
+        let conn = context().with_local_operator();
+        let status = handler
+            .handle(json!({}), &RequestMeta::default(), &conn)
+            .await
+            .unwrap();
+        let execution = &status["execution"];
+        assert_eq!(execution["backend"], json!("host"));
+        assert_ne!(execution["isolation"], json!("full"));
+        assert!(
+            !execution["isolation"]
+                .as_str()
+                .unwrap()
+                .contains("contained")
+        );
+    }
+
+    #[tokio::test]
     async fn security_status_reports_an_engaged_estop() {
         let index = SqliteIndex::open_in_memory().unwrap();
         index.with_connection(|conn| {
@@ -812,28 +908,27 @@ mod tests {
             .handle(json!({}), &RequestMeta::default(), &context())
             .await
             .unwrap();
+        assert_eq!(status["engaged"], json!(true));
+        assert_eq!(status["scope"], json!("global"));
+        assert_eq!(status["reason"], json!("operator"));
+        assert_eq!(status["since"], json!(1793232000000_i64));
         assert_eq!(
-            status,
+            status["host_ssh"],
             json!({
-                "engaged": true,
-                "scope": "global",
-                "reason": "operator",
-                "since": 1793232000000_i64,
-                "host_ssh": {
-                    "host_git_ssh": "unavailable",
-                    "host_bare_ssh": "unavailable",
-                    "sandbox_git_https": "available",
-                    "sandbox_ssh": "denied",
-                    "execution_target": "host",
-                    "authentication_refs": ["host_identity_file"],
-                    "reasons": [
-                        "ssh_host_profile_missing",
-                        "git_https_provided_by_sandbox",
-                        "sandbox_ssh_denied_by_policy"
-                    ]
-                }
+                "host_git_ssh": "unavailable",
+                "host_bare_ssh": "unavailable",
+                "sandbox_git_https": "available",
+                "sandbox_ssh": "denied",
+                "execution_target": "host",
+                "authentication_refs": ["host_identity_file"],
+                "reasons": [
+                    "ssh_host_profile_missing",
+                    "git_https_provided_by_sandbox",
+                    "sandbox_ssh_denied_by_policy"
+                ]
             })
         );
+        assert_eq!(status["execution"]["requested"], json!("process"));
     }
 
     #[tokio::test]

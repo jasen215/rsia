@@ -170,7 +170,7 @@ pub(super) fn roots(
 
 /// The approval route: a channel turn reaches its conversation, a client turn
 /// reaches its approver when one is registered.
-pub(super) fn approval_route(deps: &ToolingDeps<'_>, session: SessionId) -> ApprovalRoute {
+pub(crate) fn approval_route(deps: &ToolingDeps<'_>, session: SessionId) -> ApprovalRoute {
     match deps.approval_key {
         Some(key) => ApprovalRoute::channel(key),
         None if deps.approvals.router().has_approver(session) => ApprovalRoute::Connection,

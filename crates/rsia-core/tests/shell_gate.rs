@@ -45,6 +45,9 @@ fn config() -> (ShellToolConfig, tempfile::TempDir) {
         rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
         git_author: None,
         client_env: None,
+        origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        execution: rsia_core::tools::shell::ExecutionBackend::Process,
+        policy_integrity: None,
     };
     (config, fixture.temp)
 }
@@ -71,6 +74,9 @@ fn deny_is_returned_before_approval() {
         rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
         git_author: None,
         client_env: None,
+        origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        execution: rsia_core::tools::shell::ExecutionBackend::Process,
+        policy_integrity: None,
     };
     config.policy.allow_shell_operators = true;
     let precondition = ShellPreExecution::from_config(&config);
@@ -265,6 +271,9 @@ fn run_gate_with_policy(
         rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
         git_author: None,
         client_env: None,
+        origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        execution: rsia_core::tools::shell::ExecutionBackend::Process,
+        policy_integrity: None,
     };
     let hook = ShellPolicyHook::from_config(&config);
     let precondition = ShellPreExecution::from_config(&config);
@@ -306,6 +315,7 @@ fn run_gate_with_policy(
         None,
         ctx.tool_policy_hash().clone(),
         None,
+        rsia_core::tools::shell::ExecutionBackend::Process,
     );
     let inv = ToolInvocation {
         call: call(args),
@@ -348,6 +358,9 @@ fn run_gate_with_rule_layer(
         rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
         git_author: None,
         client_env: None,
+        origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        execution: rsia_core::tools::shell::ExecutionBackend::Process,
+        policy_integrity: None,
     };
     let hook = ShellPolicyHook::from_config(&config);
     let precondition = ShellPreExecution::from_config(&config);
@@ -390,6 +403,7 @@ fn run_gate_with_rule_layer(
         None,
         ctx.tool_policy_hash().clone(),
         None,
+        rsia_core::tools::shell::ExecutionBackend::Process,
     );
     let inv = ToolInvocation {
         call: call(args),
@@ -598,6 +612,9 @@ fn ac1_a_shell_external_read_rule_mounts_and_skips_approval() {
         rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
         git_author: None,
         client_env: None,
+        origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        execution: rsia_core::tools::shell::ExecutionBackend::Process,
+        policy_integrity: None,
     };
     let hook = ShellPolicyHook::from_config(&config);
     let precondition = ShellPreExecution::from_config(&config);
@@ -672,6 +689,7 @@ fn ac1_a_shell_external_read_rule_mounts_and_skips_approval() {
         None,
         ctx.tool_policy_hash().clone(),
         None,
+        rsia_core::tools::shell::ExecutionBackend::Process,
     );
     let inv = ToolInvocation {
         call: call(json!({"argv": ["ls", outside.display().to_string()]})),
@@ -755,6 +773,9 @@ fn run_gate_with_escalation(
         rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
         git_author: None,
         client_env: None,
+        origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        execution: rsia_core::tools::shell::ExecutionBackend::Process,
+        policy_integrity: None,
     };
     config.policy.capabilities = SandboxCapabilities::enforced();
     let hook = ShellPolicyHook::from_config(&config);
@@ -825,6 +846,7 @@ fn run_gate_with_escalation(
         None,
         ctx.tool_policy_hash().clone(),
         None,
+        rsia_core::tools::shell::ExecutionBackend::Process,
     );
     let inv = ToolInvocation {
         call: call(args),

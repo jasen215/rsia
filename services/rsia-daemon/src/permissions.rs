@@ -196,20 +196,37 @@ impl PermissionService {
     /// The service over `data_root` and the `<data_root>/workspaces` directory.
     #[must_use]
     pub fn new(data_root: PathBuf, projects: PathBuf, config: Arc<ConfigService>) -> Self {
-        Self::build(data_root, projects, Some(config))
+        Self::build(data_root, projects, Some(config), None)
+    }
+
+    /// The same store with an explicit home directory.
+    #[must_use]
+    pub fn new_with_home(
+        data_root: PathBuf,
+        projects: PathBuf,
+        config: Arc<ConfigService>,
+        home: PathBuf,
+    ) -> Self {
+        Self::build(data_root, projects, Some(config), Some(home))
     }
 
     /// The same store with no published configuration; tests use it when they
     /// only need the rule-file semantics.
     #[must_use]
     pub fn for_test(data_root: PathBuf, projects: PathBuf) -> Self {
-        Self::build(data_root, projects, None)
+        let home = data_root.join("home");
+        Self::build(data_root, projects, None, Some(home))
     }
 
-    fn build(data_root: PathBuf, projects: PathBuf, config: Option<Arc<ConfigService>>) -> Self {
+    fn build(
+        data_root: PathBuf,
+        projects: PathBuf,
+        config: Option<Arc<ConfigService>>,
+        home: Option<PathBuf>,
+    ) -> Self {
         let env = RuleEnvironmentOwned {
             data_root: data_root.clone(),
-            home: std::env::var_os("HOME").map(PathBuf::from),
+            home: home.or_else(|| std::env::var_os("HOME").map(PathBuf::from)),
             workspace_roots: Vec::new(),
         };
         let store = RuleFileStore::new(data_root.join(USER_FILE), projects, env.clone());

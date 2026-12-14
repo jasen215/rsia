@@ -66,6 +66,8 @@ pub fn approval_key(
     push_str(&mut buffer, &ctx.workspace_id().to_string());
     push_u64(&mut buffer, ctx.workspace_generation());
     push_str(&mut buffer, tool_id.as_str());
+    push_str(&mut buffer, policy.execution.as_str());
+    push_str(&mut buffer, policy.execution.isolation());
     push_u64(&mut buffer, policy.preset_generation);
     push_str(&mut buffer, policy.approval_policy.as_str());
     push_str(&mut buffer, policy.approval_policy_hash.as_str());

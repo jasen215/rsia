@@ -422,6 +422,9 @@ mod tests {
             duration_ms: 1,
             stdout: StreamCapture::from_bytes(stdout.to_vec(), 32 * 1024),
             stderr: StreamCapture::from_bytes(stderr.to_vec(), 32 * 1024),
+            group_kill: crate::process::lifecycle::GroupKill::Ok,
+            drain_complete: true,
+            identity: None,
         }
     }
 

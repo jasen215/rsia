@@ -99,22 +99,44 @@ pub fn render_failure(code: &str, format: CronShellOutputFormat) -> Vec<u8> {
     }
 }
 
-/// Render the full archive: the wrapped layout plus two header booleans.
+/// The backend facts an archive header records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShellArchiveFacts {
+    /// The backend name.
+    pub backend: &'static str,
+    /// The isolation label.
+    pub isolation: &'static str,
+    /// Whether a process started.
+    pub started: bool,
+    /// The termination observation.
+    pub group_kill: &'static str,
+}
+
+/// Render the full archive: the wrapped layout plus the header facts.
 #[must_use]
 pub fn render_archive(
     status: i32,
     timed_out: bool,
     truncated: bool,
+    facts: ShellArchiveFacts,
     stdout: &[u8],
     stderr: &[u8],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(stdout.len() + stderr.len() + 96);
+    let mut out = Vec::with_capacity(stdout.len() + stderr.len() + 192);
     out.extend_from_slice(b"status=");
     out.extend_from_slice(status.to_string().as_bytes());
     out.extend_from_slice(b"\ntimed_out=");
     out.extend_from_slice(if timed_out { b"true" } else { b"false" });
     out.extend_from_slice(b"\ntruncated=");
     out.extend_from_slice(if truncated { b"true" } else { b"false" });
+    out.extend_from_slice(b"\nbackend=");
+    out.extend_from_slice(facts.backend.as_bytes());
+    out.extend_from_slice(b"\nisolation=");
+    out.extend_from_slice(facts.isolation.as_bytes());
+    out.extend_from_slice(b"\nstarted=");
+    out.extend_from_slice(if facts.started { b"true" } else { b"false" });
+    out.extend_from_slice(b"\ngroup_kill=");
+    out.extend_from_slice(facts.group_kill.as_bytes());
     out.extend_from_slice(b"\nstdout:\n");
     out.extend_from_slice(trim_stream(stdout));
     out.extend_from_slice(b"\nstderr:\n");
@@ -200,8 +222,20 @@ mod tests {
     #[test]
     fn the_archive_layout_is_fixed() {
         assert_eq!(
-            render_archive(0, false, false, b"ok\n", b""),
-            b"status=0\ntimed_out=false\ntruncated=false\nstdout:\nok\nstderr:\n"
+            render_archive(
+                0,
+                false,
+                false,
+                ShellArchiveFacts {
+                    backend: "host",
+                    isolation: "none",
+                    started: true,
+                    group_kill: "ok",
+                },
+                b"ok\n",
+                b""
+            ),
+            b"status=0\ntimed_out=false\ntruncated=false\nbackend=host\nisolation=none\nstarted=true\ngroup_kill=ok\nstdout:\nok\nstderr:\n"
         );
     }
 

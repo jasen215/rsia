@@ -165,6 +165,13 @@ fn context_for_plan(
         };
     }
     let mut summary = approval_summary(&plan.verdict, request, cwd);
+    // A prompt must say which backend would run the command: a host approval
+    // is not the same risk as a sandbox one, and the reader cannot tell them
+    // apart from the verdict alone.
+    summary.push_str(" backend=");
+    summary.push_str(policy.execution.as_str());
+    summary.push_str(" isolation=");
+    summary.push_str(policy.capabilities.label());
     // `git check-ignore` is a subprocess, so only the full context pays for it;
     // a need-only query skips the hint. The hint is reference information and
     // never decides the safe set (spec 45.7 §3.5).

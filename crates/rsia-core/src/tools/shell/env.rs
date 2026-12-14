@@ -1,13 +1,25 @@
-//! Environment whitelist construction (spec 52 rule 9).
+//! Environment construction (spec 52 rule 9, spec 268 §4.2).
 
-use super::types::CommandPolicy;
+use super::types::{CommandPolicy, EnvModel};
 
-/// Builds the child environment from the policy's passthrough list.
+/// Builds the child environment from the policy's chosen model.
 ///
-/// The closure supplies the current value for a key. `RSIA_*` keys are always
-/// dropped, even when the policy lists them.
+/// `Whitelist` is the sandbox and legacy model: only `shell_env_passthrough`
+/// keys are read through `source`. `Inherit` is the host model: the daemon's
+/// environment is inherited and the named deny set is removed. `RSIA_*` keys
+/// are always dropped in the whitelist model, even when the policy lists them.
 #[must_use]
 pub fn build_env(
+    policy: &CommandPolicy,
+    source: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    match policy.env_model {
+        EnvModel::Whitelist => build_whitelist(policy, source),
+        EnvModel::Inherit => crate::process::env::host_env_from_process(),
+    }
+}
+
+fn build_whitelist(
     policy: &CommandPolicy,
     source: impl Fn(&str) -> Option<String>,
 ) -> Vec<(String, String)> {

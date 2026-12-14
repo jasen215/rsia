@@ -14,6 +14,7 @@ pub mod handlers;
 use std::sync::{Arc, Mutex};
 
 use rsia_core::StorageError;
+use rsia_core::process::identity::{IdentityRegistry, ReapReport};
 use rsia_core::turn::{AbortCause, AbortCell, Clock};
 use rsia_protocol::{AgentId, EstopScope, SecurityStatusView, SessionId, Timestamp};
 use rsia_storage::SqliteIndex;
@@ -87,6 +88,7 @@ impl EstopState {
             scope: self.scope(),
             since: engaged.then_some(self.engaged_at).flatten(),
             reason: engaged.then(|| self.reason.clone()).flatten(),
+            execution: None,
             sandbox: None,
             mcp: None,
             permissions: None,
@@ -109,6 +111,19 @@ pub struct EstopService {
     index: Arc<SqliteIndex>,
     clock: Arc<dyn Clock>,
     writes: Mutex<()>,
+    reaper: Option<Arc<dyn HostProcessReaper>>,
+}
+
+/// The host-process reaper an engaging stop runs.
+pub trait HostProcessReaper: Send + Sync {
+    /// Terminates every recorded host process it can verify.
+    fn reap_recorded(&self) -> ReapReport;
+}
+
+impl HostProcessReaper for IdentityRegistry {
+    fn reap_recorded(&self) -> ReapReport {
+        IdentityRegistry::reap_recorded(self)
+    }
 }
 
 /// Read the stored document, failing closed when it cannot be used.
@@ -197,7 +212,15 @@ impl EstopService {
             index,
             clock,
             writes: Mutex::new(()),
+            reaper: None,
         }
+    }
+
+    /// Attach the host-process reaper engage runs.
+    #[must_use]
+    pub fn with_reaper(mut self, reaper: Arc<dyn HostProcessReaper>) -> Self {
+        self.reaper = Some(reaper);
+        self
     }
 
     /// The current stored state.
@@ -222,6 +245,27 @@ impl EstopService {
         reason: &str,
         actor: &str,
     ) -> Result<EngageOutcome, StorageError> {
+        let mut outcome = self.engage_state(scope, reason, actor)?;
+        if outcome.changed {
+            outcome.reaped = self.reap();
+        }
+        Ok(outcome)
+    }
+
+    /// Persist the stop without the blocking host-process reap.
+    ///
+    /// The handler cancels covered work and then reaps off the async worker,
+    /// so the emergency stop does not wait for the TERM and KILL grace.
+    ///
+    /// # Errors
+    ///
+    /// Returns the storage error when the new document cannot be written.
+    pub fn engage_state(
+        &self,
+        scope: &EstopScope,
+        reason: &str,
+        actor: &str,
+    ) -> Result<EngageOutcome, StorageError> {
         let _guard = lock(&self.writes);
         let current = snapshot(&self.index);
         if current.state.engaged {
@@ -231,6 +275,7 @@ impl EstopService {
                 return Ok(EngageOutcome {
                     state: current.state,
                     changed: false,
+                    reaped: None,
                 });
             }
         }
@@ -247,7 +292,14 @@ impl EstopService {
         Ok(EngageOutcome {
             state,
             changed: true,
+            reaped: None,
         })
+    }
+
+    /// Terminate every recorded host process this daemon can still verify.
+    #[must_use]
+    pub fn reap(&self) -> Option<ReapReport> {
+        self.reaper.as_ref().map(|reaper| reaper.reap_recorded())
     }
 
     /// Clear the current entry.
@@ -295,6 +347,8 @@ pub struct EngageOutcome {
     pub state: EstopState,
     /// Whether the document changed. A repeated local stop is `false`.
     pub changed: bool,
+    /// What the host-process reap observed, when one ran.
+    pub reaped: Option<ReapReport>,
 }
 
 /// What one resume request did.

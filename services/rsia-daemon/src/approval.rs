@@ -491,6 +491,12 @@ impl Handler for ApprovalRespondHandler {
                     "grant, remember, and scope are mutually exclusive",
                 ));
             }
+            // The answering identity and the request id share one line, so an
+            // audit reader can tell who decided what (spec 268 §6.2).
+            self.runtime.log.line(&format!(
+                "approval.audit event=respond request_id={} approver=session:{} agent={}",
+                params.approval_id, responder.session_id, responder.agent_id
+            ));
 
             let workspace = Some(binding.workspace_id.clone());
             let plan = match (params.grant, params.remember == Some(true), params.scope) {

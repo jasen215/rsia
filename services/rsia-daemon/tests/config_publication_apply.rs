@@ -421,6 +421,7 @@ impl Harness {
                 },
                 detect_platform(&PlatformFacts::system()),
             )),
+            host_probe: "unavailable: test".to_owned(),
             sandbox_proxy: Arc::new(rsia_daemon::sandbox_proxy::SandboxProxyRegistry::new(
                 Arc::new(rsia_core::sandbox::NoopAudit),
             )),

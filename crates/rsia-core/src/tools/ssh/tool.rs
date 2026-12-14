@@ -220,7 +220,7 @@ async fn run_request(
     .await
     {
         Ok(capture) => capture,
-        Err(ProcessError::Cancelled) => {
+        Err(ProcessError::Cancelled { .. }) => {
             return finish(
                 config,
                 call,

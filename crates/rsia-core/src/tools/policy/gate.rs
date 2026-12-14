@@ -568,6 +568,44 @@ impl ToolGate {
                     {
                         return execute(inv, &pre, deps, abort, &[]).await;
                     }
+                    // An answer that reached an ended turn serves this call
+                    // once, so the approver's decision is not lost (spec 268
+                    // §6.3).
+                    if let Some(key) = pre.approval_key.as_ref()
+                        && let Some(outcome) = self.broker.take_followup(inv.ctx.session_id(), *key)
+                    {
+                        match outcome {
+                            ApprovalOutcome::Allowed { grant } => {
+                                return execute(inv, &pre, deps, abort, &grant.one_shot).await;
+                            }
+                            ApprovalOutcome::Denied(reason) => {
+                                let key = pre.approval_key.as_ref().map(ApprovalKey::hex);
+                                deps.observer.approval_denied(
+                                    inv.ctx.session_id(),
+                                    &ApprovalDeniedFacts {
+                                        approval_id: rsia_protocol::ApprovalId::new(),
+                                        reason: reason.as_str(),
+                                        key: key.as_deref(),
+                                        rule_ids: &pre.audit.rule_ids,
+                                        targets: &pre.audit.targets,
+                                    },
+                                );
+                                return ToolGateOutcome::Failed(
+                                    PolicyError::ApprovalDenied {
+                                        reason,
+                                        message: DENIAL_MESSAGE.to_string(),
+                                    }
+                                    .into_failure(),
+                                );
+                            }
+                            ApprovalOutcome::Estop => {
+                                return ToolGateOutcome::Failed(
+                                    PolicyError::EstopActive.into_failure(),
+                                );
+                            }
+                            ApprovalOutcome::Conflict => {}
+                        }
+                    }
 
                     let meta = ApprovalRequestMeta {
                         // A rememberable verdict with no storable suggestion
@@ -626,6 +664,15 @@ impl ToolGate {
                         meta,
                         display: pre.display.clone(),
                         cwd: std::path::PathBuf::from(inv.ctx.cwd()),
+                        execution: {
+                            let (uid, gid) = crate::process::identity::current_uid_gid();
+                            Some(rsia_protocol::ApprovalExecutionView {
+                                backend: inv.policy.execution.as_str().to_owned(),
+                                isolation: inv.policy.execution.isolation().to_owned(),
+                                uid,
+                                gid,
+                            })
+                        },
                     };
 
                     match self.broker.request(request, deps.clock, abort).await {
@@ -673,7 +720,8 @@ impl ToolGate {
                             ToolGateOutcome::Failed(PolicyError::EstopActive.into_failure())
                         }
                         ApprovalOutcome::Conflict => ToolGateOutcome::Failed(
-                            PolicyError::Conflict {
+                            PolicyError::ApprovalDenied {
+                                reason: ApprovalDenyReason::TooManyPending,
                                 message: "too many pending approvals".to_string(),
                             }
                             .into_failure(),

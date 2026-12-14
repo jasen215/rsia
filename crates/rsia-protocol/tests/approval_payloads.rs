@@ -21,6 +21,7 @@ fn fixture_payload() -> ApprovalRequestedPayload {
         can_remember: None,
         can_remember_session: None,
         display: None,
+        execution: None,
     }
 }
 
@@ -203,4 +204,26 @@ fn only_the_askable_private_targets_warn() {
         target: "127.0.0.1".to_owned(),
     };
     assert!(non_network.private_network_warning().is_none());
+}
+
+#[test]
+fn execution_is_omitted_when_absent() {
+    let json = serde_json::to_value(fixture_payload()).unwrap();
+    assert!(json.get("execution").is_none());
+}
+
+#[test]
+fn execution_round_trips_the_backend_and_isolation() {
+    let mut payload = fixture_payload();
+    payload.execution = Some(rsia_protocol::ApprovalExecutionView {
+        backend: "host".into(),
+        isolation: "none".into(),
+        uid: Some(501),
+        gid: Some(20),
+    });
+    let json = serde_json::to_value(&payload).unwrap();
+    assert_eq!(json["execution"]["backend"], "host");
+    assert_eq!(json["execution"]["isolation"], "none");
+    let back: ApprovalRequestedPayload = serde_json::from_value(json).unwrap();
+    assert_eq!(back, payload);
 }

@@ -206,6 +206,7 @@ pub fn policy_at(root: SessionId, hash: BlobRef, approval_policy: ApprovalPolicy
         None,
         hash,
         None,
+        rsia_core::tools::shell::ExecutionBackend::Process,
     )
 }
 
@@ -367,6 +368,7 @@ pub fn pending_request(session: SessionId, agent: AgentId) -> ApprovalRequest {
         meta: rsia_core::tools::policy::ApprovalRequestMeta::default(),
         display: None,
         cwd: PathBuf::from("/ws"),
+        execution: None,
     }
 }
 
@@ -421,6 +423,7 @@ pub fn network_request(
             target: host.to_owned(),
         }),
         cwd: PathBuf::new(),
+        execution: None,
     }
 }
 

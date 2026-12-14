@@ -316,6 +316,9 @@ fn shell_hook() -> (ShellPolicyHook, tempfile::TempDir) {
         rebind: Arc::new(UnavailableRebinder),
         git_author: None,
         client_env: None,
+        origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        execution: rsia_core::tools::shell::ExecutionBackend::Process,
+        policy_integrity: None,
     };
     (ShellPolicyHook::from_config(&config), fixture.temp)
 }

@@ -1,14 +1,18 @@
-//! Audit facts for blocked and executed commands (spec 52 rule 15).
+//! Audit facts for blocked and executed commands (spec 52 rule 15, spec 268
+//! §8).
 //!
 //! Spec 47 owns the event store. This module only produces the structured,
 //! secret-free facts it will record: the level, the rule set, every rule id,
-//! and a digest of the request rather than its text.
+//! a digest of the request rather than its text, and the execution disclosure
+//! the operator needs to understand where the command ran.
 
 use std::path::Path;
 
-use super::capture::sha256_hex;
-use super::types::{RiskLevel, ShellRequest};
 use serde::{Deserialize, Serialize};
+
+use super::capture::sha256_hex;
+use super::types::{ExecutionBackend, RiskLevel, ShellOrigin, ShellRequest};
+use crate::process::lifecycle::GroupKill;
 
 /// Which audit event this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +22,39 @@ pub enum ShellAuditKind {
     Blocked,
     /// The command reached the executor.
     Executed,
+    /// A policy-carrying path was written, or the baseline changed.
+    PolicyChanged,
+}
+
+/// The approval outcome an audit line reports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDisclosure {
+    /// The call never needed an approval.
+    #[default]
+    NotRequired,
+    /// An approver allowed the call.
+    Approved,
+    /// An approver denied the call.
+    Denied,
+    /// No approver could answer.
+    Unavailable,
+    /// The approval deadline expired.
+    TimedOut,
+}
+
+impl ApprovalDisclosure {
+    /// The frozen audit spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotRequired => "not_required",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Unavailable => "unavailable",
+            Self::TimedOut => "timed_out",
+        }
+    }
 }
 
 /// One audit fact.
@@ -25,6 +62,30 @@ pub enum ShellAuditKind {
 pub struct ShellAuditEvent {
     /// What happened.
     pub kind: ShellAuditKind,
+    /// The origin of the call.
+    #[serde(default)]
+    pub origin: ShellOrigin,
+    /// Which backend ran or would have run it.
+    #[serde(default)]
+    pub backend: ExecutionBackend,
+    /// The backend's isolation label.
+    #[serde(default)]
+    pub isolation: String,
+    /// The approval outcome.
+    #[serde(default)]
+    pub approval: ApprovalDisclosure,
+    /// Whether a process was started.
+    #[serde(default)]
+    pub started: bool,
+    /// What the termination attempt observed.
+    #[serde(default)]
+    pub group_kill: GroupKill,
+    /// Policy-carrying paths the command wrote, or the paths that changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policy_writes: Vec<String>,
+    /// The run id for a user shell or cron run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// The verdict level.
     pub level: RiskLevel,
     /// The rule set identifier.

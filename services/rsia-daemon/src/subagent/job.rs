@@ -266,6 +266,7 @@ pub async fn run_job(runtime: Arc<TurnRuntime>, plan: JobPlan) -> JobOutcome {
                     leases: &runtime.leases,
                     lease_holder: plan.root_session,
                     approval_root: plan.parent_session_id,
+                    host_processes: Some(&runtime.host_processes),
                     approval_anchor: Some(plan.approval_anchor),
                     parent_tool_policy_hash: plan.parent_tool_policy_hash.clone(),
                     write_locks: &runtime.write_locks,

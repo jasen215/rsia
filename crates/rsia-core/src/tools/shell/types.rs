@@ -141,6 +141,11 @@ impl SandboxCapabilities {
         }
     }
 
+    /// The host executor's axes: no filesystem or network boundary.
+    pub const fn host() -> Self {
+        Self::danger_full_access()
+    }
+
     /// The frozen summary for the pair of axes (spec 45.9 §3.3).
     ///
     /// Any pair outside the modelled combinations fails closed to
@@ -435,6 +440,71 @@ pub enum WriteApproval {
     All,
 }
 
+/// Which execution backend ran a command.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionBackend {
+    /// The daemon's own user, filesystem, and network.
+    Host,
+    /// An explicit process sandbox backend.
+    #[default]
+    Process,
+}
+
+/// Where one shell call originated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellOrigin {
+    /// A model-requested `shell.exec` call.
+    #[default]
+    Agent,
+    /// A local TUI `!command`.
+    UserShell,
+    /// An operator-created cron job.
+    Cron,
+}
+
+impl ShellOrigin {
+    /// The frozen audit spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::UserShell => "user_shell",
+            Self::Cron => "cron",
+        }
+    }
+}
+
+impl ExecutionBackend {
+    /// The frozen wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Process => "process",
+        }
+    }
+
+    /// The isolation label the status and audit surfaces show.
+    #[must_use]
+    pub const fn isolation(self) -> &'static str {
+        match self {
+            Self::Host => "none",
+            Self::Process => "process",
+        }
+    }
+}
+
+/// Where the child environment comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvModel {
+    /// Rebuild from the policy's passthrough list (sandbox and legacy paths).
+    Whitelist,
+    /// Inherit the daemon environment and remove the named deny set (host).
+    Inherit,
+}
+
 /// How a command uses one path argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -476,12 +546,20 @@ pub struct CommandPolicy {
     pub capabilities: SandboxCapabilities,
     /// The security profile's sandbox mode for this turn.
     pub sandbox_mode: SandboxMode,
+    /// Which backend runs this policy's commands.
+    pub execution: ExecutionBackend,
+    /// Where these commands originate.
+    pub origin: ShellOrigin,
     /// Roots whose contents are disposable (spec 45.7 §3.5).
     pub temp_roots: Vec<PathBuf>,
     /// Environment keys passed to the child.
     pub shell_env_passthrough: Vec<String>,
+    /// Where the child environment comes from.
+    pub env_model: EnvModel,
     /// Maximum command size, in bytes.
     pub max_command_bytes: usize,
+    /// Paths whose contents decide authorization or sandbox policy.
+    pub policy_paths: super::policy_paths::PolicyPathSet,
 }
 
 impl CommandPolicy {
@@ -506,9 +584,13 @@ impl CommandPolicy {
             write_approval: WriteApproval::Bounded,
             capabilities: SandboxCapabilities::unavailable(),
             sandbox_mode: SandboxMode::WorkspaceWrite,
+            execution: ExecutionBackend::Process,
+            origin: ShellOrigin::Agent,
             temp_roots: default_temp_roots(),
             shell_env_passthrough: default_env_passthrough(),
+            env_model: EnvModel::Whitelist,
             max_command_bytes: DEFAULT_MAX_COMMAND_BYTES,
+            policy_paths: super::policy_paths::PolicyPathSet::default(),
         }
     }
 
@@ -640,4 +722,6 @@ pub struct Plan {
     /// Raw write targets of destructive segments, in classification order
     /// (spec 45.7 §3.5). Glob detection needs the raw text.
     pub destructive_targets: Vec<String>,
+    /// Write targets that fall on a policy-carrying path.
+    pub policy_writes: Vec<String>,
 }

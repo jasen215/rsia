@@ -100,6 +100,8 @@ pub struct TurnRuntime {
     pub compaction: Arc<CompactionService>,
     /// The sandbox probe service each turn prepares once before its loop.
     pub sandbox: Arc<SandboxService>,
+    /// The recorded host processes this daemon started.
+    pub host_processes: Arc<rsia_core::process::identity::IdentityRegistry>,
     /// The per-session proxy a `proxy` egress turn reaches.
     pub sandbox_proxy: Arc<crate::sandbox_proxy::SandboxProxyRegistry>,
     /// The daemon's cross-session write lease adapter.

@@ -45,6 +45,7 @@ fn payload() -> ApprovalRequestedPayload {
         can_remember: None,
         can_remember_session: None,
         display: None,
+        execution: None,
     }
 }
 

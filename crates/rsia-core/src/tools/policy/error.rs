@@ -47,9 +47,6 @@ pub enum PolicyError {
     NotFound {
         message: String,
     },
-    Conflict {
-        message: String,
-    },
     InvalidParams {
         field: String,
     },
@@ -83,7 +80,6 @@ impl PolicyError {
             Self::BudgetExceeded { .. } => ErrorCode::BudgetExceeded,
             Self::EstopActive => ErrorCode::EstopActive,
             Self::NotFound { .. } => ErrorCode::NotFound_,
-            Self::Conflict { .. } => ErrorCode::Conflict_,
             Self::InvalidParams { .. } => ErrorCode::InvalidParams,
             Self::ToolFailed { .. } => ErrorCode::ToolFailed,
             Self::SandboxUnavailable => ErrorCode::SandboxUnavailable,
@@ -116,7 +112,6 @@ impl PolicyError {
             Self::BudgetExceeded { .. }
             | Self::EstopActive
             | Self::NotFound { .. }
-            | Self::Conflict { .. }
             | Self::ToolFailed { .. }
             | Self::SandboxUnavailable
             | Self::Cancelled => json!({}),
@@ -167,7 +162,6 @@ impl PolicyError {
             | Self::RuleDenied { message, .. }
             | Self::BudgetExceeded { message }
             | Self::NotFound { message }
-            | Self::Conflict { message }
             | Self::ToolFailed { message }
             | Self::PreExecution { message, .. } => message.clone(),
             _ => code.default_message().to_string(),

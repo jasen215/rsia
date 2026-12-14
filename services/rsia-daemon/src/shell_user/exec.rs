@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use rsia_core::tools::shell::{UserShellOutcome, execute_user_shell};
+use rsia_core::tools::shell::{ExecutionBackend, UserShellOutcome, execute_user_shell};
 use rsia_extension::CancelToken;
 use rsia_protocol::{
     ErrorCode, ErrorObject, EventId, NotificationEnvelope, SessionId, ShellUserCancelParams,
@@ -108,6 +108,12 @@ impl Handler for UserShellCancelHandler {
 
 /// Refuses a run whose session is not the connection's bound session.
 fn check_attachment(conn: &ConnectionContext, session: SessionId) -> Result<(), ErrorObject> {
+    if !conn.is_local_operator() {
+        return Err(ErrorObject::from_code(
+            ErrorCode::Forbidden,
+            "user shell is local-only",
+        ));
+    }
     let Some(active) = conn.active_session() else {
         return Err(ErrorObject::from_code(
             ErrorCode::NotFound_,
@@ -138,7 +144,12 @@ async fn run_and_notify(
             let mode = shell.config.policy.sandbox_mode;
             execute_user_shell(&shell.config, mode, &command, cancel).await
         }
-        Err(failure) => UserShellOutcome::failed(failure.mode, failure.cwd, failure.code),
+        Err(failure) => UserShellOutcome::failed(
+            failure.mode,
+            failure.cwd,
+            ExecutionBackend::Host,
+            failure.code,
+        ),
     };
     // The connection shut the run down while it was in flight; the slot is
     // already gone, so this task must neither log a finish nor notify.
@@ -149,8 +160,13 @@ async fn run_and_notify(
         .exit_code
         .map_or_else(|| "-".to_owned(), |code| code.to_string());
     runtime.log.line(&format!(
-        "shell.audit kind=Finished turn=- origin=user_shell run={run_id} cwd={} exit={exit} duration_ms={}",
-        outcome.cwd, outcome.duration_ms,
+        "shell.audit kind=Finished turn=- origin=user_shell run={run_id} backend={} isolation={} started={} group_kill={} cwd={} exit={exit} duration_ms={}",
+        outcome.backend.as_str(),
+        outcome.isolation,
+        outcome.started,
+        outcome.group_kill.as_str(),
+        outcome.cwd,
+        outcome.duration_ms,
     ));
     let payload = json!({
         "session_id": session.to_string(),
@@ -164,6 +180,10 @@ async fn run_and_notify(
         "cancelled": outcome.cancelled,
         "denial": outcome.denial,
         "error": outcome.error,
+        "backend": outcome.backend.as_str(),
+        "isolation": outcome.isolation,
+        "group_kill": outcome.group_kill.as_str(),
+        "started": outcome.started,
     });
     let notice = NotificationEnvelope::daemon(
         "shell.user_finished",

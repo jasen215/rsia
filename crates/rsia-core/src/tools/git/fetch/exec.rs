@@ -168,7 +168,7 @@ pub(crate) async fn run_git(
     )
     .await
     .map_err(|error| match error {
-        ProcessError::Cancelled => RunError::Cancelled,
+        ProcessError::Cancelled { .. } => RunError::Cancelled,
         ProcessError::Spawn { detail } | ProcessError::Io { detail } => {
             RunError::Failed(GitFetchError::new(
                 GIT_FETCH_FAILED,

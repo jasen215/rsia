@@ -26,8 +26,8 @@ pub use service::{
     CLAIM_TTL_SECONDS, CronCreate, CronPrincipal, CronService, CronServiceDeps, CronUpdate,
 };
 pub use shell::{
-    SHELL_TERMINATE_GRACE_MS, SandboxGateway, SandboxShellExecutor, ShellExecutor, ShellRunOutcome,
-    ShellRunRequest, SystemSandboxGateway,
+    HostShellExecutor, SHELL_TERMINATE_GRACE_MS, SandboxGateway, SandboxShellExecutor,
+    ShellExecutor, ShellRunOutcome, ShellRunRequest, SystemSandboxGateway,
 };
 
 /// The hard cap on concurrent cron runs, whatever the config says.

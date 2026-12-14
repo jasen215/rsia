@@ -77,6 +77,7 @@ fn absent_optional_fields_do_not_change_the_existing_bytes() {
         can_remember: None,
         can_remember_session: None,
         display: None,
+        execution: None,
     };
     let json = serde_json::to_value(payload).expect("payload serializes");
     assert!(json.get("suggestions").is_none());

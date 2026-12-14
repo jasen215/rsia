@@ -6,7 +6,9 @@
 use rsia_core::domain::WorkspaceRoot;
 use rsia_core::permissions::WorkspaceWriteDefault;
 use rsia_core::sandbox::{DimensionState, NetworkEgress, ProbeReport};
-use rsia_core::tools::shell::{CommandPolicy, SandboxCapabilities, WriteApproval};
+use rsia_core::tools::shell::{
+    CommandPolicy, ExecutionBackend, SandboxCapabilities, ShellOrigin, WriteApproval,
+};
 use rsia_protocol::{RootMode, SandboxMode};
 
 /// The shell command policy derived from the frozen roots.
@@ -15,6 +17,9 @@ pub(super) fn command_policy(
     mode: SandboxMode,
     capabilities: SandboxCapabilities,
     workspace_write: WorkspaceWriteDefault,
+    execution: ExecutionBackend,
+    origin: ShellOrigin,
+    policy_paths: rsia_core::tools::shell::PolicyPathSet,
 ) -> CommandPolicy {
     let read = roots.iter().map(|root| root.path.clone()).collect();
     let write = roots
@@ -30,6 +35,12 @@ pub(super) fn command_policy(
     let mut policy = CommandPolicy::new(read, write, read_only);
     policy.capabilities = capabilities;
     policy.sandbox_mode = mode;
+    policy.execution = execution;
+    policy.origin = origin;
+    policy.policy_paths = policy_paths;
+    if execution == ExecutionBackend::Host {
+        policy.env_model = rsia_core::tools::shell::EnvModel::Inherit;
+    }
     policy.write_approval = match workspace_write {
         WorkspaceWriteDefault::Ask => WriteApproval::All,
         WorkspaceWriteDefault::Auto => WriteApproval::Bounded,
@@ -94,6 +105,7 @@ mod tests {
     use rsia_protocol::{BlobRef, SandboxMode, Timestamp};
 
     use super::{ProbeReport, command_policy, sandbox_capabilities};
+    use rsia_core::tools::shell::{ExecutionBackend, ShellOrigin};
 
     fn report_stub(dimensions: SandboxDimensions) -> ProbeReport {
         ProbeReport {
@@ -217,6 +229,9 @@ mod tests {
             SandboxMode::WorkspaceWrite,
             SandboxCapabilities::enforced(),
             WorkspaceWriteDefault::Ask,
+            ExecutionBackend::Process,
+            ShellOrigin::Agent,
+            rsia_core::tools::shell::PolicyPathSet::default(),
         );
         assert_eq!(policy.write_approval, WriteApproval::All);
         let policy = command_policy(
@@ -224,6 +239,9 @@ mod tests {
             SandboxMode::WorkspaceWrite,
             SandboxCapabilities::enforced(),
             WorkspaceWriteDefault::Auto,
+            ExecutionBackend::Process,
+            ShellOrigin::Agent,
+            rsia_core::tools::shell::PolicyPathSet::default(),
         );
         assert_eq!(policy.write_approval, WriteApproval::Bounded);
     }

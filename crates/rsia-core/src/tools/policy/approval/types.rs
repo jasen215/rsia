@@ -141,6 +141,8 @@ pub struct ApprovalRequest {
     /// The turn's frozen cwd, so a session grant is scoped to where it was
     /// made (spec 142 §3.5).
     pub cwd: PathBuf,
+    /// The executor this decision unlocks (spec 268 §6.1-§6.2).
+    pub execution: Option<rsia_protocol::ApprovalExecutionView>,
 }
 
 /// The answer an approver (or the system) finally reaches.

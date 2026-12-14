@@ -165,6 +165,7 @@ impl NetworkApprover for DaemonNetworkApprover {
                     target: host.to_owned(),
                 }),
                 cwd: PathBuf::new(),
+                execution: None,
             };
             let clock = DaemonPolicyClock {
                 clock: Arc::clone(&self.clock),

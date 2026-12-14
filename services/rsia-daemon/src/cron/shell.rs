@@ -14,18 +14,26 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
+use rsia_core::config::CronExecutionBackend;
 use rsia_core::domain::WorkspaceRoot;
+use rsia_core::process::lifecycle::GroupKill;
 use rsia_core::sandbox::{
     BRIDGE_SOCKET_ENV, Classified, GateOutcome, NetworkEgress, ProbeReport, ProxySession,
     SandboxBackend, SandboxConfig, SandboxService, classify, gate,
 };
-use rsia_core::tools::shell::SHELL_EXEC_ID as SHELL_TOOL_ID;
+use rsia_core::tools::shell::{
+    CommandExecutor, CommandPolicy, EnvModel, ExecRequest, ExecutionBackend, HostExecutor, Launch,
+    SHELL_EXEC_ID as SHELL_TOOL_ID, SandboxCapabilities, ShellError, ShellOrigin, ShellRequest,
+    evaluate,
+};
 use rsia_extension::{
     CallCtx, CancelToken, Limits, Sandbox, SandboxError, SandboxOrigin, SandboxOutput,
     SandboxRequest,
 };
 use rsia_protocol::{CronJobId, RootMode, SandboxMode, Timestamp};
 use rsia_storage::DataPaths;
+
+use crate::publication::ConfigService;
 
 use crate::sandbox_proxy::SandboxProxyRegistry;
 
@@ -69,10 +77,18 @@ pub struct ShellRunOutcome {
     pub duration_ms: u64,
     /// One short failure code, when the run did not complete ordinarily.
     pub error: Option<String>,
+    /// Which backend ran or would have run the command.
+    pub backend: ExecutionBackend,
+    /// The backend's isolation label.
+    pub isolation: &'static str,
+    /// What the termination attempt observed.
+    pub group_kill: GroupKill,
+    /// Whether a process was actually started.
+    pub started: bool,
 }
 
 impl ShellRunOutcome {
-    fn failure(code: &str) -> Self {
+    fn failure(backend: ExecutionBackend, code: &str) -> Self {
         Self {
             status: None,
             stdout: Vec::new(),
@@ -83,6 +99,10 @@ impl ShellRunOutcome {
             stderr_truncated: false,
             duration_ms: 0,
             error: Some(code.to_owned()),
+            backend,
+            isolation: backend.isolation(),
+            group_kill: GroupKill::Unobserved,
+            started: false,
         }
     }
 }
@@ -224,7 +244,7 @@ impl ShellExecutor for SandboxShellExecutor {
         Box::pin(async move {
             let prepared = match self.gateway.prepare(request.job_id).await {
                 Ok(prepared) => prepared,
-                Err(code) => return ShellRunOutcome::failure(&code),
+                Err(code) => return ShellRunOutcome::failure(ExecutionBackend::Process, &code),
             };
             let mut sandbox_request = shell_sandbox_request(&request.command, &prepared.cwd);
             if prepared.config.network_egress == NetworkEgress::Proxy
@@ -259,24 +279,210 @@ impl ShellExecutor for SandboxShellExecutor {
                     timed_out: true,
                     duration_ms,
                     error: Some("cron_shell_timeout".to_owned()),
-                    ..ShellRunOutcome::failure("cron_shell_timeout")
+                    backend: ExecutionBackend::Process,
+                    isolation: ExecutionBackend::Process.isolation(),
+                    group_kill: GroupKill::Ok,
+                    started: true,
+                    ..ShellRunOutcome::failure(ExecutionBackend::Process, "cron_shell_timeout")
                 },
                 Err(SandboxError::Cancelled) => ShellRunOutcome {
                     duration_ms,
-                    ..ShellRunOutcome::failure("cancelled")
+                    backend: ExecutionBackend::Process,
+                    isolation: ExecutionBackend::Process.isolation(),
+                    group_kill: GroupKill::Unobserved,
+                    started: true,
+                    ..ShellRunOutcome::failure(ExecutionBackend::Process, "cancelled")
                 },
                 Err(SandboxError::SandboxUnavailable)
                 | Err(SandboxError::ProxyUnavailable)
                 | Err(SandboxError::ProxyFailure) => ShellRunOutcome {
                     duration_ms,
-                    ..ShellRunOutcome::failure("sandbox_unavailable")
+                    backend: ExecutionBackend::Process,
+                    isolation: ExecutionBackend::Process.isolation(),
+                    ..ShellRunOutcome::failure(ExecutionBackend::Process, "sandbox_unavailable")
                 },
                 Err(SandboxError::InternalError) => ShellRunOutcome {
                     duration_ms,
-                    ..ShellRunOutcome::failure("sandbox_internal")
+                    backend: ExecutionBackend::Process,
+                    isolation: ExecutionBackend::Process.isolation(),
+                    ..ShellRunOutcome::failure(ExecutionBackend::Process, "sandbox_internal")
                 },
             }
         })
+    }
+}
+
+/// The host-backed cron executor (spec 268 §7).
+///
+/// The unattended policy is read from the published snapshot on every run, so
+/// an operator can change the allow and deny lists without a restart. A host
+/// run requires an explicit allowlist; an empty list fails closed rather than
+/// inheriting the interactive agent's safe set.
+pub struct HostShellExecutor {
+    paths: DataPaths,
+    config: Arc<ConfigService>,
+    host_processes: Option<Arc<rsia_core::process::identity::IdentityRegistry>>,
+}
+
+impl HostShellExecutor {
+    /// Build the executor over the daemon's data paths and published config.
+    #[must_use]
+    pub fn new(
+        paths: DataPaths,
+        config: Arc<ConfigService>,
+        host_processes: Option<Arc<rsia_core::process::identity::IdentityRegistry>>,
+    ) -> Self {
+        Self {
+            paths,
+            config,
+            host_processes,
+        }
+    }
+
+    fn shell_config(&self) -> rsia_core::config::CronShellConfig {
+        self.config
+            .snapshot()
+            .0
+            .deployment
+            .cron
+            .clone()
+            .unwrap_or_default()
+            .shell
+    }
+}
+
+impl ShellExecutor for HostShellExecutor {
+    fn run<'a>(
+        &'a self,
+        request: ShellRunRequest,
+    ) -> Pin<Box<dyn Future<Output = ShellRunOutcome> + Send + 'a>> {
+        Box::pin(async move {
+            let shell = self.shell_config();
+            // The backend is a cold setting: a run that reaches this executor
+            // must be host. An explicit process choice never falls back here,
+            // and this executor never silently becomes the process path.
+            if shell.execution != CronExecutionBackend::Host {
+                return ShellRunOutcome::failure(ExecutionBackend::Host, "sandbox_unavailable");
+            }
+            if shell.allow_commands.is_empty() {
+                return ShellRunOutcome::failure(ExecutionBackend::Host, "cron_policy_missing");
+            }
+            let cwd = self.paths.root.clone();
+            let mut policy = CommandPolicy::new(vec![cwd.clone()], vec![cwd.clone()], Vec::new());
+            policy.allowed_commands = shell.allow_commands;
+            policy.forbidden_commands = shell.deny_commands;
+            policy.require_approval_for_unknown = true;
+            policy.capabilities = SandboxCapabilities::host();
+            policy.sandbox_mode = SandboxMode::WorkspaceWrite;
+            policy.execution = ExecutionBackend::Host;
+            policy.origin = ShellOrigin::Cron;
+            policy.env_model = EnvModel::Inherit;
+            let home =
+                std::env::var_os("HOME").map_or_else(|| cwd.clone(), std::path::PathBuf::from);
+            policy.policy_paths =
+                rsia_core::tools::shell::PolicyPathSet::from_environment(&cwd, &home);
+            let timeout_ms = u64::from(request.timeout_seconds).saturating_mul(1_000);
+            let command_text = request.command;
+            let shell_request = ShellRequest {
+                argv: None,
+                command: Some(command_text.clone()),
+                cwd: None,
+                timeout_ms: Some(timeout_ms),
+                escalate: None,
+            };
+            let mut plan = match evaluate(&shell_request, &policy, &cwd, None) {
+                Ok(plan) => plan,
+                Err(ShellError::Blocked { .. } | ShellError::Forbidden { .. }) => {
+                    return denied_outcome("cron_policy_denied");
+                }
+                Err(_) => {
+                    return ShellRunOutcome::failure(ExecutionBackend::Host, "internal_error");
+                }
+            };
+            if !matches!(plan.verdict.level, rsia_core::tools::shell::RiskLevel::Safe) {
+                return denied_outcome("cron_policy_denied");
+            }
+            // A cron payload is a shell string by contract, not argv-first.
+            // Classification runs over the parsed words; execution always
+            // goes through `sh -c` so quoting and expansion keep working.
+            plan.launch = Launch::Shell {
+                shell: PathBuf::from("/bin/sh"),
+                command: command_text,
+            };
+            let executor = HostExecutor::new(
+                SHELL_TERMINATE_GRACE_MS,
+                self.host_processes.as_ref().map(Arc::clone),
+            );
+            let started = Instant::now();
+            match executor
+                .execute(
+                    ExecRequest {
+                        plan,
+                        capture_max_bytes: request.capture_max_bytes,
+                        git_author: None,
+                        client_env: None,
+                        grace_ms: SHELL_TERMINATE_GRACE_MS,
+                        identity_registry: self.host_processes.as_ref().map(Arc::clone),
+                    },
+                    request.cancel,
+                )
+                .await
+            {
+                Ok(capture) => {
+                    let duration_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    ShellRunOutcome {
+                        status: Some(capture.status),
+                        stdout: capture.stdout.tail,
+                        stderr: capture.stderr.tail,
+                        timed_out: capture.timed_out,
+                        denied: false,
+                        stdout_truncated: capture.stdout.truncated,
+                        stderr_truncated: capture.stderr.truncated,
+                        duration_ms,
+                        error: capture.timed_out.then(|| "cron_shell_timeout".to_owned()),
+                        backend: ExecutionBackend::Host,
+                        isolation: ExecutionBackend::Host.isolation(),
+                        group_kill: capture.group_kill,
+                        started: capture.started,
+                    }
+                }
+                Err(ShellError::Cancelled) => ShellRunOutcome {
+                    duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    backend: ExecutionBackend::Host,
+                    isolation: ExecutionBackend::Host.isolation(),
+                    group_kill: GroupKill::Unobserved,
+                    started: true,
+                    ..ShellRunOutcome::failure(ExecutionBackend::Process, "cancelled")
+                },
+                Err(ShellError::ToolTimeout { .. }) => ShellRunOutcome {
+                    status: Some(124),
+                    timed_out: true,
+                    duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    backend: ExecutionBackend::Host,
+                    isolation: ExecutionBackend::Host.isolation(),
+                    group_kill: GroupKill::Ok,
+                    started: true,
+                    ..ShellRunOutcome::failure(ExecutionBackend::Process, "cron_shell_timeout")
+                },
+                Err(ShellError::Spawn { .. }) => ShellRunOutcome {
+                    duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    ..ShellRunOutcome::failure(ExecutionBackend::Host, "spawn_failed")
+                },
+                Err(_) => ShellRunOutcome {
+                    duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    ..ShellRunOutcome::failure(ExecutionBackend::Host, "internal_error")
+                },
+            }
+        })
+    }
+}
+
+/// A policy refusal that never started a process.
+fn denied_outcome(code: &str) -> ShellRunOutcome {
+    ShellRunOutcome {
+        denied: true,
+        ..ShellRunOutcome::failure(ExecutionBackend::Host, code)
     }
 }
 
@@ -334,6 +540,10 @@ fn outcome_from_output(
         stderr_truncated,
         duration_ms,
         error: None,
+        backend: ExecutionBackend::Process,
+        isolation: ExecutionBackend::Process.isolation(),
+        group_kill: GroupKill::Ok,
+        started: true,
     };
     match classify(prepared.report.selected, output.status, &output.stderr) {
         Classified::RunnerFault { .. } => outcome.error = Some("sandbox_unavailable".to_owned()),

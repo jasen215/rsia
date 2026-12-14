@@ -20,9 +20,11 @@ use super::containment::bounded;
 use super::error::ShellError;
 use super::exec::{CommandExecutor, ExecRequest, SandboxRebinder};
 use super::policy::evaluate;
+use super::policy_paths::{PolicyIntegrity, PolicyIntegrityState};
 use super::provider::SHELL_MAX_OUTPUT_BYTES;
 use super::types::{
-    CommandPolicy, MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES, RULESET_V2, ShellRequest,
+    CommandPolicy, ExecutionBackend, MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES,
+    RULESET_V2, RiskLevel, ShellOrigin, ShellRequest,
 };
 
 /// Everything one `shell.exec` call needs.
@@ -46,6 +48,12 @@ pub struct ShellToolConfig {
     pub git_author: Option<GitAuthor>,
     /// The client environment of the session this tool serves.
     pub client_env: Option<rsia_extension::ClientEnv>,
+    /// Where this tool's calls originate.
+    pub origin: ShellOrigin,
+    /// Which backend runs this tool's calls.
+    pub execution: ExecutionBackend,
+    /// The policy baseline the daemon checked before execution.
+    pub policy_integrity: Option<Arc<dyn PolicyIntegrity>>,
 }
 
 /// The fixed model-facing copy for a sandbox denial (spec 53 §4.5 item 24).
@@ -91,6 +99,10 @@ pub struct ShellOutcome {
     pub denied_hosts: Vec<String>,
     /// The processed merged output.
     pub output: String,
+    /// Which backend ran the command.
+    pub backend: &'static str,
+    /// The backend's isolation label.
+    pub isolation: &'static str,
     /// The verdict summary.
     pub risk: RiskSummary,
 }
@@ -106,6 +118,23 @@ pub struct RiskSummary {
     pub rule_ids: Vec<String>,
 }
 
+/// Returns the changed policy paths, if the baseline moved or is unusable.
+///
+/// An unreadable baseline is treated as a change: a check that cannot prove
+/// the policy is unchanged must fail closed.
+pub fn changed_policy_paths(integrity: Option<&dyn PolicyIntegrity>) -> Option<Vec<String>> {
+    match integrity?.check() {
+        PolicyIntegrityState::Unchanged => None,
+        PolicyIntegrityState::Changed(paths) => Some(
+            paths
+                .into_iter()
+                .map(|path| path.path.to_string_lossy().into_owned())
+                .collect(),
+        ),
+        PolicyIntegrityState::Unavailable(_) => Some(Vec::new()),
+    }
+}
+
 /// Runs one `shell.exec` call.
 pub fn execute_shell<'a>(
     config: &'a ShellToolConfig,
@@ -114,12 +143,38 @@ pub fn execute_shell<'a>(
     ctx: &'a CallCtx<'_>,
 ) -> SeamFuture<'a, Result<ToolResult, ToolError>> {
     Box::pin(async move {
+        if let Some(changed) = changed_policy_paths(config.policy_integrity.as_deref()) {
+            config.audit.record(ShellAuditEvent {
+                kind: ShellAuditKind::PolicyChanged,
+                origin: config.origin,
+                backend: config.execution,
+                isolation: config.execution.isolation().to_owned(),
+                approval: super::audit::ApprovalDisclosure::NotRequired,
+                started: false,
+                group_kill: crate::process::lifecycle::GroupKill::Unobserved,
+                policy_writes: changed,
+                run_id: None,
+                level: RiskLevel::Deny,
+                ruleset: RULESET_V2.to_owned(),
+                rule_ids: vec!["shell.policy.changed".to_owned()],
+                fingerprint: fingerprint(&args, &config.cwd, RULESET_V2),
+            });
+            return Ok(ShellError::PolicyChanged.into_tool_result(call_id));
+        }
         let deadline = (ctx.limits.timeout_ms != u64::MAX).then_some(ctx.limits.timeout_ms);
         let plan = match evaluate(&args, &config.policy, &config.cwd, deadline) {
             Ok(plan) => plan,
             Err(ShellError::Blocked { verdict }) => {
                 config.audit.record(ShellAuditEvent {
                     kind: ShellAuditKind::Blocked,
+                    origin: config.origin,
+                    backend: config.execution,
+                    isolation: config.execution.isolation().to_owned(),
+                    approval: super::audit::ApprovalDisclosure::NotRequired,
+                    started: false,
+                    group_kill: crate::process::lifecycle::GroupKill::Unobserved,
+                    policy_writes: Vec::new(),
+                    run_id: None,
                     level: verdict.level,
                     ruleset: verdict.ruleset.clone(),
                     rule_ids: verdict.rule_ids(),
@@ -133,6 +188,14 @@ pub fn execute_shell<'a>(
 
         config.audit.record(ShellAuditEvent {
             kind: ShellAuditKind::Executed,
+            origin: config.origin,
+            backend: config.execution,
+            isolation: config.execution.isolation().to_owned(),
+            approval: super::audit::ApprovalDisclosure::NotRequired,
+            started: true,
+            group_kill: crate::process::lifecycle::GroupKill::Ok,
+            policy_writes: plan.policy_writes.clone(),
+            run_id: None,
             level: plan.verdict.level,
             ruleset: plan.verdict.ruleset.clone(),
             rule_ids: plan.verdict.rule_ids(),
@@ -152,6 +215,8 @@ pub fn execute_shell<'a>(
                     capture_max_bytes: MAX_CAPTURE_BYTES_PER_STREAM,
                     git_author: config.git_author.clone(),
                     client_env: config.client_env.clone(),
+                    grace_ms: super::exec::SIGTERM_GRACE_MS,
+                    identity_registry: None,
                 },
                 ctx.cancel.clone(),
             )
@@ -181,6 +246,8 @@ pub fn execute_shell<'a>(
             exit_code: capture.status,
             timed_out: capture.timed_out,
             duration_ms: capture.duration_ms,
+            backend: capture.backend.as_str(),
+            isolation: capture.backend.isolation(),
             denied: capture.denied,
             denial: capture.denied.then(|| {
                 let base = if capture.denial_reason == Some(super::exec::DenialReason::ProxyDenied)

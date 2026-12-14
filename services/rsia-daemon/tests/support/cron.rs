@@ -16,6 +16,7 @@ use std::time::Duration;
 use rsia_core::config::CronConfig;
 use rsia_core::cron::{CRON_TOOL_IDS, CRON_TOOL_NAMES};
 use rsia_core::domain::SessionStatus;
+use rsia_core::tools::shell::ExecutionBackend;
 use rsia_core::turn::{Clock, SystemClock};
 use rsia_core::{EventStore, StorageError};
 use rsia_daemon::channel::service::ChannelService;
@@ -347,6 +348,10 @@ fn cancelled_shell_outcome() -> ShellRunOutcome {
         stderr_truncated: false,
         duration_ms: 1,
         error: Some("cancelled".to_owned()),
+        backend: ExecutionBackend::Host,
+        isolation: "none",
+        group_kill: rsia_core::process::lifecycle::GroupKill::Unobserved,
+        started: true,
     }
 }
 
@@ -363,6 +368,10 @@ pub fn shell_outcome(status: i32, stdout: &str, stderr: &str) -> ShellRunOutcome
         stderr_truncated: false,
         duration_ms: 1,
         error: None,
+        backend: ExecutionBackend::Host,
+        isolation: "none",
+        group_kill: rsia_core::process::lifecycle::GroupKill::Ok,
+        started: true,
     }
 }
 
@@ -810,6 +819,7 @@ impl CronHarness {
                     Arc::new(SystemClock),
                 )),
                 sandbox: Arc::clone(&fixture.sandbox),
+                host_probe: "unavailable: test".to_owned(),
                 sandbox_proxy: Arc::clone(&fixture.sandbox_proxy),
                 secrets: Arc::clone(&fixture.secrets),
                 oauth: Arc::new(rsia_provider::oauth::OAuthTokenManager::disabled()),

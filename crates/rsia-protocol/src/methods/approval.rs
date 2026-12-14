@@ -145,6 +145,24 @@ pub struct ApprovalRequestedPayload {
     /// The operation type and target for the approval surface (spec 45.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<ApprovalDisplayView>,
+    /// Which executor would run the approved call (spec 268 §6.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ApprovalExecutionView>,
+}
+
+/// The executor an approval would unlock, without its configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalExecutionView {
+    /// `host` or `process`.
+    pub backend: String,
+    /// `none`, or the isolation the process backend provides.
+    pub isolation: String,
+    /// The uid the call runs as, when the backend names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    /// The gid the call runs as, when the backend names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gid: Option<u32>,
 }
 
 impl ApprovalRequestedPayload {

@@ -17,8 +17,10 @@ use super::policy::evaluate;
 use super::provider::SHELL_MAX_OUTPUT_BYTES;
 use super::tool::ShellToolConfig;
 use super::types::{
-    MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES, RULESET_V2, ShellRequest,
+    ExecutionBackend, MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES, RULESET_V2,
+    ShellRequest,
 };
+use crate::process::lifecycle::GroupKill;
 use crate::tools::output::process;
 
 /// The short denial sentence a user shell card shows.
@@ -48,12 +50,25 @@ pub struct UserShellOutcome {
     pub denial: Option<String>,
     /// The frozen error code spelling, when the run failed.
     pub error: Option<&'static str>,
+    /// Which backend ran or would have run the command.
+    pub backend: ExecutionBackend,
+    /// The backend's isolation label.
+    pub isolation: &'static str,
+    /// What the termination attempt observed.
+    pub group_kill: GroupKill,
+    /// Whether a process was actually started.
+    pub started: bool,
 }
 
 impl UserShellOutcome {
     /// A minimal failure outcome for callers that fail before execution.
     #[must_use]
-    pub fn failed(mode: SandboxMode, cwd: impl Into<String>, error: &'static str) -> Self {
+    pub fn failed(
+        mode: SandboxMode,
+        cwd: impl Into<String>,
+        backend: ExecutionBackend,
+        error: &'static str,
+    ) -> Self {
         Self {
             exit_code: None,
             duration_ms: 0,
@@ -64,6 +79,10 @@ impl UserShellOutcome {
             cancelled: false,
             denial: None,
             error: Some(error),
+            backend,
+            isolation: backend.isolation(),
+            group_kill: GroupKill::Unobserved,
+            started: false,
         }
     }
 }
@@ -83,11 +102,39 @@ pub async fn execute_user_shell(
         escalate: None,
     };
     let cwd = config.cwd.display().to_string();
+    // A user shell is the operator's own action: a moved baseline is recorded,
+    // not turned into a refusal. The next agent call fails closed on the same
+    // change.
+    if let Some(changed) = super::tool::changed_policy_paths(config.policy_integrity.as_deref()) {
+        config.audit.record(ShellAuditEvent {
+            kind: ShellAuditKind::PolicyChanged,
+            origin: config.origin,
+            backend: config.execution,
+            isolation: config.execution.isolation().to_owned(),
+            approval: super::audit::ApprovalDisclosure::NotRequired,
+            started: false,
+            group_kill: crate::process::lifecycle::GroupKill::Unobserved,
+            policy_writes: changed,
+            run_id: None,
+            level: super::types::RiskLevel::Deny,
+            ruleset: RULESET_V2.to_owned(),
+            rule_ids: vec!["shell.policy.changed".to_owned()],
+            fingerprint: fingerprint(&request, &config.cwd, RULESET_V2),
+        });
+    }
     let plan = match evaluate(&request, &config.policy, &config.cwd, None) {
         Ok(plan) => plan,
         Err(ShellError::Blocked { verdict }) => {
             config.audit.record(ShellAuditEvent {
                 kind: ShellAuditKind::Blocked,
+                origin: config.origin,
+                backend: config.execution,
+                isolation: config.execution.isolation().to_owned(),
+                approval: super::audit::ApprovalDisclosure::NotRequired,
+                started: false,
+                group_kill: crate::process::lifecycle::GroupKill::Unobserved,
+                policy_writes: Vec::new(),
+                run_id: None,
                 level: verdict.level,
                 ruleset: verdict.ruleset.clone(),
                 rule_ids: verdict.rule_ids(),
@@ -100,21 +147,31 @@ pub async fn execute_user_shell(
             return UserShellOutcome {
                 denial: Some(denial),
                 error: Some("command_blocked"),
-                ..UserShellOutcome::failed(mode, cwd, "command_blocked")
+                ..UserShellOutcome::failed(mode, cwd, config.execution, "command_blocked")
             };
         }
         Err(ShellError::Forbidden { message }) => {
             return UserShellOutcome {
                 denial: Some(message),
                 error: Some("forbidden"),
-                ..UserShellOutcome::failed(mode, cwd, "forbidden")
+                ..UserShellOutcome::failed(mode, cwd, config.execution, "forbidden")
             };
         }
-        Err(_) => return UserShellOutcome::failed(mode, cwd, "internal_error"),
+        Err(_) => {
+            return UserShellOutcome::failed(mode, cwd, config.execution, "internal_error");
+        }
     };
 
     config.audit.record(ShellAuditEvent {
         kind: ShellAuditKind::Executed,
+        origin: config.origin,
+        backend: config.execution,
+        isolation: config.execution.isolation().to_owned(),
+        approval: super::audit::ApprovalDisclosure::NotRequired,
+        started: true,
+        group_kill: crate::process::lifecycle::GroupKill::Ok,
+        policy_writes: plan.policy_writes.clone(),
+        run_id: None,
         level: plan.verdict.level,
         ruleset: plan.verdict.ruleset.clone(),
         rule_ids: plan.verdict.rule_ids(),
@@ -131,6 +188,8 @@ pub async fn execute_user_shell(
                 // A `!` command belongs to the human: agent identity never applies.
                 git_author: None,
                 client_env: config.client_env.clone(),
+                grace_ms: super::exec::SIGTERM_GRACE_MS,
+                identity_registry: None,
             },
             cancel,
         )
@@ -138,7 +197,8 @@ pub async fn execute_user_shell(
     {
         Ok(capture) => capture,
         Err(error) => {
-            let mut outcome = UserShellOutcome::failed(mode, cwd, map_exec_error(&error));
+            let mut outcome =
+                UserShellOutcome::failed(mode, cwd, config.execution, map_exec_error(&error));
             outcome.duration_ms = elapsed_ms(started);
             if error == ShellError::Cancelled {
                 outcome.cancelled = true;
@@ -160,6 +220,10 @@ pub async fn execute_user_shell(
         cancelled: false,
         denial: None,
         error: None,
+        backend: capture.backend,
+        isolation: capture.backend.isolation(),
+        group_kill: capture.group_kill,
+        started: capture.started,
     };
 
     if merged.raw.contains(&0) {
@@ -197,11 +261,13 @@ fn map_exec_error(error: &ShellError) -> &'static str {
     match error {
         ShellError::ToolTimeout { .. } => "timeout",
         ShellError::SandboxUnavailable
+        | ShellError::ExecutionBackendUnavailable { .. }
         | ShellError::SandboxProxyUnavailable
         | ShellError::SandboxProxyFailure => "sandbox_unavailable",
         ShellError::Spawn { .. } => "spawn_failed",
         ShellError::Io { .. } | ShellError::Internal { .. } => "internal_error",
         ShellError::Forbidden { .. } => "forbidden",
+        ShellError::PolicyChanged => "policy_changed",
         ShellError::InvalidParams { .. }
         | ShellError::Blocked { .. }
         | ShellError::ApprovalDenied

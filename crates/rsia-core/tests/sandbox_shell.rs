@@ -126,6 +126,7 @@ fn plan() -> Plan {
         unwrapped: None,
         paths: Vec::new(),
         destructive_targets: Vec::new(),
+        policy_writes: Vec::new(),
     }
 }
 
@@ -141,6 +142,8 @@ async fn run(
                 capture_max_bytes: TEST_CAPTURE_CEILING,
                 git_author: None,
                 client_env: None,
+                grace_ms: 2_000,
+                identity_registry: None,
             },
             cancel,
         )

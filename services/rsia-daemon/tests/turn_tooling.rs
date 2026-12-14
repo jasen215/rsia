@@ -216,11 +216,6 @@ impl Harness {
         )
     }
 
-    /// A harness whose frozen turn carries `policy`.
-    fn with_approval_policy(policy: ApprovalPolicy) -> Self {
-        Self::from_default_input(policy, false)
-    }
-
     /// A harness whose approvals route to `key`'s channel conversation.
     fn with_approval_key(mut self, key: ConversationKey) -> Self {
         self.approval_key = Some(key);
@@ -242,6 +237,36 @@ impl Harness {
     /// A harness whose shell calls need no approval prompt.
     fn shell_harness(block_sandbox: bool) -> Self {
         Self::from_default_input(ApprovalPolicy::Never, block_sandbox)
+    }
+
+    /// A harness for a channel-originated turn: no local operator.
+    fn remote_shell_harness(block_sandbox: bool) -> Self {
+        Self::remote_with_approval_policy_and_sandbox(ApprovalPolicy::Never, block_sandbox)
+    }
+
+    /// A harness for a channel-originated turn under `policy`: the sandbox
+    /// path stays in use because only a local operator reaches the host.
+    fn remote_with_approval_policy(policy: ApprovalPolicy) -> Self {
+        Self::remote_with_approval_policy_and_sandbox(policy, false)
+    }
+
+    fn remote_with_approval_policy_and_sandbox(
+        policy: ApprovalPolicy,
+        block_sandbox: bool,
+    ) -> Self {
+        let mut input = default_input();
+        input.tools.sort_by(|left, right| left.id.cmp(&right.id));
+        input.approval_policy = policy;
+        input.local_operator = false;
+        Self::from_input_with(
+            vec![
+                Capability::FsRead,
+                Capability::FsWrite,
+                Capability::CodeExecute,
+            ],
+            input,
+            block_sandbox,
+        )
     }
 
     /// A harness whose frozen turn limits cap `tool_calls`.
@@ -364,6 +389,7 @@ impl Harness {
                 leases: &self.leases,
                 lease_holder: fixture.build.context.session_id(),
                 approval_root: fixture.build.context.session_id(),
+                host_processes: None,
                 approval_anchor: None,
                 parent_tool_policy_hash: fixture.build.context.tool_policy_hash().clone(),
                 write_locks: &self.write_locks,
@@ -1227,7 +1253,7 @@ async fn the_tool_calls_budget_charges_before_dispatch() {
 
 #[tokio::test]
 async fn the_sandbox_is_prepared_once_and_used_for_shell() {
-    let harness = Harness::shell_harness(false);
+    let harness = Harness::remote_shell_harness(false);
     let workspace = harness.workspace();
     let tooling = harness.build().await.expect("tooling builds");
     assert_eq!(harness.sandbox.probe_count(), 1, "one prepare per turn");
@@ -1264,6 +1290,38 @@ async fn the_sandbox_is_prepared_once_and_used_for_shell() {
     );
 }
 
+#[tokio::test]
+async fn a_local_agent_turn_uses_the_host_backend() {
+    let harness = Harness::shell_harness(true);
+    let workspace = harness.workspace();
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+    let inv = invocation(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({"argv": ["printf", "host"], "cwd": workspace.to_string_lossy()}),
+    );
+
+    let outcome = tooling.invoke(&inv, &abort).await;
+    let result = match outcome {
+        ToolGateOutcome::Executed(result) => result,
+        other => panic!("expected Executed, got {other:?}"),
+    };
+    let payload: Value = serde_json::from_str(&result.output).expect("the shell result is JSON");
+    assert_eq!(payload["exit_code"], json!(0), "{}", result.output);
+    harness.fixture.log.flush();
+    let text = std::fs::read_to_string(harness.fixture.log.path()).unwrap_or_default();
+    assert!(
+        text.lines()
+            .any(|line| line.contains("shell.audit kind=Executed")
+                && line.contains("backend=host")
+                && line.contains("isolation=none")),
+        "the host audit line is missing: {text}"
+    );
+}
+
 /// Counts daemon-log lines recording one shell audit kind.
 fn shell_audit_count(harness: &Harness, kind: &str) -> usize {
     harness.fixture.log.flush();
@@ -1275,7 +1333,7 @@ fn shell_audit_count(harness: &Harness, kind: &str) -> usize {
 
 #[tokio::test]
 async fn an_unavailable_sandbox_never_falls_back_to_the_host() {
-    let harness = Harness::shell_harness(true);
+    let harness = Harness::remote_shell_harness(true);
     let workspace = harness.workspace();
     let tooling = harness.build().await.expect("tooling builds");
     let ctx = harness.fixture.build.context.as_ref();
@@ -1435,12 +1493,8 @@ fn todo_event_count(harness: &Harness) -> usize {
 
 #[tokio::test]
 async fn an_ask_proxy_turn_installs_and_clears_its_network_approver() {
-    let harness = Harness::new(vec![
-        Capability::FsRead,
-        Capability::FsWrite,
-        Capability::CodeExecute,
-    ])
-    .with_on_denied(NetworkOnDenied::Ask);
+    let harness = Harness::remote_with_approval_policy(ApprovalPolicy::Ask)
+        .with_on_denied(NetworkOnDenied::Ask);
     let session = harness.fixture.build.context.session_id();
     // Without a registered approver the turn's route is `Unavailable`, so the
     // proxy stays without an approver. Register one to exercise the turn-level
@@ -1468,8 +1522,8 @@ fn conversation_key() -> ConversationKey {
 
 #[tokio::test]
 async fn a_never_profile_does_not_install_the_network_approver() {
-    let harness =
-        Harness::with_approval_policy(ApprovalPolicy::Never).with_on_denied(NetworkOnDenied::Ask);
+    let harness = Harness::remote_with_approval_policy(ApprovalPolicy::Never)
+        .with_on_denied(NetworkOnDenied::Ask);
     let session = harness.fixture.build.context.session_id();
     harness.approvals.router().register_approver(session, 1);
     let _tooling = harness.build().await.expect("tooling builds");
@@ -1482,8 +1536,8 @@ async fn a_never_profile_does_not_install_the_network_approver() {
 
 #[tokio::test]
 async fn an_always_profile_installs_the_network_approver() {
-    let harness =
-        Harness::with_approval_policy(ApprovalPolicy::Always).with_on_denied(NetworkOnDenied::Ask);
+    let harness = Harness::remote_with_approval_policy(ApprovalPolicy::Always)
+        .with_on_denied(NetworkOnDenied::Ask);
     let session = harness.fixture.build.context.session_id();
     harness.approvals.router().register_approver(session, 1);
     let _tooling = harness.build().await.expect("tooling builds");
@@ -1496,7 +1550,7 @@ async fn an_always_profile_installs_the_network_approver() {
 
 #[tokio::test]
 async fn never_on_a_channel_route_installs_no_approver() {
-    let harness = Harness::with_approval_policy(ApprovalPolicy::Never)
+    let harness = Harness::remote_with_approval_policy(ApprovalPolicy::Never)
         .with_on_denied(NetworkOnDenied::Ask)
         .with_approval_key(conversation_key());
     let session = harness.fixture.build.context.session_id();
@@ -1510,7 +1564,7 @@ async fn never_on_a_channel_route_installs_no_approver() {
 
 #[tokio::test]
 async fn a_turn_without_a_proxy_handle_installs_nothing() {
-    let harness = Harness::with_approval_policy(ApprovalPolicy::Ask);
+    let harness = Harness::remote_with_approval_policy(ApprovalPolicy::Ask);
     let session = harness.fixture.build.context.session_id();
     harness.approvals.router().register_approver(session, 1);
     let _tooling = harness.build().await.expect("tooling builds");
@@ -1519,8 +1573,8 @@ async fn a_turn_without_a_proxy_handle_installs_nothing() {
 
 #[tokio::test]
 async fn an_unavailable_route_at_turn_start_installs_no_approver() {
-    let harness =
-        Harness::with_approval_policy(ApprovalPolicy::Ask).with_on_denied(NetworkOnDenied::Ask);
+    let harness = Harness::remote_with_approval_policy(ApprovalPolicy::Ask)
+        .with_on_denied(NetworkOnDenied::Ask);
     let session = harness.fixture.build.context.session_id();
     // No approver is registered, so `group::approval_route` freezes
     // `Unavailable` for this turn.
@@ -1534,7 +1588,7 @@ async fn an_unavailable_route_at_turn_start_installs_no_approver() {
 
 #[tokio::test]
 async fn an_ask_profile_on_a_channel_route_installs_the_approver() {
-    let harness = Harness::with_approval_policy(ApprovalPolicy::Ask)
+    let harness = Harness::remote_with_approval_policy(ApprovalPolicy::Ask)
         .with_on_denied(NetworkOnDenied::Ask)
         .with_approval_key(conversation_key());
     let session = harness.fixture.build.context.session_id();
@@ -1548,7 +1602,7 @@ async fn an_ask_profile_on_a_channel_route_installs_the_approver() {
 
 #[tokio::test]
 async fn an_unattended_cron_turn_installs_no_network_approver() {
-    let harness = Harness::with_approval_policy(ApprovalPolicy::Ask)
+    let harness = Harness::remote_with_approval_policy(ApprovalPolicy::Ask)
         .with_on_denied(NetworkOnDenied::Ask)
         .with_cron_origin(true);
     let session = harness.fixture.build.context.session_id();
@@ -1594,8 +1648,9 @@ async fn each_build_uses_the_sandbox_snapshot_it_is_given() {
         }),
         ..SandboxConfig::default()
     };
-    let direct = Harness::shell_harness(false).with_sandbox_snapshot(SandboxConfig::default());
-    let proxy = Harness::with_approval_policy(ApprovalPolicy::Ask)
+    let direct =
+        Harness::remote_shell_harness(false).with_sandbox_snapshot(SandboxConfig::default());
+    let proxy = Harness::remote_with_approval_policy(ApprovalPolicy::Ask)
         .with_sandbox_snapshot(proxy_config.clone());
 
     let direct_session = direct.fixture.build.context.session_id();

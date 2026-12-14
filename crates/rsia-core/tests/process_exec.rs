@@ -68,5 +68,5 @@ async fn cancellation_is_reported_and_the_child_does_not_survive() {
     });
     let mut command = sh("sleep 60");
     let result = run(&mut command, 5_000, cancel, 1024, 2_000).await;
-    assert!(matches!(result, Err(ProcessError::Cancelled)));
+    assert!(matches!(result, Err(ProcessError::Cancelled { .. })));
 }
