@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use rsia_core::{EventStore, StorageError};
 use rsia_protocol::{Event, EventId};
-use rsia_storage::{EventIndex, LogLocation};
-use support::events::{reset, session, store};
+use rsia_storage::{EventIndex, LogLocation, SegmentPolicy};
+use support::events::{reset, session, store, store_with_policy};
 use support::temp_dir;
 
 #[derive(Debug, Default)]
@@ -71,18 +71,24 @@ fn an_index_failure_does_not_fail_the_append() {
 #[test]
 fn offsets_reset_at_each_segment_boundary() {
     let dir = temp_dir();
-    let store = store(dir.path());
-    for seq in 1..=8_193 {
+    let store = store_with_policy(
+        dir.path(),
+        SegmentPolicy {
+            max_events: 2,
+            max_bytes: 32 * 1024 * 1024,
+        },
+    );
+    for seq in 1..=5 {
         store.append(reset(seq)).unwrap();
     }
 
     let page = store.replay_page(session(), 1, 20_000).unwrap();
-    assert_eq!(page.entries.len(), 8_193);
+    assert_eq!(page.entries.len(), 5);
     assert_eq!(page.torn_path, None);
 
-    // The last entry of segment 1 (seq 8192) sits at a non-zero offset.
-    let segment_one_last = &page.entries[8_191];
-    assert_eq!(segment_one_last.event.seq, 8_192);
+    // Segment 1 holds seq 1 and 2: the last line sits at a non-zero offset.
+    let segment_one_last = &page.entries[1];
+    assert_eq!(segment_one_last.event.seq, 2);
     assert!(
         segment_one_last
             .location
@@ -91,9 +97,9 @@ fn offsets_reset_at_each_segment_boundary() {
     );
     assert!(segment_one_last.location.offset > 0);
 
-    // The first entry of segment 2 (seq 8193) starts a fresh file at offset 0.
-    let segment_two_first = &page.entries[8_192];
-    assert_eq!(segment_two_first.event.seq, 8_193);
+    // Every later segment starts a fresh file at offset 0.
+    let segment_two_first = &page.entries[2];
+    assert_eq!(segment_two_first.event.seq, 3);
     assert!(
         segment_two_first
             .location
@@ -101,4 +107,14 @@ fn offsets_reset_at_each_segment_boundary() {
             .ends_with("events-000002.jsonl")
     );
     assert_eq!(segment_two_first.location.offset, 0);
+
+    let segment_three_first = &page.entries[4];
+    assert_eq!(segment_three_first.event.seq, 5);
+    assert!(
+        segment_three_first
+            .location
+            .path
+            .ends_with("events-000003.jsonl")
+    );
+    assert_eq!(segment_three_first.location.offset, 0);
 }
