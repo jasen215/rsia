@@ -243,7 +243,15 @@ impl Harness {
     /// Starts the host and freezes its ready specs.
     async fn start(&mut self, server: &str) {
         self.mcp.clone().start().await;
-        wait_ready(&self.mcp, server).await;
+        if let Err(why) = wait_ready(&self.mcp, server).await {
+            let log = self.fixture.log.path();
+            let text = std::fs::read_to_string(log).unwrap_or_default();
+            let tail: Vec<&str> = text.lines().rev().take(25).collect();
+            panic!(
+                "{why}; log tail: {:#?}",
+                tail.iter().rev().collect::<Vec<_>>()
+            );
+        }
         self.mcp_specs = self.mcp.ready_specs();
     }
 
@@ -251,7 +259,15 @@ impl Harness {
     async fn start_servers(&mut self, servers: &[&str]) {
         self.mcp.clone().start().await;
         for server in servers {
-            wait_ready(&self.mcp, server).await;
+            if let Err(why) = wait_ready(&self.mcp, server).await {
+                let log = self.fixture.log.path();
+                let text = std::fs::read_to_string(log).unwrap_or_default();
+                let tail: Vec<&str> = text.lines().rev().take(25).collect();
+                panic!(
+                    "{why}; log tail: {:#?}",
+                    tail.iter().rev().collect::<Vec<_>>()
+                );
+            }
         }
         self.mcp_specs = self.mcp.ready_specs();
     }
@@ -323,24 +339,33 @@ impl Harness {
 }
 
 /// Poll a direct host's status view until `name` is `Ready`.
-async fn wait_ready(host: &Arc<McpHost>, name: &str) {
+///
+/// Returns the failure description rather than panicking, so a caller holding
+/// the daemon log can append it.
+async fn wait_ready(host: &Arc<McpHost>, name: &str) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + POLL;
     loop {
         let row = host
             .status_view()
             .and_then(|view| view.into_iter().find(|server| server.name == name));
         let state = row.as_ref().map(|server| server.state);
+        if state == Some(rsia_protocol::McpServerState::Ready) {
+            return Ok(());
+        }
         let last = format!(
             "{state:?} error={:?}",
             row.as_ref().and_then(|server| server.error.clone())
         );
-        if state == Some(rsia_protocol::McpServerState::Ready) {
-            return;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "server {name} never became ready (last state {last})"
+            ));
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "server {name} never became ready (last state {last})"
-        );
+        // A server that reached a terminal failure will not recover in this
+        // window; report at once instead of burning the whole deadline.
+        if state == Some(rsia_protocol::McpServerState::Failed) {
+            return Err(format!("server {name} failed (state {last})"));
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -975,7 +1000,9 @@ async fn a_late_server_becomes_visible_in_the_next_turn() {
     );
 
     host.clone().start().await;
-    wait_ready(&host, "normal").await;
+    wait_ready(&host, "normal")
+        .await
+        .expect("the late server becomes ready");
     let ready = host.ready_specs();
 
     let mut second_harness =
@@ -1198,7 +1225,9 @@ async fn two_concurrent_calls_pair_their_results() {
         Arc::new(rsia_provider::secret::InMemorySecretStore::new()),
     );
     host.clone().start().await;
-    wait_ready(&host, "normal").await;
+    wait_ready(&host, "normal")
+        .await
+        .expect("the server becomes ready");
 
     let limits = Limits::new(u64::MAX, 0);
     let cancel = CancelToken::new();
