@@ -260,7 +260,7 @@ pub async fn execute_user_shell(
 fn map_exec_error(error: &ShellError) -> &'static str {
     match error {
         ShellError::ToolTimeout { .. } => "timeout",
-        ShellError::SandboxUnavailable
+        ShellError::SandboxUnavailable { .. }
         | ShellError::ExecutionBackendUnavailable { .. }
         | ShellError::SandboxProxyUnavailable
         | ShellError::SandboxProxyFailure => "sandbox_unavailable",

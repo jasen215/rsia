@@ -14,6 +14,7 @@ use rsia_core::config::SecurityProfile;
 use rsia_core::domain::WorkspaceRoot;
 use rsia_core::sandbox::NetworkOnDenied;
 use rsia_core::sandbox::SandboxAuditSink;
+use rsia_core::sandbox::diagnose;
 use rsia_core::tools::output::default_policy;
 use rsia_core::tools::policy::ApprovalRoute;
 use rsia_core::tools::shell::{
@@ -109,7 +110,7 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
             roots,
             mode,
             audit: sandbox_audit,
-            log: deps.log,
+            log: Arc::clone(deps.log),
             context: executor_audit.clone(),
             registry: deps.sandbox_proxy,
             deployment: deps.deployment,
@@ -172,10 +173,14 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
     // A promise of `Unavailable` must mean execution fails closed. A
     // non-default `require_full_for` can permit a partial backend, so replace
     // that executor here instead of letting it run behind a silent hook.
-    let executor = if promise == SandboxPromise::Unavailable {
-        unavailable()
-    } else {
-        executor
+    let executor = match (promise == SandboxPromise::Unavailable, session.as_ref()) {
+        (true, Some(session)) => unavailable(
+            Arc::clone(deps.log),
+            context.session_id(),
+            Some(context.turn_id()),
+            diagnose(Some(session.report.as_ref()), deps.sandbox.config(), mode),
+        ),
+        _ => executor,
     };
     let session = if promise == SandboxPromise::Unavailable {
         None

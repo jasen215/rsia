@@ -15,6 +15,7 @@ pub mod clock;
 pub mod config;
 pub mod container;
 pub mod credential;
+pub mod diagnosis;
 pub mod env;
 pub mod full_probe;
 pub mod gate;
@@ -54,6 +55,7 @@ pub use container::{
     CGROUP_MARKERS, CONTAINER_UNRESOLVED, ContainerSignals, ContainerVerdict,
     DOCKER_RUNTIME_POSTURE, SignalMark,
 };
+pub use diagnosis::{DiagnosisClass, SandboxUnavailableDiagnosis, diagnose};
 pub use env::{EnvError, EnvView, MapEnv, SystemEnv};
 pub use full_probe::{ProbeContext, ProbeResult, full_probe};
 pub use gate::{GateOutcome, SANDBOX_UNAVAILABLE};

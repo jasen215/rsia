@@ -1322,6 +1322,27 @@ async fn a_local_agent_turn_uses_the_host_backend() {
     );
 }
 
+/// Every structured record in the fixture's `records/`, oldest segment first.
+fn records(dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = entries
+        .map(|entry| entry.expect("a readable entry").path())
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .flat_map(|path| {
+            std::fs::read_to_string(path)
+                .expect("a readable segment")
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("one JSON record"))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// Counts daemon-log lines recording one shell audit kind.
 fn shell_audit_count(harness: &Harness, kind: &str) -> usize {
     harness.fixture.log.flush();
@@ -1346,13 +1367,13 @@ async fn an_unavailable_sandbox_never_falls_back_to_the_host() {
     );
 
     let outcome = tooling.invoke(&inv, &abort).await;
-    assert!(
-        matches!(
-            outcome,
-            ToolGateOutcome::Failed(ref failure) if failure.code == ErrorCode::SandboxUnavailable
-        ),
-        "got {outcome:?}"
-    );
+    let ToolGateOutcome::Executed(result) = outcome else {
+        panic!("expected a rendered refusal, got {outcome:?}");
+    };
+    assert!(result.is_error);
+    let value: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+    assert_eq!(value["error"]["code"], "sandbox_unavailable");
+    assert_eq!(value["error"]["details"]["class"], "not_probed");
     assert!(
         !workspace.join("marker").exists(),
         "the host must not run the command"
@@ -1363,6 +1384,20 @@ async fn an_unavailable_sandbox_never_falls_back_to_the_host() {
     assert!(
         log.contains("turn.sandbox_unavailable reason=prepare_failed"),
         "{log}"
+    );
+    let record = records(harness.fixture.log.records_dir())
+        .into_iter()
+        .find(|record| {
+            record["category"] == "turn.sandbox_unavailable"
+                && record["fields"].get("detail").is_some()
+        })
+        .expect("a structured refusal record");
+    assert_eq!(record["fields"]["reason"], "not_probed");
+    assert!(
+        record["fields"]["detail"]
+            .as_str()
+            .is_some_and(|detail| !detail.is_empty()),
+        "{record}"
     );
 }
 

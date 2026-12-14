@@ -10,7 +10,7 @@ use std::time::Duration;
 use rsia_core::context::turn_context::TurnContext;
 use rsia_core::host_ssh::audit::HostAuditRecord;
 use rsia_core::permissions::EffectiveRoots;
-use rsia_core::sandbox::{SandboxAuditEvent, SandboxAuditSink};
+use rsia_core::sandbox::{SandboxAuditEvent, SandboxAuditSink, SandboxUnavailableDiagnosis};
 use rsia_core::tools::fs::{
     FS_EDIT_ID, FS_LIST_ID, FS_READ_ID, FsEditArgs, FsListArgs, FsReadArgs,
 };
@@ -27,12 +27,13 @@ use rsia_core::tools::ssh::{SSH_EXEC_ID, SshAuditSink, SshExecPreExecution};
 use rsia_core::turn::{Clock, Meter};
 use rsia_extension::{CancelToken, SeamFuture, ToolCall, ToolId, ToolSpec};
 use rsia_protocol::{
-    ApprovalStatus, Budget, GroupToolProfile, PeerId, SessionId, Timestamp, ToolCallId, TurnId,
-    TurnUsage, UserShellRunId,
+    ApprovalStatus, Budget, GroupToolProfile, LogSource, PeerId, SessionId, Timestamp, ToolCallId,
+    TurnId, TurnUsage, UserShellRunId,
 };
+use rsia_storage::LogRecord;
 
 use crate::approval_history::{self, ApprovalEvent};
-use crate::log::DaemonLog;
+use crate::log::{DaemonLog, LogLevel};
 use crate::permissions::ApprovalMetrics;
 use crate::session_events::SessionEventWriter;
 
@@ -410,7 +411,12 @@ impl PolicyClock for DaemonPolicyClock {
 }
 
 /// The executor an unavailable sandbox hands to the shell tool.
-pub(crate) struct UnavailableExecutor;
+pub(crate) struct UnavailableExecutor {
+    pub(crate) diagnosis: SandboxUnavailableDiagnosis,
+    pub(crate) log: Arc<DaemonLog>,
+    pub(crate) session: SessionId,
+    pub(crate) turn: Option<TurnId>,
+}
 
 impl CommandExecutor for UnavailableExecutor {
     fn execute(
@@ -418,7 +424,33 @@ impl CommandExecutor for UnavailableExecutor {
         _request: ExecRequest,
         _cancel: CancelToken,
     ) -> SeamFuture<'_, Result<CommandCapture, ShellError>> {
-        Box::pin(async { Err(ShellError::SandboxUnavailable) })
+        let diagnosis = self.diagnosis.clone();
+        let log = Arc::clone(&self.log);
+        let session = self.session;
+        let turn = self.turn;
+        Box::pin(async move {
+            let reason = diagnosis.class.as_str();
+            let missing = diagnosis.missing_detail();
+            let detail = diagnosis.reasons_detail();
+            let text = format!(
+                "turn.sandbox_unavailable reason={reason} missing={missing} detail={detail}"
+            );
+            let mut record = LogRecord::new(
+                LogLevel::Warn,
+                LogSource::Sandbox,
+                "turn.sandbox_unavailable",
+                text,
+            )
+            .field("reason", reason)
+            .field("missing", missing)
+            .field("detail", detail)
+            .session(session);
+            if let Some(turn) = turn {
+                record = record.turn(turn);
+            }
+            log.record(record);
+            Err(ShellError::SandboxUnavailable { diagnosis })
+        })
     }
 }
 

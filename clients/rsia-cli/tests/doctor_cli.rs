@@ -294,6 +294,102 @@ async fn doctor_names_the_bridge_endpoint_and_its_failure_step() {
     assert!(text.contains("proxy bridge unavailable: userns"), "{text}");
 }
 
+/// A daemon whose sandbox probe reports `reasons` and `enforcement`.
+fn doctor_daemon_with_reasons(reasons: &[&str], enforcement: &str) -> RunningDaemon {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "api_key = \"sk-secret-123\"\n",
+    )
+    .unwrap();
+    let mut script = Script::new();
+    script.on("daemon.health", |_, _| {
+        Reply::Value(json!({
+            "protocol_version": "1.0",
+            "uptime_ms": 1,
+            "workspace_memory_over_budget": []
+        }))
+    });
+    let reasons: Vec<String> = reasons.iter().map(|reason| (*reason).to_owned()).collect();
+    let enforcement = enforcement.to_owned();
+    let payload = json!({
+        "engaged": false,
+        "scope": "global",
+        "sandbox": {
+            "requested": "auto",
+            "selected": "none",
+            "enforcement": enforcement,
+            "dimensions": {
+                "files": enforcement,
+                "network": enforcement,
+                "sockets": enforcement,
+                "process": enforcement
+            },
+            "fallback": false,
+            "reasons": reasons,
+            "probed_at": 1793232000000i64,
+            "network_egress": "deny"
+        }
+    });
+    script.on("security.status", move |_, _| Reply::Value(payload.clone()));
+    script.on("cron.status", |_, _| Reply::Error {
+        code: ErrorCode::MethodNotFound,
+        message: ErrorCode::MethodNotFound.default_message().to_string(),
+    });
+    let daemon = script.start(dir.path());
+    RunningDaemon { daemon, _dir: dir }
+}
+
+#[tokio::test]
+async fn a_pending_sandbox_is_ok_and_names_the_next_turn() {
+    let daemon = doctor_daemon_with_reasons(
+        &["selftest_pending", "auto_none", "covers_shell_only"],
+        "unavailable",
+    );
+    let text = run_doctor_text(&daemon).await;
+    assert!(text.contains("not self-tested yet"), "{text}");
+    let json = run_doctor_json(&daemon).await;
+    assert_eq!(json_check(&json, "sandbox")["status"], "ok", "{json}");
+}
+
+#[tokio::test]
+async fn an_unprobed_sandbox_is_ok_and_says_so() {
+    let daemon = doctor_daemon_with_reasons(&["not_probed", "covers_shell_only"], "unavailable");
+    let text = run_doctor_text(&daemon).await;
+    assert!(text.contains("no probe has run yet"), "{text}");
+    let json = run_doctor_json(&daemon).await;
+    assert_eq!(json_check(&json, "sandbox")["status"], "ok", "{json}");
+}
+
+#[tokio::test]
+async fn a_launcher_failure_warns_with_the_install_hint() {
+    let daemon = doctor_daemon_with_reasons(
+        &["launcher_missing: bwrap was not found", "covers_shell_only"],
+        "unavailable",
+    );
+    let text = run_doctor_text(&daemon).await;
+    assert!(text.contains("install bubblewrap"), "{text}");
+    let json = run_doctor_json(&daemon).await;
+    assert_eq!(json_check(&json, "sandbox")["status"], "warn", "{json}");
+}
+
+#[tokio::test]
+async fn a_failed_self_test_warns_without_the_install_hint() {
+    let daemon = doctor_daemon_with_reasons(
+        &[
+            "selftest_proxy_denial",
+            "selected_none",
+            "covers_shell_only",
+        ],
+        "unavailable",
+    );
+    let text = run_doctor_text(&daemon).await;
+    assert!(text.contains("self-test failed"), "{text}");
+    assert!(!text.contains("install bubblewrap"), "{text}");
+    let json = run_doctor_json(&daemon).await;
+    assert_eq!(json_check(&json, "sandbox")["status"], "warn", "{json}");
+}
+
 #[tokio::test]
 async fn a_failing_check_exits_one() {
     let dir = tempfile::tempdir().unwrap();

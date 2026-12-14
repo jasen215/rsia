@@ -386,7 +386,7 @@ async fn ac17_missing_userns_rejects_bwrap_and_refuses_shell() {
     );
     assert!(matches!(
         refused,
-        Err(rsia_core::tools::shell::ShellError::SandboxUnavailable)
+        Err(rsia_core::tools::shell::ShellError::SandboxUnavailable { .. })
     ));
 }
 

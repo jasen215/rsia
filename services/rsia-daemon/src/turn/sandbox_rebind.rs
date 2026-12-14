@@ -5,7 +5,7 @@ use std::sync::Arc;
 use rsia_core::domain::WorkspaceRoot;
 use rsia_core::permissions::ExternalRoot;
 use rsia_core::sandbox::proxy::SessionProxy;
-use rsia_core::sandbox::{SandboxAuditSink, SandboxService, SandboxSession};
+use rsia_core::sandbox::{SandboxAuditSink, SandboxService, SandboxSession, diagnose};
 use rsia_core::tools::shell::{
     CommandExecutor, ExecutorAudit, SandboxExecutor, SandboxRebinder, ShellError,
 };
@@ -38,7 +38,9 @@ impl SandboxRebinder for DaemonSandboxRebinder {
     ) -> SeamFuture<'a, Result<Option<Arc<dyn CommandExecutor>>, ShellError>> {
         Box::pin(async move {
             let Some(session) = &self.session else {
-                return Err(ShellError::SandboxUnavailable);
+                return Err(ShellError::SandboxUnavailable {
+                    diagnosis: diagnose(None, self.service.config(), self.mode),
+                });
             };
             let rebound = match self
                 .service
@@ -49,7 +51,13 @@ impl SandboxRebinder for DaemonSandboxRebinder {
                     self.log.line(&format!(
                         "turn.sandbox_unavailable reason=rebind_failed error={error}"
                     ));
-                    return Err(ShellError::SandboxUnavailable);
+                    return Err(ShellError::SandboxUnavailable {
+                        diagnosis: diagnose(
+                            Some(session.report.as_ref()),
+                            self.service.config(),
+                            self.mode,
+                        ),
+                    });
                 }
             };
             let built = SandboxExecutor::new(
@@ -71,7 +79,13 @@ impl SandboxRebinder for DaemonSandboxRebinder {
                     self.log.line(&format!(
                         "turn.sandbox_unavailable reason=rebound_executor_refused error={error:?}"
                     ));
-                    Err(ShellError::SandboxUnavailable)
+                    Err(ShellError::SandboxUnavailable {
+                        diagnosis: diagnose(
+                            Some(rebound.report.as_ref()),
+                            self.service.config(),
+                            self.mode,
+                        ),
+                    })
                 }
             }
         })
