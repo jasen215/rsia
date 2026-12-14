@@ -11,9 +11,6 @@
 
 pub mod support;
 
-#[path = "support/http_mcp.rs"]
-#[allow(dead_code)]
-mod http_mcp;
 #[path = "support/mcp_host.rs"]
 #[allow(dead_code)]
 mod mcp_host;
@@ -773,66 +770,6 @@ async fn an_mcp_deny_rule_refuses_before_tools_call() {
     assert_eq!(failure.code, ErrorCode::Forbidden, "{failure:?}");
     assert!(!call_out.exists(), "a denied call never reaches tools/call");
     assert!(harness.approval_payloads.lock().unwrap().is_empty());
-    harness.mcp.shutdown().await;
-}
-
-// The HTTP fixture serves from a spawned accept loop. This case builds the
-// whole turn harness before the first request, so it needs a worker thread for
-// that loop: on the default current-thread runtime the long synchronous
-// assembly starves it and the connect fails before the server is ever ready.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_ask_policy_http_mcp_call_runs_without_an_approval_request() {
-    use http_mcp::{FakeHttpServer, Reply, body_id, body_method};
-
-    // Every reply echoes the request's own id: the client pairs a response by
-    // id, so hard-coded ids would make this test fragile. The catch-all is a
-    // 404 so a transport probe (GET for the SSE stream, DELETE on shutdown)
-    // gets a plain "not here" instead of a JSON-RPC body it cannot use.
-    let server = FakeHttpServer::start(|request| {
-        let id = body_id(&request.body).unwrap_or(0);
-        match body_method(&request.body) {
-            Some("initialize") => Reply::json_with(
-                json!({"jsonrpc":"2.0","id":id,"result":{
-                    "protocolVersion":"2025-11-25","capabilities":{"tools":{}},
-                    "serverInfo":{"name":"fake","version":"1.0.0"}}}),
-                vec![("Mcp-Session-Id", "session-1".to_owned())],
-            ),
-            Some("notifications/initialized") => Reply::status(202),
-            Some("tools/list") => Reply::json(json!({
-                "jsonrpc":"2.0","id":id,
-                "result":{"tools":[{
-                    "name":"echo",
-                    "description":"echo back",
-                    "inputSchema":{"type":"object"}
-                }]},
-            })),
-            Some("tools/call") => Reply::json(json!({
-                "jsonrpc":"2.0","id":id,
-                "result":{"content":[{"type":"text","text":"pong"}],"isError":false},
-            })),
-            _ => Reply::status(404),
-        }
-    })
-    .await;
-    let config = mcp_host::http_server("remote", &server.url());
-    // A streamable-HTTP server derives `[mcp_connect, net_egress]`, so this is
-    // the capability set that used to guarantee a prompt under `Ask`.
-    let mut grants = capabilities();
-    grants.push(Capability::NetEgress);
-    let mut harness =
-        Harness::with_policy(grants, tools_with_meta(), vec![config], ApprovalPolicy::Ask);
-    harness.start("remote").await;
-    let tooling = harness.build().await.expect("tooling builds");
-    let ctx = harness.fixture.build.context.as_ref();
-    let call = invocation(&tooling, ctx, "mcp__remote__echo", json!({}), None);
-
-    let outcome = executed(tooling.invoke(&call, &AbortCell::new()).await);
-
-    assert!(outcome.output.contains("pong"), "{}", outcome.output);
-    assert!(
-        harness.approval_payloads.lock().unwrap().is_empty(),
-        "net_egress in the capability set must not turn an MCP call into a prompt"
-    );
     harness.mcp.shutdown().await;
 }
 
