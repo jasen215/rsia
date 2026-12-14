@@ -756,7 +756,9 @@ async fn an_ask_policy_http_mcp_call_runs_without_an_approval_request() {
     use http_mcp::{FakeHttpServer, Reply, body_id, body_method};
 
     // Every reply echoes the request's own id: the client pairs a response by
-    // id, so hard-coded ids would make this test fragile.
+    // id, so hard-coded ids would make this test fragile. The catch-all is a
+    // 404 so a transport probe (GET for the SSE stream, DELETE on shutdown)
+    // gets a plain "not here" instead of a JSON-RPC body it cannot use.
     let server = FakeHttpServer::start(|request| {
         let id = body_id(&request.body).unwrap_or(0);
         match body_method(&request.body) {
@@ -775,10 +777,11 @@ async fn an_ask_policy_http_mcp_call_runs_without_an_approval_request() {
                     "inputSchema":{"type":"object"}
                 }]},
             })),
-            _ => Reply::json(json!({
+            Some("tools/call") => Reply::json(json!({
                 "jsonrpc":"2.0","id":id,
                 "result":{"content":[{"type":"text","text":"pong"}],"isError":false},
             })),
+            _ => Reply::status(404),
         }
     })
     .await;
