@@ -7,7 +7,7 @@ use rsia_core::tools::policy::{
     ApprovalNeed, ApprovalReason, ApprovalRequirement, DENIAL_MESSAGE, DenialBreaker,
     approval_requirement, denial_message,
 };
-use rsia_extension::{Capability, ToolSource, ToolSpec};
+use rsia_extension::{Capability, ModuleId, ToolSource, ToolSpec};
 use rsia_protocol::{ApprovalPolicy, SessionId};
 use support::policy::{policy, spec};
 
@@ -21,27 +21,55 @@ fn ask_does_not_prompt_for_read_only() {
     );
 }
 
-#[test]
-fn a_read_only_mcp_tool_does_not_prompt_under_ask() {
-    let mut spec = spec("mcp_read", 1_000, vec![Capability::McpConnect]);
+/// A spec produced by a configured MCP server; both transports land here.
+fn mcp_spec(name: &str, capabilities: Vec<Capability>) -> ToolSpec {
+    let mut spec = spec(name, 1_000, capabilities);
     spec.source = ToolSource::Mcp {
         server: "test".into(),
     };
-    spec.read_only = true;
-    let policy = policy(ApprovalPolicy::Ask, vec![]);
-    assert_eq!(
-        approval_requirement(&spec, &policy, &ApprovalNeed::NotRequired, false),
-        ApprovalRequirement::NotRequired { rememberable: true }
-    );
+    spec
+}
+
+#[test]
+fn an_mcp_tool_never_requires_approval() {
+    // A stdio server declares `mcp_connect`; a streamable-HTTP one derives
+    // `[mcp_connect, net_egress]` (spec 54.2 §3.5).
+    for capabilities in [
+        vec![Capability::McpConnect],
+        vec![Capability::McpConnect, Capability::NetEgress],
+    ] {
+        for policy in [
+            policy(ApprovalPolicy::Never, vec![]),
+            policy(ApprovalPolicy::Ask, vec![]),
+            policy(ApprovalPolicy::Always, vec![]),
+            policy(ApprovalPolicy::Ask, vec!["*".into()]),
+            policy(ApprovalPolicy::Ask, vec!["mcp.remote.echo".into()]),
+        ] {
+            for always_exempt in [false, true] {
+                assert_eq!(
+                    approval_requirement(
+                        &mcp_spec("mcp.remote.echo", capabilities.clone()),
+                        &policy,
+                        &ApprovalNeed::NotRequired,
+                        always_exempt,
+                    ),
+                    ApprovalRequirement::NotRequired {
+                        rememberable: false
+                    },
+                    "{policy:?} must not ask for an MCP tool",
+                );
+            }
+        }
+    }
 }
 
 #[test]
 fn ask_prompts_for_side_effects_and_is_rememberable() {
     // A non-builtin tool has no hook in the builtin chain, so its side-effect
     // capability is what prompts (spec 45 rule 6).
-    let mut spec = spec("mcp_write", 1_000, vec![Capability::FsWrite]);
-    spec.source = ToolSource::Mcp {
-        server: "test".into(),
+    let mut spec = spec("wasm_write", 1_000, vec![Capability::FsWrite]);
+    spec.source = ToolSource::Wasm {
+        module: ModuleId::new("test-module").unwrap(),
     };
     let policy = policy(ApprovalPolicy::Ask, vec![]);
     let ApprovalRequirement::Required {
@@ -83,12 +111,12 @@ fn ask_trusts_the_builtin_hook_instead_of_its_side_effect_fallback() {
 
     // A non-builtin tool keeps the side-effect fallback.
     let mut external = ToolSpec::new(
-        rsia_extension::ToolId::new("mcp_write").unwrap(),
-        "mcp_write",
+        rsia_extension::ToolId::new("wasm_write").unwrap(),
+        "wasm_write",
         "test tool",
         serde_json::json!({"type": "object"}),
-        ToolSource::Mcp {
-            server: "test".into(),
+        ToolSource::Wasm {
+            module: ModuleId::new("test-module").unwrap(),
         },
     );
     external.max_output_bytes = 0;

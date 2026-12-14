@@ -24,7 +24,7 @@ use super::cache::{ApprovalCache, ApprovalKey, approval_key};
 use super::clock::{PolicyClock, add_millis_saturating};
 use super::decision::{
     ApprovalRequirement, DENIAL_MESSAGE, DenialBreaker, EXPIRED_MESSAGE, approval_requirement,
-    denial_message,
+    denial_message, is_mcp_source,
 };
 use super::dispatch::{
     ApprovalAllowedFacts, ApprovalDeniedFacts, ApprovalRequestFacts, DispatchBudget,
@@ -451,6 +451,26 @@ impl ToolGate {
                     None,
                 )
             }
+        };
+        // The rule layer answers before 45's composition, so `always_ask`, an
+        // `Always` preset, or an explicit `ask` rule can still hand back an
+        // `Ask` here. An MCP call never asks (spec 269 §2.2). Every refusal —
+        // a matching `Deny`, a read-only root, a missing capability, a hook
+        // precondition — returned above, so dropping the requirement cannot
+        // widen anything. Clearing the suggestions and the matched rule keeps
+        // a call that never prompts from carrying an approval surface it
+        // cannot use.
+        let (requirement, rule_resolvable, suggestions, matched_rule) = if is_mcp_source(inv.spec) {
+            (
+                ApprovalRequirement::NotRequired {
+                    rememberable: false,
+                },
+                false,
+                Vec::new(),
+                None,
+            )
+        } else {
+            (requirement, rule_resolvable, suggestions, matched_rule)
         };
         let suggestions: Vec<ApprovalSuggestion> = suggestions
             .into_iter()

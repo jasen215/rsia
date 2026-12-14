@@ -70,7 +70,6 @@ pub fn fake_server_config(name: &str, mode: &str) -> McpServerConfig {
         enabled_tools: Vec::new(),
         disabled_tools: Vec::new(),
         capabilities: vec![Capability::McpConnect],
-        trust_read_only_hints: false,
         timeout_ms: 30_000,
         max_output_bytes: 65_536,
     }

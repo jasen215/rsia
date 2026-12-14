@@ -850,7 +850,7 @@ async fn a_missing_mcp_capability_resolves_but_the_gate_forbids() {
 }
 
 #[tokio::test]
-async fn an_mcp_tool_without_an_approver_is_denied_before_dispatch() {
+async fn an_mcp_tool_without_an_approver_is_dispatched() {
     let mut frozen = parent_builtin_specs();
     frozen.extend(meta_tool_specs());
     let harness = Harness::from_input(
@@ -873,10 +873,13 @@ async fn an_mcp_tool_without_an_approver_is_denied_before_dispatch() {
     let inv = invocation(&tooling, ctx, "mcp__srv__echo", json!({"text": "hi"}));
 
     let outcome = tooling.invoke(&inv, &abort).await;
+    // The call now reaches the dispatcher, so the inactive host answers with
+    // its fast-fail degradation instead of an approval denial (spec 269 §2.2).
     assert!(
         matches!(
             outcome,
-            ToolGateOutcome::Failed(ref failure) if failure.code == ErrorCode::ApprovalDenied
+            ToolGateOutcome::Failed(ref failure)
+                if failure.code == ErrorCode::ToolFailed && failure.message.contains("degraded")
         ),
         "got {outcome:?}"
     );
@@ -887,8 +890,8 @@ async fn an_mcp_tool_without_an_approver_is_denied_before_dispatch() {
             .usage(tooling.turn_id)
             .budget
             .tool_calls,
-        0,
-        "the inactive host was never called"
+        1,
+        "the dispatch was reached, so the call was charged"
     );
 }
 

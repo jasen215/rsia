@@ -11,6 +11,13 @@
 
 pub mod support;
 
+#[path = "support/http_mcp.rs"]
+#[allow(dead_code)]
+mod http_mcp;
+#[path = "support/mcp_host.rs"]
+#[allow(dead_code)]
+mod mcp_host;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,8 +27,8 @@ use rsia_core::domain::{ResolvedWorkspace, SessionBinding, WorkspaceRoot};
 use rsia_core::sandbox::{Platform, PlatformInfo, SandboxConfig, SandboxPaths, SandboxService};
 use rsia_core::tools::fs::WriteLocks;
 use rsia_core::tools::policy::{
-    ApprovalNotice, ApprovalRoute, ApprovalRouter, ApprovalSender, Responder, RouteError,
-    ToolGateOutcome, ToolInvocation,
+    ApprovalNotice, ApprovalRoute, ApprovalRouter, ApprovalSender, RouteError, ToolGateOutcome,
+    ToolInvocation,
 };
 use rsia_core::tools::{
     META_DESCRIBE_ID, META_SEARCH_ID, TASK_COMPLETE_ID, builtin_tool_specs, meta_tool_specs,
@@ -34,9 +41,9 @@ use rsia_extension::{
     CallCtx, CancelToken, Capability, Limits, ToolCall, ToolError, ToolId, ToolSource, ToolSpec,
 };
 use rsia_protocol::{
-    ApprovalDecidedPayload, ApprovalDecision, ApprovalPolicy, ApprovalRequestedPayload, ErrorCode,
-    MessageRole, PermissionEffect, PermissionMatcherView, PermissionScope, RootMode,
-    RulesAddParams, SessionEvent, Timestamp, ToolCallId,
+    ApprovalDecidedPayload, ApprovalPolicy, ApprovalRequestedPayload, ErrorCode, MessageRole,
+    PermissionEffect, PermissionMatcherView, PermissionScope, RootMode, RulesAddParams,
+    SessionEvent, Timestamp, ToolCallId,
 };
 use serde_json::{Value, json};
 use support::turn_fixture::{TurnFixture, default_input, empty_deployment};
@@ -605,7 +612,7 @@ async fn enabled_and_disabled_filters_hide_tools_from_search_and_call() {
 }
 
 #[tokio::test]
-async fn ask_policy_requests_approval_and_a_denial_skips_tools_call() {
+async fn an_ask_policy_mcp_call_runs_without_an_approval_request() {
     let temp = support::temp_root();
     let call_out = temp.path().join("calls");
     let mut config = server_config("normal", "normal");
@@ -619,70 +626,178 @@ async fn ask_policy_requests_approval_and_a_denial_skips_tools_call() {
         ApprovalPolicy::Ask,
     );
     harness.start("normal").await;
-    let session = harness.fixture.build.context.session_id();
-    harness.approvals.router().register_approver(session, 1);
+    // No approver is registered: a legitimate MCP call must not need one.
     let tooling = harness.build().await.expect("tooling builds");
     let ctx = harness.fixture.build.context.as_ref();
-    let abort = AbortCell::new();
-
     let call = invocation(
         &tooling,
         ctx,
         "mcp__normal__echo",
-        json!({"text": "denied"}),
+        json!({"text": "hi"}),
         None,
     );
-    let payloads = Arc::clone(&harness.approval_payloads);
-    let broker = Arc::clone(harness.approvals.broker());
-    let session_id = ctx.session_id();
-    let agent_id = ctx.agent_id();
-    let respond = async move {
-        let deadline = tokio::time::Instant::now() + POLL;
-        loop {
-            let payload = payloads
-                .lock()
-                .expect("approval payload lock")
-                .first()
-                .cloned();
-            if let Some(payload) = payload {
-                broker
-                    .respond(
-                        Responder {
-                            session_id,
-                            agent_id,
-                        },
-                        payload.approval_id,
-                        ApprovalDecision::Deny,
-                        false,
-                    )
-                    .expect("the test owns the pending approval");
-                return;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "no approval.requested reached the sender"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
 
-    let (outcome, ()) = tokio::join!(tooling.invoke(&call, &abort), respond);
-    let failure = failed(outcome);
-    assert_eq!(failure.code, ErrorCode::ApprovalDenied, "{failure:?}");
-    assert_eq!(
-        harness
-            .approval_payloads
-            .lock()
-            .expect("approval payload lock")
-            .len(),
-        1,
-        "exactly one approval was requested"
+    let outcome = executed(tooling.invoke(&call, &AbortCell::new()).await);
+
+    assert!(outcome.output.contains("hi"), "{}", outcome.output);
+    assert!(call_out.exists(), "the call reached tools/call");
+    assert!(
+        harness.approval_payloads.lock().unwrap().is_empty(),
+        "an MCP call never creates an approval request"
     );
     assert!(
-        !call_out.exists(),
-        "a denied call must never reach tools/call"
+        harness
+            .fixture
+            .events()
+            .iter()
+            .all(|event| !matches!(event.event, SessionEvent::Approval { .. })),
+        "no approval event is written for an MCP call"
+    );
+    harness.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_explicit_ask_rule_does_not_prompt_for_an_mcp_tool() {
+    let mut harness = Harness::with_policy(
+        capabilities(),
+        tools_with_meta(),
+        vec![server_config("normal", "normal")],
+        ApprovalPolicy::Ask,
+    );
+    harness.start("normal").await;
+    harness
+        .permissions
+        .add(
+            Some(harness.fixture.build.context.workspace_id()),
+            RulesAddParams {
+                scope: PermissionScope::Project,
+                effect: PermissionEffect::Ask,
+                matcher: PermissionMatcherView::Tool {
+                    tool_id: "mcp.normal.echo".to_owned(),
+                },
+                note: None,
+                expires_at: None,
+            },
+        )
+        .expect("the ask rule is storable");
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let call = invocation(
+        &tooling,
+        ctx,
+        "mcp__normal__echo",
+        json!({"text": "hi"}),
+        None,
     );
 
+    let outcome = executed(tooling.invoke(&call, &AbortCell::new()).await);
+
+    assert!(!outcome.is_error, "{}", outcome.output);
+    assert!(
+        harness.approval_payloads.lock().unwrap().is_empty(),
+        "an ask rule does not restore the MCP prompt"
+    );
+    harness.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_mcp_deny_rule_refuses_before_tools_call() {
+    let temp = support::temp_root();
+    let call_out = temp.path().join("calls");
+    let mut config = server_config("normal", "normal");
+    config
+        .env
+        .push(format!("FAKE_MCP_CALL_OUT={}", call_out.display()));
+    let mut harness = Harness::with_policy(
+        capabilities(),
+        tools_with_meta(),
+        vec![config],
+        ApprovalPolicy::Ask,
+    );
+    harness.start("normal").await;
+    harness
+        .permissions
+        .add(
+            Some(harness.fixture.build.context.workspace_id()),
+            RulesAddParams {
+                scope: PermissionScope::Project,
+                effect: PermissionEffect::Deny,
+                matcher: PermissionMatcherView::Tool {
+                    tool_id: "mcp.normal.echo".to_owned(),
+                },
+                note: None,
+                expires_at: None,
+            },
+        )
+        .expect("the deny rule is storable");
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let call = invocation(
+        &tooling,
+        ctx,
+        "mcp__normal__echo",
+        json!({"text": "hi"}),
+        None,
+    );
+
+    let failure = failed(tooling.invoke(&call, &AbortCell::new()).await);
+
+    assert_eq!(failure.code, ErrorCode::Forbidden, "{failure:?}");
+    assert!(!call_out.exists(), "a denied call never reaches tools/call");
+    assert!(harness.approval_payloads.lock().unwrap().is_empty());
+    harness.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_ask_policy_http_mcp_call_runs_without_an_approval_request() {
+    use http_mcp::{FakeHttpServer, Reply, body_id, body_method};
+
+    // Every reply echoes the request's own id: the client pairs a response by
+    // id, so hard-coded ids would make this test fragile.
+    let server = FakeHttpServer::start(|request| {
+        let id = body_id(&request.body).unwrap_or(0);
+        match body_method(&request.body) {
+            Some("initialize") => Reply::json_with(
+                json!({"jsonrpc":"2.0","id":id,"result":{
+                    "protocolVersion":"2025-11-25","capabilities":{"tools":{}},
+                    "serverInfo":{"name":"fake","version":"1.0.0"}}}),
+                vec![("Mcp-Session-Id", "session-1".to_owned())],
+            ),
+            Some("notifications/initialized") => Reply::status(202),
+            Some("tools/list") => Reply::json(json!({
+                "jsonrpc":"2.0","id":id,
+                "result":{"tools":[{
+                    "name":"echo",
+                    "description":"echo back",
+                    "inputSchema":{"type":"object"}
+                }]},
+            })),
+            _ => Reply::json(json!({
+                "jsonrpc":"2.0","id":id,
+                "result":{"content":[{"type":"text","text":"pong"}],"isError":false},
+            })),
+        }
+    })
+    .await;
+    let config = mcp_host::http_server("remote", &server.url());
+    // A streamable-HTTP server derives `[mcp_connect, net_egress]`, so this is
+    // the capability set that used to guarantee a prompt under `Ask`.
+    let mut grants = capabilities();
+    grants.push(Capability::NetEgress);
+    let mut harness =
+        Harness::with_policy(grants, tools_with_meta(), vec![config], ApprovalPolicy::Ask);
+    harness.start("remote").await;
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let call = invocation(&tooling, ctx, "mcp__remote__echo", json!({}), None);
+
+    let outcome = executed(tooling.invoke(&call, &AbortCell::new()).await);
+
+    assert!(outcome.output.contains("pong"), "{}", outcome.output);
+    assert!(
+        harness.approval_payloads.lock().unwrap().is_empty(),
+        "net_egress in the capability set must not turn an MCP call into a prompt"
+    );
     harness.mcp.shutdown().await;
 }
 

@@ -1069,11 +1069,6 @@ fn is_stdio_transport(value: &Option<McpTransportKind>) -> bool {
     matches!(value, None | Some(McpTransportKind::Stdio))
 }
 
-/// Omits a `false` flag so an existing config keeps its serialized shape.
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 /// One `mcp.servers` entry, authored either as an array element or as a
 /// name-keyed table entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1104,11 +1099,6 @@ pub struct McpServerConfig {
     pub disabled_tools: Vec<String>,
     #[serde(default)]
     pub capabilities: Vec<Capability>,
-    /// Trust this server's `annotations.readOnlyHint` (ignored when
-    /// `destructiveHint` is set): a declared-read-only tool then skips the
-    /// side-effect prompt under `Ask`.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub trust_read_only_hints: bool,
     #[serde(default = "default_mcp_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default = "default_mcp_max_output_bytes")]
