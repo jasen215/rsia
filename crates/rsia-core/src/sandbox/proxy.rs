@@ -240,10 +240,17 @@ impl ProxyMatcher {
     /// Returns the first parse failure. Configuration rejects these earlier,
     /// so a failure here means a programmatic caller bypassed resolution.
     pub fn new(policy: &NetworkPolicy) -> Result<Self, String> {
-        Ok(Self {
-            allow: parse_all(&policy.allow)?,
-            deny: parse_all(&policy.deny)?,
-        })
+        let allow = parse_all(&policy.allow)?;
+        let mut deny = parse_all(&policy.deny)?;
+        // The self-test's probe host is reserved. It must always produce a
+        // definite 403: under `on_denied = "ask"` an allowlist miss is held
+        // for an approver, and the probe's two-second ceiling expires long
+        // before a human answers, which would fail every self-test.
+        let probe = ProxyEntry::Host(super::selftest::PROXY_PROBE_HOST.to_owned());
+        if !deny.contains(&probe) {
+            deny.push(probe);
+        }
+        Ok(Self { allow, deny })
     }
 
     /// The number of allow entries.

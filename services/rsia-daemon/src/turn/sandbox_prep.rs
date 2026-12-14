@@ -114,12 +114,17 @@ pub(super) async fn prepare_sandbox(
                     handle,
                 ),
                 Err(error) => {
+                    // The probe report is the only place the self-test's
+                    // failure reason exists; without it the operator sees a
+                    // bare `SandboxUnavailable` and `rsia doctor` cannot say
+                    // what failed.
+                    let attempts = probe_attempts(&session.report);
                     sandbox_unavailable(
                         prep.log,
                         scope_session,
                         scope_turn,
                         "executor_refused",
-                        format!("{error:?}"),
+                        format!("{error:?} attempts=[{attempts}]"),
                     );
                     (None, unavailable(), handle)
                 }
@@ -130,6 +135,17 @@ pub(super) async fn prepare_sandbox(
             (None, unavailable(), handle)
         }
     }
+}
+
+/// The fixed backend and detail identifiers of every probe attempt.
+fn probe_attempts(report: &ProbeReport) -> String {
+    report
+        .attempts
+        .iter()
+        .filter(|attempt| !attempt.detail.is_empty())
+        .map(|attempt| format!("{}={}", attempt.backend.as_str(), attempt.detail))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// The manual proxy policy with the deployment-derived exact hosts merged in.

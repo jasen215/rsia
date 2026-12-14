@@ -915,11 +915,7 @@ fn sandbox_detail(
                 "partial ({selected}); shell only; refused commands need a different command"
             ),
         },
-        EnforcementView::Unavailable => {
-            "unavailable; install bubblewrap (Linux) or check sandbox-exec (macOS); \
-             shell only; other backends are deferred to spec 53.1"
-                .to_string()
-        }
+        EnforcementView::Unavailable => sandbox_unavailable_detail(reasons),
     };
     // The identifier is frozen by spec 139.2 §3.4 and matches
     // `rsia_core::sandbox::PROXY_BRIDGE_UNAVAILABLE`; the CLI does not depend on
@@ -943,6 +939,46 @@ fn sandbox_detail(
         .any(|reason| reason == "process_default_policy")
     {
         detail.push_str("; other sessions may use their own snapshotted policy");
+    }
+    detail
+}
+
+/// The `unavailable` line, split by what the report actually proves.
+///
+/// Before the first self-test the report says `not_probed`, and the cheap
+/// startup probe says `selftest_pending`. Neither is a missing launcher, so the
+/// install hint would send the operator to the wrong place; the next sandboxed
+/// turn runs the self-test. A completed probe that failed names its attempt
+/// detail, which is the only actionable identifier the status view carries.
+fn sandbox_unavailable_detail(reasons: &[String]) -> String {
+    if reasons
+        .iter()
+        .any(|reason| reason == "not_probed" || reason == "selftest_pending")
+    {
+        return "not self-tested yet; the next sandboxed turn runs the self-test; shell only"
+            .to_string();
+    }
+    let mut detail = "unavailable; install bubblewrap (Linux) or check sandbox-exec (macOS); \
+                      shell only; other backends are deferred to spec 53.1"
+        .to_string();
+    let attempts: Vec<&str> = reasons
+        .iter()
+        .map(String::as_str)
+        .filter(|reason| {
+            !matches!(
+                *reason,
+                "covers_shell_only"
+                    | "process_default_policy"
+                    | "session_policy_snapshot"
+                    | "auto_none"
+                    | "selected_none"
+                    | "configured_none"
+            ) && !reason.starts_with("proxy_bridge_unavailable: ")
+        })
+        .collect();
+    if !attempts.is_empty() {
+        detail.push_str("; ");
+        detail.push_str(&attempts.join("; "));
     }
     detail
 }
@@ -1490,6 +1526,53 @@ mod tests {
             ],
         );
         assert!(detail.contains("own snapshotted policy"), "{detail}");
+    }
+
+    #[test]
+    fn an_unprobed_sandbox_is_not_reported_as_a_missing_launcher() {
+        let detail = sandbox_detail(
+            EnforcementView::Unavailable,
+            Some(NetworkEgressView::Proxy),
+            None,
+            "none",
+            &["not_probed".to_owned(), "covers_shell_only".to_owned()],
+        );
+        assert!(detail.contains("not self-tested yet"), "{detail}");
+        assert!(!detail.contains("install bubblewrap"), "{detail}");
+    }
+
+    #[test]
+    fn a_self_test_pending_sandbox_names_the_next_turn() {
+        let detail = sandbox_detail(
+            EnforcementView::Unavailable,
+            Some(NetworkEgressView::Proxy),
+            None,
+            "none",
+            &[
+                "selftest_pending".to_owned(),
+                "auto_none".to_owned(),
+                "covers_shell_only".to_owned(),
+            ],
+        );
+        assert!(detail.contains("next sandboxed turn"), "{detail}");
+        assert!(!detail.contains("install bubblewrap"), "{detail}");
+    }
+
+    #[test]
+    fn a_failed_self_test_names_the_attempt_reason() {
+        let detail = sandbox_detail(
+            EnforcementView::Unavailable,
+            Some(NetworkEgressView::Proxy),
+            None,
+            "none",
+            &[
+                "selftest_proxy_denial".to_owned(),
+                "selected_none".to_owned(),
+                "covers_shell_only".to_owned(),
+            ],
+        );
+        assert!(detail.contains("selftest_proxy_denial"), "{detail}");
+        assert!(!detail.contains("selected_none"), "{detail}");
     }
 
     #[test]

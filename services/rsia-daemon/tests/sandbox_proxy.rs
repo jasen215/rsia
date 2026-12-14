@@ -170,13 +170,23 @@ async fn connect_headers_are_not_forwarded_into_the_tunnel() {
 #[tokio::test]
 async fn a_host_outside_the_allowlist_gets_403_allowlist() {
     let proxy = start_without_upstream(&proxy_policy(&["github.com"], &[])).unwrap();
-    let body = connect_and_read(&proxy, "rsia-probe.invalid:443").await;
+    let body = connect_and_read(&proxy, "outside.example:443").await;
     assert!(body.starts_with("HTTP/1.1 403"), "{body}");
     assert!(body.contains("blocked-by-allowlist"), "{body}");
     assert_eq!(
         proxy.denials_since(Timestamp::from_millis(0))[0].host,
-        "rsia-probe.invalid"
+        "outside.example"
     );
+}
+
+#[tokio::test]
+async fn the_selftest_probe_host_is_denied_without_asking() {
+    let proxy = start_without_upstream(&asking_policy(&[], &[])).unwrap();
+    let approver = Arc::new(FakeApprover::default());
+    proxy.install_approver(approver.clone());
+    let body = connect_and_read(&proxy, "rsia-probe.invalid:80").await;
+    assert!(body.contains("blocked-by-denylist"), "{body}");
+    assert_eq!(approver.ask_count(), 0);
 }
 
 #[tokio::test]
@@ -637,7 +647,7 @@ async fn the_proxy_serves_the_same_policy_over_its_unix_socket() {
             .unwrap();
     let mut client = tokio::net::UnixStream::connect(&socket).await.unwrap();
     client
-        .write_all(b"CONNECT rsia-probe.invalid:443 HTTP/1.1\r\nHost: rsia-probe.invalid\r\n\r\n")
+        .write_all(b"CONNECT outside.example:443 HTTP/1.1\r\nHost: outside.example\r\n\r\n")
         .await
         .unwrap();
     let mut response = Vec::new();

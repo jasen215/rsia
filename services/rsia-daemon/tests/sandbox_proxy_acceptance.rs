@@ -8,9 +8,17 @@ use rsia_core::sandbox::{
     HostTools, NetworkEgress, NetworkOnDenied, NetworkPolicy, NoopAudit, Platform, PlatformInfo,
     ProxySession, SandboxConfig, SandboxPaths, SandboxService,
 };
+#[cfg(target_os = "macos")]
+use rsia_daemon::sandbox_proxy::{NetworkApproval, NetworkApprover};
 use rsia_daemon::sandbox_proxy::{ProxyEnv, ProxyServer, ProxyStartError};
+#[cfg(target_os = "macos")]
+use rsia_extension::SeamFuture;
 use rsia_extension::{CallCtx, CancelToken, Limits, SandboxOutput, SandboxRequest};
 use rsia_protocol::{RootMode, SandboxMode};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(target_os = "macos")]
+use std::time::Duration;
 #[cfg(target_os = "macos")]
 use tokio::io::AsyncWriteExt;
 
@@ -129,6 +137,23 @@ impl Fixture {
 mod macos {
     use super::*;
 
+    #[derive(Default)]
+    struct RecordingApprover {
+        asks: AtomicUsize,
+    }
+
+    impl NetworkApprover for RecordingApprover {
+        fn approve<'a>(&'a self, _host: &'a str) -> SeamFuture<'a, NetworkApproval> {
+            self.asks.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                // A human would take longer than the probe's two-second
+                // ceiling. The reserved probe host must never reach this.
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                NetworkApproval::Denied
+            })
+        }
+    }
+
     fn require_seatbelt() {
         let status = std::process::Command::new("/usr/bin/sandbox-exec")
             .arg("-p")
@@ -228,6 +253,46 @@ mod macos {
             )
             .await;
         assert_eq!(direct.status, 0, "the direct loopback connect must fail");
+    }
+
+    #[tokio::test]
+    async fn the_selftest_probe_host_never_asks_an_approver() {
+        require_seatbelt();
+        let mut policy = proxy_policy(&[], false);
+        policy.on_denied = NetworkOnDenied::Ask;
+        let proxy = start_without_upstream(&policy).expect("proxy starts");
+        let approver = Arc::new(RecordingApprover::default());
+        proxy.install_approver(approver.clone());
+        let config = SandboxConfig {
+            network_egress: NetworkEgress::Proxy,
+            policy: Some(policy),
+            ..SandboxConfig::default()
+        };
+        let fixture = fixture(config, Platform::MacOs);
+        let session = fixture
+            .service
+            .prepare_with_proxy(
+                &fixture.roots(),
+                SandboxMode::WorkspaceWrite,
+                Some(ProxySession {
+                    endpoint: proxy.endpoint(),
+                    bridge_socket: None,
+                }),
+            )
+            .await
+            .expect("the proxy probe selects seatbelt");
+        assert_eq!(
+            session.report.selected,
+            rsia_core::sandbox::SandboxBackend::Seatbelt,
+            "attempts: {:?}",
+            session.report.attempts
+        );
+        assert!(session.sandbox.is_some());
+        assert_eq!(
+            approver.asks.load(Ordering::SeqCst),
+            0,
+            "the probe host reached the approver"
+        );
     }
 
     #[tokio::test]
