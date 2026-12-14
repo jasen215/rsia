@@ -751,7 +751,11 @@ async fn an_mcp_deny_rule_refuses_before_tools_call() {
     harness.mcp.shutdown().await;
 }
 
-#[tokio::test]
+// The HTTP fixture serves from a spawned accept loop. This case builds the
+// whole turn harness before the first request, so it needs a worker thread for
+// that loop: on the default current-thread runtime the long synchronous
+// assembly starves it and the connect fails before the server is ever ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ask_policy_http_mcp_call_runs_without_an_approval_request() {
     use http_mcp::{FakeHttpServer, Reply, body_id, body_method};
 
