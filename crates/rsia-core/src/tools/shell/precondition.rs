@@ -57,7 +57,8 @@ impl ShellPreExecution {
         let Ok(request) = serde_json::from_value::<ShellRequest>(call.args.clone()) else {
             return Ok(());
         };
-        match evaluate(&request, policy, &self.cwd, None) {
+        let policy = policy.for_call(Some(&call.id));
+        match evaluate(&request, &policy, &self.cwd, None) {
             Err(ShellError::Blocked { verdict }) => {
                 self.audit.record(ShellAuditEvent {
                     kind: ShellAuditKind::Blocked,
@@ -72,7 +73,12 @@ impl ShellPreExecution {
                     level: verdict.level,
                     ruleset: verdict.ruleset.clone(),
                     rule_ids: verdict.rule_ids(),
-                    fingerprint: fingerprint(&request, &self.cwd, RULESET_V2),
+                    fingerprint: fingerprint(
+                        &request,
+                        &self.cwd,
+                        RULESET_V2,
+                        &policy.writable_fingerprint(),
+                    ),
                 });
                 let message = verdict.findings.first().map_or_else(
                     || "command blocked".to_owned(),

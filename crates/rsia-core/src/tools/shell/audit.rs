@@ -110,14 +110,16 @@ impl ShellAuditSink for NoopAudit {
     fn record(&self, _event: ShellAuditEvent) {}
 }
 
-/// Hashes the request shape, cwd, and rule set without storing the command.
+/// Hashes the request shape, cwd, rule set, and writable-root view without
+/// storing the command.
 #[must_use]
-pub fn fingerprint(request: &ShellRequest, cwd: &Path, ruleset: &str) -> String {
+pub fn fingerprint(request: &ShellRequest, cwd: &Path, ruleset: &str, writable: &str) -> String {
     let material = serde_json::json!({
         "argv": request.argv,
         "command": request.command,
         "cwd": cwd.to_string_lossy(),
         "ruleset": ruleset,
+        "writable": writable,
     });
     sha256_hex(crate::context::canonical_json(&material).as_bytes())
 }

@@ -141,6 +141,29 @@ async fn ac19_macos_runtime_permissions() {
 }
 
 #[tokio::test]
+async fn an_interpreter_writes_its_workspace_and_private_temp() {
+    require_seatbelt();
+    let fixture = fixture(rsia_core::sandbox::Platform::MacOs);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let python = program("python3");
+    let base = fixture.data.join("tmp/exec").display().to_string();
+    let written = fixture.workspace.join("written-by-python");
+    let script = format!(
+        "import os\ntmp = os.environ['TMPDIR']\nassert tmp == os.environ['TMP'] == os.environ['TEMP'], tmp\nassert tmp.startswith({base:?}), tmp\nfor key in ('TMPDIR', 'TMP', 'TEMP'):\n    path = os.path.join(tmp, key)\n    open(path, 'w').write(key)\n    assert os.path.exists(path)\nopen({written:?}, 'w').write('ok')\n",
+        base = base,
+        written = written.display().to_string()
+    );
+    let output = run(&session, &[&python, "-c", &script], &fixture.workspace).await;
+    assert_eq!(
+        output.status,
+        0,
+        "the interpreter wrote its roots: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(written.exists(), "the workspace write landed");
+}
+
+#[tokio::test]
 async fn ac10_macos_read_only_root_write_fails() {
     require_seatbelt();
     let fixture = fixture(rsia_core::sandbox::Platform::MacOs);

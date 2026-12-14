@@ -144,6 +144,7 @@ async fn run(
                 client_env: None,
                 grace_ms: 2_000,
                 identity_registry: None,
+                call_id: None,
             },
             cancel,
         )

@@ -400,14 +400,15 @@ fn read_only_writes_are_denied_and_out_of_root_writes_are_left_to_the_rule_layer
 }
 
 #[test]
-fn an_interpreter_write_in_a_read_only_root_is_confirm_pending_sandbox() {
+fn an_interpreter_write_in_a_read_only_root_is_contained_pending_sandbox() {
     let (_temp, rw, ro, policy) = setup();
     let target = ro.join("x");
     let code = format!("open('{}','w')", target.display());
     let plan = evaluate(&request_argv(&["python", "-c", &code]), &policy, &rw, None).unwrap();
-    // The static classifier cannot see through the interpreter; p53's sandbox
-    // must turn this Confirm into a runtime block.
-    assert_eq!(plan.verdict.level, RiskLevel::Confirm);
+    // The static classifier cannot see through the interpreter. The file
+    // boundary is enforced, so the verdict is contained rather than prompted;
+    // p53's sandbox turns the attempted write into a runtime block.
+    assert_eq!(plan.verdict.level, RiskLevel::Contained);
 }
 
 #[test]
@@ -492,7 +493,7 @@ fn destructive_commands_are_confirm() {
 }
 
 #[test]
-fn interpreters_are_confirm_and_version_probes_are_safe() {
+fn interpreters_are_contained_and_version_probes_are_safe() {
     let (_temp, rw, _ro, policy) = setup();
     for argv in [
         vec!["python", "-c", "open('x','w')"],
@@ -504,7 +505,7 @@ fn interpreters_are_confirm_and_version_probes_are_safe() {
                 .unwrap()
                 .verdict
                 .level,
-            RiskLevel::Confirm
+            RiskLevel::Contained
         );
     }
     assert_eq!(

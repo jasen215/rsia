@@ -5,7 +5,7 @@ mod support;
 use rsia_core::permissions::RiskKind;
 use rsia_core::tools::shell::{
     Plan, RiskLevel, RiskVerdict, SandboxCapabilities, ShellError, WriteApproval, containable,
-    evaluate,
+    containable_interpreter, evaluate,
 };
 use support::shell::request;
 
@@ -67,6 +67,69 @@ fn network_open_and_files_off_are_not_containable() {
         SandboxCapabilities::danger_full_access(),
     ] {
         assert!(!containable(&verdict, &caps), "{caps:?}");
+    }
+}
+
+#[test]
+fn files_only_allow_contains_an_interpreter_only() {
+    let caps = SandboxCapabilities::files_only_allow();
+    assert!(containable_interpreter(
+        &verdict(RiskKind::Interpreter, "shell.risk.interpreter", &[]),
+        &caps
+    ));
+    assert!(!containable_interpreter(
+        &verdict(RiskKind::Unknown, "shell.risk.unknown", &[]),
+        &caps
+    ));
+}
+
+#[test]
+fn files_only_allow_keeps_non_interpreter_findings_confirm() {
+    let caps = SandboxCapabilities::files_only_allow();
+    for (kind, rule_id) in [
+        (RiskKind::Unknown, "shell.risk.unknown"),
+        (RiskKind::Package, "shell.risk.package"),
+        (RiskKind::Operator, "shell.risk.wrapper"),
+        (RiskKind::ExecVehicle, "shell.risk.exec_vehicle"),
+    ] {
+        let finding = verdict(kind, rule_id, &[]);
+        assert!(!containable(&finding, &caps), "{kind:?}");
+        assert!(!containable_interpreter(&finding, &caps), "{kind:?}");
+    }
+}
+
+#[test]
+fn an_interpreter_with_a_higher_priority_finding_is_not_contained() {
+    let caps = SandboxCapabilities::files_only_allow();
+    for (rule_id, kind) in [
+        ("shell.risk.destructive", RiskKind::Destructive),
+        ("shell.risk.wrapper", RiskKind::Operator),
+        ("shell.risk.package", RiskKind::Package),
+        ("shell.risk.read_only", RiskKind::Network),
+    ] {
+        assert!(
+            !containable_interpreter(
+                &verdict(
+                    RiskKind::Interpreter,
+                    "shell.risk.interpreter",
+                    &[(rule_id, kind, RiskLevel::Confirm)]
+                ),
+                &caps
+            ),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn host_and_unavailable_never_contain_an_interpreter() {
+    let finding = verdict(RiskKind::Interpreter, "shell.risk.interpreter", &[]);
+    for caps in [
+        SandboxCapabilities::host(),
+        SandboxCapabilities::unavailable(),
+        SandboxCapabilities::danger_full_access(),
+    ] {
+        assert!(!containable_interpreter(&finding, &caps), "{caps:?}");
     }
 }
 
@@ -199,19 +262,29 @@ fn a_version_probe_never_prompts_under_proxy() {
 }
 
 #[test]
-fn files_only_allow_keeps_style_findings_confirm() {
+fn files_only_allow_contains_python_node_and_bash() {
     for argv in [
         &["python3", "-c", "print(1)"][..],
+        &["node", "-e", "1"][..],
         &["bash", "-c", "git ls-files | wc -l"][..],
-        &["some-unknown-binary"][..],
     ] {
         let plan = plan_for(
             argv,
             SandboxCapabilities::files_only_allow(),
             WriteApproval::Bounded,
         );
-        assert_eq!(plan.verdict.level, RiskLevel::Confirm, "{argv:?}");
+        assert_eq!(plan.verdict.level, RiskLevel::Contained, "{argv:?}");
     }
+}
+
+#[test]
+fn files_only_allow_keeps_unknown_at_confirm() {
+    let plan = plan_for(
+        &["some-unknown-binary"],
+        SandboxCapabilities::files_only_allow(),
+        WriteApproval::Bounded,
+    );
+    assert_eq!(plan.verdict.level, RiskLevel::Confirm);
 }
 
 #[test]

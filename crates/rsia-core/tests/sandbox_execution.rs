@@ -133,7 +133,10 @@ async fn the_payload_environment_redirects_tmpdir_and_home() {
     let root = tempfile::tempdir().unwrap();
     let handle = SandboxHandle::for_test(
         SandboxBackend::Bubblewrap,
-        launcher_script(root.path(), "printf '%s\\n%s' \"$TMPDIR\" \"$HOME\""),
+        launcher_script(
+            root.path(),
+            "printf '%s\\n%s\\n%s\\n%s' \"$TMPDIR\" \"$TMP\" \"$TEMP\" \"$HOME\"",
+        ),
         ruleset(root.path().to_path_buf()),
         root.path().join("data"),
         NetworkEgress::Deny,
@@ -144,10 +147,35 @@ async fn the_payload_environment_redirects_tmpdir_and_home() {
     let mut request = SandboxRequest::new(vec!["/bin/sh".into()], "/");
     request.env = vec![
         ("TMPDIR".to_owned(), "/host-tmp".to_owned()),
+        ("TMP".to_owned(), "/host-tmp".to_owned()),
+        ("TEMP".to_owned(), "/host-tmp".to_owned()),
         ("HOME".to_owned(), "/host-home".to_owned()),
     ];
     let output = handle.execute(request, &ctx).await.unwrap();
-    assert_eq!(output.stdout, b"/tmp/rsia-exec\n/tmp/rsia-exec");
+    assert_eq!(
+        output.stdout,
+        b"/tmp/rsia-exec\n/tmp/rsia-exec\n/tmp/rsia-exec\n/tmp/rsia-exec"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_private_directory_creation_fails_closed() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    // Make the exec base impossible to create without touching host `/tmp`.
+    std::fs::write(data.join("tmp"), b"not a directory").unwrap();
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Bubblewrap,
+        launcher_script(root.path(), "exit 0"),
+        ruleset(root.path().to_path_buf()),
+        data,
+        NetworkEgress::Deny,
+    );
+    assert_eq!(
+        execute(&handle).await,
+        Err(SandboxError::SandboxUnavailable)
+    );
 }
 
 #[tokio::test]

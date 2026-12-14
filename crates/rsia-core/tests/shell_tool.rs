@@ -283,18 +283,47 @@ fn a_proxy_denial_does_not_teach_escalate() {
 #[test]
 fn the_fingerprint_binds_arguments_cwd_and_ruleset() {
     let first = request(&["touch", "a.txt"]);
-    let base = fingerprint(&first, std::path::Path::new("/ws/a"), "rsia.shell.risk.v2");
-    assert_ne!(
-        base,
-        fingerprint(&first, std::path::Path::new("/ws/b"), "rsia.shell.risk.v2")
+    let base = fingerprint(
+        &first,
+        std::path::Path::new("/ws/a"),
+        "rsia.shell.risk.v2",
+        "writable-a",
     );
     assert_ne!(
         base,
-        fingerprint(&first, std::path::Path::new("/ws/a"), "rsia.shell.risk.v1")
+        fingerprint(
+            &first,
+            std::path::Path::new("/ws/b"),
+            "rsia.shell.risk.v2",
+            "writable-a"
+        )
+    );
+    assert_ne!(
+        base,
+        fingerprint(
+            &first,
+            std::path::Path::new("/ws/a"),
+            "rsia.shell.risk.v1",
+            "writable-a"
+        )
     );
     let other = request(&["touch", "b.txt"]);
     assert_ne!(
         base,
-        fingerprint(&other, std::path::Path::new("/ws/a"), "rsia.shell.risk.v2")
+        fingerprint(
+            &other,
+            std::path::Path::new("/ws/a"),
+            "rsia.shell.risk.v2",
+            "writable-a"
+        )
+    );
+    assert_ne!(
+        base,
+        fingerprint(
+            &first,
+            std::path::Path::new("/ws/a"),
+            "rsia.shell.risk.v2",
+            "writable-b"
+        )
     );
 }

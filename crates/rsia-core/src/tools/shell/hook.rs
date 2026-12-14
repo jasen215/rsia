@@ -60,10 +60,11 @@ impl ShellPolicyHook {
         let Ok(request) = serde_json::from_value::<ShellRequest>(call.args.clone()) else {
             return not_required();
         };
-        let Ok(plan) = evaluate(&request, &self.policy, &self.cwd, None) else {
+        let policy = self.policy.for_call(Some(&call.id));
+        let Ok(plan) = evaluate(&request, &policy, &self.cwd, None) else {
             return not_required();
         };
-        context_for_plan(&plan, &request, &self.policy, &self.cwd, with_hint)
+        context_for_plan(&plan, &request, &policy, &self.cwd, with_hint)
     }
 
     /// One evaluation under the invocation's roots, published as hook facts.
@@ -77,7 +78,7 @@ impl ShellPolicyHook {
             return None;
         }
         let request = serde_json::from_value::<ShellRequest>(call.args.clone()).ok()?;
-        let policy = self.policy.for_invocation(roots);
+        let policy = self.policy.for_invocation(roots).for_call(Some(&call.id));
         let plan = evaluate(&request, &policy, &self.cwd, None).ok()?;
         let paths = plan
             .paths
@@ -98,9 +99,14 @@ impl ShellPolicyHook {
         let suppressed = plan.verdict.level == RiskLevel::Contained;
         let containment = Some(Containment {
             promise: promise.as_str(),
-            capabilities: self.policy.capabilities.label(),
+            capabilities: policy.capabilities.label(),
             suppressed,
-            fingerprint: fingerprint(&request, &self.cwd, RULESET_V2),
+            fingerprint: fingerprint(
+                &request,
+                &self.cwd,
+                RULESET_V2,
+                &policy.writable_fingerprint(),
+            ),
         });
         Some(HookFacts {
             context: context_for_plan(&plan, &request, &policy, &self.cwd, true),
@@ -164,7 +170,8 @@ fn context_for_plan(
             command_display: Some(plan.launch.display_command()),
         };
     }
-    let mut summary = approval_summary(&plan.verdict, request, cwd);
+    let writable = policy.writable_fingerprint();
+    let mut summary = approval_summary(&plan.verdict, request, cwd, &writable);
     // A prompt must say which backend would run the command: a host approval
     // is not the same risk as a sandbox one, and the reader cannot tell them
     // apart from the verdict alone.
@@ -274,12 +281,17 @@ fn has_rule(plan: &Plan, rule_id: &str) -> bool {
 
 /// A one-line, secret-free approval summary.
 #[must_use]
-pub fn approval_summary(verdict: &RiskVerdict, request: &ShellRequest, cwd: &Path) -> String {
+pub fn approval_summary(
+    verdict: &RiskVerdict,
+    request: &ShellRequest,
+    cwd: &Path,
+    writable: &str,
+) -> String {
     format!(
         "shell command level={} ruleset={} rule_ids={} fingerprint={}",
         verdict.level.as_str(),
         verdict.ruleset,
         verdict.rule_ids().join(","),
-        fingerprint(request, cwd, RULESET_V2)
+        fingerprint(request, cwd, RULESET_V2, writable)
     )
 }

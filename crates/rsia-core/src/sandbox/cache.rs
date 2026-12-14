@@ -7,7 +7,7 @@
 //! caller that receives the report must receive the same sandbox, or it could
 //! enforce a policy the report does not describe.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,6 +26,7 @@ pub(crate) struct ProbeKey {
     requested: BackendPreference,
     mode: SandboxMode,
     roots: Vec<PathBuf>,
+    data_root: PathBuf,
     config_hash: BlobRef,
 }
 
@@ -41,17 +42,23 @@ impl ProbeKey {
         config: &SandboxConfig,
         roots: &[WorkspaceRoot],
         mode: SandboxMode,
+        data_root: &Path,
     ) -> Self {
         let mut paths: Vec<PathBuf> = roots
             .iter()
             .map(|root| std::fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone()))
             .collect();
         paths.sort();
+        // Keep the configured spelling: a service may build the first key
+        // before the data root exists and later keys after it does. Resolving
+        // then would split one service into two keys on `/var` -> `/private/var`.
+        let data_root = data_root.to_path_buf();
         Self {
             platform,
             requested: config.backend,
             mode,
             roots: paths,
+            data_root,
             config_hash: config.hash(),
         }
     }
@@ -223,6 +230,7 @@ fn failed_report_retry_at(report: &ProbeReport, failed_ttl: Duration) -> Option<
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -270,7 +278,61 @@ mod tests {
     }
 
     fn key(config: &SandboxConfig) -> ProbeKey {
-        ProbeKey::new(Platform::Linux, config, &[], SandboxMode::WorkspaceWrite)
+        ProbeKey::new(
+            Platform::Linux,
+            config,
+            &[],
+            SandboxMode::WorkspaceWrite,
+            Path::new("/data"),
+        )
+    }
+
+    #[test]
+    fn the_probe_key_includes_the_private_temp_base() {
+        let config = SandboxConfig::default();
+        let left = ProbeKey::new(
+            Platform::Linux,
+            &config,
+            &[],
+            SandboxMode::WorkspaceWrite,
+            Path::new("/data/a"),
+        );
+        let right = ProbeKey::new(
+            Platform::Linux,
+            &config,
+            &[],
+            SandboxMode::WorkspaceWrite,
+            Path::new("/data/b"),
+        );
+        assert_ne!(left, right);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_key_does_not_move_when_the_data_root_appears() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let data = link.join("data");
+        let config = SandboxConfig::default();
+        let before = ProbeKey::new(
+            Platform::Linux,
+            &config,
+            &[],
+            SandboxMode::WorkspaceWrite,
+            &data,
+        );
+        std::fs::create_dir_all(&data).unwrap();
+        let after = ProbeKey::new(
+            Platform::Linux,
+            &config,
+            &[],
+            SandboxMode::WorkspaceWrite,
+            &data,
+        );
+        assert_eq!(before, after, "one service keeps one probe key");
     }
 
     fn failed(config: &SandboxConfig) -> ProbeReport {

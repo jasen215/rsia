@@ -7,6 +7,11 @@
 //! destructive findings and the hardline, path, `wrapper_unverified`,
 //! `permission`, and `not_allowed` rules block it.
 //!
+//! A bare interpreter is the one exception to the two-axis requirement
+//! (spec 274): when the file axis is enforced, an interpreter finding no
+//! longer prompts because of its identity. Network policy stays independent,
+//! and every non-interpreter finding keeps the two-axis rule.
+//!
 //! Permission changes and allowlist asks are explicit policy and metadata
 //! exceptions, not style findings. An unclassified [`RiskKind::Other`] payload
 //! is style and audit information like any other. Containment runs before the
@@ -71,6 +76,29 @@ pub fn containable(verdict: &RiskVerdict, caps: &SandboxCapabilities) -> bool {
             .findings
             .iter()
             .any(|finding| finding.kind == RiskKind::Destructive || blocking_rule(&finding.rule_id))
+}
+
+/// Whether the file boundary alone may contain this verdict (spec 274 §2.6).
+///
+/// Only an interpreter-led verdict qualifies: `leading_kind` already proves
+/// that no higher-priority network, destructive, operator, exec-vehicle, or
+/// package finding is present. Network egress is deliberately not part of the
+/// predicate; the existing proxy, allowlist, and network approval rules decide
+/// egress on their own.
+#[must_use]
+pub fn containable_interpreter(verdict: &RiskVerdict, caps: &SandboxCapabilities) -> bool {
+    files_enforced(caps)
+        && leading_kind(verdict) == RiskKind::Interpreter
+        && !verdict
+            .findings
+            .iter()
+            .any(|finding| finding.kind == RiskKind::Destructive || blocking_rule(&finding.rule_id))
+}
+
+/// Whether the file write boundary is mechanically enforced.
+#[must_use]
+pub fn files_enforced(caps: &SandboxCapabilities) -> bool {
+    caps.files
 }
 
 /// The highest-priority kind any finding carries; `Other` when none.

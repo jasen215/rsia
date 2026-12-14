@@ -13,7 +13,9 @@ use rsia_core::permissions::{
     SessionGrant, SessionGrantKey, WorkspaceWriteDefault,
 };
 use rsia_core::tools::policy::{ApprovalGrant, ApprovalRequirement, PathDenySet, ToolGateOutcome};
-use rsia_core::tools::shell::{ShellPolicyHook, ShellToolConfig, UnavailableRebinder};
+use rsia_core::tools::shell::{
+    ShellPolicyHook, ShellToolConfig, UnavailableRebinder, WriteApproval,
+};
 use rsia_core::turn::AbortCell;
 use rsia_extension::{Capability, ToolId};
 use rsia_protocol::{
@@ -306,8 +308,12 @@ fn session() -> rsia_protocol::SessionId {
 /// A real `shell.exec` hook over a throwaway shell policy.
 fn shell_hook() -> (ShellPolicyHook, tempfile::TempDir) {
     let fixture = shell_fixture();
+    // These tests exercise gate plumbing, not interpreter containment. `All`
+    // keeps the interpreter prompt so a rule, grant, or display can be tested.
+    let mut policy = fixture.policy;
+    policy.write_approval = WriteApproval::All;
     let config = ShellToolConfig {
-        policy: fixture.policy,
+        policy,
         cwd: fixture.rw,
         executor: Arc::new(RecordingExecutor::new(b"", b"")),
         audit: Arc::new(RecordingAudit::default()),

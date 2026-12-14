@@ -15,6 +15,7 @@ use rsia_core::domain::WorkspaceRoot;
 use rsia_core::sandbox::NetworkOnDenied;
 use rsia_core::sandbox::SandboxAuditSink;
 use rsia_core::sandbox::diagnose;
+use rsia_core::sandbox::writable::{EffectiveWritableRoots, PrivateTempRoot};
 use rsia_core::tools::output::default_policy;
 use rsia_core::tools::policy::ApprovalRoute;
 use rsia_core::tools::shell::{
@@ -170,6 +171,21 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
         sandbox_capabilities(mode, report)
     };
     let promise = capabilities.summary();
+    let private_temp =
+        if execution == ExecutionBackend::Process && mode == SandboxMode::WorkspaceWrite {
+            report.and_then(|report| {
+                PrivateTempRoot::for_backend(report.selected, deps.sandbox.data_root())
+            })
+        } else {
+            None
+        };
+    let writable = EffectiveWritableRoots::resolve(
+        roots,
+        mode,
+        &deps.sandbox.config().extra_write_paths,
+        &[],
+        private_temp,
+    );
     // A promise of `Unavailable` must mean execution fails closed. A
     // non-default `require_full_for` can permit a partial backend, so replace
     // that executor here instead of letting it run behind a silent hook.
@@ -209,6 +225,7 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
             execution,
             origin,
             policy_paths,
+            writable,
         ),
         cwd: cwd.to_path_buf(),
         executor,

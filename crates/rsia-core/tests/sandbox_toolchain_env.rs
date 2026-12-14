@@ -164,6 +164,8 @@ fn rustup_and_cargo_roots_survive_the_home_redirect() {
 
     assert_eq!(value(&output, "HOME"), Some("/sandbox/tmp"));
     assert_eq!(value(&output, "TMPDIR"), Some("/sandbox/tmp"));
+    assert_eq!(value(&output, "TMP"), Some("/sandbox/tmp"));
+    assert_eq!(value(&output, "TEMP"), Some("/sandbox/tmp"));
     assert_eq!(value(&output, "RUSTUP_HOME"), Some(rustup.as_str()));
     assert_eq!(value(&output, "CARGO_HOME"), Some(cargo.as_str()));
 }

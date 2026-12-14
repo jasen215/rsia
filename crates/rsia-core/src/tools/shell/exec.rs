@@ -16,7 +16,7 @@ use rsia_extension::{
     CallCtx, CancelToken, ClientEnv, GitAuthor, Limits, Sandbox, SandboxError, SandboxRequest,
     SeamFuture,
 };
-use rsia_protocol::{SandboxMode, SessionId, TurnId};
+use rsia_protocol::{SandboxMode, SessionId, ToolCallId, TurnId};
 use tokio::io::AsyncRead;
 use tokio::process::Command;
 
@@ -57,6 +57,9 @@ pub struct ExecRequest {
     pub grace_ms: u64,
     /// The registry that records a host child for orphan recovery.
     pub identity_registry: Option<Arc<IdentityRegistry>>,
+    /// The tool call this execution belongs to, used for the private exec
+    /// directory. `None` for a run outside `shell.exec`.
+    pub call_id: Option<ToolCallId>,
 }
 
 /// The status and bounded streams of one finished command.
@@ -371,6 +374,7 @@ impl SandboxExecutor {
             client_env,
             grace_ms: _,
             identity_registry: _,
+            call_id,
         } = request;
         validate_env(&plan.env)?;
 
@@ -399,7 +403,7 @@ impl SandboxExecutor {
         }
 
         let limits = Limits::new(plan.timeout_ms, capture_max_bytes);
-        let ctx = CallCtx::new(None, None, &limits, &cancel);
+        let ctx = CallCtx::new(None, call_id, &limits, &cancel);
         let started = Instant::now();
         let output = sandbox
             .execute(sandbox_request, &ctx)

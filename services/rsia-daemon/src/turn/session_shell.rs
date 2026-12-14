@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use rsia_core::sandbox::writable::EffectiveWritableRoots;
 use rsia_core::tools::output::default_policy;
 use rsia_core::tools::shell::{
     ExecutionBackend, HostExecutor, SIGTERM_GRACE_MS, SandboxCapabilities, ShellAuditSink,
@@ -141,6 +142,7 @@ pub(crate) async fn session_shell_config(
             execution,
             origin,
             policy_paths,
+            EffectiveWritableRoots::resolve(&generation.roots, mode, &[], &[], None),
         ),
         cwd,
         executor: Arc::new(HostExecutor::new(

@@ -6,7 +6,7 @@
 //! and `record_runner_fault` drop the entry so the next prepare probes again.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -348,6 +348,12 @@ impl SandboxService {
         &self.config
     }
 
+    /// The instance data root, which owns the per-call private directories.
+    #[must_use]
+    pub fn data_root(&self) -> &Path {
+        &self.paths.data_root
+    }
+
     /// The child service for `config`, creating it once per distinct config.
     ///
     /// A child shares this service's platform, paths, locator, environment,
@@ -430,7 +436,13 @@ impl SandboxService {
                 detail: "proxy_unavailable".to_owned(),
             });
         }
-        let key = ProbeKey::new(self.info.platform, &self.config, roots, mode);
+        let key = ProbeKey::new(
+            self.info.platform,
+            &self.config,
+            roots,
+            mode,
+            &self.paths.data_root,
+        );
         let probe = || async {
             self.probe_count.fetch_add(1, Ordering::Relaxed);
             self.run_full_probe(roots, mode, proxy.clone()).await

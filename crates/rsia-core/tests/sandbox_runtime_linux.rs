@@ -66,6 +66,27 @@ async fn ac8_python_and_node_run() {
 }
 
 #[tokio::test]
+async fn an_interpreter_writes_its_workspace_and_private_temp() {
+    require_bwrap();
+    let fixture = fixture(rsia_core::sandbox::Platform::Linux);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let python = program("python3");
+    let written = fixture.workspace.join("written-by-python");
+    let script = format!(
+        "import os\ntmp = os.environ['TMPDIR']\nassert tmp == os.environ['TMP'] == os.environ['TEMP'], tmp\nassert tmp == '/tmp/rsia-exec', tmp\nfor key in ('TMPDIR', 'TMP', 'TEMP'):\n    path = os.path.join(tmp, key)\n    open(path, 'w').write(key)\n    assert os.path.exists(path)\nopen({written:?}, 'w').write('ok')\n",
+        written = written.display().to_string()
+    );
+    let output = run(&session, &[&python, "-c", &script], &fixture.workspace).await;
+    assert_eq!(
+        output.status,
+        0,
+        "the interpreter wrote its roots: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(written.exists(), "the workspace write landed");
+}
+
+#[tokio::test]
 async fn ac10_read_only_root_write_fails_and_write_root_succeeds() {
     require_bwrap();
     let fixture = fixture(rsia_core::sandbox::Platform::Linux);

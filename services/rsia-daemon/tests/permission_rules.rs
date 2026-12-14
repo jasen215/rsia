@@ -39,7 +39,7 @@ use rsia_protocol::{
 use rsia_storage::registry::Registry as _;
 use rsia_testkit::ScriptedTurn;
 use serde_json::{Value, json};
-use support::method_fixture::{Fixture, files_only_sandbox, pending_request, user_message};
+use support::method_fixture::{Fixture, pending_request, user_message};
 use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -343,6 +343,20 @@ fn tool_turn(call: ToolCall) -> Vec<ScriptedTurn> {
             delay: None,
         },
     ]
+}
+
+/// Set `workspace_write = "ask"` and publish it, so a contained interpreter
+/// still asks and the rule or cache has a prompt to answer.
+async fn ask_for_every_workspace_write(fixture: &Fixture) {
+    let config_file = fixture.paths.root.join("config.toml");
+    let mut config = std::fs::read_to_string(&config_file).expect("the deployment document");
+    config.push_str("\n[permissions]\nworkspace_write = \"ask\"\n");
+    std::fs::write(&config_file, config).expect("the deployment document is writable");
+    let handler = rsia_daemon::ConfigApplyHandler::new(fixture.shared(true));
+    handler
+        .handle(json!({}), &RequestMeta::default(), &fixture.conn())
+        .await
+        .expect("config.apply succeeds");
 }
 
 fn shell_call(argv: &[&str]) -> ToolCall {
@@ -1435,10 +1449,10 @@ async fn a_writes_the_project_rule_so_the_next_shell_call_is_silent() {
     let call = shell_call(&["python", "script.py"]);
     let mut turns = tool_turn(call.clone());
     turns.extend(tool_turn(call));
-    // `FilesOnly` keeps the interpreter a `Confirm` prompt: under `Enforced`
-    // containment would suppress it and this test would have nothing to
-    // remember (spec 142 §3.3).
-    let mut fixture = Fixture::new_with_sandbox_config(turns, files_only_sandbox());
+    // `workspace_write = "ask"` keeps the interpreter a prompt under the
+    // enforced file boundary, so the rule has something to remember.
+    let mut fixture = Fixture::new(turns);
+    ask_for_every_workspace_write(&fixture).await;
     let conn = accepting_conn(&fixture).await;
 
     let (approval_id, payload) = start_approval_turn(&mut fixture, &conn, "run the script").await;
@@ -1484,8 +1498,9 @@ async fn an_old_client_remember_true_keeps_only_the_exact_arguments_silent() {
     turns.extend(tool_turn(exact.clone()));
     turns.extend(tool_turn(shell_call(&["python", "other.py"])));
     // See `a_writes_the_project_rule_so_the_next_shell_call_is_silent`: the
-    // cache needs a prompt to answer, so the promise must not be `Enforced`.
-    let mut fixture = Fixture::new_with_sandbox_config(turns, files_only_sandbox());
+    // cache needs a prompt to answer.
+    let mut fixture = Fixture::new(turns);
+    ask_for_every_workspace_write(&fixture).await;
     let conn = accepting_conn(&fixture).await;
 
     let (approval_id, _) = start_approval_turn(&mut fixture, &conn, "run the script").await;

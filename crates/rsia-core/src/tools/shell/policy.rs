@@ -8,7 +8,7 @@ use rsia_protocol::SandboxMode;
 use crate::command_profile::strip_assignment_prefix;
 use crate::permissions::RiskKind;
 
-use super::containment::{bounded, containable, leading_kind};
+use super::containment::{bounded, containable, containable_interpreter, leading_kind};
 use super::env::build_env;
 use super::error::ShellError;
 use super::parse::{ParsedScript, Segment, literal_argv, parse_command};
@@ -121,7 +121,10 @@ pub fn evaluate(
             format!("command substitution: {substitution}"),
         );
     }
-    if verdict.level == RiskLevel::Confirm && containable(&verdict, &policy.capabilities) {
+    if verdict.level == RiskLevel::Confirm
+        && (containable(&verdict, &policy.capabilities)
+            || containable_interpreter(&verdict, &policy.capabilities))
+    {
         let kind = leading_kind(&verdict);
         verdict.contain(kind);
     }
