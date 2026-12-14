@@ -19,10 +19,12 @@ use rsia_core::process::lifecycle::GroupKill;
 use rsia_core::tools::fs::{FsError, FsRoots};
 use rsia_core::tools::shell::{
     CapturedStream, CommandCapture, CommandExecutor, CommandPolicy, ExecRequest, ExecutionBackend,
-    PathChecker, SandboxRebinder, ShellAuditEvent, ShellAuditSink, ShellError, ShellToolConfig,
-    ShellToolProvider,
+    PathChecker, SandboxRebinder, ShellAuditEvent, ShellAuditSink, ShellError, ShellOrigin,
+    ShellToolConfig, ShellToolProvider, UnavailableRebinder,
 };
-use rsia_extension::{CallCtx, CancelToken, Limits, SeamFuture, ToolCall, ToolError, ToolId};
+use rsia_extension::{
+    CallCtx, CancelToken, Limits, SeamFuture, ToolCall, ToolError, ToolId, ToolResult,
+};
 use rsia_protocol::{PermissionRuleId, RootMode, Timestamp, ToolCallId};
 use serde_json::json;
 use support::block_on_poll_once;
@@ -251,10 +253,28 @@ fn an_external_read_only_root_does_not_block_a_nested_writable_workspace_root() 
     );
 }
 
-/// An executor that records every execution.
-#[derive(Default)]
+/// An executor that records every execution and reports the configured backend.
 struct CountingExecutor {
     calls: AtomicUsize,
+    backend: ExecutionBackend,
+}
+
+impl Default for CountingExecutor {
+    fn default() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            backend: ExecutionBackend::Process,
+        }
+    }
+}
+
+impl CountingExecutor {
+    fn host() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            backend: ExecutionBackend::Host,
+        }
+    }
 }
 
 impl CommandExecutor for CountingExecutor {
@@ -274,7 +294,7 @@ impl CommandExecutor for CountingExecutor {
                 denied: false,
                 denial_reason: None,
                 denied_hosts: Vec::new(),
-                backend: ExecutionBackend::Process,
+                backend: self.backend,
                 started: true,
                 group_kill: GroupKill::Ok,
             })
@@ -308,6 +328,193 @@ struct NoopAudit;
 
 impl ShellAuditSink for NoopAudit {
     fn record(&self, _event: ShellAuditEvent) {}
+}
+
+fn workspace_root(path: &Path) -> WorkspaceRoot {
+    WorkspaceRoot {
+        path: path.to_path_buf(),
+        mode: RootMode::Rw,
+        primary: true,
+    }
+}
+
+fn shell_config(
+    workspace: &Path,
+    executor: Arc<dyn CommandExecutor>,
+    execution: ExecutionBackend,
+    rebind: Arc<dyn SandboxRebinder>,
+) -> ShellToolConfig {
+    let mut policy = CommandPolicy::new(
+        vec![workspace.to_path_buf()],
+        vec![workspace.to_path_buf()],
+        Vec::new(),
+    );
+    policy.execution = execution;
+    ShellToolConfig {
+        policy,
+        cwd: workspace.to_path_buf(),
+        executor,
+        audit: Arc::new(NoopAudit),
+        redaction: redaction(),
+        roots: vec![workspace_root(workspace)],
+        rebind,
+        git_author: None,
+        client_env: None,
+        origin: ShellOrigin::Agent,
+        execution,
+        policy_integrity: None,
+    }
+}
+
+fn invoke(
+    provider: &ShellToolProvider,
+    roots: &EffectiveRoots,
+    args: serde_json::Value,
+) -> Result<ToolResult, ToolError> {
+    let call = ToolCall::new(
+        ToolCallId::new(),
+        ToolId::new("shell.exec").expect("a static tool id"),
+        args,
+    );
+    let limits = Limits::new(30_000, 64 * 1024);
+    let cancel = CancelToken::new();
+    let ctx = CallCtx::new(None, None, &limits, &cancel);
+    block_on_poll_once(provider.invoke_with_roots(call, &ctx, roots))
+}
+
+fn host_provider(workspace: &Path, executor: Arc<dyn CommandExecutor>) -> ShellToolProvider {
+    ShellToolProvider::new(shell_config(
+        workspace,
+        executor,
+        ExecutionBackend::Host,
+        Arc::new(UnavailableRebinder),
+    ))
+}
+
+fn roots_with_external(workspace: &Path, external: &Path) -> EffectiveRoots {
+    EffectiveRoots {
+        workspace: vec![workspace_root(workspace)],
+        external: vec![ExternalRoot {
+            path: external.to_path_buf(),
+            mode: RootMode::Ro,
+            rule_id: PermissionRuleId::new(),
+        }],
+        one_shot: Vec::new(),
+    }
+}
+
+#[test]
+fn a_host_call_runs_with_cwd_inside_an_external_root() {
+    let temp = tempfile::tempdir().expect("a temporary directory");
+    let workspace = ensure_dir(&temp.path().join("ws"));
+    let data = ensure_dir(&temp.path().join("data"));
+    ensure_file(&data.join("x"));
+    let executor = Arc::new(CountingExecutor::host());
+    let provider = host_provider(&workspace, executor.clone());
+    let roots = roots_with_external(&workspace, &data);
+
+    let result = invoke(
+        &provider,
+        &roots,
+        json!({"cwd": data, "argv": ["cat", "x"]}),
+    )
+    .expect("the host backend keeps its executor with an external root");
+
+    assert!(!result.is_error, "{}", result.output);
+    assert_eq!(
+        executor.calls.load(Ordering::SeqCst),
+        1,
+        "the invocation policy must include the external root"
+    );
+    let outcome: serde_json::Value = serde_json::from_str(&result.output).expect("a JSON outcome");
+    assert_eq!(outcome["backend"], "host");
+    assert_eq!(outcome["isolation"], "none");
+}
+
+#[test]
+fn a_host_call_still_blocks_a_denied_command() {
+    let temp = tempfile::tempdir().expect("a temporary directory");
+    let workspace = ensure_dir(&temp.path().join("ws"));
+    let data = ensure_dir(&temp.path().join("data"));
+    let executor = Arc::new(CountingExecutor::host());
+    let provider = host_provider(&workspace, executor.clone());
+    let roots = roots_with_external(&workspace, &data);
+
+    let result = invoke(
+        &provider,
+        &roots,
+        json!({"cwd": data, "argv": ["sudo", "echo", "ok"]}),
+    )
+    .expect("a blocked call still renders a tool result");
+
+    assert!(result.is_error);
+    let value: serde_json::Value = serde_json::from_str(&result.output).expect("a JSON failure");
+    assert_eq!(value["error"]["code"], "command_blocked");
+    assert_eq!(
+        executor.calls.load(Ordering::SeqCst),
+        0,
+        "a denied command must not reach the executor"
+    );
+}
+
+#[test]
+fn a_host_call_with_a_one_shot_root_executes() {
+    let temp = tempfile::tempdir().expect("a temporary directory");
+    let workspace = ensure_dir(&temp.path().join("ws"));
+    let extra = ensure_dir(&temp.path().join("extra"));
+    let executor = Arc::new(CountingExecutor::host());
+    let provider = host_provider(&workspace, executor.clone());
+    let roots = EffectiveRoots {
+        workspace: vec![workspace_root(&workspace)],
+        external: Vec::new(),
+        one_shot: vec![OneShotRoot {
+            path: extra.clone(),
+            mode: RootMode::Rw,
+        }],
+    };
+    let target = extra.join("new.txt");
+
+    let result = invoke(&provider, &roots, json!({"argv": ["touch", target]}))
+        .expect("the host backend keeps its executor with a one-shot root");
+
+    assert!(!result.is_error, "{}", result.output);
+    assert_eq!(
+        executor.calls.load(Ordering::SeqCst),
+        1,
+        "the invocation policy must grant the one-shot write root"
+    );
+}
+
+#[test]
+fn an_external_root_that_the_process_backend_cannot_build_fails_closed() {
+    let temp = tempfile::tempdir().expect("a temporary directory");
+    let workspace = ensure_dir(&temp.path().join("ws"));
+    let data = ensure_dir(&temp.path().join("data"));
+    let executor = Arc::new(CountingExecutor::default());
+    let provider = ShellToolProvider::new(shell_config(
+        &workspace,
+        executor.clone(),
+        ExecutionBackend::Process,
+        Arc::new(UnavailableRebinder),
+    ));
+    let roots = EffectiveRoots {
+        workspace: vec![workspace_root(&workspace)],
+        external: vec![ExternalRoot {
+            path: data,
+            mode: RootMode::Ro,
+            rule_id: PermissionRuleId::new(),
+        }],
+        one_shot: Vec::new(),
+    };
+
+    let result = invoke(&provider, &roots, json!({"argv": ["echo", "ok"]}));
+
+    assert!(matches!(result, Err(ToolError::SandboxUnavailable)));
+    assert_eq!(
+        executor.calls.load(Ordering::SeqCst),
+        0,
+        "a process backend without a rebindable sandbox must not dispatch"
+    );
 }
 
 #[test]
