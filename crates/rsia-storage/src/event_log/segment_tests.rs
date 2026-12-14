@@ -109,6 +109,21 @@ fn io_errors_map_to_the_storage_variants() {
 }
 
 #[test]
+fn the_default_policy_pins_the_production_thresholds() {
+    let default = SegmentPolicy::default();
+    assert_eq!(default.max_events, 8_192);
+    assert_eq!(default.max_bytes, 32 * 1024 * 1024);
+    assert_eq!(SEGMENT_MAX_EVENTS, 8_192);
+    assert_eq!(SEGMENT_MAX_BYTES, 32 * 1024 * 1024);
+
+    // `open` performs no I/O and uses the default policy (spec 20). The temp
+    // path keeps the test side-effect free if that ever stops being true.
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::event_log::JsonlEventStore::open(dir.path().join("unused"));
+    assert_eq!(store.policy, default);
+}
+
+#[test]
 fn ensure_creates_private_directories_once() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("sessions");

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use rsia_core::EventStore;
-use support::events::{reset, session, store};
+use support::events::{reset, seed_segment, session, store};
 use support::temp_dir;
 
 fn sessions(root: &Path) -> PathBuf {
@@ -16,10 +16,14 @@ fn sessions(root: &Path) -> PathBuf {
 #[test]
 fn ac1_ten_thousand_events_read_back_in_order() {
     let dir = temp_dir();
+    let writer = store(dir.path());
+    writer.append(reset(1)).unwrap();
+    seed_segment(dir.path(), 1, 2..=8_192);
+    seed_segment(dir.path(), 2, 8_193..=9_999);
+
     let store = store(dir.path());
-    for seq in 1..=10_000 {
-        store.append(reset(seq)).unwrap();
-    }
+    store.append(reset(10_000)).unwrap();
+
     let events = store.read_from(session(), 1, 10_000).unwrap();
     assert_eq!(events.len(), 10_000);
     assert!(
@@ -33,10 +37,16 @@ fn ac1_ten_thousand_events_read_back_in_order() {
 #[test]
 fn ac4_the_real_event_threshold_starts_a_second_segment() {
     let dir = temp_dir();
+    let writer = store(dir.path());
+    writer.append(reset(1)).unwrap();
+    seed_segment(dir.path(), 1, 2..=8_192);
+
     let store = store(dir.path());
-    for seq in 1..=8_193 {
-        store.append(reset(seq)).unwrap();
-    }
+    // 8192 seeded events put segment 1 exactly at the default threshold, so
+    // this append proves the real policy switches by seq 8193. The exact value
+    // is pinned by the_default_policy_pins_the_production_thresholds.
+    store.append(reset(8_193)).unwrap();
+
     let first = fs::metadata(sessions(dir.path()).join("events-000001.jsonl"))
         .unwrap()
         .len();
