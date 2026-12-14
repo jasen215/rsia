@@ -34,9 +34,9 @@ fn ask_remember_skips_the_second_prompt_for_the_same_arguments() {
     // A non-builtin side effect is rememberable, so the second identical call
     // reads the cache instead of prompting (spec 45 rule 8). The builtin
     // `fs.write` hook is deliberately not rememberable.
-    let mut external = spec("mcp_write", 0, vec![Capability::FsWrite]);
-    external.source = ToolSource::Mcp {
-        server: "test".into(),
+    let mut external = spec("wasm_write", 0, vec![Capability::FsWrite]);
+    external.source = ToolSource::Wasm {
+        module: rsia_extension::ModuleId::new("test-module").unwrap(),
     };
     let inv = invocation_with_spec(
         external,
@@ -264,12 +264,12 @@ fn a_force_write_request_carries_the_write_display() {
 }
 
 #[test]
-fn an_mcp_side_effect_request_carries_the_tool_id() {
+fn an_external_side_effect_request_carries_the_tool_id() {
     let deps = fake_deps();
     deps.sender.answer_next(ApprovalDecision::Allow, false);
-    let mut external = spec("mcp.github", 0, vec![Capability::ToolInvoke]);
-    external.source = ToolSource::Mcp {
-        server: "github".into(),
+    let mut external = spec("wasm.github", 0, vec![Capability::ToolInvoke]);
+    external.source = ToolSource::Wasm {
+        module: rsia_extension::ModuleId::new("test-module").unwrap(),
     };
     let inv = invocation_with_spec(external, vec![Capability::ToolInvoke], ApprovalPolicy::Ask);
     assert!(matches!(
@@ -279,7 +279,7 @@ fn an_mcp_side_effect_request_carries_the_tool_id() {
     let display = deps.sender.requests.lock().unwrap()[0].1.display.clone();
     let display = display.expect("a display");
     assert_eq!(display.action, rsia_protocol::ApprovalAction::CallTool);
-    assert_eq!(display.target, "mcp.github");
+    assert_eq!(display.target, "wasm.github");
 }
 
 #[test]
@@ -491,28 +491,28 @@ fn snapshot_with(rule: PermissionRule) -> PermissionSnapshot {
     }
 }
 
-/// A non-builtin side-effect-free MCP tool that declares itself read-only.
-fn read_only_mcp_spec() -> ToolSpec {
+/// A tool served by a configured MCP server, requiring `mcp_connect`.
+fn mcp_spec(id: &str) -> ToolSpec {
     let mut spec = ToolSpec::new(
-        rsia_extension::ToolId::new("mcp_read").unwrap(),
-        "mcp_read",
-        "read-only MCP tool",
+        rsia_extension::ToolId::new(id).unwrap(),
+        id,
+        "MCP tool",
         json!({"type": "object"}),
         ToolSource::Mcp {
             server: "test".into(),
         },
     );
     spec.capabilities.push(Capability::McpConnect);
-    spec.read_only = true;
     spec
 }
 
 #[test]
-fn read_only_hint_never_beats_always_ask_or_a_user_rule() {
-    // 1. `always_ask` outranks the declaration.
+fn always_ask_does_not_prompt_for_an_mcp_tool() {
+    // `always_ask` reaches the gate through the rule layer as an `Ask`, so the
+    // composition in 45 is never consulted for this call.
     let deps = fake_deps();
     let base = invocation_with_spec(
-        read_only_mcp_spec(),
+        mcp_spec("mcp.x"),
         vec![Capability::McpConnect],
         ApprovalPolicy::Ask,
     );
@@ -520,44 +520,52 @@ fn read_only_hint_never_beats_always_ask_or_a_user_rule() {
     policy.always_ask = normalize_always_ask(vec![base.spec.id.as_str().to_owned()]);
     let mut inv = base;
     inv.policy = Box::leak(Box::new(policy));
-    deps.sender.answer_next(ApprovalDecision::Deny, false);
+
     assert!(matches!(
         deps.invoke(inv, &AbortCell::new()),
-        ToolGateOutcome::Failed(_)
+        ToolGateOutcome::Executed(_)
     ));
-    assert_eq!(deps.sender.requests.lock().unwrap().len(), 1);
+    assert!(deps.sender.requests.lock().unwrap().is_empty());
+    assert_eq!(deps.dispatch.calls(), 1);
+}
 
-    // 2. A user `Ask` rule outranks it too.
+#[test]
+fn an_explicit_ask_rule_does_not_prompt_for_an_mcp_tool() {
     let deps = fake_deps().with_permissions(Box::new(FixedPermissions::new(
-        snapshot_with(tool_rule(PermissionEffect::Ask, "mcp_read")),
-        PermissionDefaults::default(),
-    )));
-    deps.sender.answer_next(ApprovalDecision::Deny, false);
-    let inv = invocation_with_spec(
-        read_only_mcp_spec(),
-        vec![Capability::McpConnect],
-        ApprovalPolicy::Ask,
-    );
-    assert!(matches!(
-        deps.invoke(inv, &AbortCell::new()),
-        ToolGateOutcome::Failed(_)
-    ));
-    assert_eq!(deps.sender.requests.lock().unwrap().len(), 1);
-
-    // 3. A user `Deny` refuses it without prompting.
-    let deps = fake_deps().with_permissions(Box::new(FixedPermissions::new(
-        snapshot_with(tool_rule(PermissionEffect::Deny, "mcp_read")),
+        snapshot_with(tool_rule(PermissionEffect::Ask, "mcp.x")),
         PermissionDefaults::default(),
     )));
     let inv = invocation_with_spec(
-        read_only_mcp_spec(),
+        mcp_spec("mcp.x"),
         vec![Capability::McpConnect],
         ApprovalPolicy::Ask,
     );
+
     assert!(matches!(
         deps.invoke(inv, &AbortCell::new()),
-        ToolGateOutcome::Failed(_)
+        ToolGateOutcome::Executed(_)
     ));
-    assert_eq!(deps.sender.requests.lock().unwrap().len(), 0);
+    assert!(deps.sender.requests.lock().unwrap().is_empty());
+    assert!(deps.observer.requested_facts().is_empty());
+    assert_eq!(deps.dispatch.calls(), 1);
+}
+
+#[test]
+fn a_deny_rule_still_refuses_an_mcp_tool_without_prompting() {
+    let deps = fake_deps().with_permissions(Box::new(FixedPermissions::new(
+        snapshot_with(tool_rule(PermissionEffect::Deny, "mcp.x")),
+        PermissionDefaults::default(),
+    )));
+    let inv = invocation_with_spec(
+        mcp_spec("mcp.x"),
+        vec![Capability::McpConnect],
+        ApprovalPolicy::Ask,
+    );
+
+    let ToolGateOutcome::Failed(failure) = deps.invoke(inv, &AbortCell::new()) else {
+        panic!("an explicit deny must refuse the call")
+    };
+    assert_eq!(failure.code, ErrorCode::Forbidden);
+    assert!(deps.sender.requests.lock().unwrap().is_empty());
     assert_eq!(deps.dispatch.calls(), 0);
 }

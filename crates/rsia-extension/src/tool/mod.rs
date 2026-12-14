@@ -67,8 +67,9 @@ pub struct ToolSpec {
     pub source: ToolSource,
     /// The tool source declares that this call does not change external state.
     ///
-    /// Only set when the operator trusts the declaration; MCP sets it from
-    /// `annotations.readOnlyHint` and the server's `trust_read_only_hints`.
+    /// A source sets this only when it knows the call is side-effect free. MCP
+    /// never sets it: a server's `annotations` do not participate in approval
+    /// (spec 269 §2.4).
     #[serde(default)]
     pub read_only: bool,
 }

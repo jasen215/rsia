@@ -32,14 +32,6 @@ pub(crate) struct RawTool {
     pub description: Option<String>,
     pub title: Option<String>,
     pub input_schema: Option<Value>,
-    pub annotations: RawToolAnnotations,
-}
-
-/// The `annotations` hints this client reads from one `tools/list` entry.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RawToolAnnotations {
-    pub read_only_hint: bool,
-    pub destructive_hint: bool,
 }
 
 /// One registry spec plus the raw name it came from.
@@ -164,9 +156,6 @@ pub(crate) fn prepare_tools(
         }
 
         let description = describe(&server.name, &tool, &raw_name);
-        let read_only = server.trust_read_only_hints
-            && tool.annotations.read_only_hint
-            && !tool.annotations.destructive_hint;
         let schema = prepare_schema(&server.name, transport, &raw_name, tool.input_schema, log);
         let id = ToolId::new(id).expect("a generated tool id is never empty");
         let mut spec = ToolSpec::new(
@@ -177,8 +166,7 @@ pub(crate) fn prepare_tools(
             ToolSource::Mcp {
                 server: server.name.clone(),
             },
-        )
-        .with_read_only(read_only);
+        );
         spec.capabilities = server.effective_capabilities();
         spec.timeout_ms = server.timeout_ms;
         spec.max_output_bytes = server.max_output_bytes;
@@ -309,7 +297,7 @@ mod tests {
     use rsia_core::tools::{validate_tool_schema, validate_wire_name};
     use serde_json::json;
 
-    use super::{RawTool, RawToolAnnotations, hashed_id, hashed_wire, prepare_tools};
+    use super::{RawTool, hashed_id, hashed_wire, prepare_tools};
     use crate::log::{DaemonLog, LogLevel};
 
     fn server(name: &str) -> McpServerConfig {
@@ -326,7 +314,6 @@ mod tests {
             enabled_tools: Vec::new(),
             disabled_tools: Vec::new(),
             capabilities: Vec::new(),
-            trust_read_only_hints: false,
             timeout_ms: 1_234,
             max_output_bytes: 4_096,
         }
@@ -338,7 +325,6 @@ mod tests {
             description: Some(description.to_owned()),
             title: None,
             input_schema: Some(schema),
-            annotations: RawToolAnnotations::default(),
         }
     }
 
@@ -346,38 +332,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = DaemonLog::open_with_level(dir.path(), LogLevel::Debug).unwrap();
         (dir, log)
-    }
-
-    fn annotated(read_only_hint: bool, destructive_hint: bool) -> RawTool {
-        RawTool {
-            name: Some("t".to_owned()),
-            description: None,
-            title: None,
-            input_schema: Some(json!({})),
-            annotations: RawToolAnnotations {
-                read_only_hint,
-                destructive_hint,
-            },
-        }
-    }
-
-    #[test]
-    fn read_only_hint_requires_server_trust() {
-        let (_dir, log) = daemon_log();
-
-        let untrusted = prepare_tools(&server("srv"), vec![annotated(true, false)], &log);
-        assert!(!untrusted[0].spec.read_only);
-
-        let mut trusted = server("srv");
-        trusted.trust_read_only_hints = true;
-        let read_only = prepare_tools(&trusted, vec![annotated(true, false)], &log);
-        assert!(read_only[0].spec.read_only);
-
-        let destructive = prepare_tools(&trusted, vec![annotated(true, true)], &log);
-        assert!(!destructive[0].spec.read_only);
-
-        let defaulted = prepare_tools(&trusted, vec![annotated(false, false)], &log);
-        assert!(!defaulted[0].spec.read_only);
     }
 
     fn log_text(dir: &tempfile::TempDir, log: &DaemonLog) -> String {
@@ -618,7 +572,6 @@ mod tests {
                 description: Some(body),
                 title: None,
                 input_schema: Some(json!({})),
-                annotations: RawToolAnnotations::default(),
             }],
             &log,
         );
@@ -642,14 +595,12 @@ mod tests {
                     description: None,
                     title: Some("Title".to_owned()),
                     input_schema: None,
-                    annotations: RawToolAnnotations::default(),
                 },
                 RawTool {
                     name: Some("b".to_owned()),
                     description: None,
                     title: None,
                     input_schema: None,
-                    annotations: RawToolAnnotations::default(),
                 },
             ],
             &log,
@@ -723,7 +674,6 @@ mod tests {
                     description: Some("nameless".to_owned()),
                     title: None,
                     input_schema: None,
-                    annotations: RawToolAnnotations::default(),
                 },
                 raw("ok", "OK", json!({})),
             ],

@@ -2206,7 +2206,6 @@ mod tests {
             enabled_tools: Vec::new(),
             disabled_tools: Vec::new(),
             capabilities: Vec::new(),
-            trust_read_only_hints: false,
             timeout_ms: 30_000,
             max_output_bytes: 65_536,
         }

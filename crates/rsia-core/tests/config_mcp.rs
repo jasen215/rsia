@@ -186,39 +186,21 @@ capabilities = ["mcp_connect"]
 }
 
 #[test]
-fn trust_read_only_hints_defaults_false() {
-    let server: McpServerConfig = toml::from_str(
-        "name = \"srv\"\ncommand = [\"/bin/sh\"]\ncapabilities = [\"mcp_connect\"]\n",
+fn the_retired_read_only_hint_switch_is_a_config_error() {
+    // The field existed only to skip the MCP prompt, which no longer exists
+    // (spec 269 §2.4). `deny_unknown_fields` reports it under the existing
+    // unknown-field rule, so no migration is added for it.
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("config.toml"),
+        "[[mcp.servers]]\nname = \"srv\"\ncommand = [\"/bin/sh\"]\ncapabilities = [\"mcp_connect\"]\ntrust_read_only_hints = true\n",
     )
-    .expect("server config");
-    assert!(!server.trust_read_only_hints);
-    let serialized = toml::to_string(&server).expect("serialized server");
-    assert!(
-        !serialized.contains("trust_read_only_hints"),
-        "{serialized}"
-    );
+    .unwrap();
 
-    let trusted: McpServerConfig = toml::from_str(
-        "name = \"srv\"\ncommand = [\"/bin/sh\"]\ncapabilities = [\"mcp_connect\"]\ntrust_read_only_hints = true\n",
-    )
-    .expect("server config");
-    assert!(trusted.trust_read_only_hints);
-    let serialized = toml::to_string(&trusted).expect("serialized server");
-    assert!(
-        serialized.contains("trust_read_only_hints = true"),
-        "{serialized}"
-    );
+    let error = rsia_core::config::load_deployment(root.path()).unwrap_err();
 
-    let baseline = Some(McpConfig {
-        servers: vec![server_with(|_| {})],
-    });
-    let changed = Some(McpConfig {
-        servers: vec![server_with(|s| s.trust_read_only_hints = true)],
-    });
-    assert_eq!(
-        rsia_core::config::publication::mcp_cold_paths(&changed, &baseline),
-        vec!["mcp.servers"]
-    );
+    assert_eq!(error.field(), Some("config.toml"));
+    assert!(error.message.contains("trust_read_only_hints"), "{error:?}");
 }
 
 #[test]

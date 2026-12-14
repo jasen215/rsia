@@ -13,7 +13,7 @@ use rsia_core::config::{MAX_MCP_TOOL_PAGES, MCP_INIT_TIMEOUT_MS};
 use rsia_extension::SeamFuture;
 use serde_json::{Value, json};
 
-use crate::mcp::tool::{RawTool, RawToolAnnotations};
+use crate::mcp::tool::RawTool;
 
 /// The protocol version this client asks for during the handshake.
 pub(crate) const REQUESTED_PROTOCOL_VERSION: &str = "2025-11-25";
@@ -548,16 +548,9 @@ impl<T: McpMessageTransport> McpSession for McpProtocol<T> {
 
 /// Maps one raw `tools/list` entry, dropping every member of the wrong type.
 fn map_raw_tool(entry: &Value) -> RawTool {
+    // A server's `annotations` no longer carry approval meaning (spec 269
+    // §2.4), so this client never reads them.
     let object = entry.as_object();
-    let annotations = object
-        .and_then(|entry| entry.get("annotations"))
-        .and_then(Value::as_object);
-    let hint = |key: &str| {
-        annotations
-            .and_then(|annotations| annotations.get(key))
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    };
     RawTool {
         name: object
             .and_then(|entry| entry.get("name"))
@@ -575,10 +568,6 @@ fn map_raw_tool(entry: &Value) -> RawTool {
             .and_then(|entry| entry.get("inputSchema"))
             .filter(|schema| schema.is_object())
             .cloned(),
-        annotations: RawToolAnnotations {
-            read_only_hint: hint("readOnlyHint"),
-            destructive_hint: hint("destructiveHint"),
-        },
     }
 }
 
@@ -590,30 +579,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        CallFailure, DiscoveryFailure, McpMessageTransport, McpProtocol,
-        REQUESTED_PROTOCOL_VERSION, map_raw_tool,
+        CallFailure, DiscoveryFailure, McpMessageTransport, McpProtocol, REQUESTED_PROTOCOL_VERSION,
     };
-
-    #[test]
-    fn annotations_are_read_from_tools_list_entries() {
-        let annotated = map_raw_tool(&json!({
-            "name": "t",
-            "annotations": {"readOnlyHint": true, "destructiveHint": true},
-        }));
-        assert!(annotated.annotations.read_only_hint);
-        assert!(annotated.annotations.destructive_hint);
-
-        let absent = map_raw_tool(&json!({"name": "t"}));
-        assert!(!absent.annotations.read_only_hint);
-        assert!(!absent.annotations.destructive_hint);
-
-        let wrong_type = map_raw_tool(&json!({
-            "name": "t",
-            "annotations": {"readOnlyHint": "yes", "destructiveHint": 1},
-        }));
-        assert!(!wrong_type.annotations.read_only_hint);
-        assert!(!wrong_type.annotations.destructive_hint);
-    }
 
     /// Answers `initialize` and never resolves a notification.
     struct NeverNotify;

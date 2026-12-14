@@ -1600,7 +1600,6 @@ mod tests {
             enabled_tools: Vec::new(),
             disabled_tools: Vec::new(),
             capabilities: Vec::new(),
-            trust_read_only_hints: false,
             timeout_ms: rsia_core::config::DEFAULT_MCP_TIMEOUT_MS,
             max_output_bytes: rsia_core::config::DEFAULT_MCP_MAX_OUTPUT_BYTES,
         }

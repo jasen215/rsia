@@ -84,6 +84,9 @@ remembered for a session do not silently become project-wide rules.
 Rules answer the approval question. They do not widen a capability the preset does not grant,
 and they do not make a path writable when its root is read-only.
 
+None of this applies to MCP tool calls: a configured server's tools never prompt, so an `ask`
+rule added for one has no effect. A `deny` rule on the same tool still blocks it.
+
 ## What the sandbox covers
 
 Only shell execution runs under the operating system sandbox. The sandbox constrains the
@@ -129,6 +132,14 @@ beyond the ceiling is truncated and marked, not buffered without limit. When a t
 cancelled, the child process group is asked to stop and is killed shortly after if it does not
 exit. A server that fails to start or times out affects its own tool calls; the rest of the
 turn continues.
+
+A server you declare in `config.toml` and that passes configuration validation is trusted:
+rsia does not ask for approval when it starts the server, lists its tools, or calls one. That
+holds under every approval policy, including `ask` and `always`. Writing the entry was the
+approval. What still applies is everything that constrains the call: an explicit `deny` rule
+blocks the tool, the session must hold the `mcp.connect` capability, an HTTP server must also
+hold `net.egress`, and the network, sandbox, argument, timeout, cancellation, and circuit
+breaker limits are unchanged. None of those turn into a prompt — they refuse or they fail.
 
 ## MCP credentials
 

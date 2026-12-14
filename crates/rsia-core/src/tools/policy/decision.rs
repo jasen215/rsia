@@ -21,6 +21,10 @@ pub const BREAKER_MESSAGE: &str =
 
 /// The capabilities that change external state and therefore prompt under an
 /// `Ask` policy (spec 45 rule 6).
+///
+/// `McpConnect` stays here because it is still a real capability, but an MCP
+/// spec returns before this table is consulted (spec 269 §2.2). `NetEgress`
+/// keeps serving non-MCP tools, so neither entry may be dropped.
 const SIDE_EFFECT_CAPABILITIES: &[Capability] = &[
     Capability::FsWrite,
     Capability::ToolInvoke,
@@ -54,6 +58,16 @@ pub fn approval_requirement(
     need: &ApprovalNeed,
     always_exempt: bool,
 ) -> ApprovalRequirement {
+    // A tool served by a configured, validated MCP server is already a user
+    // decision: declaring it was the approval, so it never asks again
+    // (spec 269 §2.2). Deny rules, the capability gate, and the network and
+    // sandbox boundaries run before this composition and are untouched.
+    if is_mcp_source(spec) {
+        return ApprovalRequirement::NotRequired {
+            rememberable: false,
+        };
+    }
+
     // Rule 4: the always-ask set outranks the policy, cache, and remember.
     if policy.asks_always(&spec.id) {
         let reason = match need {
@@ -136,6 +150,14 @@ pub fn approval_requirement(
 /// a hook today. A new compiled-in side-effect tool must ship a hook branch.
 fn is_compiled_in(spec: &ToolSpec) -> bool {
     spec.source == ToolSource::Builtin
+}
+
+/// Whether `spec` is served by a configured MCP server.
+///
+/// This is the single MCP-exemption predicate; the gate reuses it to drop the
+/// `Ask` a permission rule may still produce (spec 269 §2.2).
+pub(crate) fn is_mcp_source(spec: &ToolSpec) -> bool {
+    matches!(spec.source, ToolSource::Mcp { .. })
 }
 
 /// Whether the spec declares any side-effecting capability.
