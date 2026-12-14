@@ -587,9 +587,10 @@ impl CronService {
             return;
         }
         self.spawn_observer_pump();
-        self.startup(self.deps.clock.now()).await;
+        let now = self.deps.clock.now();
+        self.startup(now).await;
+        self.note_tick(self.deps.clock.now());
         self.spawn_ticker();
         self.spawn_config_watch();
-        self.started.store(true, Ordering::SeqCst);
     }
 }

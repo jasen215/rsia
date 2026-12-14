@@ -420,6 +420,19 @@ async fn status_reports_a_stale_heartbeat() {
 }
 
 #[tokio::test]
+async fn start_records_a_heartbeat_before_the_first_tick() {
+    let harness = CronHarness::with_waiting_config(30_000, 4, FakeDelivery::immediate());
+    harness.set_clock(1_000);
+    harness.start().await;
+
+    let status = harness.status_at(1_000).await;
+
+    assert!(status.ticker_alive, "startup must establish the heartbeat");
+    assert_eq!(status.last_tick_at, Some(Timestamp::from_millis(1_000)));
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn start_observer_pump_only_leaves_the_ticker_stopped() {
     let harness = CronHarness::with_real_turns().await;
     harness.set_clock(1_000_000);
