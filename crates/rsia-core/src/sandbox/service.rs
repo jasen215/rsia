@@ -288,6 +288,16 @@ impl SandboxService {
         self
     }
 
+    /// Replace the failed-report TTL on a service this test constructed.
+    ///
+    /// A test hook: the recovery test needs a TTL short enough to observe.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_test_failed_probe_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.cache.set_failed_ttl(ttl);
+        self
+    }
+
     fn with_parts(
         config: SandboxConfig,
         paths: SandboxPaths,
