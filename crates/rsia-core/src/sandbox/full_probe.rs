@@ -158,6 +158,7 @@ pub async fn full_probe(
         let candidate = match builder.build(backend, &probe_ruleset, config) {
             Ok(candidate) => candidate,
             Err(reason) => {
+                eprintln!("DEBUG_PROBE_BUILD_ERR: backend={backend:?} code={} detail={}", reason.code, reason.detail);
                 reject(&mut report.attempts[index], reason.code, &reason.detail);
                 continue;
             }
@@ -198,6 +199,7 @@ pub async fn full_probe(
                 });
             }
             Err(failure) => {
+                eprintln!("DEBUG_PROBE_SELFTEST_ERR: backend={backend:?} failure={failure:?} detail={}", failure.detail());
                 if let SelfTestFailure::Violation(violation) = &failure {
                     audit.record(event(
                         SandboxAuditKind::Violation,

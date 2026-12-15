@@ -956,6 +956,7 @@ impl BoundaryHarness {
         let outcome = tooling
             .invoke(&invocation, &rsia_core::turn::AbortCell::new())
             .await;
+        eprintln!("DEBUG_BOUNDARY_SANDBOX: facts={:?}", self.sandbox.facts(rsia_protocol::SandboxMode::WorkspaceWrite));
         assert!(
             matches!(
                 outcome,
