@@ -62,7 +62,7 @@ fn server_with_env(name: &str, env_entries: &[String], extra: &str) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "[[mcp.servers]]\nname = \"{name}\"\ncommand = [\"{}\"]\ncapabilities = [\"mcp_connect\"]\nenv = [{env}]\n{extra}\n",
+        "[[mcp.servers]]\nname = \"{name}\"\ncommand = [\"{}\"]\nenv = [{env}]\n{extra}\n",
         fake()
     )
 }
@@ -292,7 +292,7 @@ fn a_missing_command_fails_only_that_server() {
     write_config(
         temp.path(),
         &[
-            "[[mcp.servers]]\nname = \"broken\"\ncommand = [\"/definitely/missing\"]\ncapabilities = [\"mcp_connect\"]\n".to_owned(),
+            "[[mcp.servers]]\nname = \"broken\"\ncommand = [\"/definitely/missing\"]\n".to_owned(),
             server("healthy", "normal", ""),
         ]
         .concat(),

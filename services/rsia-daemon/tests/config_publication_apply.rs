@@ -1562,7 +1562,6 @@ max_output_tokens = 8192
 [[mcp.servers]]
 name = "srv"
 command = ["/bin/sh"]
-capabilities = ["mcp_connect"]
 enabled_tools = ["alpha"]
 "#;
 
@@ -1598,7 +1597,6 @@ max_output_tokens = 8192
 [[mcp.servers]]
 name = "srv"
 command = ["/bin/sh"]
-capabilities = ["mcp_connect"]
 enabled_tools = ["beta"]
 "#;
 

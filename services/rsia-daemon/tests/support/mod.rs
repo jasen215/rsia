@@ -31,7 +31,6 @@ use rsia_daemon::{
     DEFAULT_CONNECTION_IDLE_TIMEOUT, DEFAULT_MAX_CONNECTIONS, DEFAULT_SHUTDOWN_GRACE, DaemonLog,
     DaemonRunConfig,
 };
-use rsia_extension::Capability;
 use rsia_protocol::{Outgoing, Request, RequestId, Response, encode_frame};
 use rsia_storage::{DataPaths, Overrides, Platform, PlatformEnv, resolve_with};
 use serde_json::{Value, json};
@@ -69,7 +68,6 @@ pub fn fake_server_config(name: &str, mode: &str) -> McpServerConfig {
         enabled: true,
         enabled_tools: Vec::new(),
         disabled_tools: Vec::new(),
-        capabilities: vec![Capability::McpConnect],
         timeout_ms: 30_000,
         max_output_bytes: 65_536,
     }

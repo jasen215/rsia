@@ -1,4 +1,3 @@
-use rsia_core::Capability;
 use rsia_core::config::{McpConfig, McpServerConfig, McpTransportKind};
 
 #[test]
@@ -10,7 +9,6 @@ command = ["npx", "-y", "@modelcontextprotocol/server-github"]
 env = ["GITHUB_TOKEN", "FASTMCP_LOG_LEVEL=ERROR"]
 enabled_tools = ["search_repositories"]
 disabled_tools = ["delete_repository"]
-capabilities = ["mcp_connect", "net_egress"]
 "#;
     let config: McpConfig = toml::from_str(text).expect("mcp config");
     let server = &config.servers[0];
@@ -110,18 +108,8 @@ fn a_nul_byte_in_command_or_env_is_rejected_before_spawn() {
 }
 
 #[test]
-fn capability_filter_and_disabled_branches_are_validated() {
+fn tool_filter_and_disabled_branches_are_validated() {
     let cases: Vec<(McpServerConfig, &str)> = vec![
-        (
-            server_with(|s| {
-                s.capabilities = vec![Capability::McpConnect, Capability::McpConnect];
-            }),
-            "mcp.servers[0].capabilities",
-        ),
-        (
-            server_with(|s| s.capabilities = vec![Capability::NetEgress]),
-            "mcp.servers[0].capabilities",
-        ),
         (
             server_with(|s| {
                 s.enabled_tools = (0..257).map(|i| format!("tool{i}")).collect();
@@ -151,7 +139,6 @@ fn server_with(change: impl FnOnce(&mut McpServerConfig)) -> McpServerConfig {
         r#"
 name = "srv"
 command = ["/bin/sh"]
-capabilities = ["mcp_connect"]
 "#,
     )
     .expect("server config");
@@ -168,7 +155,6 @@ fn a_mcp_table_reaches_the_deployment_and_unknown_server_keys_are_config_toml() 
 [[mcp.servers]]
 name = "github"
 command = ["/bin/sh"]
-capabilities = ["mcp_connect"]
 "#,
     )
     .unwrap();
@@ -177,7 +163,7 @@ capabilities = ["mcp_connect"]
 
     std::fs::write(
         root.path().join("config.toml"),
-        "[[mcp.servers]]\nname = \"x\"\ncommand = [\"/bin/sh\"]\ncapabilities = [\"mcp_connect\"]\ntypo = 1\n",
+        "[[mcp.servers]]\nname = \"x\"\ncommand = [\"/bin/sh\"]\ntypo = 1\n",
     )
     .unwrap();
     let error = rsia_core::config::load_deployment(root.path()).unwrap_err();
@@ -193,7 +179,7 @@ fn the_retired_read_only_hint_switch_is_a_config_error() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(
         root.path().join("config.toml"),
-        "[[mcp.servers]]\nname = \"srv\"\ncommand = [\"/bin/sh\"]\ncapabilities = [\"mcp_connect\"]\ntrust_read_only_hints = true\n",
+        "[[mcp.servers]]\nname = \"srv\"\ncommand = [\"/bin/sh\"]\ntrust_read_only_hints = true\n",
     )
     .unwrap();
 
@@ -201,6 +187,54 @@ fn the_retired_read_only_hint_switch_is_a_config_error() {
 
     assert_eq!(error.field(), Some("config.toml"));
     assert!(error.message.contains("trust_read_only_hints"), "{error:?}");
+}
+
+#[test]
+fn the_retired_capabilities_key_is_a_config_error() {
+    // The field only carried MCP-side capability semantics; a configured,
+    // validated server is authorized by its configuration (spec 277 §2.1).
+    // Like trust_read_only_hints, deny_unknown_fields reports it under the
+    // existing unknown-field rule, so no migration is added for it.
+    for value in ["[\"mcp_connect\"]", "[]"] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("config.toml"),
+            format!(
+                "[[mcp.servers]]\nname = \"srv\"\ncommand = [\"/bin/sh\"]\ncapabilities = {value}\n"
+            ),
+        )
+        .unwrap();
+
+        let error = rsia_core::config::load_deployment(root.path()).unwrap_err();
+
+        assert_eq!(error.field(), Some("config.toml"), "{value}");
+        assert!(error.message.contains("capabilities"), "{error:?}");
+    }
+}
+
+#[test]
+fn a_server_without_a_capability_list_parses_for_both_transports() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("config.toml"),
+        "[mcp.servers.github]\ncommand = [\"/bin/sh\"]\n",
+    )
+    .unwrap();
+    let deployment = rsia_core::config::load_deployment(root.path()).unwrap();
+    let servers = &deployment.mcp.unwrap().servers;
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].name, "github");
+
+    let http_root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        http_root.path().join("config.toml"),
+        "[mcp.servers.remote]\nurl = \"https://mcp.example.com/mcp\"\n",
+    )
+    .unwrap();
+    let deployment = rsia_core::config::load_deployment(http_root.path()).unwrap();
+    let servers = &deployment.mcp.unwrap().servers;
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].resolved_transport(), McpTransportKind::Http);
 }
 
 #[test]
@@ -229,7 +263,6 @@ fn a_map_form_entry_takes_its_key_as_the_name() {
         r#"
 [mcp.servers.github]
 command = ["/bin/sh"]
-capabilities = ["mcp_connect"]
 "#,
     )
     .unwrap();
@@ -289,63 +322,6 @@ fn an_unknown_key_inside_a_map_entry_stays_a_config_toml_error() {
 }
 
 #[test]
-fn omitted_capabilities_derive_the_stdio_minimum() {
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(
-        root.path().join("config.toml"),
-        "[mcp.servers.github]\ncommand = [\"/bin/sh\"]\n",
-    )
-    .unwrap();
-    let deployment = rsia_core::config::load_deployment(root.path()).unwrap();
-    let server = &deployment.mcp.unwrap().servers[0];
-    assert_eq!(
-        server.effective_capabilities(),
-        vec![Capability::McpConnect]
-    );
-}
-
-#[test]
-fn an_explicit_empty_capability_list_derives_the_stdio_minimum() {
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(
-        root.path().join("config.toml"),
-        "[mcp.servers.github]\ncommand = [\"/bin/sh\"]\ncapabilities = []\n",
-    )
-    .unwrap();
-    let deployment = rsia_core::config::load_deployment(root.path()).unwrap();
-    let server = &deployment.mcp.unwrap().servers[0];
-    assert_eq!(
-        server.effective_capabilities(),
-        vec![Capability::McpConnect]
-    );
-}
-
-#[test]
-fn an_explicit_capability_list_is_preserved() {
-    let server: McpServerConfig = toml::from_str(
-        "name = \"srv\"\ncommand = [\"/bin/sh\"]\ncapabilities = [\"mcp_connect\", \"fs_write\"]\n",
-    )
-    .unwrap();
-    assert_eq!(
-        server.effective_capabilities(),
-        vec![Capability::McpConnect, Capability::FsWrite]
-    );
-}
-
-#[test]
-fn an_explicit_list_without_mcp_connect_is_rejected() {
-    let server: McpServerConfig =
-        toml::from_str("name = \"srv\"\ncommand = [\"/bin/sh\"]\ncapabilities = [\"fs_write\"]\n")
-            .unwrap();
-    let error = McpConfig {
-        servers: vec![server],
-    }
-    .validate()
-    .unwrap_err();
-    assert_eq!(error.field(), Some("mcp.servers[0].capabilities"));
-}
-
-#[test]
 fn an_http_server_parses_with_derived_transport_and_defaults() {
     let text = r#"
 [[servers]]
@@ -361,10 +337,6 @@ bearer_token = "keychain:remote"
     assert_eq!(server.bearer_token.as_deref(), Some("keychain:remote"));
     assert!(server.enabled);
     assert_eq!(server.timeout_ms, 30_000);
-    assert_eq!(
-        server.effective_capabilities(),
-        vec![Capability::McpConnect, Capability::NetEgress]
-    );
     config.validate().expect("valid http config");
 }
 
@@ -380,10 +352,6 @@ fn a_name_keyed_http_server_needs_only_url() {
     let server = &deployment.mcp.unwrap().servers[0];
     assert_eq!(server.name, "remote");
     assert_eq!(server.resolved_transport(), McpTransportKind::Http);
-    assert_eq!(
-        server.effective_capabilities(),
-        vec![Capability::McpConnect, Capability::NetEgress]
-    );
 }
 
 #[test]
@@ -487,7 +455,7 @@ fn http_url_policy_accepts_https_and_loopback_only() {
 }
 
 #[test]
-fn bearer_tokens_and_http_capabilities_follow_the_matrix() {
+fn bearer_tokens_follow_the_reference_matrix() {
     for token in ["keychain:remote", "store:providers/remote"] {
         assert!(
             McpConfig {
@@ -517,13 +485,6 @@ fn bearer_tokens_and_http_capabilities_follow_the_matrix() {
             "{token}"
         );
     }
-    let missing = http_server_with(|s| s.capabilities = vec![Capability::McpConnect]);
-    let error = McpConfig {
-        servers: vec![missing],
-    }
-    .validate()
-    .unwrap_err();
-    assert_eq!(error.field(), Some("mcp.servers[0].capabilities"));
 }
 
 #[test]
@@ -629,7 +590,6 @@ fn http_server_with(change: impl FnOnce(&mut McpServerConfig)) -> McpServerConfi
 name = "remote"
 command = []
 url = "https://mcp.example.com/mcp"
-capabilities = ["mcp_connect", "net_egress"]
 "#,
     )
     .expect("http server config");

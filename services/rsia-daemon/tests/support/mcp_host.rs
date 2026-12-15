@@ -36,7 +36,6 @@ pub fn http_server(name: &str, url: &str) -> McpServerConfig {
         enabled: true,
         enabled_tools: Vec::new(),
         disabled_tools: Vec::new(),
-        capabilities: Vec::new(),
         timeout_ms: 30_000,
         max_output_bytes: 65_536,
     }

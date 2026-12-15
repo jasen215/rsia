@@ -257,10 +257,8 @@ fn the_digest_accepts_a_deployment_with_an_agent() {
         ssh: None,
         git: None,
         mcp: Some(
-            serde_yaml_ng::from_str(
-                "servers:\n  - name: srv\n    command: [\"/bin/sh\"]\n    capabilities: [\"mcp_connect\"]\n",
-            )
-            .expect("mcp config"),
+            serde_yaml_ng::from_str("servers:\n  - name: srv\n    command: [\"/bin/sh\"]\n")
+                .expect("mcp config"),
         ),
         permissions: Some(rsia_core::config::PermissionsTable::default()),
         channels: None,
@@ -355,7 +353,6 @@ fn an_mcp_table_change_changes_the_digest() {
 [[servers]]
 name = "github"
 command = ["/bin/sh"]
-capabilities = ["mcp_connect"]
 "#,
     )
     .expect("mcp config");

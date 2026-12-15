@@ -250,7 +250,6 @@ mod tests {
             enabled: true,
             enabled_tools: Vec::new(),
             disabled_tools: Vec::new(),
-            capabilities: Vec::new(),
             timeout_ms: 1_000,
             max_output_bytes,
         }

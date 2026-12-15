@@ -233,15 +233,15 @@ fn map_and_array_forms_share_a_digest_and_keep_author_order() {
     let map_root = tempfile::tempdir().unwrap();
     std::fs::write(
         map_root.path().join("config.toml"),
-        "[mcp.servers.zeta]\ncommand = [\"/bin/sh\"]\ncapabilities = [\"mcp_connect\"]\n\n\
-         [mcp.servers.alpha]\ncommand = [\"/bin/sh\"]\ncapabilities = [\"mcp_connect\"]\n",
+        "[mcp.servers.zeta]\ncommand = [\"/bin/sh\"]\n\n\
+         [mcp.servers.alpha]\ncommand = [\"/bin/sh\"]\n",
     )
     .unwrap();
     let array_root = tempfile::tempdir().unwrap();
     std::fs::write(
         array_root.path().join("config.toml"),
-        "[[mcp.servers]]\nname = \"zeta\"\ncommand = [\"/bin/sh\"]\ncapabilities = [\"mcp_connect\"]\n\n\
-         [[mcp.servers]]\nname = \"alpha\"\ncommand = [\"/bin/sh\"]\ncapabilities = [\"mcp_connect\"]\n",
+        "[[mcp.servers]]\nname = \"zeta\"\ncommand = [\"/bin/sh\"]\n\n\
+         [[mcp.servers]]\nname = \"alpha\"\ncommand = [\"/bin/sh\"]\n",
     )
     .unwrap();
 
