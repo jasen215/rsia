@@ -667,9 +667,14 @@ impl SandboxHandle {
                 SandboxError::SandboxUnavailable
             },
         )?;
-        let super::protected_fs::mount_plan::MountPlan { args, placeholders } = plan;
-        let guard = super::protected_fs::mount_plan::SyntheticGuard::new(placeholders, exec_dir)
-            .map_err(|error| {
+        let super::protected_fs::mount_plan::MountPlan {
+            args,
+            placeholders,
+            scratch,
+        } = plan;
+        let guard =
+            super::protected_fs::mount_plan::SyntheticGuard::new(placeholders, exec_dir, scratch)
+                .map_err(|error| {
                 tracing::warn!(
                     stage = "lifecycle",
                     call_id = %call_id,

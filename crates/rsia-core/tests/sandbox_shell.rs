@@ -1158,6 +1158,113 @@ async fn a_call_without_a_carrier_on_a_bounded_handle_is_refused() {
 }
 
 #[tokio::test]
+async fn an_approved_reopen_carrier_passes_the_launch_gate() {
+    // The daemon flow approves a protected target, freezes the carrier with
+    // the reopen, and launches. A carrier with approved entries must pass
+    // every fail-closed branch and reach the spawn; only the spawn itself
+    // (an absent bwrap here) may fail.
+    let workspace = tempfile::tempdir().unwrap();
+    let data_root = tempfile::tempdir().unwrap();
+    let call_id = ToolCallId::new();
+
+    std::fs::create_dir(workspace.path().join(".git")).unwrap();
+    std::fs::write(workspace.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    let posture = WorkspaceBoundExecution {
+        protected: PolicyPathSet::from_environment(data_root.path(), workspace.path()),
+        workspace_generation: 1,
+        authorization_id: None,
+    };
+    let writable = EffectiveWritableRoots::resolve(
+        &[rsia_core::domain::WorkspaceRoot {
+            path: workspace.path().to_path_buf(),
+            mode: RootMode::Rw,
+            primary: false,
+        }],
+        SandboxMode::WorkspaceWrite,
+        &[],
+        &[],
+        None,
+    );
+    let head = std::fs::canonicalize(workspace.path().join(".git/HEAD")).unwrap();
+    let approved = vec![rsia_extension::ApprovedPath {
+        path: head.to_string_lossy().into_owned(),
+        subtree: false,
+    }];
+    let carrier =
+        rsia_core::sandbox::protected_fs::policy::freeze(&posture, &writable, &call_id, &approved)
+            .unwrap();
+    assert_eq!(carrier.approved.len(), 1);
+
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Bubblewrap,
+        Launcher {
+            path: PathBuf::from("/bin/echo"),
+            kind: LauncherKind::Bubblewrap,
+            version: Some("0.9.0".to_owned()),
+        },
+        RuleSet {
+            read: vec![],
+            write: vec![workspace.path().to_path_buf()],
+            deny: vec![],
+            temp_root: data_root.path().to_path_buf(),
+            mode: SandboxMode::WorkspaceWrite,
+            tool: None,
+        },
+        data_root.path().to_path_buf(),
+        NetworkEgress::Deny,
+    )
+    .with_protected(Some(HandleProtected {
+        protected_fingerprint: posture.protected.protected_fingerprint(),
+        roots_fingerprint: writable.fingerprint.clone(),
+        workspace_generation: posture.workspace_generation,
+    }));
+
+    let sandbox = Arc::new(CountingSandbox {
+        inner: handle,
+        calls: AtomicUsize::new(0),
+    });
+    let executor = SandboxExecutor::new(
+        report(
+            &SandboxConfig::default(),
+            SandboxBackend::Bubblewrap,
+            full(),
+        ),
+        &SandboxConfig::default(),
+        SandboxMode::WorkspaceWrite,
+        Some(Arc::clone(&sandbox) as Arc<dyn Sandbox>),
+        Arc::new(rsia_core::sandbox::NoopAudit),
+        executor_audit(),
+    )
+    .unwrap();
+
+    let err = executor
+        .execute(
+            ExecRequest {
+                plan: plan(),
+                capture_max_bytes: TEST_CAPTURE_CEILING,
+                git_author: None,
+                client_env: None,
+                grace_ms: 2_000,
+                identity_registry: None,
+                call_id: Some(call_id),
+                protected_write: Some(carrier),
+            },
+            CancelToken::new(),
+        )
+        .await
+        .expect("an approved carrier must pass the launch gate and spawn");
+    // The echo launcher prints the assembled argv: the scratch view, the
+    // mask, and the reopen must all be present in the spawn.
+    let stdout = String::from_utf8_lossy(&err.stdout.tail);
+    assert!(
+        stdout.contains(".rsia-pw-"),
+        "the scratch view must be in the spawn argv: {stdout}"
+    );
+    assert_eq!(sandbox.calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn a_symlink_swapped_after_freeze_is_still_refused_at_launch() {
     let workspace = tempfile::tempdir().unwrap();
     let data_root = tempfile::tempdir().unwrap();

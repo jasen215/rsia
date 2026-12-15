@@ -1257,3 +1257,90 @@ async fn ac8_no_control_fds_reach_the_payload() {
         );
     }
 }
+
+#[test]
+fn approved_reopen_argv_is_accepted_by_real_bwrap() {
+    // The daemon flow approves a protected target, freezes the carrier with
+    // the reopen, and runs the assembled argv through real bwrap. This test
+    // assembles the same argv and runs bwrap directly so a rejection shows
+    // bwrap's own stderr instead of a flattened sandbox error.
+    use rsia_core::sandbox::backend::bwrap;
+    use rsia_core::sandbox::protected_fs::mount_plan;
+    use rsia_core::sandbox::protected_fs::policy;
+
+    require_bwrap();
+    let workspace = tempfile::tempdir().expect("workspace");
+    let data_root = tempfile::tempdir().expect("data root");
+    std::fs::create_dir(workspace.path().join(".git")).expect("git dir");
+    std::fs::write(workspace.path().join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+
+    let posture = rsia_core::tools::shell::WorkspaceBoundExecution {
+        protected: rsia_core::tools::shell::policy_paths::PolicyPathSet::from_environment(
+            data_root.path(),
+            workspace.path(),
+        ),
+        workspace_generation: 1,
+        authorization_id: None,
+    };
+    let writable = rsia_core::sandbox::writable::EffectiveWritableRoots::resolve(
+        &[rsia_core::domain::WorkspaceRoot {
+            path: workspace.path().to_path_buf(),
+            mode: rsia_protocol::RootMode::Rw,
+            primary: true,
+        }],
+        SandboxMode::WorkspaceWrite,
+        &[],
+        &[],
+        None,
+    );
+    let head = std::fs::canonicalize(workspace.path().join(".git/HEAD")).expect("canonical HEAD");
+    let approved = vec![rsia_extension::ApprovedPath {
+        path: head.to_string_lossy().into_owned(),
+        subtree: false,
+    }];
+    let call_id = rsia_protocol::ToolCallId::new();
+    let carrier = policy::freeze(&posture, &writable, &call_id, &approved).expect("freeze");
+    let plan = mount_plan::build(&carrier, &writable.write_roots()).expect("mount plan");
+
+    let launcher = rsia_core::sandbox::Launcher {
+        path: std::path::PathBuf::from("/usr/bin/bwrap"),
+        kind: rsia_core::sandbox::LauncherKind::Bubblewrap,
+        version: Some("0.9.0".to_owned()),
+    };
+    let ruleset = rsia_core::sandbox::RuleSet {
+        read: vec![],
+        write: vec![workspace.path().to_path_buf()],
+        deny: vec![],
+        temp_root: data_root.path().to_path_buf(),
+        mode: SandboxMode::WorkspaceWrite,
+        tool: None,
+    };
+    let request = rsia_extension::SandboxRequest::new(
+        vec!["/usr/bin/rm".to_owned(), ".git/HEAD".to_owned()],
+        workspace.path().to_string_lossy().into_owned(),
+    );
+    let mut args = bwrap::arguments(
+        &launcher,
+        &ruleset,
+        &request,
+        bwrap::SELFTEST_TMP,
+        rsia_core::sandbox::NetworkEgress::Deny,
+    );
+    bwrap::insert_protected_mounts(&mut args, &plan.args);
+
+    let output = std::process::Command::new("/usr/bin/bwrap")
+        .args(&args)
+        .output()
+        .expect("spawn bwrap");
+    assert!(
+        output.status.success(),
+        "bwrap rejected the approved-reopen argv (status {:?}):\n{}\nargv: {:?}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr),
+        args
+    );
+    assert!(
+        !workspace.path().join(".git/HEAD").exists(),
+        "the approved reopen must let the payload remove .git/HEAD"
+    );
+}
