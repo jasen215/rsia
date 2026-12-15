@@ -564,6 +564,8 @@ pub struct CommandPolicy {
     pub policy_paths: super::policy_paths::PolicyPathSet,
     /// The effective writable-root snapshot this policy was built from.
     pub writable: EffectiveWritableRoots,
+    /// The workspace-bounded execution posture for this turn, when active.
+    pub workspace_bound: Option<super::posture::WorkspaceBoundExecution>,
 }
 
 impl CommandPolicy {
@@ -611,6 +613,7 @@ impl CommandPolicy {
             max_command_bytes: DEFAULT_MAX_COMMAND_BYTES,
             policy_paths: super::policy_paths::PolicyPathSet::default(),
             writable,
+            workspace_bound: None,
         }
     }
 
@@ -672,6 +675,16 @@ impl CommandPolicy {
     pub fn with_writable(mut self, writable: EffectiveWritableRoots) -> Self {
         self.write_roots = writable.write_roots();
         self.writable = writable;
+        self
+    }
+
+    /// Attach the turn's workspace-bounded execution posture.
+    #[must_use]
+    pub fn with_workspace_bound(
+        mut self,
+        posture: super::posture::WorkspaceBoundExecution,
+    ) -> Self {
+        self.workspace_bound = Some(posture);
         self
     }
 

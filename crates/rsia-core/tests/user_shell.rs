@@ -437,3 +437,55 @@ async fn a_user_shell_policy_write_is_audited_but_not_blocked() {
     assert_eq!(executed.policy_writes.len(), 1, "{executed:?}");
     assert_eq!(executed.backend, ExecutionBackend::Host);
 }
+
+#[tokio::test]
+async fn a_user_shell_audit_never_carries_the_posture_fields() {
+    use rsia_core::tools::shell::ApprovalDisclosure;
+
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().to_path_buf();
+    let mut policy = CommandPolicy::new(vec![root.clone()], vec![root.clone()], Vec::new());
+    policy.capabilities = SandboxCapabilities::host();
+    policy.execution = ExecutionBackend::Host;
+    policy.origin = rsia_core::tools::shell::ShellOrigin::UserShell;
+    let audit = Arc::new(RecordingAudit::default());
+    let config = ShellToolConfig {
+        policy,
+        cwd: root,
+        executor: Arc::new(Fake::new("ok")),
+        audit: Arc::clone(&audit) as Arc<dyn rsia_core::tools::shell::ShellAuditSink>,
+        redaction: redaction(),
+        roots: Vec::new(),
+        rebind: Arc::new(UnavailableRebinder),
+        git_author: None,
+        client_env: None,
+        origin: rsia_core::tools::shell::ShellOrigin::UserShell,
+        execution: ExecutionBackend::Host,
+        policy_integrity: None,
+    };
+    let outcome = execute_user_shell(
+        &config,
+        SandboxMode::WorkspaceWrite,
+        "echo hi",
+        CancelToken::new(),
+    )
+    .await;
+    assert_eq!(outcome.exit_code, Some(0), "{outcome:?}");
+    let events = audit.events.lock().expect("audit lock").clone();
+    let executed = events
+        .iter()
+        .find(|event| event.kind == rsia_core::tools::shell::ShellAuditKind::Executed)
+        .expect("user shell run is audited");
+    assert_eq!(executed.isolation, "none");
+    assert_eq!(executed.authorization, None);
+    assert_eq!(executed.roots_fingerprint, None);
+    assert_eq!(executed.generation, None);
+    assert_eq!(executed.approval, ApprovalDisclosure::NotRequired);
+    let serialized = serde_json::to_value(executed).expect("serialize audit event");
+    let object = serialized
+        .as_object()
+        .expect("audit event is a JSON object");
+    assert!(!object.contains_key("authorization"), "{serialized}");
+    assert!(!object.contains_key("roots_fingerprint"), "{serialized}");
+    assert!(!object.contains_key("generation"), "{serialized}");
+}

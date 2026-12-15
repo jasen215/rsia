@@ -8,7 +8,8 @@ use rsia_core::permissions::WorkspaceWriteDefault;
 use rsia_core::sandbox::writable::EffectiveWritableRoots;
 use rsia_core::sandbox::{DimensionState, NetworkEgress, ProbeReport};
 use rsia_core::tools::shell::{
-    CommandPolicy, ExecutionBackend, SandboxCapabilities, ShellOrigin, WriteApproval,
+    CommandPolicy, ExecutionBackend, SandboxCapabilities, ShellOrigin, WorkspaceBoundExecution,
+    WriteApproval,
 };
 use rsia_protocol::{RootMode, SandboxMode};
 
@@ -26,6 +27,7 @@ pub(super) fn command_policy(
     origin: ShellOrigin,
     policy_paths: rsia_core::tools::shell::PolicyPathSet,
     writable: EffectiveWritableRoots,
+    workspace_bound: Option<WorkspaceBoundExecution>,
 ) -> CommandPolicy {
     let read = roots.iter().map(|root| root.path.clone()).collect();
     let write = roots
@@ -51,6 +53,11 @@ pub(super) fn command_policy(
         WorkspaceWriteDefault::Ask => WriteApproval::All,
         WorkspaceWriteDefault::Auto => WriteApproval::Bounded,
     };
+    if let Some(posture) = workspace_bound
+        && execution != ExecutionBackend::Host
+    {
+        policy = policy.with_workspace_bound(posture);
+    }
     policy
 }
 
@@ -240,6 +247,7 @@ mod tests {
             ShellOrigin::Agent,
             rsia_core::tools::shell::PolicyPathSet::default(),
             EffectiveWritableRoots::resolve(&[], SandboxMode::WorkspaceWrite, &[], &[], None),
+            None,
         );
         assert_eq!(policy.write_approval, WriteApproval::All);
         let policy = command_policy(
@@ -251,6 +259,7 @@ mod tests {
             ShellOrigin::Agent,
             rsia_core::tools::shell::PolicyPathSet::default(),
             EffectiveWritableRoots::resolve(&[], SandboxMode::WorkspaceWrite, &[], &[], None),
+            None,
         );
         assert_eq!(policy.write_approval, WriteApproval::Bounded);
     }

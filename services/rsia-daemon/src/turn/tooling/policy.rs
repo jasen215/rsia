@@ -391,6 +391,7 @@ pub fn turn_tool_policy(
     deps: &ToolingDeps<'_>,
     approval_route: ApprovalRoute,
     group_profile: Option<GroupToolProfile>,
+    execution: rsia_core::tools::shell::ExecutionBackend,
 ) -> ToolPolicy {
     ToolPolicy::new(
         binding.preset_id,
@@ -408,11 +409,7 @@ pub fn turn_tool_policy(
         deps.approval_anchor,
         deps.parent_tool_policy_hash.clone(),
         group_profile,
-        if build.context.local_operator() {
-            rsia_core::tools::shell::ExecutionBackend::Host
-        } else {
-            rsia_core::tools::shell::ExecutionBackend::Process
-        },
+        execution,
     )
 }
 

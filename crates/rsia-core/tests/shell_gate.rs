@@ -1081,3 +1081,302 @@ fn an_escalation_that_hits_the_deny_set_is_refused_before_the_prompt() {
     assert!(run.sender.requests.lock().unwrap().is_empty());
     assert_eq!(run.dispatch.calls(), 0);
 }
+
+#[test]
+fn a_policy_without_the_posture_keeps_the_existing_fingerprint() {
+    let root = Path::new("/workspace");
+    let workspace = vec![WorkspaceRoot {
+        path: root.to_path_buf(),
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let writable =
+        EffectiveWritableRoots::resolve(&workspace, SandboxMode::WorkspaceWrite, &[], &[], None);
+    let without_posture = rsia_core::tools::shell::CommandPolicy::new(
+        vec![root.to_path_buf()],
+        vec![root.to_path_buf()],
+        Vec::new(),
+    )
+    .with_writable(writable);
+    assert!(without_posture.workspace_bound.is_none());
+
+    let with_posture = without_posture.clone().with_workspace_bound(
+        rsia_core::tools::shell::WorkspaceBoundExecution {
+            protected: rsia_core::tools::shell::PolicyPathSet::default(),
+            workspace_generation: 7,
+            authorization_id: Some("grant-1".to_owned()),
+        },
+    );
+    assert_eq!(
+        without_posture.writable_fingerprint(),
+        with_posture.writable_fingerprint()
+    );
+}
+
+#[test]
+fn the_posture_survives_for_call_and_for_invocation() {
+    let root = Path::new("/workspace");
+    let posture = rsia_core::tools::shell::WorkspaceBoundExecution {
+        protected: rsia_core::tools::shell::PolicyPathSet::default(),
+        workspace_generation: 42,
+        authorization_id: Some("grant-42".to_owned()),
+    };
+    let policy = rsia_core::tools::shell::CommandPolicy::new(
+        vec![root.to_path_buf()],
+        vec![root.to_path_buf()],
+        Vec::new(),
+    )
+    .with_workspace_bound(posture.clone());
+
+    let call_id = ToolCallId::new();
+    let after_call = policy.for_call(Some(&call_id));
+    assert_eq!(after_call.workspace_bound, Some(posture.clone()));
+
+    let after_invocation =
+        after_call.for_invocation(&rsia_core::permissions::EffectiveRoots::default());
+    assert_eq!(after_invocation.workspace_bound, Some(posture));
+}
+
+#[test]
+fn a_bounded_call_records_the_posture_audit_fields() {
+    use rsia_core::tools::shell::{
+        ApprovalDisclosure, PolicyPathSet, WorkspaceBoundExecution, execute_shell,
+    };
+
+    let (mut config, _temp) = config();
+    let audit = Arc::new(RecordingAudit::default());
+    config.audit = Arc::clone(&audit) as Arc<dyn rsia_core::tools::shell::ShellAuditSink>;
+    config.policy.capabilities = SandboxCapabilities::files_only_allow();
+    config.policy = config.policy.with_workspace_bound(WorkspaceBoundExecution {
+        protected: PolicyPathSet::default(),
+        workspace_generation: 1,
+        authorization_id: Some("grant-1".to_owned()),
+    });
+
+    let limits = Limits::new(30_000, 64 * 1024);
+    let cancel = rsia_extension::CancelToken::new();
+    let ctx = CallCtx::new(None, None, &limits, &cancel);
+    support::block_on_poll_once(execute_shell(
+        &config,
+        ToolCallId::new(),
+        ShellRequest {
+            argv: Some(vec!["rm".into(), "-rf".into(), "build".into()]),
+            command: None,
+            cwd: None,
+            timeout_ms: None,
+            escalate: None,
+        },
+        &ctx,
+    ))
+    .expect("bounded command succeeds");
+
+    let events = audit.take();
+    let executed = events
+        .iter()
+        .find(|event| event.kind == rsia_core::tools::shell::ShellAuditKind::Executed)
+        .expect("the bounded run is audited");
+    assert_eq!(executed.isolation, "workspace_bounded");
+    assert_eq!(executed.authorization.as_deref(), Some("workspace_write"));
+    assert_eq!(
+        executed.roots_fingerprint.as_deref(),
+        Some(config.policy.writable.fingerprint.as_str())
+    );
+    assert_eq!(executed.generation, Some(1));
+    assert_eq!(executed.approval, ApprovalDisclosure::Contained);
+    assert_eq!(executed.approval.as_str(), "contained");
+    assert_eq!(
+        serde_json::to_value(ApprovalDisclosure::Contained).expect("serde"),
+        json!("contained")
+    );
+
+    // p274 inline interpreter containment inside a posture turn also records `contained`.
+    let audit_interp = Arc::new(RecordingAudit::default());
+    config.audit = Arc::clone(&audit_interp) as Arc<dyn rsia_core::tools::shell::ShellAuditSink>;
+    config.policy.capabilities = SandboxCapabilities::enforced();
+    support::block_on_poll_once(execute_shell(
+        &config,
+        ToolCallId::new(),
+        ShellRequest {
+            argv: Some(vec!["python3".into(), "-c".into(), "print(1)".into()]),
+            command: None,
+            cwd: None,
+            timeout_ms: None,
+            escalate: None,
+        },
+        &ctx,
+    ))
+    .expect("contained interpreter succeeds");
+    let interp_events = audit_interp.take();
+    let interp_executed = interp_events
+        .iter()
+        .find(|event| event.kind == rsia_core::tools::shell::ShellAuditKind::Executed)
+        .expect("the interpreter run is audited");
+    assert_eq!(interp_executed.isolation, "workspace_bounded");
+    assert_eq!(interp_executed.approval, ApprovalDisclosure::Contained);
+}
+
+#[test]
+fn the_audit_roots_fingerprint_matches_the_policy_snapshot() {
+    use rsia_core::tools::shell::{PolicyPathSet, WorkspaceBoundExecution, execute_shell};
+
+    let (mut config, temp) = config();
+    let data = temp.path().join("data");
+    std::fs::create_dir_all(&data).expect("data root");
+    let roots_a = [WorkspaceRoot {
+        path: config.cwd.clone(),
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let writable_a = EffectiveWritableRoots::resolve(
+        &roots_a,
+        SandboxMode::WorkspaceWrite,
+        &[],
+        &[],
+        PrivateTempRoot::for_backend(SandboxBackend::Seatbelt, &data),
+    );
+    config.policy = config
+        .policy
+        .with_writable(writable_a)
+        .with_workspace_bound(WorkspaceBoundExecution {
+            protected: PolicyPathSet::default(),
+            workspace_generation: 1,
+            authorization_id: None,
+        });
+
+    let audit_a = Arc::new(RecordingAudit::default());
+    config.audit = Arc::clone(&audit_a) as Arc<dyn rsia_core::tools::shell::ShellAuditSink>;
+    let limits = Limits::new(30_000, 64 * 1024);
+    let cancel = rsia_extension::CancelToken::new();
+    let ctx = CallCtx::new(None, None, &limits, &cancel);
+    support::block_on_poll_once(execute_shell(
+        &config,
+        ToolCallId::new(),
+        ShellRequest {
+            argv: Some(vec!["ls".into()]),
+            command: None,
+            cwd: None,
+            timeout_ms: None,
+            escalate: None,
+        },
+        &ctx,
+    ))
+    .expect("first run succeeds");
+    let event_a = audit_a
+        .take()
+        .into_iter()
+        .find(|e| e.kind == rsia_core::tools::shell::ShellAuditKind::Executed)
+        .expect("first executed event");
+    assert_eq!(
+        event_a.roots_fingerprint.as_deref(),
+        Some(config.policy.writable.fingerprint.as_str())
+    );
+
+    // Changing a writable source (adding an additional writable root) changes
+    // both the policy snapshot fingerprint and the audited roots_fingerprint.
+    let extra = temp.path().join("extra");
+    std::fs::create_dir_all(&extra).expect("extra root");
+    let roots_b = [
+        WorkspaceRoot {
+            path: config.cwd.clone(),
+            mode: RootMode::Rw,
+            primary: true,
+        },
+        WorkspaceRoot {
+            path: extra,
+            mode: RootMode::Rw,
+            primary: false,
+        },
+    ];
+    let writable_b = EffectiveWritableRoots::resolve(
+        &roots_b,
+        SandboxMode::WorkspaceWrite,
+        &[],
+        &[],
+        PrivateTempRoot::for_backend(SandboxBackend::Seatbelt, &data),
+    );
+    config.policy = config
+        .policy
+        .with_writable(writable_b)
+        .with_workspace_bound(WorkspaceBoundExecution {
+            protected: PolicyPathSet::default(),
+            workspace_generation: 2,
+            authorization_id: None,
+        });
+    let audit_b = Arc::new(RecordingAudit::default());
+    config.audit = Arc::clone(&audit_b) as Arc<dyn rsia_core::tools::shell::ShellAuditSink>;
+    support::block_on_poll_once(execute_shell(
+        &config,
+        ToolCallId::new(),
+        ShellRequest {
+            argv: Some(vec!["ls".into()]),
+            command: None,
+            cwd: None,
+            timeout_ms: None,
+            escalate: None,
+        },
+        &ctx,
+    ))
+    .expect("second run succeeds");
+    let event_b = audit_b
+        .take()
+        .into_iter()
+        .find(|e| e.kind == rsia_core::tools::shell::ShellAuditKind::Executed)
+        .expect("second executed event");
+    assert_eq!(
+        event_b.roots_fingerprint.as_deref(),
+        Some(config.policy.writable.fingerprint.as_str())
+    );
+    assert_ne!(event_a.roots_fingerprint, event_b.roots_fingerprint);
+}
+
+#[test]
+fn a_host_call_never_reports_the_bounded_isolation() {
+    use rsia_core::tools::shell::{
+        ApprovalDisclosure, ExecutionBackend, ShellOrigin, execute_shell,
+    };
+
+    let (mut config, _temp) = config();
+    let audit = Arc::new(RecordingAudit::default());
+    config.audit = Arc::clone(&audit) as Arc<dyn rsia_core::tools::shell::ShellAuditSink>;
+    config.policy.capabilities = SandboxCapabilities::host();
+    config.policy.origin = ShellOrigin::Cron;
+    config.policy.execution = ExecutionBackend::Host;
+    config.origin = ShellOrigin::Cron;
+    config.execution = ExecutionBackend::Host;
+
+    let limits = Limits::new(30_000, 64 * 1024);
+    let cancel = rsia_extension::CancelToken::new();
+    let ctx = CallCtx::new(None, None, &limits, &cancel);
+    support::block_on_poll_once(execute_shell(
+        &config,
+        ToolCallId::new(),
+        ShellRequest {
+            argv: Some(vec!["ls".into()]),
+            command: None,
+            cwd: None,
+            timeout_ms: None,
+            escalate: None,
+        },
+        &ctx,
+    ))
+    .expect("host run succeeds");
+
+    let events = audit.take();
+    let executed = events
+        .iter()
+        .find(|event| event.kind == rsia_core::tools::shell::ShellAuditKind::Executed)
+        .expect("host run is audited");
+    assert_eq!(executed.backend, ExecutionBackend::Host);
+    assert_eq!(executed.isolation, "none");
+    assert_eq!(executed.authorization, None);
+    assert_eq!(executed.roots_fingerprint, None);
+    assert_eq!(executed.generation, None);
+    assert_eq!(executed.approval, ApprovalDisclosure::NotRequired);
+    let serialized = serde_json::to_value(executed).expect("serialize audit event");
+    let object = serialized
+        .as_object()
+        .expect("audit event is a JSON object");
+    assert!(!object.contains_key("authorization"), "{serialized}");
+    assert!(!object.contains_key("roots_fingerprint"), "{serialized}");
+    assert!(!object.contains_key("generation"), "{serialized}");
+}

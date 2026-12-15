@@ -549,14 +549,20 @@ impl SandboxAuditSink for DaemonSandboxAudit {
 
 impl ShellAuditSink for DaemonSandboxAudit {
     fn record(&self, event: ShellAuditEvent) {
+        let generation = event
+            .generation
+            .map_or_else(|| "-".to_owned(), |value| value.to_string());
         self.log.line(&format!(
-            "shell.audit kind={:?} {} session={} origin={} backend={} isolation={} approval={} started={} group_kill={} run_id={} level={} ruleset={} rule_ids={} fingerprint={}",
+            "shell.audit kind={:?} {} session={} origin={} backend={} isolation={} authorization={} roots_fingerprint={} generation={} approval={} started={} group_kill={} run_id={} level={} ruleset={} rule_ids={} fingerprint={}",
             event.kind,
             turn_fields(self.turn_id, self.run_id),
             self.session_id,
             event.origin.as_str(),
             event.backend.as_str(),
             event.isolation,
+            event.authorization.as_deref().unwrap_or("-"),
+            event.roots_fingerprint.as_deref().unwrap_or("-"),
+            generation,
             event.approval.as_str(),
             event.started,
             event.group_kill.as_str(),

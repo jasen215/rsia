@@ -143,6 +143,7 @@ pub(crate) async fn session_shell_config(
             origin,
             policy_paths,
             EffectiveWritableRoots::resolve(&generation.roots, mode, &[], &[], None),
+            None,
         ),
         cwd,
         executor: Arc::new(HostExecutor::new(

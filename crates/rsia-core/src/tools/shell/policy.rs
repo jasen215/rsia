@@ -12,7 +12,7 @@ use super::containment::{bounded, containable, containable_interpreter, leading_
 use super::env::build_env;
 use super::error::ShellError;
 use super::parse::{ParsedScript, Segment, literal_argv, parse_command};
-use super::paths::PathChecker;
+use super::paths::{PathChecker, canonical_roots, resolve_candidate, under_any_root};
 use super::policy_paths::PolicyPathKind;
 use super::rules::{
     OPAQUE_RULE_ID, PathArg, classify_program_at, classify_redirect, hardline_script_with,
@@ -121,6 +121,62 @@ pub fn evaluate(
             format!("command substitution: {substitution}"),
         );
     }
+    // Resolve write/delete targets and canonicalize write/temp roots at most
+    // once per command evaluation so the posture checks, bounded safe-set, and
+    // write-approval-all check share the same resolved paths.
+    let has_workspace_bound = policy.workspace_bound.is_some();
+    let canonical_write_roots =
+        if has_workspace_bound || policy.write_approval == WriteApproval::All {
+            Some(canonical_roots(&policy.write_roots))
+        } else {
+            None
+        };
+    let write_targets: Vec<(&PathArg, Option<PathBuf>)> =
+        if has_workspace_bound || policy.write_approval == WriteApproval::All {
+            paths
+                .iter()
+                .filter(|arg| matches!(arg.access, Access::Write | Access::Both))
+                .map(|arg| (arg, resolve_candidate(&cwd, &arg.value)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let resolved_destructive: Vec<(&str, Option<PathBuf>)> = if has_workspace_bound {
+        destructive
+            .iter()
+            .map(|target| (target.as_str(), resolve_candidate(&cwd, target)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if let Some(posture) = policy.workspace_bound.as_ref() {
+        let temp_roots = canonical_roots(&policy.temp_roots);
+        let write_roots_slice = canonical_write_roots.as_deref().unwrap_or(&[]);
+        let protected_write = write_targets.iter().any(|(arg, resolved)| {
+            !arg.escalated
+                && !resolved
+                    .as_deref()
+                    .is_some_and(|path| under_any_root(path, &temp_roots))
+                && resolved
+                    .as_deref()
+                    .is_none_or(|path| posture.protects_canonical(path, write_roots_slice))
+        });
+        let protected_delete = resolved_destructive.iter().any(|(_, resolved)| {
+            !resolved
+                .as_deref()
+                .is_some_and(|path| under_any_root(path, &temp_roots))
+                && resolved
+                    .as_deref()
+                    .is_none_or(|path| posture.protects_canonical(path, write_roots_slice))
+        });
+        if protected_write || protected_delete {
+            verdict.add(
+                RiskLevel::Confirm,
+                "shell.path.protected",
+                "the command writes or deletes a protected path",
+            );
+        }
+    }
     if verdict.level == RiskLevel::Confirm
         && (containable(&verdict, &policy.capabilities)
             || containable_interpreter(&verdict, &policy.capabilities))
@@ -128,27 +184,49 @@ pub fn evaluate(
         let kind = leading_kind(&verdict);
         verdict.contain(kind);
     }
-    if verdict.level == RiskLevel::Confirm
-        && bounded(&policy.capabilities)
-        && safe_set::exempts(
-            &destructive,
-            &safe_set::SafeScope {
-                cwd: &cwd,
-                write_roots: &policy.write_roots,
-                temp_roots: &policy.temp_roots,
-            },
-        )
-    {
-        verdict.contain(RiskKind::Destructive);
+    if verdict.level == RiskLevel::Confirm {
+        let base_scope = safe_set::SafeScope {
+            cwd: &cwd,
+            write_roots: &policy.write_roots,
+            temp_roots: &policy.temp_roots,
+        };
+        let exempt_unbounded =
+            bounded(&policy.capabilities) && safe_set::exempts(&destructive, &base_scope);
+        let exempt_bounded = !exempt_unbounded
+            && policy.capabilities.files
+            && policy.workspace_bound.as_ref().is_some_and(|posture| {
+                safe_set::exempts_bounded(
+                    &destructive,
+                    &safe_set::BoundedScope {
+                        scope: base_scope,
+                        posture,
+                    },
+                )
+            });
+        if exempt_unbounded || exempt_bounded {
+            verdict.contain(RiskKind::Destructive);
+        }
     }
     if policy.write_approval == WriteApproval::All
         && matches!(verdict.level, RiskLevel::Low | RiskLevel::Contained)
     {
-        verdict.add(
-            RiskLevel::Confirm,
-            "shell.risk.write_approval_all",
-            "every write asks for approval",
-        );
+        let bounded_inside_roots = policy.workspace_bound.is_some()
+            && policy.capabilities.files
+            && !verdict
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "shell.path.protected")
+            && all_write_paths_inside_roots(
+                &write_targets,
+                canonical_write_roots.as_deref().unwrap_or(&[]),
+            );
+        if !bounded_inside_roots {
+            verdict.add(
+                RiskLevel::Confirm,
+                "shell.risk.write_approval_all",
+                "every write asks for approval",
+            );
+        }
     }
     let policy_writes: Vec<String> = paths
         .iter()
@@ -649,6 +727,30 @@ fn classify_payload(
 
 fn has_risk_operator(script: &super::parse::ParsedScript) -> bool {
     !script.operators.is_empty()
+}
+
+fn all_write_paths_inside_roots(
+    write_targets: &[(&PathArg, Option<PathBuf>)],
+    canonical_write_roots: &[PathBuf],
+) -> bool {
+    if canonical_write_roots.is_empty() {
+        return false;
+    }
+    if write_targets.is_empty() {
+        return false;
+    }
+    for (arg, resolved) in write_targets {
+        if safe_set::has_glob(&arg.value) {
+            return false;
+        }
+        let Some(resolved) = resolved.as_deref() else {
+            return false;
+        };
+        if !under_any_root(resolved, canonical_write_roots) {
+            return false;
+        }
+    }
+    true
 }
 
 fn basename_matches(program: &str, expected: &str) -> bool {

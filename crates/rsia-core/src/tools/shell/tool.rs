@@ -14,7 +14,10 @@ use serde::Serialize;
 use crate::domain::WorkspaceRoot;
 use crate::tools::output::{effective_max_bytes, process};
 
-use super::audit::{ShellAuditEvent, ShellAuditKind, ShellAuditSink, fingerprint};
+use super::audit::{
+    ApprovalDisclosure, ShellAuditEvent, ShellAuditKind, ShellAuditSink, fingerprint,
+    posture_fields,
+};
 use super::capture::merge_captures;
 use super::containment::bounded;
 use super::error::ShellError;
@@ -145,17 +148,21 @@ pub fn execute_shell<'a>(
     Box::pin(async move {
         let policy = config.policy.for_call(Some(&call_id));
         let writable = policy.writable_fingerprint();
+        let (isolation, authorization, roots_fingerprint, generation) = posture_fields(&policy);
         if let Some(changed) = changed_policy_paths(config.policy_integrity.as_deref()) {
             config.audit.record(ShellAuditEvent {
                 kind: ShellAuditKind::PolicyChanged,
                 origin: config.origin,
                 backend: config.execution,
-                isolation: config.execution.isolation().to_owned(),
-                approval: super::audit::ApprovalDisclosure::NotRequired,
+                isolation: isolation.clone(),
+                approval: ApprovalDisclosure::NotRequired,
                 started: false,
                 group_kill: crate::process::lifecycle::GroupKill::Unobserved,
                 policy_writes: changed,
                 run_id: None,
+                authorization: authorization.clone(),
+                roots_fingerprint: roots_fingerprint.clone(),
+                generation,
                 level: RiskLevel::Deny,
                 ruleset: RULESET_V2.to_owned(),
                 rule_ids: vec!["shell.policy.changed".to_owned()],
@@ -171,12 +178,15 @@ pub fn execute_shell<'a>(
                     kind: ShellAuditKind::Blocked,
                     origin: config.origin,
                     backend: config.execution,
-                    isolation: config.execution.isolation().to_owned(),
-                    approval: super::audit::ApprovalDisclosure::NotRequired,
+                    isolation: isolation.clone(),
+                    approval: ApprovalDisclosure::NotRequired,
                     started: false,
                     group_kill: crate::process::lifecycle::GroupKill::Unobserved,
                     policy_writes: Vec::new(),
                     run_id: None,
+                    authorization: authorization.clone(),
+                    roots_fingerprint: roots_fingerprint.clone(),
+                    generation,
                     level: verdict.level,
                     ruleset: verdict.ruleset.clone(),
                     rule_ids: verdict.rule_ids(),
@@ -188,16 +198,25 @@ pub fn execute_shell<'a>(
             Err(error) => return Ok(error.into_tool_result(call_id)),
         };
 
+        let approval =
+            if policy.workspace_bound.is_some() && plan.verdict.level == RiskLevel::Contained {
+                ApprovalDisclosure::Contained
+            } else {
+                ApprovalDisclosure::NotRequired
+            };
         config.audit.record(ShellAuditEvent {
             kind: ShellAuditKind::Executed,
             origin: config.origin,
             backend: config.execution,
-            isolation: config.execution.isolation().to_owned(),
-            approval: super::audit::ApprovalDisclosure::NotRequired,
+            isolation,
+            approval,
             started: true,
             group_kill: crate::process::lifecycle::GroupKill::Ok,
             policy_writes: plan.policy_writes.clone(),
             run_id: None,
+            authorization,
+            roots_fingerprint,
+            generation,
             level: plan.verdict.level,
             ruleset: plan.verdict.ruleset.clone(),
             rule_ids: plan.verdict.rule_ids(),

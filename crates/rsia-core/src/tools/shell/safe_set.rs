@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use super::paths::{canonical_path, canonical_roots, resolve_candidate, under_any_root};
+use super::posture::WorkspaceBoundExecution;
 
 /// Path components that are reproducible build output (spec 45.7 §3.5).
 const ARTIFACT_COMPONENTS: &[&str] = &[
@@ -51,6 +52,16 @@ struct ResolvedScope {
     temp_roots: Vec<PathBuf>,
 }
 
+impl ResolvedScope {
+    fn from_safe_scope(scope: &SafeScope<'_>) -> Self {
+        Self {
+            cwd: canonical_path(scope.cwd),
+            write_roots: canonical_roots(scope.write_roots),
+            temp_roots: canonical_roots(scope.temp_roots),
+        }
+    }
+}
+
 /// Whether every delete target is in the safe set.
 ///
 /// An empty target list fails closed: a destructive verdict with no collected
@@ -60,11 +71,7 @@ pub fn exempts(targets: &[String], scope: &SafeScope<'_>) -> bool {
     if targets.is_empty() {
         return false;
     }
-    let resolved = ResolvedScope {
-        cwd: canonical_path(scope.cwd),
-        write_roots: canonical_roots(scope.write_roots),
-        temp_roots: canonical_roots(scope.temp_roots),
-    };
+    let resolved = ResolvedScope::from_safe_scope(scope);
     targets
         .iter()
         .all(|target| exempt_target(target, &resolved))
@@ -134,4 +141,66 @@ fn in_artifact(resolved: &Path, cwd: &Path) -> bool {
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| ARTIFACT_FILES.contains(&name))
+}
+
+/// The scoped roots one bounded delete decision reads: the same shape as
+/// `SafeScope`, plus the posture whose protected set must not be hit.
+#[derive(Debug, Clone, Copy)]
+pub struct BoundedScope<'a> {
+    /// The base safe-set scope (cwd, write roots, and temp roots).
+    pub scope: SafeScope<'a>,
+    /// The workspace-bounded posture whose protected paths must not be hit.
+    pub posture: &'a WorkspaceBoundExecution,
+}
+
+/// Whether every delete target is an ordinary path inside the writable
+/// roots under a workspace-bounded posture (spec 276 §4.1, §4.2).
+///
+/// Conditions per target: no glob; either outside `cwd` inside a temp root, or
+/// canonical/parent-resolved under some write root and never equal to it; not
+/// protected by the posture; and, when the target exists, an ordinary file,
+/// directory, or symlink (a fifo, socket, or device is never exempt). An empty
+/// target list fails closed.
+#[must_use]
+pub fn exempts_bounded(targets: &[String], scope: &BoundedScope<'_>) -> bool {
+    if targets.is_empty() {
+        return false;
+    }
+    let resolved = ResolvedScope::from_safe_scope(&scope.scope);
+    targets
+        .iter()
+        .all(|target| exempt_target_bounded(target, &resolved, scope.posture))
+}
+
+fn exempt_target_bounded(
+    raw: &str,
+    scope: &ResolvedScope,
+    posture: &WorkspaceBoundExecution,
+) -> bool {
+    if has_glob(raw) {
+        return false;
+    }
+    let Some(resolved) = resolve_candidate(&scope.cwd, raw) else {
+        return false;
+    };
+    if in_temp(&resolved, scope) {
+        return true;
+    }
+    if !under_any_root(&resolved, &scope.write_roots) {
+        return false;
+    }
+    if scope.write_roots.contains(&resolved) {
+        return false;
+    }
+    if posture.protects_canonical(&resolved, &scope.write_roots) {
+        return false;
+    }
+    match std::fs::symlink_metadata(&resolved) {
+        Ok(meta) => {
+            let file_type = meta.file_type();
+            file_type.is_file() || file_type.is_dir() || file_type.is_symlink()
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
 }

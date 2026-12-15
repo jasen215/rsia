@@ -1777,3 +1777,95 @@ async fn a_client_turn_without_a_cron_service_reports_unavailable() {
         })
     );
 }
+
+#[tokio::test]
+async fn the_user_shell_never_carries_the_posture() {
+    use rsia_core::turn::Clock;
+    use rsia_protocol::{SandboxMode, Timestamp};
+    use rsia_storage::registry::Registry;
+    use std::sync::atomic::AtomicI64;
+    use support::method_fixture::Fixture;
+
+    struct FixedClock(AtomicI64);
+    impl Clock for FixedClock {
+        fn now(&self) -> Timestamp {
+            Timestamp::from_millis(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    let clock = Arc::new(FixedClock(AtomicI64::new(1_793_232_000_000)));
+    let mut fixture =
+        Fixture::new_with_write_authorizations(vec![], Arc::clone(&clock) as Arc<dyn Clock>);
+    let workspace = fixture
+        .registry
+        .get_workspace(fixture.workspace.clone())
+        .expect("the workspace resolves");
+    fixture
+        .runtime
+        .write_authorizations
+        .grant_workspace(&workspace, Some(600), "local_operator")
+        .expect("the workspace grant stores");
+
+    let conn = fixture.conn_for(fixture.session).with_local_operator();
+    fixture
+        .attach_session_to(fixture.session, &conn, 1)
+        .await
+        .expect("the connection attaches to the session");
+
+    let router = rsia_daemon::Router::from_catalog(fixture.shared(true));
+    let view = router
+        .dispatch(
+            "shell.user_exec",
+            json!({
+                "session_id": fixture.session.to_string(),
+                "command": "echo p276"
+            }),
+            &conn,
+        )
+        .await
+        .expect("shell.user_exec starts");
+    let run_id = view["run_id"].as_str().expect("a run_id");
+
+    let notice = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let notice = fixture
+                .inbound
+                .recv()
+                .await
+                .expect("the connection stays open");
+            if notice.method == "shell.user_finished" {
+                return notice;
+            }
+        }
+    })
+    .await
+    .expect("shell.user_finished arrives");
+    let payload = &notice.params["payload"];
+    assert_eq!(payload["run_id"], json!(run_id));
+    assert_eq!(payload["backend"], json!("host"));
+    assert_eq!(payload["isolation"], json!("none"));
+    assert_eq!(
+        payload["sandbox"],
+        json!(SandboxMode::WorkspaceWrite.as_str())
+    );
+
+    fixture.runtime.log.flush();
+    let log = std::fs::read_to_string(fixture.runtime.log.path()).expect("the daemon log");
+    let executed = log
+        .lines()
+        .find(|line| {
+            line.contains("shell.audit kind=Executed") && line.contains("origin=user_shell")
+        })
+        .unwrap_or_else(|| panic!("a user_shell Executed audit line; log:\n{log}"));
+    assert!(executed.contains("backend=host"), "{executed}");
+    assert!(executed.contains("isolation=none"), "{executed}");
+    assert!(
+        !executed.contains("isolation=workspace_bounded"),
+        "{executed}"
+    );
+    assert!(
+        !executed.contains("authorization=workspace_write"),
+        "{executed}"
+    );
+    assert!(!executed.contains("approval=contained"), "{executed}");
+}
