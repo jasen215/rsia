@@ -1150,7 +1150,7 @@ async fn an_unapproved_protected_target_stays_kernel_denied_on_linux() {
     );
     assert!(
         !cwd.join(".git/HEAD").exists(),
-        "the approved rm .git/HEAD ran; log:\n{log}"
+        "the approved rm .git/HEAD ran; log:\n{log}\nnotices:\n{notices:?}"
     );
     assert_eq!(
         std::fs::read_to_string(&object_file).expect("read object"),

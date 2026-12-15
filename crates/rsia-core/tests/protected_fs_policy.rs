@@ -299,3 +299,60 @@ fn nested_writable_roots_keep_the_outer_protection() {
         Some(ProtectedKind::File)
     );
 }
+
+#[test]
+fn the_daemon_flow_reaches_the_reopen_argv_for_an_approved_git_head() {
+    // Replicates the daemon turn: a real git workspace, the real
+    // PolicyPathSet, an approved `.git/HEAD` target, then freeze + build.
+    // The argv must carry the read-only `.git` mask AND the writable reopen
+    // of exactly `.git/HEAD` (spec 278 §4.2).
+    let ws = tempfile::tempdir().expect("temp");
+    let data = tempfile::tempdir().expect("temp");
+    let home = tempfile::tempdir().expect("temp");
+    let status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(ws.path())
+        .status()
+        .expect("git init");
+    assert!(status.success());
+
+    let protected = PolicyPathSet::from_environment(data.path(), home.path());
+    let posture = WorkspaceBoundExecution {
+        protected,
+        workspace_generation: 1,
+        authorization_id: Some("grant".to_owned()),
+    };
+    let writable = EffectiveWritableRoots::resolve(
+        &[rsia_core::domain::WorkspaceRoot {
+            path: ws.path().to_path_buf(),
+            mode: rsia_protocol::RootMode::Rw,
+            primary: true,
+        }],
+        rsia_protocol::SandboxMode::WorkspaceWrite,
+        &[],
+        &[],
+        None,
+    );
+    let head = std::fs::canonicalize(ws.path().join(".git/HEAD")).expect("canonical HEAD");
+    let approved = vec![rsia_extension::ApprovedPath {
+        path: head.to_string_lossy().into_owned(),
+        subtree: false,
+    }];
+    let call_id = ToolCallId::new();
+    let carrier = freeze(&posture, &writable, &call_id, &approved).expect("freeze");
+    assert_eq!(carrier.approved.len(), 1, "{:?}", carrier.approved);
+    assert_eq!(carrier.approved[0].path, head.to_string_lossy());
+    assert!(!carrier.approved[0].subtree);
+
+    let plan =
+        rsia_core::sandbox::protected_fs::mount_plan::build(&carrier, &writable.write_roots())
+            .expect("build");
+    let head_str = head.to_string_lossy().into_owned();
+    assert!(
+        plan.args
+            .windows(3)
+            .any(|w| w == ["--bind", &head_str, &head_str]),
+        "the approved .git/HEAD must be reopened writable after the mask: {:?}",
+        plan.args
+    );
+}

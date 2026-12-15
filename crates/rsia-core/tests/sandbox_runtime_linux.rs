@@ -853,7 +853,7 @@ async fn ac2_missing_protected_targets_cannot_be_created_but_siblings_can() {
             &format!(
                 "(! echo x > '{missing_file_str}') && \
                  (! mknod '{missing_file_str}' c 1 3) && \
-                 (! mkdir -p '{missing_dir_str}') && \
+                 (! mkdir '{missing_dir_str}') && \
                  (! touch '{missing_dir_str}/policy.toml') && \
                  echo ok > '{sibling_str}'"
             ),

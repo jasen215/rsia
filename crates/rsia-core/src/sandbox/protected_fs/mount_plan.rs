@@ -120,11 +120,14 @@ pub fn build(
     plan: &ProtectedWritePlan,
     write_roots: &[PathBuf],
 ) -> Result<MountPlan, MountPlanError> {
-    // The caller's write roots are the ruleset's canonical set (compiled by
-    // `RuleSet::build`); a non-existing root keeps its lexical spelling,
-    // which is also how entries resolve, so the containment check stays
-    // consistent without re-canonicalizing per call.
-    let canonical_roots = write_roots;
+    // Normalize the roots to their canonical spelling when they exist: a
+    // caller may pass a lexical path (a macOS tempdir under the /var
+    // symlink, for example) while entries always resolve canonically, and
+    // the containment check must compare like with like.
+    let canonical_roots: Vec<PathBuf> = write_roots
+        .iter()
+        .map(|root| fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
+        .collect();
 
     // First pass: classify every entry once — an existing path binds onto
     // itself, a missing path maps to its first missing component — check
