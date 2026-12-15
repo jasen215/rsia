@@ -949,4 +949,52 @@ mod linux_probe {
         assert_eq!(masked, baseline, "protected mounts leaked a control fd");
         assert!(masked.iter().all(|fd| *fd >= 0), "{masked:?}");
     }
+
+    #[test]
+    fn the_reopen_bind_sources_the_real_file_through_the_scratch_view() {
+        // Verify the reopen bind sources the real file through the scratch
+        // view, not the host-side empty file.
+        let root = tempfile::tempdir().unwrap();
+        let git_dir = root.path().join(".git");
+        let head = git_dir.join("HEAD");
+        fs::create_dir(&git_dir).unwrap();
+        fs::write(&head, "ref: refs/heads/main\n").unwrap();
+
+        let plan = plan_with(
+            vec![ProtectedEntry {
+                path: git_dir.to_string_lossy().into_owned(),
+                kind: ProtectedKind::Subtree,
+            }],
+            vec![ApprovedPath {
+                path: head.to_string_lossy().into_owned(),
+                subtree: false,
+            }],
+        );
+        let built = build(&plan, &[root.path().to_path_buf()]).unwrap();
+        let exec_dir = tempfile::tempdir().unwrap();
+        let _guard = SyntheticGuard::new(
+            built.placeholders.clone(),
+            exec_dir.path(),
+            built.scratch.clone(),
+        )
+        .unwrap();
+
+        let out = run_bwrap(
+            root.path(),
+            &built.args,
+            &format!("echo 'written' > '{}'", head.to_string_lossy()),
+        );
+        assert!(
+            out.status.success(),
+            "write through the reopen bind failed: stderr={} argv={:?}",
+            String::from_utf8_lossy(&out.stderr),
+            built.args
+        );
+        let content = fs::read_to_string(&head).unwrap();
+        assert_eq!(
+            content, "written\n",
+            "the reopen bind must source the real .git/HEAD, not the scratch empty file; argv={:?}",
+            built.args
+        );
+    }
 }
