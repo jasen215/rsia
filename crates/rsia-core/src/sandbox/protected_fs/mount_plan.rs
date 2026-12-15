@@ -153,7 +153,12 @@ pub fn build(
             .iter()
             .any(|root| canonical_parent.starts_with(root))
         {
-            return Err(MountPlanError::NotUnderWritableRoot(first_missing));
+            // A missing target outside every writable root (a HOME policy
+            // path that does not exist yet, for example) needs no
+            // placeholder: the read-only host root bind already prevents
+            // creation there, and the daemon cannot create placeholders
+            // outside the workspace anyway.
+            continue;
         }
         let kind = match entry.kind {
             ProtectedKind::File => PlaceholderKind::EmptyFile,

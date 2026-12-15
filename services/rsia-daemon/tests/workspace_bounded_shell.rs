@@ -1135,19 +1135,27 @@ async fn an_unapproved_protected_target_stays_kernel_denied_on_linux() {
     assert_eq!(
         notices
             .iter()
-            .filter(|notice| notice.method == "approval.requested")
+            .filter(|notice| notice.method == "approval.decided")
             .count(),
         1,
         "the second opaque call must not trigger a second prompt: {notices:?}"
     );
+    // The approval must be evaluated under the workspace-bounded posture,
+    // and the approved target reopened only for the first call.
+    let lines = log_lines(&fixture);
+    let log = lines.join("\n");
+    assert!(
+        log.contains("shell.audit kind=Executed") && log.contains("isolation=workspace_bounded"),
+        "the bounded posture must be active; log:\n{log}"
+    );
     assert!(
         !cwd.join(".git/HEAD").exists(),
-        "the approved rm .git/HEAD ran"
+        "the approved rm .git/HEAD ran; log:\n{log}"
     );
     assert_eq!(
         std::fs::read_to_string(&object_file).expect("read object"),
         "keep\n",
-        "an unapproved protected target stays kernel-denied on Linux"
+        "an unapproved protected target stays kernel-denied on Linux; log:\n{log}"
     );
 }
 

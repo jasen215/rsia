@@ -323,7 +323,7 @@ fn the_placeholder_budget_fails_closed() {
 }
 
 #[test]
-fn a_placeholder_outside_every_writable_root_is_refused() {
+fn a_missing_entry_outside_every_writable_root_needs_no_placeholder() {
     let writable_root = tempfile::tempdir().unwrap();
     let outside_root = tempfile::tempdir().unwrap();
     let outside_missing = outside_root.path().join("secret_missing");
@@ -335,11 +335,12 @@ fn a_placeholder_outside_every_writable_root_is_refused() {
         }],
         vec![],
     );
-    let err = build(&plan, &[writable_root.path().to_path_buf()]).unwrap_err();
-    assert!(
-        matches!(err, MountPlanError::NotUnderWritableRoot(_)),
-        "{err:?}"
-    );
+    // A missing target outside every writable root (a HOME policy path that
+    // does not exist yet) is already covered by the read-only host root bind:
+    // no placeholder, no error, no host-side footprint.
+    let built = build(&plan, &[writable_root.path().to_path_buf()]).unwrap();
+    assert!(built.placeholders.is_empty(), "{:?}", built.placeholders);
+    assert!(built.args.is_empty(), "{:?}", built.args);
     assert!(!outside_missing.exists());
 }
 
@@ -743,7 +744,7 @@ mod linux_probe {
         );
         let built = build(&plan, &[root.path().to_path_buf()]).unwrap();
         let exec_dir = tempfile::tempdir().unwrap();
-        let _guard = SyntheticGuard::new(built.placeholders.clone(), exec_dir.path()).unwrap();
+        let guard = SyntheticGuard::new(built.placeholders.clone(), exec_dir.path()).unwrap();
 
         let missing_str = missing.to_string_lossy();
         let sibling_str = sibling.to_string_lossy();
@@ -764,6 +765,8 @@ mod linux_probe {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(fs::read_to_string(&sibling).unwrap(), "ok\n");
+        // The guard owns the placeholder; dropping it removes the host file.
+        drop(guard);
         assert!(
             !missing.exists(),
             "placeholder must be removed when guard drops"
@@ -863,7 +866,7 @@ mod linux_probe {
         let exec_dir = tempfile::tempdir().unwrap();
         let _guard = SyntheticGuard::new(built.placeholders.clone(), exec_dir.path()).unwrap();
 
-        let mut full_args = bwrap::arguments(
+        let base_args = bwrap::arguments(
             &rsia_core::sandbox::Launcher {
                 path: PathBuf::from("/usr/bin/bwrap"),
                 kind: rsia_core::sandbox::LauncherKind::Bubblewrap,
@@ -888,27 +891,35 @@ mod linux_probe {
             bwrap::SELFTEST_TMP,
             rsia_core::sandbox::NetworkEgress::Deny,
         );
-        bwrap::insert_protected_mounts(&mut full_args, &built.args);
-        bwrap::insert_exec_bind(&mut full_args, exec_dir.path(), bwrap::SELFTEST_TMP);
+        let mut masked_args = base_args.clone();
+        bwrap::insert_protected_mounts(&mut masked_args, &built.args);
+        bwrap::insert_exec_bind(&mut masked_args, exec_dir.path(), bwrap::SELFTEST_TMP);
+        let mut baseline_args = base_args;
+        bwrap::insert_exec_bind(&mut baseline_args, exec_dir.path(), bwrap::SELFTEST_TMP);
 
-        let out = Command::new("/usr/bin/bwrap")
-            .args(&full_args)
-            .output()
-            .expect("spawn /usr/bin/bwrap");
-        assert!(
-            out.status.success(),
-            "stderr={}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let fds: Vec<&str> = std::str::from_utf8(&out.stdout)
-            .unwrap()
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .collect();
-        for fd in &fds {
-            let n: i32 = fd.parse().expect("numeric fd");
-            assert!((0..=2).contains(&n) || n >= 3, "unexpected fd {n}");
-            assert!(n <= 20, "unexpected inherited fd {n} in {fds:?}");
-        }
+        let scan = |args: &[String]| -> Vec<i32> {
+            let out = Command::new("/usr/bin/bwrap")
+                .args(args)
+                .output()
+                .expect("spawn /usr/bin/bwrap");
+            assert!(
+                out.status.success(),
+                "stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            std::str::from_utf8(&out.stdout)
+                .unwrap()
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| line.trim().parse::<i32>().expect("numeric fd"))
+                .collect()
+        };
+        let masked = scan(&masked_args);
+        let baseline = scan(&baseline_args);
+        // AC-8: attaching the protected mounts adds no fd to the payload's
+        // table. Comparing against the unmasked run keeps the check about
+        // this change rather than the host's own fd inheritance.
+        assert_eq!(masked, baseline, "protected mounts leaked a control fd");
+        assert!(masked.iter().all(|fd| *fd >= 0), "{masked:?}");
     }
 }
