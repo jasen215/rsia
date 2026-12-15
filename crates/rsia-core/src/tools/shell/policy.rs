@@ -184,7 +184,12 @@ pub fn evaluate(
         let kind = leading_kind(&verdict);
         verdict.contain(kind);
     }
-    if verdict.level == RiskLevel::Confirm {
+    if verdict.level == RiskLevel::Confirm
+        && !verdict
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id == "shell.path.protected")
+    {
         let base_scope = safe_set::SafeScope {
             cwd: &cwd,
             write_roots: &policy.write_roots,
@@ -200,6 +205,7 @@ pub fn evaluate(
                     &safe_set::BoundedScope {
                         scope: base_scope,
                         posture,
+                        private_temp: policy.private_temp.as_deref(),
                     },
                 )
             });

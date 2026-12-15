@@ -202,7 +202,18 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
 }
 
 pub(super) fn canonical_path(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical(path))
+    let normalized = normalize_lexical(path);
+    let mut missing = Vec::new();
+    for ancestor in normalized.ancestors() {
+        if let Ok(mut canonical) = fs::canonicalize(ancestor) {
+            canonical.extend(missing.iter().rev());
+            return canonical;
+        }
+        if let Some(name) = ancestor.file_name() {
+            missing.push(name.to_os_string());
+        }
+    }
+    normalized
 }
 
 /// Whether `candidate` is inside any of `roots`, canonicalizing the roots here.
