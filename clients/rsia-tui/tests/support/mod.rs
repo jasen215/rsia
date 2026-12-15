@@ -584,3 +584,14 @@ pub fn view_with_interaction() -> TuiView {
 
 pub mod fake_daemon;
 pub mod harness;
+
+/// The 120-line transcript the scroll tests window on.
+///
+/// Blank lines keep every line a hard paragraph; the markdown renderer joins
+/// soft-wrapped single newlines into one paragraph.
+pub fn tall_page_text() -> String {
+    (0..120)
+        .map(|index| format!("line {index:03}"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}

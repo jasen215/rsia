@@ -3,8 +3,11 @@
 mod support;
 
 use crossterm::event::{KeyCode, KeyModifiers};
+use rsia_tui::InputEvent;
+use rsia_tui::stream::EventQueue;
 use support::fake_daemon::{fake_drop_after_turn_start, fake_resync_replay};
 use support::harness::Harness;
+use tokio::sync::mpsc;
 
 #[tokio::test(start_paused = true)]
 async fn a_resync_rebuild_drops_a_page_only_node() {
@@ -69,6 +72,53 @@ async fn a_sent_submit_survives_a_drop_and_appears_once() {
         "the resend carries the same key"
     );
     assert_eq!(requests[0].message_id, requests[1].message_id);
+    harness.close_input();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_page_reload_does_not_inherit_the_previous_offset() {
+    use rsia_protocol::{EventId, NotificationEnvelope, Timestamp};
+
+    let (factory, daemon) = support::fake_daemon::fake_with_page_text(&support::tall_page_text());
+    let (events, rx) = mpsc::channel(16);
+    let mut harness = support::harness::Harness::with_queue(
+        factory,
+        daemon,
+        80,
+        24,
+        EventQueue::from_receiver(rx),
+    );
+    harness.prime_frame(80, 24);
+    harness.run_until_quiet().await;
+
+    harness.push(InputEvent::Scroll(60));
+    let target = harness.draws() + 1;
+    harness.run_until_draws(target).await;
+
+    let page = harness.page(0);
+    let rewind = NotificationEnvelope::session(
+        "event.appended",
+        "1.0",
+        EventId::new(),
+        page.session_id,
+        page.last_seq + 1,
+        Timestamp::from_millis(0),
+        serde_json::json!({ "kind": "rewind" }),
+    );
+    events.send(rewind).await.expect("send the rewind");
+    harness
+        .wait_until("the reloaded page", |_, daemon| {
+            daemon.ui_page_requests() >= 2
+        })
+        .await;
+    harness.run_until_quiet().await;
+
+    let geometry = rsia_tui::last_frame_geometry().expect("geometry");
+    assert_eq!(
+        geometry.first_visible_row + usize::from(geometry.area.height),
+        geometry.rows.len(),
+        "a reloaded page starts at its newest output"
+    );
     harness.close_input();
 }
 

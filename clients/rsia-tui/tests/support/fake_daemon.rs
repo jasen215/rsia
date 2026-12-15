@@ -14,7 +14,8 @@ use rsia_client::{ClientError, Transport};
 use rsia_protocol::{
     AgentId, ClientId, Cursor, EffortSourceView, ErrorCode, ErrorObject, EventId, MessageId,
     ModelSourceView, NotificationEnvelope, Outgoing, Page, PresetId, Request, Response, SessionId,
-    SessionSummary, Timestamp, TurnEndReason, TurnId, WorkspaceId, WorkspaceTrust, encode_frame,
+    SessionSummary, Timestamp, TurnEndReason, TurnId, UserShellRunId, WorkspaceId, WorkspaceTrust,
+    encode_frame,
 };
 use rsia_tui::session::{OpenedSession, SessionFactory, Startup, StartupEvent, start};
 use rsia_ui_model::wire::{UiBlockWire, UiFactsWire, UiNodeKindWire, UiNodeWire, UiPageWire};
@@ -179,6 +180,8 @@ struct State {
     replay_messages: Vec<(MessageId, String)>,
     /// Whether the one-shot turn.start drop was used.
     turn_drop_used: AtomicBool,
+    /// Whether a `shell.user_exec` is followed by a finished notice.
+    shell_finishes: AtomicBool,
     /// Whether the first non-empty `add_dirs` turn.start is rejected once.
     reject_add_dirs_once: AtomicBool,
     /// Whether that one-shot rejection was used.
@@ -274,6 +277,8 @@ struct State {
     /// The fixture id a `/new` create returns, its page serves, and its attach
     /// targets.
     created_session: Mutex<Option<SessionId>>,
+    /// The assistant text the `/new`-created session's page carries.
+    created_page_text: Mutex<Option<String>>,
     /// Whether an attach to `created_session` drops the socket.
     created_attach_fails: AtomicBool,
     /// Sessions whose attach drops the socket.
@@ -339,6 +344,24 @@ impl FakeDaemon {
     /// How many `approval.respond` requests the daemon received.
     pub fn approval_requests(&self) -> u32 {
         self.state.approval_requests.load(Ordering::SeqCst)
+    }
+
+    /// Finishes every `shell.user_exec` with one `shell.user_finished`.
+    #[must_use]
+    pub fn with_shell_finishes(self) -> Self {
+        self.state.shell_finishes.store(true, Ordering::SeqCst);
+        self
+    }
+
+    /// Gives the `/new`-created session a page carrying `text`.
+    #[must_use]
+    pub fn with_created_page_text(self, text: &str) -> Self {
+        *self
+            .state
+            .created_page_text
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(text.to_string());
+        self
     }
 
     /// The params of every `approval.respond` request, in arrival order.
@@ -1239,6 +1262,22 @@ pub fn fake_slow_turn(delay: Duration) -> (SessionFactory, FakeDaemon) {
     })
 }
 
+/// A fake daemon whose page carries `text` and whose `turn.start` answers only
+/// after `delay`.
+///
+/// The pinned clock turns the delay into a barrier: the submit's own frame is
+/// drawn before the daemon records the request, and the echo cannot arrive
+/// while the test measures, so the frame count is deterministic (spec 237
+/// AC-1, AC-6).
+pub fn fake_slow_turn_with_page_text(delay: Duration, text: &str) -> (SessionFactory, FakeDaemon) {
+    spawn(Options {
+        last_seq: 1,
+        page_text: Some(text.to_string()),
+        turn_delay: delay,
+        ..Options::default()
+    })
+}
+
 /// A fake daemon whose `turn.start` answers with an error.
 pub fn fake_failing_turn() -> (SessionFactory, FakeDaemon) {
     spawn(Options {
@@ -1311,6 +1350,7 @@ fn spawn(options: Options) -> (SessionFactory, FakeDaemon) {
         turn_requests: Mutex::new(Vec::new()),
         turn_params: Mutex::new(Vec::new()),
         turn_drop_used: AtomicBool::new(false),
+        shell_finishes: AtomicBool::new(false),
         reject_add_dirs_once: AtomicBool::new(false),
         add_dirs_reject_used: AtomicBool::new(false),
         models: Mutex::new(None),
@@ -1350,6 +1390,7 @@ fn spawn(options: Options) -> (SessionFactory, FakeDaemon) {
         session_page: Mutex::new(None),
         session_list_failure: Mutex::new(None),
         created_session: Mutex::new(None),
+        created_page_text: Mutex::new(None),
         created_attach_fails: AtomicBool::new(false),
         failing_attaches: Mutex::new(Vec::new()),
         closed_attachments: AtomicU32::new(0),
@@ -2382,6 +2423,32 @@ async fn serve(stream: DuplexStream, state: Arc<State>) {
                     .await;
                 }
             }
+            "shell.user_exec" => {
+                let run_id = UserShellRunId::new();
+                respond(&mut write, id, json!({ "run_id": run_id })).await;
+                if state.shell_finishes.load(Ordering::SeqCst) {
+                    // The production daemon sends this as a daemon-scoped
+                    // envelope with no `seq`, so the fixture must not move the
+                    // session watermark (services/rsia-daemon/src/shell_user/exec.rs).
+                    let finished = NotificationEnvelope::daemon(
+                        "shell.user_finished",
+                        "1.0",
+                        EventId::new(),
+                        Timestamp::from_millis(0),
+                        json!({
+                            "session_id": state.session_id,
+                            "run_id": run_id,
+                            "exit_code": 0,
+                            "duration_ms": 1,
+                            "cwd": "/tmp/rsia-fake-workspace",
+                            "sandbox": "workspace_write",
+                            "output_tail": "hi",
+                        }),
+                    )
+                    .to_notification();
+                    write_frame(&mut write, &Outgoing::Notification(finished)).await;
+                }
+            }
             "session.detach" => {
                 state.detach_requests.fetch_add(1, Ordering::SeqCst);
                 respond(&mut write, id, json!({})).await;
@@ -2442,12 +2509,18 @@ fn locked_code(slot: &Mutex<Option<ErrorCode>>) -> Option<ErrorCode> {
 
 /// The empty `session.ui_page` answer for a session `/new` created.
 fn created_page_value(state: &State, session_id: SessionId) -> Value {
+    let text = state
+        .created_page_text
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
     page_value_for(
         session_id,
         state.agent_id.clone(),
         state.workspace_id.clone(),
-        0,
+        u64::from(text.is_some()),
         state.options.security_profile.clone(),
+        fixture_nodes(text.as_deref()),
     )
 }
 
@@ -2484,6 +2557,7 @@ fn listed_page_value(state: &State, session_id: SessionId) -> Value {
         workspace_id,
         last_seq,
         state.options.security_profile.clone(),
+        Vec::new(),
     )
 }
 
@@ -2552,6 +2626,7 @@ fn page_value_for(
     workspace_id: WorkspaceId,
     last_seq: u64,
     security_profile: Option<String>,
+    nodes: Vec<UiNodeWire>,
 ) -> Value {
     serde_json::to_value(UiPageWire {
         session_id,
@@ -2560,12 +2635,33 @@ fn page_value_for(
         title: "fake".to_string(),
         security_profile,
         last_seq,
-        nodes: Vec::new(),
+        nodes,
         facts: UiFactsWire::default(),
         has_more: false,
         next_before_seq: None,
     })
     .expect("serialize created page")
+}
+
+/// The assistant node a fixture page carries, when the fixture has text.
+fn fixture_nodes(text: Option<&str>) -> Vec<UiNodeWire> {
+    text.map(|text| {
+        vec![UiNodeWire {
+            id: "message:page-fixture".into(),
+            seq: 1,
+            turn_id: None,
+            created_at: Timestamp::from_millis(0),
+            revision: 1,
+            kind: UiNodeKindWire::AssistantMessage {
+                blocks: vec![UiBlockWire::Text {
+                    text: text.to_string(),
+                }],
+                streaming: false,
+                error: None,
+            },
+        }]
+    })
+    .unwrap_or_default()
 }
 
 /// The `session.ui_page` answer.
@@ -2683,25 +2779,7 @@ fn page_value(state: &State, params: &Value) -> Value {
             }),
         );
     }
-    let nodes = state
-        .options
-        .page_text
-        .as_ref()
-        .map(|text| {
-            vec![UiNodeWire {
-                id: "message:page-fixture".into(),
-                seq: 1,
-                turn_id: None,
-                created_at: Timestamp::from_millis(0),
-                revision: 1,
-                kind: UiNodeKindWire::AssistantMessage {
-                    blocks: vec![UiBlockWire::Text { text: text.clone() }],
-                    streaming: false,
-                    error: None,
-                },
-            }]
-        })
-        .unwrap_or_default();
+    let nodes = fixture_nodes(state.options.page_text.as_deref());
     json!({
         "session_id": state.session_id,
         "agent_id": state.agent_id,

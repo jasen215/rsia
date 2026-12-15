@@ -449,3 +449,17 @@ fn a_full_rebuild_clears_the_effort_override() {
     Projection::new().begin_rebuild(&mut state);
     assert_eq!(state.session_effort.level(), None);
 }
+
+#[test]
+fn a_rebuild_from_one_resets_the_scroll_offset() {
+    let mut projection = Projection::new();
+    let mut state = page_with_last_seq(40);
+    state.transcript_scroll = 9;
+
+    projection.begin_rebuild(&mut state);
+
+    assert_eq!(
+        state.transcript_scroll, 0,
+        "a page rebuilt from 1 starts at its newest output"
+    );
+}
