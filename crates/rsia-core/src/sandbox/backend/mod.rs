@@ -483,7 +483,10 @@ impl SandboxHandle {
             .stderr(std::process::Stdio::piped());
         let capture = exec::run(&mut command, timeout_ms, cancel, max_output_bytes, grace_ms)
             .await
-            .map_err(map_process_error)?;
+            .map_err(|error| {
+                eprintln!("DEBUG_EXEC_ERR: backend={:?} error={error:?}", self.backend);
+                map_process_error(error)
+            })?;
         if capture.timed_out {
             return Err(SandboxError::SandboxTimeout);
         }
@@ -497,10 +500,15 @@ impl SandboxHandle {
         {
             return Err(SandboxError::SandboxUnavailable);
         }
-        if matches!(
-            classify(self.backend, capture.status, &capture.stderr.tail),
-            Classified::RunnerFault { .. }
-        ) {
+        if let Classified::RunnerFault { marker } =
+            classify(self.backend, capture.status, &capture.stderr.tail)
+        {
+            eprintln!(
+                "DEBUG_RUNNER_FAULT: backend={:?} status={} marker={marker:?} stderr={:?}",
+                self.backend,
+                capture.status,
+                String::from_utf8_lossy(&capture.stderr.tail)
+            );
             return Err(SandboxError::SandboxUnavailable);
         }
         let totals = exact_capture_totals(&capture.stdout, &capture.stderr);
