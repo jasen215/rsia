@@ -19,9 +19,10 @@ use rsia_core::sandbox::writable::{EffectiveWritableRoots, PrivateTempRoot};
 use rsia_core::tools::output::default_policy;
 use rsia_core::tools::policy::ApprovalRoute;
 use rsia_core::tools::shell::{
-    CommandExecutor, ExecutionBackend, ExecutorAudit, HostExecutor, SIGTERM_GRACE_MS,
-    SandboxCapabilities, SandboxPromise, SandboxRebinder, ShellOrigin, ShellPolicyHook,
-    ShellPreExecution, ShellToolConfig, ShellToolProvider, UnavailableRebinder,
+    CommandExecutor, ExecutionBackend, ExecutorAudit, HostExecutor, PolicyPathSet,
+    SIGTERM_GRACE_MS, SandboxCapabilities, SandboxPromise, SandboxRebinder, ShellOrigin,
+    ShellPolicyHook, ShellPreExecution, ShellToolConfig, ShellToolProvider, UnavailableRebinder,
+    WorkspaceBoundExecution,
 };
 use rsia_extension::tool::output::{RedactionMode, SourceKind};
 use rsia_protocol::{ApprovalPolicy, SandboxMode};
@@ -41,6 +42,9 @@ pub(super) struct ShellSetup<'a> {
     pub(super) roots: &'a [WorkspaceRoot],
     pub(super) cwd: &'a Path,
     pub(super) mode: SandboxMode,
+    pub(super) execution: ExecutionBackend,
+    pub(super) workspace_bound: Option<WorkspaceBoundExecution>,
+    pub(super) policy_paths: PolicyPathSet,
 }
 
 /// The shell pieces one turn keeps alive.
@@ -60,6 +64,9 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
         roots,
         cwd,
         mode,
+        execution,
+        workspace_bound,
+        policy_paths,
     } = setup;
     let audit = Arc::new(DaemonSandboxAudit {
         log: Arc::clone(deps.log),
@@ -79,23 +86,11 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
         network_egress_notified: Arc::clone(&network_egress_notified),
         proxy_denied_notified: Arc::new(AtomicBool::new(false)),
     };
-    // A local operator turn is the trusted local agent; it runs as the
-    // daemon's own user. A channel or remote turn keeps the process sandbox
-    // and never reaches the host backend.
-    let execution = if context.local_operator() {
-        ExecutionBackend::Host
-    } else {
-        ExecutionBackend::Process
-    };
     let origin = ShellOrigin::Agent;
     let home = deps
         .permissions
         .home()
         .unwrap_or_else(|| deps.permissions.data_root());
-    let policy_paths = rsia_core::tools::shell::PolicyPathSet::from_environment(
-        deps.permissions.data_root(),
-        home,
-    );
     let policy_integrity: Option<Arc<dyn rsia_core::tools::shell::PolicyIntegrity>> = Some(
         super::policy_integrity::DaemonPolicyIntegrity::shared(deps.permissions.data_root(), home),
     );
@@ -226,6 +221,7 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
             origin,
             policy_paths,
             writable,
+            workspace_bound,
         ),
         cwd: cwd.to_path_buf(),
         executor,

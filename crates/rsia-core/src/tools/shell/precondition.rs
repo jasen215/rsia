@@ -15,7 +15,7 @@ use crate::tools::policy::PreExecutionPolicy;
 use crate::tools::policy::error::PolicyError;
 use rsia_protocol::ErrorCode;
 
-use super::audit::{ShellAuditEvent, ShellAuditKind, ShellAuditSink, fingerprint};
+use super::audit::{ShellAuditEvent, ShellAuditKind, ShellAuditSink, fingerprint, posture_fields};
 use super::error::ShellError;
 use super::policy::evaluate;
 use super::provider::SHELL_EXEC_ID;
@@ -60,16 +60,21 @@ impl ShellPreExecution {
         let policy = policy.for_call(Some(&call.id));
         match evaluate(&request, &policy, &self.cwd, None) {
             Err(ShellError::Blocked { verdict }) => {
+                let (isolation, authorization, roots_fingerprint, generation) =
+                    posture_fields(&policy);
                 self.audit.record(ShellAuditEvent {
                     kind: ShellAuditKind::Blocked,
                     origin: policy.origin,
                     backend: policy.execution,
-                    isolation: policy.execution.isolation().to_owned(),
+                    isolation,
                     approval: super::audit::ApprovalDisclosure::NotRequired,
                     started: false,
                     group_kill: crate::process::lifecycle::GroupKill::Unobserved,
                     policy_writes: Vec::new(),
                     run_id: None,
+                    authorization,
+                    roots_fingerprint,
+                    generation,
                     level: verdict.level,
                     ruleset: verdict.ruleset.clone(),
                     rule_ids: verdict.rule_ids(),

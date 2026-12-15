@@ -15,6 +15,7 @@ pub mod parse;
 pub mod paths;
 pub mod policy;
 pub mod policy_paths;
+pub mod posture;
 pub mod precondition;
 pub mod provider;
 pub mod rules;
@@ -51,9 +52,10 @@ pub use parse::{
 pub use paths::{PathChecker, normalize_lexical, resolve_candidate};
 pub use policy::{ClassifyContext, classify_request, classify_unwrapped, evaluate};
 pub use policy_paths::{
-    PolicyFingerprint, PolicyIntegrity, PolicyIntegrityState, PolicyPathKind, PolicyPathSet,
-    changed_fingerprints,
+    PROJECT_PROTECTED_DIRS, PROJECT_PROTECTED_FILES, PolicyFingerprint, PolicyIntegrity,
+    PolicyIntegrityState, PolicyPathKind, PolicyPathSet, changed_fingerprints,
 };
+pub use posture::WorkspaceBoundExecution;
 pub use precondition::ShellPreExecution;
 pub use provider::{
     SHELL_EXEC_ID, SHELL_EXEC_NAME, SHELL_MAX_OUTPUT_BYTES, ShellToolProvider, shell_exec_spec,
@@ -62,7 +64,7 @@ pub use rules::{
     CommandClass, PathArg, class_of, classify_program, classify_program_at, classify_redirect,
     hardline_script, path_args, pipeline_findings,
 };
-pub use safe_set::{SafeScope, exempts};
+pub use safe_set::{BoundedScope, SafeScope, exempts, exempts_bounded};
 pub use tool::{
     ESCALATE_GUIDANCE, RiskSummary, SANDBOX_DENIAL_NOTICE, ShellOutcome, ShellToolConfig,
     execute_shell,

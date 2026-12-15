@@ -1,10 +1,13 @@
 //! Audit facts for blocked and executed commands (spec 52 rule 15, spec 268
-//! §8).
+//! §8, spec 276 §7).
 //!
 //! Spec 47 owns the event store. This module only produces the structured,
 //! secret-free facts it will record: the level, the rule set, every rule id,
 //! a digest of the request rather than its text, and the execution disclosure
-//! the operator needs to understand where the command ran.
+//! the operator needs to understand where the command ran. Bounded-posture
+//! fields (`authorization`, `roots_fingerprint`, `generation`,
+//! `isolation = "workspace_bounded"`) and [`ApprovalDisclosure::Contained`]
+//! are recorded only when a workspace-bounded posture is active (spec 276 §7).
 
 use std::path::Path;
 
@@ -41,6 +44,8 @@ pub enum ApprovalDisclosure {
     Unavailable,
     /// The approval deadline expired.
     TimedOut,
+    /// The posture contained the call without a prompt (spec 276 §7).
+    Contained,
 }
 
 impl ApprovalDisclosure {
@@ -53,6 +58,7 @@ impl ApprovalDisclosure {
             Self::Denied => "denied",
             Self::Unavailable => "unavailable",
             Self::TimedOut => "timed_out",
+            Self::Contained => "contained",
         }
     }
 }
@@ -86,6 +92,15 @@ pub struct ShellAuditEvent {
     /// The run id for a user shell or cron run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// The authorization the posture rests on: `workspace_write` (spec 276 §7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<String>,
+    /// The roots snapshot fingerprint the posture froze.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roots_fingerprint: Option<String>,
+    /// The workspace generation the authorization was checked against (spec 276 §7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
     /// The verdict level.
     pub level: RiskLevel,
     /// The rule set identifier.
@@ -108,6 +123,24 @@ pub struct NoopAudit;
 
 impl ShellAuditSink for NoopAudit {
     fn record(&self, _event: ShellAuditEvent) {}
+}
+
+/// Resolves the `(isolation, authorization, roots_fingerprint)` audit fields
+/// for a policy: bounded-posture values when `workspace_bound` is active, and
+/// the backend's isolation with `None` posture fields otherwise (spec 276 §7).
+pub(super) fn posture_fields(
+    policy: &super::types::CommandPolicy,
+) -> (String, Option<String>, Option<String>, Option<u64>) {
+    if let Some(posture) = policy.workspace_bound.as_ref() {
+        (
+            "workspace_bounded".to_owned(),
+            Some("workspace_write".to_owned()),
+            Some(policy.writable.fingerprint.clone()),
+            Some(posture.workspace_generation),
+        )
+    } else {
+        (policy.execution.isolation().to_owned(), None, None, None)
+    }
 }
 
 /// Hashes the request shape, cwd, rule set, and writable-root view without

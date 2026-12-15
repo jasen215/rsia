@@ -70,7 +70,10 @@ pub use session_meter::SessionMeterService;
 pub(crate) use session_shell::session_shell_config;
 pub use session_store::DaemonSessionStore;
 pub use session_warning::SessionWarningTracker;
-pub use tooling::{ToolingDeps, ToolingError, TurnTooling, build_turn_tooling, turn_tool_policy};
+pub use tooling::{
+    ToolingDeps, ToolingError, TurnTooling, build_turn_tooling, turn_tool_policy,
+    workspace_bound_posture,
+};
 pub(crate) use tooling_hooks::{DaemonPolicyClock, ProxyAuditLog};
 pub use tooling_hooks::{GroupAuditFacts, audit_line};
 

@@ -1,6 +1,10 @@
 //! Policy-carrying path classification (spec 268 §8).
 
-use rsia_core::tools::shell::{Access, PolicyPathKind, PolicyPathSet};
+use std::path::PathBuf;
+
+use rsia_core::tools::shell::{
+    Access, PROJECT_PROTECTED_DIRS, PROJECT_PROTECTED_FILES, PolicyPathKind, PolicyPathSet,
+};
 
 fn set(temp: &tempfile::TempDir) -> PolicyPathSet {
     let data = temp.path().join("data");
@@ -154,4 +158,71 @@ fn the_policy_baseline_covers_rule_files_but_not_runtime_state() {
     .expect("a new project rule");
     let current = set.fingerprints_reusing(&baseline).expect("a fresh scan");
     assert_ne!(baseline, current);
+}
+
+#[test]
+fn git_data_root_and_project_policy_paths_are_protected() {
+    let temp = tempfile::tempdir().expect("temp");
+    let data = temp.path().join("data");
+    let home = temp.path().join("home");
+    let root = temp.path().join("repo");
+    std::fs::create_dir_all(&data).expect("data");
+    std::fs::create_dir_all(home.join(".ssh")).expect("ssh");
+    std::fs::create_dir_all(&root).expect("repo");
+    let set = set(&temp);
+    let write_roots = vec![root.clone()];
+
+    for protected in [
+        root.join(".git/HEAD"),
+        root.join(".git"),
+        root.join(".rsia/x"),
+        root.join("AGENTS.md"),
+        root.join("AGENTS_zh.md"),
+        root.join("PERMISSIONS.toml"),
+        root.join("config.toml"),
+        data.join("state/x"),
+        home.join(".ssh/id_ed25519"),
+    ] {
+        assert!(
+            set.protects(&protected, &write_roots),
+            "{} should be protected",
+            protected.display()
+        );
+    }
+    assert!(PROJECT_PROTECTED_FILES.contains(&"AGENTS.md"));
+    assert!(PROJECT_PROTECTED_DIRS.contains(&".git"));
+}
+
+#[test]
+fn ordinary_workspace_paths_are_not_protected() {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("repo");
+    std::fs::create_dir_all(root.join("src")).expect("src");
+    std::fs::create_dir_all(root.join("target/debug")).expect("target/debug");
+    std::fs::create_dir_all(root.join("docs")).expect("docs");
+    let set = set(&temp);
+    let write_roots = vec![root.clone()];
+
+    for ordinary in [
+        root.join("src/main.rs"),
+        root.join("target/debug/x"),
+        root.join("AGENTS.md.bak"),
+        root.join("docs/AGENTS.md"),
+        root.join("x.git"),
+    ] {
+        assert!(
+            !set.protects(&ordinary, &write_roots),
+            "{} should not be protected",
+            ordinary.display()
+        );
+    }
+}
+
+#[test]
+fn an_unresolvable_target_is_protected() {
+    let temp = tempfile::tempdir().expect("temp");
+    let set = set(&temp);
+    let unresolvable = temp.path().join("missing-parent/file.txt");
+    let write_roots: Vec<PathBuf> = Vec::new();
+    assert!(set.protects(&unresolvable, &write_roots));
 }

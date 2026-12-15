@@ -1146,3 +1146,207 @@ fn a_command_text_assignment_prefix_is_stripped_from_the_launch_argv() {
         Launch::Argv(vec!["echo".to_owned(), "hi".to_owned()])
     );
 }
+
+fn bounded_policy(
+    fixture: &support::shell::Fixture,
+    data_root: &Path,
+    home: &Path,
+) -> CommandPolicy {
+    let mut policy = fixture.policy.clone();
+    policy.capabilities = rsia_core::tools::shell::SandboxCapabilities::files_only_allow();
+    policy.temp_roots = vec![data_root.join("tmp/exec/call-1")];
+    policy.with_workspace_bound(rsia_core::tools::shell::WorkspaceBoundExecution {
+        protected: rsia_core::tools::shell::PolicyPathSet::from_environment(data_root, home),
+        workspace_generation: 1,
+        authorization_id: Some("grant-276".to_owned()),
+    })
+}
+
+#[test]
+fn a_protected_write_or_delete_is_never_contained() {
+    let fixture = fixture();
+    let data_root = fixture.rw.parent().expect("parent").join("data");
+    let home = fixture.rw.parent().expect("parent").join("home");
+    std::fs::create_dir_all(fixture.rw.join(".git")).expect("create .git");
+    std::fs::create_dir_all(&data_root).expect("create data_root");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::write(fixture.rw.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    std::fs::write(fixture.rw.join("AGENTS.md"), "# rules\n").expect("AGENTS.md");
+
+    let mut policy = bounded_policy(&fixture, &data_root, &home);
+    policy.allow_shell_operators = true;
+
+    let py = evaluate(
+        &request_argv(&["python3", "-c", "open('out.txt','w').write('x')"]),
+        &policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("python evaluates");
+    assert_eq!(py.verdict.level, RiskLevel::Contained);
+
+    let del = evaluate(
+        &request_argv(&["rm", ".git/HEAD"]),
+        &policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("rm .git/HEAD evaluates");
+    assert_eq!(del.verdict.level, RiskLevel::Confirm);
+    assert!(
+        del.verdict
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "shell.path.protected")
+    );
+
+    let write = evaluate(
+        &request_command("echo x > AGENTS.md"),
+        &policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("redirect evaluates");
+    assert_eq!(write.verdict.level, RiskLevel::Confirm);
+    assert!(
+        write
+            .verdict
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "shell.path.protected")
+    );
+}
+
+#[test]
+fn deleting_an_existing_file_and_directory_needs_no_approval_under_the_posture() {
+    let fixture = fixture();
+    let data_root = fixture.rw.parent().expect("parent").join("data");
+    let home = fixture.rw.parent().expect("parent").join("home");
+    std::fs::create_dir_all(fixture.rw.join("src/old-dir")).expect("create old-dir");
+    std::fs::create_dir_all(&data_root).expect("create data_root");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::write(fixture.rw.join("src/old.rs"), "fn old() {}").expect("create old.rs");
+
+    let policy = bounded_policy(&fixture, &data_root, &home);
+
+    for argv in [&["rm", "src/old.rs"][..], &["rm", "-r", "src/old-dir"][..]] {
+        let plan = evaluate(&request_argv(argv), &policy, &fixture.rw, None).expect("evaluates");
+        assert_eq!(plan.verdict.level, RiskLevel::Contained, "{argv:?}");
+    }
+
+    let root_del = evaluate(
+        &request_argv(&["rm", "-r", fixture.rw.to_str().expect("utf8")]),
+        &policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("evaluates");
+    assert_eq!(root_del.verdict.level, RiskLevel::Confirm);
+}
+
+#[test]
+fn workspace_write_ask_still_prompts_outside_the_posture_roots() {
+    let fixture = fixture();
+    let outside = tempfile::tempdir().expect("outside");
+    let data_root = fixture.rw.parent().expect("parent").join("data");
+    let home = fixture.rw.parent().expect("parent").join("home");
+    std::fs::create_dir_all(&data_root).expect("create data_root");
+    std::fs::create_dir_all(&home).expect("create home");
+
+    let mut policy = bounded_policy(&fixture, &data_root, &home);
+    policy.write_approval = WriteApproval::All;
+    policy.allow_shell_operators = true;
+
+    let ext_cmd = format!("echo hi > {}/out.txt", outside.path().display());
+    let ext_plan = evaluate(&request_command(&ext_cmd), &policy, &fixture.rw, None)
+        .expect("external write evaluates");
+    assert_eq!(ext_plan.verdict.level, RiskLevel::Confirm);
+
+    let payload_plan = evaluate(
+        &request_argv(&["python3", "-c", "open('out.txt','w').write('x')"]),
+        &policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("payload evaluates");
+    assert_eq!(payload_plan.verdict.level, RiskLevel::Confirm);
+
+    let in_root_plan = evaluate(
+        &request_command("echo hi > local.txt"),
+        &policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("in-root write evaluates");
+    assert!(
+        matches!(
+            in_root_plan.verdict.level,
+            RiskLevel::Low | RiskLevel::Contained
+        ),
+        "{:?}",
+        in_root_plan.verdict
+    );
+}
+
+#[test]
+fn interpreter_writes_inside_the_root_need_no_approval_under_the_posture() {
+    let fixture = fixture();
+    let data_root = fixture.rw.parent().expect("parent").join("data");
+    let home = fixture.rw.parent().expect("parent").join("home");
+    std::fs::create_dir_all(&data_root).expect("create data_root");
+    std::fs::create_dir_all(&home).expect("create home");
+
+    let policy = bounded_policy(&fixture, &data_root, &home);
+    let cases: &[&[&str]] = &[
+        &["python3", "-c", "open('x.txt','w').write('1')"],
+        &["node", "-e", "require('fs').writeFileSync('x.txt','1')"],
+        &["bash", "-c", "echo 1 > x.txt"],
+        &["sh", "-c", "echo 1 > x.txt"],
+    ];
+    for argv in cases {
+        let plan = evaluate(&request_argv(argv), &policy, &fixture.rw, None).expect("evaluates");
+        assert_eq!(plan.verdict.level, RiskLevel::Contained, "{argv:?}");
+        assert!(
+            plan.verdict
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "shell.risk.interpreter"),
+            "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn ro_roots_and_workspace_outside_targets_keep_their_existing_paths() {
+    let fixture = fixture();
+    let outside = tempfile::tempdir().expect("outside");
+    let data_root = fixture.rw.parent().expect("parent").join("data");
+    let home = fixture.rw.parent().expect("parent").join("home");
+    std::fs::create_dir_all(&data_root).expect("create data_root");
+    std::fs::create_dir_all(&home).expect("create home");
+
+    let mut policy = bounded_policy(&fixture, &data_root, &home);
+    policy.allow_shell_operators = true;
+
+    let ro_write = evaluate(
+        &request_command("echo hi > ro.txt"),
+        &policy,
+        &fixture.ro,
+        None,
+    )
+    .expect_err("evaluates to Deny");
+    let ShellError::Blocked { verdict } = ro_write else {
+        panic!("the RO write must be blocked")
+    };
+    assert_eq!(verdict.level, RiskLevel::Deny);
+
+    let outside_file = outside.path().join("x.txt");
+    let outside_del = evaluate(
+        &request_argv(&["rm", outside_file.to_str().expect("utf8")]),
+        &policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("evaluates");
+    assert_eq!(outside_del.verdict.level, RiskLevel::Confirm);
+}

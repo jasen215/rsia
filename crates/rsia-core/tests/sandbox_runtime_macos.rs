@@ -679,3 +679,41 @@ async fn a_host_identity_with_special_characters_round_trips() {
     let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
     assert_special_characters_round_trip(&session, &fixture.workspace, name).await;
 }
+
+#[tokio::test]
+async fn a_bounded_turn_writes_and_deletes_in_workspace_and_private_temp() {
+    require_seatbelt();
+    let fixture = fixture(Platform::MacOs);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let python = program("python3");
+    let ws_file = fixture.workspace.join("p276-ws.txt").display().to_string();
+    let script = format!(
+        "import os\nopen({ws_file:?}, 'w').write('ok')\nassert os.path.exists({ws_file:?})\nos.remove({ws_file:?})\nassert not os.path.exists({ws_file:?})\ntmp = os.environ['TMPDIR']\ntmp_file = os.path.join(tmp, 'p276-tmp.txt')\nopen(tmp_file, 'w').write('ok')\nassert os.path.exists(tmp_file)\nos.remove(tmp_file)\nassert not os.path.exists(tmp_file)\n"
+    );
+    let output = run(&session, &[&python, "-c", &script], &fixture.workspace).await;
+    assert_eq!(
+        output.status,
+        0,
+        "create+delete in workspace and private TMPDIR must exit 0: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!fixture.workspace.join("p276-ws.txt").exists());
+
+    let outside = tempfile::tempdir().expect("external dir");
+    let outside_target = outside.path().join("escape.txt").display().to_string();
+    let denied = run(
+        &session,
+        &[
+            &python,
+            "-c",
+            &format!("open({outside_target:?}, 'w').write('x')"),
+        ],
+        &fixture.workspace,
+    )
+    .await;
+    assert_ne!(
+        denied.status, 0,
+        "write to an unrelated external directory must fail inside seatbelt"
+    );
+    assert!(!outside.path().join("escape.txt").exists());
+}

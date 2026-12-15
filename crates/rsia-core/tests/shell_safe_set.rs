@@ -3,7 +3,8 @@
 mod support;
 
 use rsia_core::tools::shell::{
-    Plan, RiskLevel, SafeScope, SandboxCapabilities, WriteApproval, evaluate, exempts,
+    BoundedScope, Plan, PolicyPathSet, RiskLevel, SafeScope, SandboxCapabilities,
+    WorkspaceBoundExecution, WriteApproval, evaluate, exempts, exempts_bounded,
 };
 use support::shell::{Fixture, request};
 
@@ -175,4 +176,212 @@ fn an_artifact_named_ancestor_does_not_exempt_the_workspace_contents() {
     };
     assert!(!exempts(&["src".to_owned()], &scope));
     assert!(exempts(&["target".to_owned()], &scope));
+}
+
+fn posture_for(data_root: &std::path::Path, home: &std::path::Path) -> WorkspaceBoundExecution {
+    WorkspaceBoundExecution {
+        protected: PolicyPathSet::from_environment(data_root, home),
+        workspace_generation: 1,
+        authorization_id: Some("grant-276".to_owned()),
+    }
+}
+
+#[test]
+fn an_ordinary_file_in_a_writable_root_is_exempt_under_the_posture() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    let data_root = temp.path().join("data");
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(workspace.join("src")).expect("create src");
+    std::fs::create_dir_all(&data_root).expect("create data_root");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::write(workspace.join("src/old.rs"), "fn old() {}").expect("create old.rs");
+
+    let posture = posture_for(&data_root, &home);
+    let target = ["src/old.rs".to_owned()];
+    assert!(!exempts(
+        &target,
+        &SafeScope {
+            cwd: &workspace,
+            write_roots: std::slice::from_ref(&workspace),
+            temp_roots: &[],
+        }
+    ));
+    assert!(exempts_bounded(
+        &target,
+        &BoundedScope {
+            scope: SafeScope {
+                cwd: &workspace,
+                write_roots: std::slice::from_ref(&workspace),
+                temp_roots: &[],
+            },
+            posture: &posture,
+        }
+    ));
+}
+
+#[test]
+fn deleting_the_writable_root_itself_is_not_exempt() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    let data_root = temp.path().join("data");
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    std::fs::create_dir_all(&data_root).expect("create data_root");
+    std::fs::create_dir_all(&home).expect("create home");
+
+    let posture = posture_for(&data_root, &home);
+    assert!(!exempts_bounded(
+        &[workspace.display().to_string()],
+        &BoundedScope {
+            scope: SafeScope {
+                cwd: &workspace,
+                write_roots: std::slice::from_ref(&workspace),
+                temp_roots: &[],
+            },
+            posture: &posture,
+        }
+    ));
+}
+
+#[test]
+fn a_protected_target_is_never_exempt_under_the_posture() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    let data_root = temp.path().join("data");
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(workspace.join(".git")).expect("create .git");
+    std::fs::create_dir_all(&data_root).expect("create data_root");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::write(workspace.join(".git/HEAD"), "ref: refs/heads/main\n").expect("create HEAD");
+    std::fs::write(workspace.join("AGENTS.md"), "# rules\n").expect("create AGENTS.md");
+    std::fs::write(data_root.join("x"), "secret").expect("create data_root/x");
+
+    let posture = posture_for(&data_root, &home);
+    let scope = BoundedScope {
+        scope: SafeScope {
+            cwd: &workspace,
+            write_roots: &[workspace.clone(), data_root.clone()],
+            temp_roots: &[],
+        },
+        posture: &posture,
+    };
+    for target in [
+        vec![".git/HEAD".to_owned()],
+        vec!["AGENTS.md".to_owned()],
+        vec![data_root.join("x").display().to_string()],
+    ] {
+        assert!(!exempts_bounded(&target, &scope), "{target:?}");
+    }
+}
+
+#[test]
+fn the_private_temp_stays_exempt_inside_the_data_root() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    let data_root = temp.path().join("data");
+    let home = temp.path().join("home");
+    let private_temp = data_root.join("tmp/exec/call-1");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    std::fs::create_dir_all(&private_temp).expect("create private_temp");
+    std::fs::create_dir_all(&home).expect("create home");
+
+    let posture = posture_for(&data_root, &home);
+    assert!(exempts_bounded(
+        &[private_temp.join("scratch.txt").display().to_string()],
+        &BoundedScope {
+            scope: SafeScope {
+                cwd: &workspace,
+                write_roots: std::slice::from_ref(&data_root),
+                temp_roots: std::slice::from_ref(&private_temp),
+            },
+            posture: &posture,
+        }
+    ));
+}
+
+#[test]
+fn a_workspace_under_a_temp_root_does_not_exempt_protected_paths_under_the_posture() {
+    // Mirror the `in_temp` guard: when `cwd` lives under a system temp root
+    // (as every `tempfile` workspace does), `temp_roots` containing that
+    // ancestor must not exempt protected files or the workspace root under
+    // `cwd`.
+    let temp = tempfile::tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    let data_root = temp.path().join("data");
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(workspace.join(".git")).expect("create .git");
+    std::fs::create_dir_all(&data_root).expect("create data_root");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::write(workspace.join(".git/HEAD"), "ref: refs/heads/main\n").expect("create HEAD");
+    std::fs::write(workspace.join("AGENTS.md"), "# rules\n").expect("create AGENTS.md");
+    std::fs::write(workspace.join("src.rs"), "fn main() {}\n").expect("create src.rs");
+
+    let posture = posture_for(&data_root, &home);
+    let temp_root = temp.path().to_path_buf();
+    let scope = BoundedScope {
+        scope: SafeScope {
+            cwd: &workspace,
+            write_roots: std::slice::from_ref(&workspace),
+            temp_roots: std::slice::from_ref(&temp_root),
+        },
+        posture: &posture,
+    };
+    for target in [
+        vec![".git/HEAD".to_owned()],
+        vec!["AGENTS.md".to_owned()],
+        vec![workspace.display().to_string()],
+    ] {
+        assert!(
+            !exempts_bounded(&target, &scope),
+            "workspace under temp root must not exempt {target:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn globs_unresolved_paths_and_special_files_are_not_exempt() {
+    use std::os::unix::net::UnixListener;
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    let data_root = temp.path().join("data");
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(workspace.join("src")).expect("create src");
+    std::fs::create_dir_all(&data_root).expect("create data_root");
+    std::fs::create_dir_all(&home).expect("create home");
+
+    let posture = posture_for(&data_root, &home);
+    let scope = BoundedScope {
+        scope: SafeScope {
+            cwd: &workspace,
+            write_roots: std::slice::from_ref(&workspace),
+            temp_roots: &[],
+        },
+        posture: &posture,
+    };
+
+    assert!(!exempts_bounded(&["src/*.rs".to_owned()], &scope));
+    assert!(!exempts_bounded(
+        &["missing-dir/../../escape.rs".to_owned()],
+        &scope
+    ));
+    assert!(!exempts_bounded(&[], &scope));
+
+    let socket_path = workspace.join("src/test.sock");
+    let _listener = UnixListener::bind(&socket_path).expect("bind unix socket");
+    assert!(!exempts_bounded(&["src/test.sock".to_owned()], &scope));
+}
+
+#[test]
+fn no_posture_means_no_bounded_exemption() {
+    let fixture = support::shell::fixture();
+    std::fs::create_dir_all(fixture.rw.join("src")).expect("create src");
+    std::fs::write(fixture.rw.join("src/old.rs"), "fn old() {}").expect("create old.rs");
+    let mut policy = fixture.policy.clone();
+    policy.capabilities = SandboxCapabilities::enforced();
+    let plan =
+        evaluate(&request(&["rm", "src/old.rs"]), &policy, &fixture.rw, None).expect("evaluates");
+    assert_eq!(plan.verdict.level, RiskLevel::Confirm);
 }

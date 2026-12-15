@@ -17,6 +17,17 @@ use super::types::Access;
 /// The project-scope rule file name.
 const PROJECT_RULE_FILE: &str = "PERMISSIONS.toml";
 
+/// Protected policy-bearing files at the top level of each writable root.
+pub const PROJECT_PROTECTED_FILES: &[&str] = &[
+    "AGENTS.md",
+    "AGENTS_zh.md",
+    PROJECT_RULE_FILE,
+    "config.toml",
+];
+
+/// Directory components protected in full below a writable root.
+pub const PROJECT_PROTECTED_DIRS: &[&str] = &[".git", ".rsia"];
+
 /// Home-relative paths that decide authorization.
 const HOME_POLICY_PATHS: &[&str] = &[
     ".ssh",
@@ -171,6 +182,56 @@ impl PolicyPathSet {
         } else {
             PolicyPathKind::NotPolicy
         }
+    }
+
+    /// Whether a write or delete of `path` is protected inside any writable root.
+    ///
+    /// True when the canonical target sits under a policy root, or below a
+    /// write root whose first relative component is a protected directory, or
+    /// whose relative path is exactly a top-level protected file. A path that
+    /// cannot be canonicalized is protected (fail closed).
+    #[must_use]
+    pub fn protects(&self, path: &Path, write_roots: &[PathBuf]) -> bool {
+        let Some(target) = canonical_target(path) else {
+            return true;
+        };
+        let canonical_roots: Vec<PathBuf> = write_roots
+            .iter()
+            .map(|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
+            .collect();
+        self.protects_canonical(&target, &canonical_roots)
+    }
+
+    /// Whether an already-canonicalized `target` is protected, given already
+    /// canonicalized `canonical_write_roots`.
+    #[must_use]
+    pub(crate) fn protects_canonical(
+        &self,
+        target: &Path,
+        canonical_write_roots: &[PathBuf],
+    ) -> bool {
+        if self.roots.iter().any(|root| target.starts_with(root)) {
+            return true;
+        }
+        for canonical_root in canonical_write_roots {
+            let Ok(relative) = target.strip_prefix(canonical_root) else {
+                continue;
+            };
+            if relative.components().next().is_some_and(|first| {
+                PROJECT_PROTECTED_DIRS
+                    .iter()
+                    .any(|dir| first.as_os_str() == std::ffi::OsStr::new(dir))
+            }) {
+                return true;
+            }
+            if PROJECT_PROTECTED_FILES
+                .iter()
+                .any(|file| relative == Path::new(file))
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 

@@ -297,6 +297,8 @@ struct BuildOverrides {
     /// Corrupt the authorization document before the service opens, so every
     /// check reports `unavailable`.
     unavailable_write_authorizations: bool,
+    /// Use the real OS sandbox launcher instead of the stub `for_test` builder.
+    real_sandbox: bool,
 }
 
 /// The three ways a fixture session can be bound to a workspace.
@@ -533,6 +535,16 @@ impl Fixture {
         turns: Vec<ScriptedTurn>,
         clock: Arc<dyn rsia_core::turn::Clock>,
     ) -> Self {
+        Self::new_with_write_authorizations_and_sandbox(turns, SandboxConfig::default(), clock)
+    }
+
+    /// [`Self::new_with_write_authorizations`] with an explicit sandbox
+    /// configuration, such as [`files_only_sandbox`].
+    pub fn new_with_write_authorizations_and_sandbox(
+        turns: Vec<ScriptedTurn>,
+        sandbox_config: SandboxConfig,
+        clock: Arc<dyn rsia_core::turn::Clock>,
+    ) -> Self {
         Self::build_with(
             Some(turns),
             true,
@@ -540,7 +552,31 @@ impl Fixture {
             None,
             None,
             BuildOverrides {
+                sandbox: sandbox_config,
                 write_authorizations_clock: Some(clock),
+                ..BuildOverrides::default()
+            },
+        )
+    }
+
+    /// Like [`Self::new_with_write_authorizations_and_sandbox`], but prepares
+    /// the real OS sandbox launcher (Seatbelt / Bubblewrap) instead of the
+    /// stub test builder so acceptance tests exercise real containment.
+    pub fn new_with_write_authorizations_and_real_sandbox(
+        turns: Vec<ScriptedTurn>,
+        sandbox_config: SandboxConfig,
+        clock: Arc<dyn rsia_core::turn::Clock>,
+    ) -> Self {
+        Self::build_with(
+            Some(turns),
+            true,
+            None,
+            None,
+            None,
+            BuildOverrides {
+                sandbox: sandbox_config,
+                write_authorizations_clock: Some(clock),
+                real_sandbox: true,
                 ..BuildOverrides::default()
             },
         )
@@ -692,6 +728,7 @@ impl Fixture {
             compaction: compaction_policy,
             write_authorizations_clock,
             unavailable_write_authorizations,
+            real_sandbox,
         }: BuildOverrides,
     ) -> Self {
         let root = temp_root();
@@ -764,14 +801,27 @@ impl Fixture {
             Arc::clone(&index),
             Arc::new(SystemClock),
         ));
-        let sandbox = Arc::new(SandboxService::for_test(
-            sandbox_config.clone(),
-            SandboxPaths {
-                data_root: paths.root.clone(),
-                socket: paths.socket.clone(),
-            },
-            detect_platform(&PlatformFacts::system()),
-        ));
+        let sandbox = if real_sandbox {
+            Arc::new(SandboxService::new(
+                sandbox_config.clone(),
+                SandboxPaths {
+                    data_root: paths.root.clone(),
+                    socket: paths.socket.clone(),
+                },
+                detect_platform(&PlatformFacts::system()),
+                Arc::new(rsia_core::sandbox::NoopAudit),
+                rsia_core::sandbox::HostTools::default(),
+            ))
+        } else {
+            Arc::new(SandboxService::for_test(
+                sandbox_config.clone(),
+                SandboxPaths {
+                    data_root: paths.root.clone(),
+                    socket: paths.socket.clone(),
+                },
+                detect_platform(&PlatformFacts::system()),
+            ))
+        };
         let store = Arc::new(
             JsonlEventStore::open(paths.sessions.clone())
                 .with_index(Arc::clone(&index) as Arc<dyn rsia_storage::EventIndex>),
