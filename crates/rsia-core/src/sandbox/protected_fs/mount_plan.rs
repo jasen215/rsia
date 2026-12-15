@@ -25,6 +25,13 @@ use crate::process::identity::ProcessIdentity;
 /// (spec 278 §8).
 pub const MAX_SYNTHETIC_PLACEHOLDERS: usize = 128;
 
+/// The scratch mount tree approved reopens source from, inside the sandbox
+/// `/tmp` tmpfs. Reopens bind the masked ancestor here while it is still the
+/// original writable mount, reopen from the view after the masks, and a
+/// final read-only tmpfs covers the whole tree so the view cannot bypass
+/// any mask.
+pub const REOPEN_SCRATCH: &str = "/tmp/rsia-pw";
+
 /// One compiled Bubblewrap mount plan for a single shell execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountPlan {
@@ -197,6 +204,53 @@ pub fn build(
     // rather than shadowed by a duplicate self-bind.
     let mut args = Vec::new();
 
+    // Approved reopens come after all masks so the writable bind overrides an
+    // enclosing masked subtree. A bind mount inherits the read-only flag of
+    // its source mount, so reopening a path that would resolve through a
+    // read-only mask cannot source from the masked path itself: bind the
+    // masked ancestor onto a scratch view while it is still the original
+    // writable mount (before any mask), reopen from that view after the
+    // masks, then cover the scratch tree with a read-only tmpfs so the view
+    // cannot bypass the mask.
+    let mut groups: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+    let mut direct_reopens: Vec<PathBuf> = Vec::new();
+    for approval in &plan.approved {
+        let path = PathBuf::from(&approval.path);
+        if !path.exists() {
+            continue;
+        }
+        // An approved path that is itself masked (an approval shape that did
+        // not match its entry) stays masked: fail closed.
+        if existing.contains(&path) {
+            continue;
+        }
+        let ancestor = existing
+            .iter()
+            .filter(|entry| path.starts_with(entry))
+            .max_by_key(|entry| entry.components().count())
+            .cloned();
+        match ancestor {
+            Some(ancestor) => match groups.iter_mut().find(|(root, _)| *root == ancestor) {
+                Some((_, reopens)) => reopens.push(path),
+                None => groups.push((ancestor, vec![path])),
+            },
+            None => direct_reopens.push(path),
+        }
+    }
+
+    if !groups.is_empty() {
+        args.extend(["--dir".to_owned(), REOPEN_SCRATCH.to_owned()]);
+        for (index, (ancestor, _)) in groups.iter().enumerate() {
+            let scratch = format!("{REOPEN_SCRATCH}/{index}");
+            args.extend(["--dir".to_owned(), scratch.clone()]);
+            args.extend([
+                "--bind".to_owned(),
+                ancestor.to_string_lossy().into_owned(),
+                scratch,
+            ]);
+        }
+    }
+
     for placeholder in &placeholders {
         let path_str = placeholder.path.to_string_lossy().into_owned();
         match placeholder.kind {
@@ -221,14 +275,35 @@ pub fn build(
         args.extend(["--ro-bind".to_owned(), path_str.clone(), path_str]);
     }
 
-    // Approved reopens come after all masks so the writable bind overrides an
-    // enclosing masked subtree.
-    for approval in &plan.approved {
-        let path = PathBuf::from(&approval.path);
-        if path.exists() {
-            let path_str = path.to_string_lossy().into_owned();
-            args.extend(["--bind".to_owned(), path_str.clone(), path_str]);
+    for (index, (ancestor, reopens)) in groups.iter().enumerate() {
+        let scratch = format!("{REOPEN_SCRATCH}/{index}");
+        for reopen in reopens {
+            let relative = reopen
+                .strip_prefix(ancestor)
+                .expect("a grouped reopen path starts with its masked ancestor");
+            let source = PathBuf::from(&scratch).join(relative);
+            args.extend([
+                "--bind".to_owned(),
+                source.to_string_lossy().into_owned(),
+                reopen.to_string_lossy().into_owned(),
+            ]);
         }
+    }
+
+    if !groups.is_empty() {
+        args.extend([
+            "--perms".to_owned(),
+            "555".to_owned(),
+            "--tmpfs".to_owned(),
+            REOPEN_SCRATCH.to_owned(),
+            "--remount-ro".to_owned(),
+            REOPEN_SCRATCH.to_owned(),
+        ]);
+    }
+
+    for reopen in &direct_reopens {
+        let path_str = reopen.to_string_lossy().into_owned();
+        args.extend(["--bind".to_owned(), path_str.clone(), path_str]);
     }
 
     Ok(MountPlan { args, placeholders })

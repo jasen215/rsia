@@ -348,11 +348,32 @@ fn the_daemon_flow_reaches_the_reopen_argv_for_an_approved_git_head() {
         rsia_core::sandbox::protected_fs::mount_plan::build(&carrier, &writable.write_roots())
             .expect("build");
     let head_str = head.to_string_lossy().into_owned();
-    assert!(
+    let git_str = head
+        .parent()
+        .expect("HEAD parent")
+        .to_string_lossy()
+        .into_owned();
+    let scratch = rsia_core::sandbox::protected_fs::mount_plan::REOPEN_SCRATCH;
+    let window_index = |needle: &[&str]| {
         plan.args
-            .windows(3)
-            .any(|w| w == ["--bind", &head_str, &head_str]),
-        "the approved .git/HEAD must be reopened writable after the mask: {:?}",
+            .windows(needle.len())
+            .position(|window| window == needle)
+    };
+
+    // The reopen sources from a scratch view of the masked ancestor: a bind
+    // mount inherits its source mount's read-only flag, so binding the
+    // masked path itself would reopen read-only.
+    let scratch_view = window_index(&["--bind", &git_str, &format!("{scratch}/0")])
+        .expect("the masked ancestor must get a scratch view");
+    let mask =
+        window_index(&["--ro-bind", &git_str, &git_str]).expect("the .git mask must be emitted");
+    let reopen = window_index(&["--bind", &format!("{scratch}/0/HEAD"), &head_str])
+        .expect("the approved .git/HEAD must be reopened from the scratch view");
+    let scratch_mask = window_index(&["--tmpfs", scratch])
+        .expect("the scratch tree must be covered read-only after the reopen");
+    assert!(
+        scratch_view < mask && mask < reopen && reopen < scratch_mask,
+        "argv order must be scratch view, mask, reopen, scratch mask: {:?}",
         plan.args
     );
 }
