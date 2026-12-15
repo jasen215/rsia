@@ -141,7 +141,23 @@ pub fn arguments(
         }
     }
 
+    // The p278 protected-write mask ro-binds the same .git paths later; the
+    // p276 overlay would sit before the p278 scratch view and force that view
+    // read-only, breaking approved reopens.
+    let protected_masked: std::collections::HashSet<std::path::PathBuf> = request
+        .protected_write
+        .as_ref()
+        .map(|plan| {
+            plan.entries
+                .iter()
+                .map(|entry| std::path::PathBuf::from(entry.path.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
     for overlay in git_read_only_overlays(ruleset) {
+        if protected_masked.contains(&overlay) {
+            continue;
+        }
         ro_bind(&mut args, &overlay);
     }
 

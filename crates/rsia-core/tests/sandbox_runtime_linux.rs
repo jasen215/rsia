@@ -1302,6 +1302,16 @@ fn approved_reopen_argv_is_accepted_by_real_bwrap() {
     let carrier = policy::freeze(&posture, &writable, &call_id, &approved).expect("freeze");
     let plan = mount_plan::build(&carrier, &writable.write_roots()).expect("mount plan");
 
+    // Bubblewrap resolves the reopen bind's source with realpath before any
+    // mount runs, so the guard must create the scratch tree first.
+    let exec_dir = tempfile::tempdir().expect("exec dir");
+    let _guard = mount_plan::SyntheticGuard::new(
+        plan.placeholders.clone(),
+        exec_dir.path(),
+        plan.scratch.clone(),
+    )
+    .expect("guard");
+
     let launcher = rsia_core::sandbox::Launcher {
         path: std::path::PathBuf::from("/usr/bin/bwrap"),
         kind: rsia_core::sandbox::LauncherKind::Bubblewrap,
