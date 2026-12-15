@@ -15,7 +15,6 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::DetailLevel;
 use crate::theme::{hint_style, theme};
-use crate::truncate_chars;
 use crate::view::surface::{clean_text, fit};
 
 /// The number of tool cards a single frame renders in full.
@@ -272,20 +271,30 @@ fn status_style(status: ToolStatus) -> Style {
     }
 }
 
-/// Truncates a styled line at `width` display columns, keeping each span's
-/// style and appending no ellipsis.
+/// Truncates a styled line at `width` display columns, marking the cut with
+/// [`TRUNCATION_SUFFIX`] and keeping each span's style.
 fn truncate_styled(spans: Vec<Span<'static>>, width: u16) -> Line<'static> {
     let max = usize::from(width);
-    let mut out = Vec::with_capacity(spans.len());
+    let suffix_width = TRUNCATION_SUFFIX.width();
+    let mut out = Vec::with_capacity(spans.len() + 1);
     let mut used = 0;
     for span in spans {
         let span_width = span.content.width();
         if used + span_width > max {
-            let text = fit(&span.content, max.saturating_sub(used));
-            if !text.is_empty() {
-                out.push(Span::styled(text, span.style));
+            let remaining = max.saturating_sub(used);
+            if remaining >= suffix_width {
+                let text = fit(&span.content, remaining - suffix_width);
+                if !text.is_empty() {
+                    out.push(Span::styled(text, span.style));
+                }
+                out.push(Span::styled(TRUNCATION_SUFFIX, span.style));
+            } else {
+                let text = fit(&span.content, remaining);
+                if !text.is_empty() {
+                    out.push(Span::styled(text, span.style));
+                }
             }
-            break;
+            return Line::from(out);
         }
         used += span_width;
         out.push(span);
@@ -293,13 +302,15 @@ fn truncate_styled(spans: Vec<Span<'static>>, width: u16) -> Line<'static> {
     Line::from(out)
 }
 
+/// The visible marker a tool line ends with when its content was cut.
+const TRUNCATION_SUFFIX: &str = " ... ";
+
+/// One plain-text tool line, cut at `width` display columns.
 fn card_line(text: String, width: u16) -> Line<'static> {
-    let width = usize::from(width);
-    if text.chars().count() <= width {
-        Line::from(text)
-    } else {
-        Line::from(truncate_chars(&text, width))
+    if text.width() <= usize::from(width) {
+        return Line::from(text);
     }
+    truncate_styled(vec![Span::raw(text)], width)
 }
 
 fn dim_card_line(text: String, width: u16) -> Line<'static> {

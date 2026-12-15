@@ -1086,35 +1086,90 @@ fn a_scroll_offset_moves_the_window_above_the_bottom() {
 }
 
 #[test]
-fn a_tool_card_is_capped_at_eighty_percent_of_the_frame_width() {
-    let long = "x".repeat(200);
-    let mut call = tool_card(ToolStatus::Ok, None, &long, "", false, None);
-    if let UiNodeKind::ToolCall { tool, .. } = &mut call.kind {
-        *tool = "shell.exec".to_string();
-    }
+fn a_tool_card_uses_the_full_message_width_and_marks_truncation() {
+    let call = tool_card(
+        ToolStatus::Ok,
+        None,
+        &format!("pwd {}", "x".repeat(200)),
+        "",
+        false,
+        None,
+    );
+    let title_id = call.id.clone();
     let view = view_with_nodes(vec![call]);
+
     for width in [40_u16, 80, 100, 120] {
         let frame = rsia_tui::transcript_frame(&view, width);
-        let cap = usize::from((width.saturating_sub(6)) / 5 * 4);
-        for row in &frame.rows {
-            assert_eq!(
-                row.line.width(),
-                usize::from(width),
-                "every row still fills the frame at {width}"
-            );
-            let used = row
-                .line
-                .spans
-                .iter()
-                .map(|span| unicode_width::UnicodeWidthStr::width(span.content.trim_end()))
-                .sum::<usize>();
-            assert!(
-                used <= cap,
-                "tool row uses {used} columns, cap {cap} at frame {width}: {:?}",
-                row.text
-            );
-        }
+        let title = frame
+            .rows
+            .iter()
+            .find(|row| row.node_id == title_id)
+            .expect("tool title row")
+            .line
+            .to_string();
+        let body = title.trim_start().trim_end();
+        let content_width = usize::from(width.saturating_sub(4));
+
+        // The suffix ends with a space, which merges into the frame padding,
+        // so the visible body is one column shorter than the message column.
+        assert_eq!(
+            unicode_width::UnicodeWidthStr::width(body),
+            content_width - 1,
+            "tool title should fill the message column at {width}: {title:?}"
+        );
+        assert!(
+            body.ends_with(" ..."),
+            "truncated tool title should end with ` ... ` at {width}: {title:?}"
+        );
     }
+}
+
+#[test]
+fn a_short_tool_card_title_is_not_given_a_truncation_marker() {
+    let call = tool_card(ToolStatus::Ok, None, "pwd", "", false, None);
+    let title_id = call.id.clone();
+    let view = view_with_nodes(vec![call]);
+    let frame = rsia_tui::transcript_frame(&view, 80);
+    let tool_row = frame
+        .rows
+        .iter()
+        .find(|row| row.node_id == title_id)
+        .expect("tool title row");
+    let visible = tool_row
+        .line
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect::<String>();
+
+    assert!(
+        !visible.trim_end().ends_with(" ..."),
+        "short title: {visible:?}"
+    );
+}
+
+#[test]
+fn tool_result_rows_and_bash_rows_show_the_spaced_truncation_suffix() {
+    let long = "x".repeat(200);
+    let tool = tool_card(ToolStatus::Ok, None, "pwd", &long, false, None);
+    let narrow_width = 24;
+    let tool_lines = tool_lines(&tool, DetailLevel::All, narrow_width, false);
+    let result = tool_lines
+        .iter()
+        .find(|line| line.to_string().contains("xxxxxxxx"))
+        .expect("tool result row");
+    assert!(result.to_string().trim_end().ends_with(" ..."));
+
+    let mut bash = bash_card(Some(0), false, None, &long, false, None);
+    if let UiNodeKind::BashExecution { command, .. } = &mut bash.kind {
+        *command = format!("echo ok\n{}", "y".repeat(200));
+    }
+    let bash_lines = rsia_tui::bash_lines(&bash, DetailLevel::All, 40, false, None);
+    let command_row = bash_lines
+        .iter()
+        .find(|line| line.to_string().contains("yyyyyyyy"))
+        .expect("bash continuation row");
+    assert!(command_row.to_string().trim_end().ends_with(" ..."));
 }
 
 #[test]
