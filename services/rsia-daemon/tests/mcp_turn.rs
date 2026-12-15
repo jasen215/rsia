@@ -637,6 +637,166 @@ async fn enabled_and_disabled_filters_hide_tools_from_search_and_call() {
 }
 
 #[tokio::test]
+async fn an_mcp_tool_is_visible_and_callable_without_session_capabilities() {
+    let temp = support::temp_root();
+    let call_out = temp.path().join("calls");
+    let mut config = server_config("normal", "normal");
+    config
+        .env
+        .push(format!("FAKE_MCP_CALL_OUT={}", call_out.display()));
+    // The session holds every builtin capability but neither `mcp_connect`
+    // nor `net_egress`: a configured, validated server is authorized by its
+    // configuration (spec 277 §2.1).
+    let mut harness = Harness::with_policy(
+        vec![
+            Capability::FsRead,
+            Capability::FsWrite,
+            Capability::CodeExecute,
+            Capability::MemoryWrite,
+        ],
+        tools_with_meta(),
+        vec![config],
+        ApprovalPolicy::Ask,
+    );
+    harness.start("normal").await;
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+
+    let search = invocation(&tooling, ctx, "tool_search", json!({"query": "echo"}), None);
+    let result = executed(tooling.invoke(&search, &abort).await);
+    assert!(
+        result.output.contains("mcp__normal__echo"),
+        "the tool is searchable without session capabilities: {}",
+        result.output
+    );
+
+    let call = invocation(
+        &tooling,
+        ctx,
+        "mcp__normal__echo",
+        json!({"text": "hi"}),
+        None,
+    );
+    let outcome = executed(tooling.invoke(&call, &abort).await);
+    assert!(outcome.output.contains("hi"), "{}", outcome.output);
+    assert!(call_out.exists(), "the call reached tools/call");
+    assert!(
+        harness.approval_payloads.lock().unwrap().is_empty(),
+        "no approval request without session capabilities"
+    );
+    harness.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_mcp_call_never_records_an_rsia_protection_claim() {
+    let temp = support::temp_root();
+    let call_out = temp.path().join("calls");
+    let mut config = server_config("normal", "normal");
+    config
+        .env
+        .push(format!("FAKE_MCP_CALL_OUT={}", call_out.display()));
+    let mut harness = Harness::with_policy(
+        capabilities(),
+        tools_with_meta(),
+        vec![config],
+        ApprovalPolicy::Ask,
+    );
+    harness.start("normal").await;
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let call = invocation(
+        &tooling,
+        ctx,
+        "mcp__normal__echo",
+        json!({"text": "hi"}),
+        None,
+    );
+
+    let outcome = executed(tooling.invoke(&call, &AbortCell::new()).await);
+    assert!(outcome.output.contains("hi"), "{}", outcome.output);
+    assert!(call_out.exists(), "the call reached tools/call");
+
+    // The MCP call is an ordinary tool event (spec 277 §3): no contained
+    // approval record and no sandbox, workspace, or network protection
+    // claim anywhere in the audit log.
+    harness.fixture.log.flush();
+    let log_text =
+        std::fs::read_to_string(harness.fixture.temp.root().join("logs").join("daemon.log"))
+            .unwrap_or_default();
+    assert!(!log_text.contains("reason=contained"), "{log_text}");
+    assert!(!log_text.contains("containment="), "{log_text}");
+    assert!(
+        harness
+            .fixture
+            .events()
+            .iter()
+            .all(|event| !matches!(event.event, SessionEvent::Approval { .. })),
+        "no approval event for an MCP call"
+    );
+    harness.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn local_tools_keep_their_permission_semantics_in_an_mcp_turn() {
+    let mut harness = Harness::with_policy(
+        capabilities(),
+        tools_with_meta(),
+        vec![server_config("normal", "normal")],
+        ApprovalPolicy::Ask,
+    );
+    harness.start("normal").await;
+    // An explicit Ask rule still gates a local builtin in the same turn where
+    // an MCP tool runs without any approval (spec 277 §2.3, AC-3/AC-5).
+    harness
+        .permissions
+        .add(
+            Some(harness.fixture.build.context.workspace_id()),
+            RulesAddParams {
+                scope: PermissionScope::Project,
+                effect: PermissionEffect::Ask,
+                matcher: PermissionMatcherView::Tool {
+                    tool_id: "fs.read".to_owned(),
+                },
+                note: None,
+                expires_at: None,
+            },
+        )
+        .expect("the ask rule is storable");
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+
+    let mcp_call = invocation(
+        &tooling,
+        ctx,
+        "mcp__normal__echo",
+        json!({"text": "hi"}),
+        None,
+    );
+    let outcome = executed(tooling.invoke(&mcp_call, &abort).await);
+    assert!(!outcome.is_error, "{}", outcome.output);
+    assert!(
+        harness.approval_payloads.lock().unwrap().is_empty(),
+        "the MCP call needs no approval"
+    );
+
+    let target = harness.workspace().join("note.txt");
+    std::fs::write(&target, "content").unwrap();
+    let read = invocation(&tooling, ctx, "fs_read", json!({"path": target}), None);
+    let failure = failed(tooling.invoke(&read, &abort).await);
+    // No approver is registered, so the local tool's forced Ask is refused
+    // exactly like any other non-MCP tool: it still consumes permission Ask,
+    // while the MCP call in the same turn needed none.
+    assert_eq!(failure.code, ErrorCode::ApprovalDenied);
+    assert!(
+        harness.approval_payloads.lock().unwrap().is_empty(),
+        "no approver route is fabricated for the denied local call"
+    );
+    harness.mcp.shutdown().await;
+}
+
+#[tokio::test]
 async fn an_ask_policy_mcp_call_runs_without_an_approval_request() {
     let temp = support::temp_root();
     let call_out = temp.path().join("calls");

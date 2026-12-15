@@ -551,6 +551,40 @@ fn an_explicit_ask_rule_does_not_prompt_for_an_mcp_tool() {
 }
 
 #[test]
+fn an_mcp_spec_carrying_a_capability_still_dispatches() {
+    // A configured MCP tool is authorized by its configuration (spec 277
+    // §2.1): even a legacy spec that still carries `mcp_connect` dispatches
+    // when the session holds no capabilities.
+    let deps = fake_deps();
+    let inv = invocation_with_spec(mcp_spec("mcp.x"), Vec::new(), ApprovalPolicy::Ask);
+
+    assert!(matches!(
+        deps.invoke(inv, &AbortCell::new()),
+        ToolGateOutcome::Executed(_)
+    ));
+    assert_eq!(deps.dispatch.calls(), 1);
+}
+
+#[test]
+fn a_non_mcp_tool_missing_net_egress_is_still_forbidden() {
+    // Only MCP sources skip the capability gate (spec 277 §2.1); every other
+    // tool keeps the spec 45 rule.
+    let deps = fake_deps();
+    let inv = invocation_with_spec(
+        spec("net.x", 0, vec![Capability::NetEgress]),
+        Vec::new(),
+        ApprovalPolicy::Ask,
+    );
+
+    match deps.invoke(inv, &AbortCell::new()) {
+        ToolGateOutcome::Failed(failure) => {
+            assert_eq!(failure.code, ErrorCode::Forbidden)
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
+#[test]
 fn a_deny_rule_still_refuses_an_mcp_tool_without_prompting() {
     let deps = fake_deps().with_permissions(Box::new(FixedPermissions::new(
         snapshot_with(tool_rule(PermissionEffect::Deny, "mcp.x")),

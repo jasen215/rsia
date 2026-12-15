@@ -823,7 +823,11 @@ async fn a_deferred_mcp_tool_has_a_spec_for_activation() {
 }
 
 #[tokio::test]
-async fn a_missing_mcp_capability_resolves_but_the_gate_forbids() {
+async fn a_missing_mcp_capability_still_dispatches() {
+    // The configured server is authorized by its configuration (spec 277
+    // §2.1): a session without mcp_connect still resolves and dispatches an
+    // MCP tool, legacy spec capabilities or not. The inactive host then
+    // answers with its fast-fail degradation instead of a capability denial.
     let harness = Harness::from_input(
         vec![
             Capability::FsRead,
@@ -837,14 +841,18 @@ async fn a_missing_mcp_capability_resolves_but_the_gate_forbids() {
 
     assert!(
         tooling.resolve("mcp__srv__echo").is_ok(),
-        "a capability-denied tool still resolves so the gate can answer"
+        "a capability-free session still resolves the configured tool"
     );
     let ctx = harness.fixture.build.context.as_ref();
     let abort = AbortCell::new();
     let inv = invocation(&tooling, ctx, "mcp__srv__echo", json!({"text": "hi"}));
     let outcome = tooling.invoke(&inv, &abort).await;
     assert!(
-        matches!(outcome, ToolGateOutcome::Failed(ref failure) if failure.code == ErrorCode::Forbidden),
+        matches!(
+            outcome,
+            ToolGateOutcome::Failed(ref failure)
+                if failure.code == ErrorCode::ToolFailed && failure.message.contains("degraded")
+        ),
         "got {outcome:?}"
     );
 }

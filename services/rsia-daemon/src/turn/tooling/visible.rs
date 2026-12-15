@@ -29,8 +29,9 @@ pub(super) fn fresh_visible(view: &ToolView) -> Result<Vec<ToolSpec>, ToolingErr
 /// is order-sensitive: `select_visible` filters by `view.capabilities` and
 /// sorts by `(source rank, ToolId)`. The meta tools are synthesized by
 /// selection, so they are the one deliberate exception to the builtin
-/// subsequence check; every other frozen spec must be an MCP tool whose
-/// capabilities this session holds.
+/// subsequence check; every other frozen spec must be an MCP tool, which the
+/// configuration already authorizes, so the session's capabilities never gate
+/// it (spec 277 §2.1).
 pub(super) fn validate_frozen(
     frozen: &[ToolSpec],
     view: &ToolView,
@@ -48,13 +49,10 @@ pub(super) fn validate_frozen(
         {
             continue;
         } else if let rsia_extension::ToolSource::Mcp { .. } = spec.source {
-            if !spec
-                .capabilities
-                .iter()
-                .all(|capability| view.capabilities.contains(capability))
-            {
-                return Err(ToolingError::SpecMismatch);
-            }
+            // A configured, validated MCP server is authorized by its
+            // configuration (spec 277 §2.1): its frozen entries are accepted
+            // regardless of the session's capabilities, including legacy
+            // specs that still carry a capability list.
         } else {
             return Err(ToolingError::SpecMismatch);
         }
@@ -63,4 +61,47 @@ pub(super) fn validate_frozen(
         return Err(ToolingError::SpecMismatch);
     }
     Ok(frozen_builtins)
+}
+
+#[cfg(test)]
+mod tests {
+    use rsia_core::Capability;
+    use rsia_core::tools::ToolView;
+    use rsia_extension::{ToolId, ToolSource, ToolSpec};
+    use rsia_protocol::PromptRole;
+    use serde_json::json;
+
+    use super::{fresh_visible, validate_frozen};
+
+    #[test]
+    fn a_frozen_mcp_spec_with_capabilities_still_validates() {
+        // A legacy frozen table may still carry an MCP spec stamped with
+        // capabilities. The configured server is authorized by its
+        // configuration (spec 277 §2.1), so the session's capability set must
+        // never gate the frozen MCP entries.
+        let view = ToolView {
+            preset_id: None,
+            preset_generation: 0,
+            capabilities: Vec::new(),
+            max_count: 0,
+            max_tool_tokens: 0,
+            role: PromptRole::Parent,
+            allowed_tool_ids: None,
+            excluded_tool_ids: std::collections::BTreeSet::new(),
+            excluded_tool_prefixes: Vec::new(),
+        };
+        let mut frozen = fresh_visible(&view).expect("fresh selection");
+        let mut legacy = ToolSpec::new(
+            ToolId::new("mcp.legacy.echo").expect("id"),
+            "mcp__legacy__echo",
+            "a legacy spec",
+            json!({"type": "object"}),
+            ToolSource::Mcp {
+                server: "legacy".to_owned(),
+            },
+        );
+        legacy.capabilities = vec![Capability::McpConnect];
+        frozen.push(legacy);
+        validate_frozen(&frozen, &view).expect("a legacy MCP spec validates");
+    }
 }

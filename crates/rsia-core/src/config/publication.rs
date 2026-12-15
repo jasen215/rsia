@@ -545,10 +545,8 @@ mod tests {
     }
 
     fn mcp_config() -> McpConfig {
-        serde_yaml_ng::from_str(
-            "servers:\n  - name: srv\n    command: [\"/bin/sh\"]\n    capabilities: [\"mcp_connect\"]\n",
-        )
-        .expect("mcp config")
+        serde_yaml_ng::from_str("servers:\n  - name: srv\n    command: [\"/bin/sh\"]\n")
+            .expect("mcp config")
     }
 
     fn snapshot(deployment: DeploymentConfig) -> PublicationSnapshot {
@@ -726,7 +724,7 @@ mod tests {
     #[test]
     fn an_unknown_mcp_server_key_on_the_publication_path_is_config_toml() {
         let mut layer = super::super::deployment_layer_from_toml(
-            "[[mcp.servers]]\nname = \"x\"\ncommand = [\"/bin/sh\"]\ncapabilities = [\"mcp_connect\"]\ntypo = 1\n",
+            "[[mcp.servers]]\nname = \"x\"\ncommand = [\"/bin/sh\"]\ntypo = 1\n",
         )
         .expect("the layer parses: the typo is inside a server entry, not a [mcp] key");
         let mut tree = layer
@@ -748,7 +746,7 @@ mod tests {
     #[test]
     fn an_unknown_key_outside_mcp_keeps_its_own_field_when_mcp_exists() {
         let mut tree: serde_yaml_ng::Value = serde_yaml_ng::from_str(
-            "mcp:\n  servers:\n    - name: x\n      command: [\"/bin/sh\"]\n      capabilities: [\"mcp_connect\"]\nmodel:\n  default_provider: test\n  default_model: test-model\n  typo: 1\n",
+            "mcp:\n  servers:\n    - name: x\n      command: [\"/bin/sh\"]\nmodel:\n  default_provider: test\n  default_model: test-model\n  typo: 1\n",
         )
         .expect("the tree parses: the typo is outside a server entry");
         if let serde_yaml_ng::Value::Mapping(mapping) = &mut tree {

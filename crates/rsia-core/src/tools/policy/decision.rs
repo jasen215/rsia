@@ -22,9 +22,9 @@ pub const BREAKER_MESSAGE: &str =
 /// The capabilities that change external state and therefore prompt under an
 /// `Ask` policy (spec 45 rule 6).
 ///
-/// `McpConnect` stays here because it is still a real capability, but an MCP
-/// spec returns before this table is consulted (spec 269 §2.2). `NetEgress`
-/// keeps serving non-MCP tools, so neither entry may be dropped.
+/// `McpConnect` and `NetEgress` keep serving non-MCP tools, so neither entry
+/// may be dropped. An MCP spec never reaches this table: 269 §2.2 returns
+/// first, and 277 §2.1 keeps MCP specs capability-free.
 const SIDE_EFFECT_CAPABILITIES: &[Capability] = &[
     Capability::FsWrite,
     Capability::ToolInvoke,

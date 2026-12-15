@@ -14,7 +14,6 @@ use url::{Host, Url};
 
 use super::tui::TuiConfig;
 use super::{ConfigError, SecretSource, is_valid_env_name};
-use crate::Capability;
 use crate::context::budget::{BudgetRef, ContextBudget, ContextBudgetOverrides};
 use crate::permissions::{ExternalDefault, PermissionDefaults, WorkspaceWriteDefault};
 
@@ -1097,8 +1096,6 @@ pub struct McpServerConfig {
     pub enabled_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_tools: Vec<String>,
-    #[serde(default)]
-    pub capabilities: Vec<Capability>,
     #[serde(default = "default_mcp_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default = "default_mcp_max_output_bytes")]
@@ -1292,29 +1289,6 @@ impl McpConfig {
                 }
             }
 
-            let effective = server.effective_capabilities();
-            let mut seen = HashSet::new();
-            for capability in &effective {
-                if !seen.insert(*capability) {
-                    return Err(ConfigError::invalid(
-                        field("capabilities"),
-                        format!("capability {capability} is declared more than once"),
-                    ));
-                }
-            }
-            if !seen.contains(&Capability::McpConnect) {
-                return Err(ConfigError::invalid(
-                    field("capabilities"),
-                    "capabilities must contain mcp_connect",
-                ));
-            }
-            if transport == McpTransportKind::Http && !seen.contains(&Capability::NetEgress) {
-                return Err(ConfigError::invalid(
-                    field("capabilities"),
-                    "capabilities must contain net_egress for an http server",
-                ));
-            }
-
             if !(MCP_TIMEOUT_MIN_MS..=MCP_TIMEOUT_MAX_MS).contains(&server.timeout_ms) {
                 return Err(ConfigError::invalid(
                     field("timeout_ms"),
@@ -1354,23 +1328,6 @@ impl McpServerConfig {
             Some(kind) => kind,
             None if self.url.is_some() => McpTransportKind::Http,
             None => McpTransportKind::Stdio,
-        }
-    }
-
-    /// The capability set the approval policy sees.
-    ///
-    /// An authored list wins. An empty list means the caller did not decide, so
-    /// the transport's minimum applies: `[mcp_connect]` for stdio and
-    /// `[mcp_connect, net_egress]` for streamable HTTP.
-    #[must_use]
-    pub fn effective_capabilities(&self) -> Vec<Capability> {
-        if self.capabilities.is_empty() {
-            match self.resolved_transport() {
-                McpTransportKind::Stdio => vec![Capability::McpConnect],
-                McpTransportKind::Http => vec![Capability::McpConnect, Capability::NetEgress],
-            }
-        } else {
-            self.capabilities.clone()
         }
     }
 }

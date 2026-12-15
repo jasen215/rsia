@@ -56,7 +56,6 @@ fn security_status_reports_a_disabled_mcp_server() {
 [[mcp.servers]]
 name = "srv"
 command = ["/bin/sh"]
-capabilities = ["mcp_connect"]
 enabled = false
 "#;
     std::fs::create_dir_all(temp.path()).expect("data root");

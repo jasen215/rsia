@@ -249,7 +249,13 @@ impl ToolGate {
 
         let limits = effective_limits(inv.spec, inv.turn_limits, inv.request_limits)
             .map_err(PolicyError::into_failure)?;
-        check_capabilities(inv.spec, inv.policy).map_err(PolicyError::into_failure)?;
+        // A configured MCP server is authorized by its configuration (spec
+        // 277 §2.1): the capability gate never runs for its tools, even when a
+        // legacy spec still carries a capability list. Every other tool keeps
+        // the spec 45 rule.
+        if !is_mcp_source(inv.spec) {
+            check_capabilities(inv.spec, inv.policy).map_err(PolicyError::into_failure)?;
+        }
 
         // A hook may refuse the call before the rule snapshot is read: the
         // refusal is a precondition, so no rule and no approval can resolve it.

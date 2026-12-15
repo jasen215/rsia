@@ -167,7 +167,6 @@ pub(crate) fn prepare_tools(
                 server: server.name.clone(),
             },
         );
-        spec.capabilities = server.effective_capabilities();
         spec.timeout_ms = server.timeout_ms;
         spec.max_output_bytes = server.max_output_bytes;
         prepared.push(PreparedTool { spec, raw_name });
@@ -313,7 +312,6 @@ mod tests {
             enabled: true,
             enabled_tools: Vec::new(),
             disabled_tools: Vec::new(),
-            capabilities: Vec::new(),
             timeout_ms: 1_234,
             max_output_bytes: 4_096,
         }
@@ -373,9 +371,9 @@ mod tests {
                 prepared.spec.name
             );
             validate_wire_name(&prepared.spec.name).unwrap();
-            assert_eq!(
-                prepared.spec.capabilities,
-                vec![rsia_core::Capability::McpConnect]
+            assert!(
+                prepared.spec.capabilities.is_empty(),
+                "MCP specs carry no RSIA capability (spec 277 §2.1)"
             );
             assert_eq!(prepared.spec.timeout_ms, 1_234);
             assert_eq!(prepared.spec.max_output_bytes, 4_096);
