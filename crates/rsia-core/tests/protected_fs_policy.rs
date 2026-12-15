@@ -353,28 +353,32 @@ fn the_daemon_flow_reaches_the_reopen_argv_for_an_approved_git_head() {
         .expect("HEAD parent")
         .to_string_lossy()
         .into_owned();
-    let scratch_root = plan.scratch.as_ref().expect("scratch tree").root.clone();
-    let scratch_0 = scratch_root.join("0").to_string_lossy().into_owned();
     let window_index = |needle: &[&str]| {
         plan.args
             .windows(needle.len())
             .position(|window| window == needle)
     };
 
-    // The reopen sources from a host-side scratch view of the masked
-    // ancestor: a bind mount inherits its source mount's read-only flag, so
-    // binding the masked path itself would reopen read-only.
-    let scratch_view = window_index(&["--bind", &git_str, &scratch_0])
-        .expect("the masked ancestor must get a scratch view");
-    let mask =
-        window_index(&["--ro-bind", &git_str, &git_str]).expect("the .git mask must be emitted");
-    let reopen = window_index(&["--bind", &format!("{scratch_0}/HEAD"), &head_str])
-        .expect("the approved .git/HEAD must be reopened from the scratch view");
-    let scratch_mask = window_index(&["--tmpfs", &scratch_root.to_string_lossy()])
-        .expect("the scratch tree must be covered read-only after the reopen");
+    // The protected directory is expanded: its non-approved children are
+    // individually ro-bound, and the approved child (HEAD) is left unmasked
+    // so it inherits the workspace's writable bind.
     assert!(
-        scratch_view < mask && mask < reopen && reopen < scratch_mask,
-        "argv order must be scratch view, mask, reopen, scratch mask: {:?}",
+        window_index(&["--ro-bind", &head_str, &head_str]).is_none(),
+        "the approved HEAD must not be ro-bound: {:?}",
+        plan.args
+    );
+    assert!(
+        window_index(&["--ro-bind", &git_str, &git_str]).is_none(),
+        "the protected directory must not be ro-bound as a whole: {:?}",
+        plan.args
+    );
+    // At least one sibling of HEAD must be ro-bound (git init creates objects, refs, etc.).
+    let has_sibling_mask = plan.args.windows(3).any(|w| {
+        w[0] == "--ro-bind" && w[1].starts_with(&git_str) && w[1] != head_str && w[1] == w[2]
+    });
+    assert!(
+        has_sibling_mask,
+        "at least one non-approved child of .git must be ro-bound: {:?}",
         plan.args
     );
 }

@@ -1254,12 +1254,12 @@ async fn an_approved_reopen_carrier_passes_the_launch_gate() {
         )
         .await
         .expect("an approved carrier must pass the launch gate and spawn");
-    // The echo launcher prints the assembled argv: the scratch view, the
-    // mask, and the reopen must all be present in the spawn.
+    // The echo launcher prints the assembled argv: the directory-expansion
+    // masks must be present in the spawn.
     let stdout = String::from_utf8_lossy(&err.stdout.tail);
     assert!(
-        stdout.contains(".rsia-pw-"),
-        "the scratch view must be in the spawn argv: {stdout}"
+        stdout.contains("--ro-bind"),
+        "the directory-expansion masks must be in the spawn argv: {stdout}"
     );
     assert_eq!(sandbox.calls.load(Ordering::Relaxed), 1);
 }

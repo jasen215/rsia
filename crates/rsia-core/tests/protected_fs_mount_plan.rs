@@ -94,7 +94,7 @@ fn a_placeholder_entry_is_masked_once_without_a_duplicate_self_bind() {
         .count();
     assert_eq!(dev_null_binds, 1, "{:?}", built.args);
 
-    drop(SyntheticGuard::new(built.placeholders, root.path(), None).unwrap());
+    drop(SyntheticGuard::new(built.placeholders, root.path()).unwrap());
 }
 
 #[test]
@@ -116,7 +116,7 @@ fn a_guard_registration_failure_removes_the_placeholders_it_could_not_adopt() {
     // guard never takes over and must clean up the placeholders itself.
     let blocked = root.path().join("not-a-dir");
     fs::write(&blocked, b"occupied").unwrap();
-    let err = SyntheticGuard::new(built.placeholders, &blocked, None).expect_err("must fail");
+    let err = SyntheticGuard::new(built.placeholders, &blocked).expect_err("must fail");
     assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err:?}");
     assert!(
         !missing.exists(),
@@ -156,7 +156,7 @@ fn a_missing_file_entry_gets_a_placeholder_masked_by_dev_null() {
     // Clean up the placeholder created on host.
     let exec_dir = tempfile::tempdir().unwrap();
     {
-        let _guard = SyntheticGuard::new(built.placeholders, exec_dir.path(), None).unwrap();
+        let _guard = SyntheticGuard::new(built.placeholders, exec_dir.path()).unwrap();
         assert!(missing.exists());
     }
     assert!(
@@ -200,7 +200,7 @@ fn a_missing_dir_entry_gets_a_read_only_empty_tmpfs() {
 
     let exec_dir = tempfile::tempdir().unwrap();
     {
-        let _guard = SyntheticGuard::new(built.placeholders, exec_dir.path(), None).unwrap();
+        let _guard = SyntheticGuard::new(built.placeholders, exec_dir.path()).unwrap();
         assert!(missing.exists());
     }
     assert!(
@@ -259,7 +259,7 @@ fn a_deep_missing_path_masks_the_first_missing_component() {
         ]));
 
     let exec_dir = tempfile::tempdir().unwrap();
-    drop(SyntheticGuard::new(built.placeholders, exec_dir.path(), None).unwrap());
+    drop(SyntheticGuard::new(built.placeholders, exec_dir.path()).unwrap());
     assert!(!a_b.exists());
     assert!(!x_dir.exists());
     assert!(a_dir.exists());
@@ -290,24 +290,19 @@ fn an_approved_file_inside_a_masked_subtree_reopens_only_that_file() {
     let git_pos = built
         .args
         .windows(3)
-        .position(|w| w == ["--ro-bind", &git_str, &git_str])
-        .expect(".git ro-bind must be present");
-    let scratch_0 = built
-        .scratch
-        .as_ref()
-        .expect("scratch tree")
-        .root
-        .join("0")
-        .to_string_lossy()
-        .into_owned();
+        .position(|w| w == ["--ro-bind", &git_str, &git_str]);
     let head_pos = built
         .args
         .windows(3)
-        .position(|w| w == ["--bind", &format!("{scratch_0}/HEAD"), &head_str])
-        .expect(".git/HEAD writable reopen from the scratch view must be present");
+        .position(|w| w == ["--ro-bind", &head_str, &head_str]);
     assert!(
-        git_pos < head_pos,
-        "mask must precede approved reopen: {:?}",
+        head_pos.is_none(),
+        "the approved HEAD must not be ro-bound: {:?}",
+        built.args
+    );
+    assert!(
+        git_pos.is_none(),
+        "the protected directory must not be ro-bound as a whole: {:?}",
         built.args
     );
 }
@@ -386,7 +381,7 @@ fn the_synthetic_guard_removes_only_empty_placeholders() {
 
     let registry_path = exec_dir.path().join("synthetic-placeholders.json");
     {
-        let _guard = SyntheticGuard::new(built.placeholders, exec_dir.path(), None).unwrap();
+        let _guard = SyntheticGuard::new(built.placeholders, exec_dir.path()).unwrap();
         assert!(
             registry_path.is_file(),
             "registry file must exist while guard is alive"
@@ -509,7 +504,7 @@ fn the_private_temp_bind_lands_after_every_protected_mask() {
         vec![],
     );
     let built = build(&plan, &[root.path().to_path_buf()]).unwrap();
-    let _guard = SyntheticGuard::new(built.placeholders.clone(), exec_dir.path(), None).unwrap();
+    let _guard = SyntheticGuard::new(built.placeholders.clone(), exec_dir.path()).unwrap();
 
     let handle = rsia_core::sandbox::SandboxHandle::for_test(
         rsia_core::sandbox::SandboxBackend::Bubblewrap,
@@ -633,7 +628,7 @@ fn a_later_call_reuses_a_stale_synthetic_placeholder_safely() {
     assert_eq!(built_c.placeholders.len(), 1);
     assert!(missing.is_file());
     {
-        let _guard_c = SyntheticGuard::new(built_c.placeholders, &exec_c, None).unwrap();
+        let _guard_c = SyntheticGuard::new(built_c.placeholders, &exec_c).unwrap();
         assert!(missing.is_file());
     }
     assert!(!missing.exists());
@@ -713,8 +708,7 @@ mod linux_probe {
         );
         let built = build(&plan, &[root.path().to_path_buf()]).unwrap();
         let exec_dir = tempfile::tempdir().unwrap();
-        let _guard =
-            SyntheticGuard::new(built.placeholders.clone(), exec_dir.path(), None).unwrap();
+        let _guard = SyntheticGuard::new(built.placeholders.clone(), exec_dir.path()).unwrap();
 
         let target = file.to_string_lossy();
         let out = run_bwrap(
@@ -753,7 +747,7 @@ mod linux_probe {
         );
         let built = build(&plan, &[root.path().to_path_buf()]).unwrap();
         let exec_dir = tempfile::tempdir().unwrap();
-        let guard = SyntheticGuard::new(built.placeholders.clone(), exec_dir.path(), None).unwrap();
+        let guard = SyntheticGuard::new(built.placeholders.clone(), exec_dir.path()).unwrap();
 
         let missing_str = missing.to_string_lossy();
         let sibling_str = sibling.to_string_lossy();
@@ -797,8 +791,7 @@ mod linux_probe {
         );
         let built = build(&plan, &[root.path().to_path_buf()]).unwrap();
         let exec_dir = tempfile::tempdir().unwrap();
-        let _guard =
-            SyntheticGuard::new(built.placeholders.clone(), exec_dir.path(), None).unwrap();
+        let _guard = SyntheticGuard::new(built.placeholders.clone(), exec_dir.path()).unwrap();
 
         let dir_str = missing_dir.to_string_lossy();
         let out = run_bwrap(
@@ -825,8 +818,10 @@ mod linux_probe {
         let root = tempfile::tempdir().unwrap();
         let git_dir = root.path().join(".git");
         let head = git_dir.join("HEAD");
+        let config = git_dir.join("config");
         fs::create_dir(&git_dir).unwrap();
         fs::write(&head, "ref: refs/heads/main\n").unwrap();
+        fs::write(&config, "[core]\n").unwrap();
 
         let plan = plan_with(
             vec![ProtectedEntry {
@@ -842,22 +837,15 @@ mod linux_probe {
         let git_str = git_dir.to_string_lossy();
         let head_str = head.to_string_lossy();
 
-        // Bubblewrap resolves the reopen bind's source with realpath before
-        // any mount runs, so the guard must create the scratch tree first.
         let exec_dir = tempfile::tempdir().unwrap();
-        let _guard = SyntheticGuard::new(
-            built.placeholders.clone(),
-            exec_dir.path(),
-            built.scratch.clone(),
-        )
-        .unwrap();
+        let _guard = SyntheticGuard::new(built.placeholders.clone(), exec_dir.path()).unwrap();
 
         let out = run_bwrap(
             root.path(),
             &built.args,
             &format!(
                 "echo 'ref: refs/heads/dev' > '{head_str}' && \
-                 (! echo x > '{git_str}/objects')"
+                 (! echo x > '{git_str}/config')"
             ),
         );
         assert!(
@@ -873,7 +861,12 @@ mod linux_probe {
             "the approved reopen must let the payload write .git/HEAD; argv={:?}",
             built.args
         );
-        assert!(!git_dir.join("objects").exists());
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            "[core]\n",
+            "the non-approved sibling must stay kernel-denied; argv={:?}",
+            built.args
+        );
     }
 
     #[test]
@@ -890,8 +883,7 @@ mod linux_probe {
         );
         let built = build(&plan, &[root.path().to_path_buf()]).unwrap();
         let exec_dir = tempfile::tempdir().unwrap();
-        let _guard =
-            SyntheticGuard::new(built.placeholders.clone(), exec_dir.path(), None).unwrap();
+        let _guard = SyntheticGuard::new(built.placeholders.clone(), exec_dir.path()).unwrap();
 
         let base_args = bwrap::arguments(
             &rsia_core::sandbox::Launcher {
@@ -951,14 +943,16 @@ mod linux_probe {
     }
 
     #[test]
-    fn the_reopen_bind_sources_the_real_file_through_the_scratch_view() {
-        // Verify the reopen bind sources the real file through the scratch
-        // view, not the host-side empty file.
+    fn the_approved_child_is_writable_through_directory_expansion() {
+        // Verify the approved child inherits the workspace's writable bind
+        // when the protected directory is expanded.
         let root = tempfile::tempdir().unwrap();
         let git_dir = root.path().join(".git");
         let head = git_dir.join("HEAD");
+        let config = git_dir.join("config");
         fs::create_dir(&git_dir).unwrap();
         fs::write(&head, "ref: refs/heads/main\n").unwrap();
+        fs::write(&config, "[core]\n").unwrap();
 
         let plan = plan_with(
             vec![ProtectedEntry {
@@ -972,12 +966,7 @@ mod linux_probe {
         );
         let built = build(&plan, &[root.path().to_path_buf()]).unwrap();
         let exec_dir = tempfile::tempdir().unwrap();
-        let _guard = SyntheticGuard::new(
-            built.placeholders.clone(),
-            exec_dir.path(),
-            built.scratch.clone(),
-        )
-        .unwrap();
+        let _guard = SyntheticGuard::new(built.placeholders.clone(), exec_dir.path()).unwrap();
 
         let out = run_bwrap(
             root.path(),
@@ -993,7 +982,7 @@ mod linux_probe {
         let content = fs::read_to_string(&head).unwrap();
         assert_eq!(
             content, "written\n",
-            "the reopen bind must source the real .git/HEAD, not the scratch empty file; argv={:?}",
+            "the approved child must be writable through directory expansion; argv={:?}",
             built.args
         );
     }
