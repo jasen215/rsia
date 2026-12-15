@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `session.create`, `session.list`, and attach/detach bookkeeping at the
 //! method layer (spec p27.3 AC-1, AC-2, AC-5..AC-11).
 

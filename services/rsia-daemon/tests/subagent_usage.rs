@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! 87.2 parent usage aggregation (spec 87.2 §3.6; AC-6).
 
 pub mod support;

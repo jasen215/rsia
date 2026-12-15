@@ -1688,7 +1688,7 @@ async fn serve(stream: DuplexStream, state: Arc<State>) {
                     .await;
                 }
             }
-            "workspace.get" => {
+            "workspace.trust_get" => {
                 if state.options.workspace_get_fails {
                     let error =
                         ErrorObject::from_code(ErrorCode::InternalError, "workspace read failed");
@@ -1705,7 +1705,7 @@ async fn serve(stream: DuplexStream, state: Arc<State>) {
                     respond(&mut write, id, workspace_view(&state, trust)).await;
                 }
             }
-            "workspace.update" => {
+            "workspace.trust_set" => {
                 state
                     .workspace_update_requests
                     .lock()
@@ -1735,7 +1735,7 @@ async fn serve(stream: DuplexStream, state: Arc<State>) {
                             .lock()
                             .unwrap_or_else(|poison| poison.into_inner()) = trust;
                     }
-                    respond(&mut write, id, workspace_view(&state, trust)).await;
+                    respond(&mut write, id, json!({"workspace_id": state.workspace_id, "old_trust": "untrusted", "trust": trust, "effective_from": "next_turn"})).await;
                 }
             }
             "workspace.write_authorization" => {
@@ -2612,11 +2612,10 @@ fn paged_page_value(state: &State, params: &Value) -> Value {
 /// The `workspace.get`/`workspace.update` answer.
 fn workspace_view(state: &State, trust: WorkspaceTrust) -> Value {
     json!({
-        "handle": state.workspace_id,
-        "name": "fake",
-        "roots": [{"path": "/tmp/rsia-fake-workspace", "mode": "rw", "primary": true}],
-        "generation": 0,
+        "workspace_id": state.workspace_id,
         "trust": trust,
+        "source": if state.workspace_id.is_ephemeral() { "fail_closed_default" } else if trust == WorkspaceTrust::Trusted { "explicit" } else { "interactive_default" },
+        "has_project_resources": true,
     })
 }
 

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `sessions.origin` is a projection of `SessionHeader.origin`: the create
 //! path writes it from the request and the startup import restores it from the
 //! authoritative header, never from a constant or a column default.

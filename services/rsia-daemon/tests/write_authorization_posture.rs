@@ -6,9 +6,9 @@
 
 #![cfg(unix)]
 
-#[allow(dead_code)]
 mod support;
 
+#[allow(unused_imports)]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -234,8 +234,8 @@ mod turn_posture {
     };
     use rsia_protocol::{
         AgentId, ApprovalDecidedPayload, ApprovalPolicy, ApprovalRequestedPayload, BlobRef, Budget,
-        ConversationKey, PresetId, PromptMode, PromptRole, RootMode, SandboxMode, Timestamp,
-        TurnContextId, TurnId, WorkspaceTrust,
+        ConversationKey, PresetId, PromptMode, PromptRole, SandboxMode, Timestamp, TurnContextId,
+        TurnId, WorkspaceTrust,
     };
     use rsia_storage::registry::Registry;
 
@@ -427,7 +427,7 @@ mod turn_posture {
                 generation: workspace.generation,
                 roots: vec![WorkspaceRoot {
                     path: workspace_root.clone(),
-                    mode: RootMode::Rw,
+                    mode: rsia_protocol::RootMode::Rw,
                     primary: true,
                 }],
             };

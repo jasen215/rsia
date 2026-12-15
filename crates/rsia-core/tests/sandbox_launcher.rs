@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Resolution tests for the production launcher locator (spec 53 §4.1).
 //!
 //! These tests build real executable scripts in temp directories and inject

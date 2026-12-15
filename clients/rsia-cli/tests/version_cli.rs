@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia --version` / `-V`: one line, exit 0, no side effects.
 
 #![cfg(unix)]

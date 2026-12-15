@@ -14,7 +14,7 @@ use rsia_core::Capability;
 use rsia_protocol::{AgentId, ClientId, PresetId, RootMode, Timestamp, WorkspaceId};
 use rsia_storage::registry::{
     Clock, CreateSession, EMPTY_SHA256, RegisterWorkspace, Registry, RegistryService,
-    UpdateWorkspace, minimal_preset_id,
+    minimal_preset_id,
 };
 
 const NOW: i64 = 1_793_232_000_000;
@@ -111,11 +111,7 @@ fn fixture_open(
     let workspace = service
         .register_workspace(RegisterWorkspace {
             path: project.path().to_path_buf(),
-            to: None,
-            id: None,
             name: None,
-            mode: None,
-            trust: None,
         })
         .expect("workspace");
     Fixture {
@@ -194,8 +190,7 @@ pub fn fail_session_inserts(f: &Fixture) {
     });
 }
 
-/// Change the primary root's mode through `update_workspace`, which bumps the
-/// workspace generation.
+/// Change the primary root's mode directly in `workspace_generations`.
 pub fn change_root_mode(f: &Fixture, mode: RootMode) {
     let current = f
         .service
@@ -208,17 +203,10 @@ pub fn change_root_mode(f: &Fixture, mode: RootMode) {
             root.mode = mode;
             root
         })
-        .collect();
+        .collect::<Vec<_>>();
     f.service
-        .update_workspace(UpdateWorkspace {
-            id: f.workspace.clone(),
-            expected_generation: Some(current.generation),
-            name: None,
-            roots: Some(roots),
-            default_agent_id: None,
-            trust: None,
-        })
-        .expect("update");
+        .ensure_generation_for(f.workspace.clone(), &roots, f.service.now())
+        .expect("generation");
 }
 
 /// The JSON definition file for one workspace generation.

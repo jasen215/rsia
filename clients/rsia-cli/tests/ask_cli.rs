@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia ask`: one session, one turn, streaming output, approval, and interrupts.
 
 #![cfg(unix)]
@@ -587,10 +588,9 @@ async fn ask_without_a_daemon_exits_three() {
 }
 
 #[tokio::test]
-async fn ask_omits_the_workspace_id_for_an_unlisted_directory() {
+async fn ask_resolves_an_unlisted_directory_without_ephemeral_warning() {
     let dir = tempfile::tempdir().unwrap();
     write_catalog(dir.path());
-    // No default workspace: resolution falls through to an ephemeral identity.
     std::fs::write(
         dir.path().join("config.toml"),
         "[agents.agent-a]\nname = \"Agent\"\nworkspace_mode = \"follow\"\n",
@@ -598,6 +598,9 @@ async fn ask_omits_the_workspace_id_for_an_unlisted_directory() {
     .unwrap();
     let elsewhere = dir.path().join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
+    let expected_id = rsia_protocol::WorkspaceId::ephemeral(
+        &std::fs::canonicalize(&elsewhere).unwrap().to_string_lossy(),
+    );
     let daemon = RunningDaemon {
         daemon: streaming_script(vec!["hi"], TurnEndReason::Completed).start(dir.path()),
         _dir: dir,
@@ -606,8 +609,9 @@ async fn ask_omits_the_workspace_id_for_an_unlisted_directory() {
     let out = run_binary_in(&daemon.root(), &elsewhere, &["ask", "hi"]).await;
     assert_eq!(out.status, 0, "stderr: {}", out.stderr);
     let create = daemon.daemon.requests_named("session.create");
-    assert!(
-        create[0].params["workspace_id"].is_null(),
+    assert_eq!(
+        create[0].params["workspace_id"],
+        expected_id.to_string(),
         "session.create params: {}",
         create[0].params
     );
@@ -619,8 +623,8 @@ async fn ask_omits_the_workspace_id_for_an_unlisted_directory() {
             .to_string()
     );
     assert!(
-        out.stderr.contains("using ephemeral workspace"),
-        "stderr: {}",
+        !out.stderr.contains("workspace not listed") && !out.stderr.contains("ephemeral"),
+        "stderr should not contain ephemeral warning: {}",
         out.stderr
     );
 }

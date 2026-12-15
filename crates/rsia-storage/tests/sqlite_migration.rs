@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The migration engine refuses a non-contiguous version list before running
 //! anything, and reports a non-database file as a database error. The
 //! acceptance criteria (idempotence, upgrade, version gate, atomic rollback)

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! End-to-end agent memory through the real method layer (spec 128 §4,
 //! AC-1, AC-2).
 

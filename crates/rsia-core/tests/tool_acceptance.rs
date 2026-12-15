@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Task 10: one test per p44 acceptance criterion, AC-1 through AC-19.
 //!
 //! Each test is self-contained: it builds its own host and registry and never

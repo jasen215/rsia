@@ -188,6 +188,8 @@ async fn run(args: Vec<String>) -> u8 {
         }
         cli::Command::Tui { connection } => rsia_cli::commands::tui::run(connection).await,
         cli::Command::Workspace(command) => rsia_cli::commands::run(command).await,
+        cli::Command::Trust(command) => rsia_cli::commands::trust::run(command).await,
+        cli::Command::WriteAuth(command) => rsia_cli::commands::write_auth::run(command).await,
         cli::Command::Agent(command) => rsia_cli::commands::agent::run(command).await,
         cli::Command::Status { connection } => rsia_cli::commands::status::run(connection).await,
         cli::Command::Doctor { connection } => rsia_cli::commands::doctor::run(connection).await,

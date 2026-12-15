@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Cut-boundary projection tests: Reset, Branch, Compaction.
 
 mod support;

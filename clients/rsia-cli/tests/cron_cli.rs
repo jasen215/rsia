@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia cron` over the fake daemon (spec 130 §2, §3.1).
 //!
 //! The scripted daemon pins the two-request paths (create then pause, get then

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The p130 cron protocol surface: the eight methods, the rule and delivery
 //! unions, the daemon notification, and the two appended error codes.
 

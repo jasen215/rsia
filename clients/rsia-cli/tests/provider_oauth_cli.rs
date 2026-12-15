@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia provider login` / `provider logout` over OAuth (specs 137 and 33.6).
 //!
 //! Every test drives the real binary against a loopback OAuth server and a

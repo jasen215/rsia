@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `commands::stream` and `commands::approval`: approval decisions, the frozen
 //! exit-code mapping, and interrupt delivery.
 

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Repository remote discovery contracts (spec 264 §2-§4).
 //!
 //! These tests use a real Git repository and a scripted `ssh -G`. The script

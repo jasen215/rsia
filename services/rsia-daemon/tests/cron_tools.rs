@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The five cron model tools (p130 §3.4).
 
 pub mod support;

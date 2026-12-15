@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Stream assembly, tool merging, usage, and termination (spec 32 §4.1-4.3;
 //! AC-6, AC-10, AC-12, AC-13, AC-19, AC-22).
 

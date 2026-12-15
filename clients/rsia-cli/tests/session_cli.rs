@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia session list|rm|restore`: one-shot pagination, exit codes, and idempotency.
 
 #![cfg(unix)]

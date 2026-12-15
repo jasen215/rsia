@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Coverage for the typed `config_publications` row: the latest publication
 //! read and the transactional insert.
 //!

@@ -19,7 +19,7 @@ use rsia_daemon::{
     ConfigService, ConfigServiceDeps, DaemonLog, ProviderFactory, PublicationStore,
     PublicationWriter,
 };
-use rsia_protocol::{AgentId, ErrorCode, RootMode, WorkspaceId};
+use rsia_protocol::{AgentId, ErrorCode, WorkspaceId};
 use rsia_provider::ProviderBuilder;
 use rsia_provider::diagnostics::NoDiagnostics;
 use rsia_provider::reqwest_transport::ReqwestTransport;
@@ -499,11 +499,7 @@ fn startup_publishes_an_agent_and_a_channel_that_references_it() {
     let workspace = registry
         .register_workspace(RegisterWorkspace {
             path: project.path().to_path_buf(),
-            to: None,
-            id: None,
             name: None,
-            mode: Some(RootMode::Rw),
-            trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
         })
         .expect("a registered workspace")
         .id;

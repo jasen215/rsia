@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p59 AC-1/4/5/6/7/8/11/12: session totals and warnings across real turns.
 
 pub mod support;

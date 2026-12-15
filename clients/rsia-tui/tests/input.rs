@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Editor key handling: Enter submits, modified Enter breaks the line, and a
 //! bracketed paste is inserted whole and never submits.
 

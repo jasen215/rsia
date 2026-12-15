@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The one audit line every group tool call produces (spec 110.2 §3.3).
 //!
 //! Each test runs a real turn through `run_turn` over a frozen read-only group
@@ -7,6 +8,7 @@
 
 #![cfg(unix)]
 
+use rsia_protocol::RootMode;
 pub mod support;
 
 use std::fs;
@@ -28,8 +30,7 @@ use rsia_daemon::turn::{
 use rsia_daemon::{McpHost, MemoryStore, TodoWriteStore, WorkspaceLeases};
 use rsia_extension::{Capability, ToolCall, ToolId};
 use rsia_protocol::{
-    ApprovalDecidedPayload, ApprovalRequestedPayload, Budget, GroupToolProfile, PeerId, RootMode,
-    ToolCallId,
+    ApprovalDecidedPayload, ApprovalRequestedPayload, Budget, GroupToolProfile, PeerId, ToolCallId,
 };
 use rsia_runtime::{TurnInput, TurnPorts, TurnToolExecutor, run_turn};
 use rsia_testkit::ScriptedTurn;

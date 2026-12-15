@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The `[cron]` table: defaults, ranges, and its publication surface (spec
 //! 130 §3.6).
 

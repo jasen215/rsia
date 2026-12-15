@@ -1,12 +1,14 @@
+#![allow(dead_code, unused_imports)]
 //! Handle classification and resolution (spec 40 §4).
 
 use std::path::{Path, PathBuf};
 
 use rsia_cli::workspace::{
-    Catalog, RawHandle, ResolutionError, classify, resolve_handle, resolve_handle_with,
+    Catalog, RawHandle, ResolutionError, classify, resolve_handle, resolve_handle_in,
+    resolve_handle_with,
 };
-use rsia_protocol::workspace_list::{WorkspaceEntry, WorkspaceListFile, WorkspaceRootRecord};
-use rsia_protocol::{RootMode, Timestamp, WorkspaceId};
+use rsia_protocol::workspace_list::{WorkspaceEntry, WorkspaceListFile};
+use rsia_protocol::{Timestamp, WorkspaceId};
 use tempfile::TempDir;
 
 const PROJ: &str = "workspace-a";
@@ -38,36 +40,20 @@ impl Fixture {
         std::fs::canonicalize(path).expect("canonical")
     }
 
-    fn write(&self, entries: &[(&str, &str, &[&Path])]) {
+    fn write(&self, entries: &[(&str, &str, &Path)]) {
         let workspaces = entries
             .iter()
-            .enumerate()
-            .map(
-                |(entry_index, (workspace_id, name, roots))| WorkspaceEntry {
-                    trust: rsia_protocol::WorkspaceTrust::Untrusted,
-                    workspace_id: id(workspace_id),
-                    name: (*name).to_string(),
-                    primary_root: roots[0].display().to_string(),
-                    roots: roots
-                        .iter()
-                        .enumerate()
-                        .map(|(index, path)| WorkspaceRootRecord {
-                            path: path.display().to_string(),
-                            mode: RootMode::Rw,
-                            primary: index == 0,
-                        })
-                        .collect(),
-                    default_agent_id: None,
-                    generation: 1,
-                    created_at: Timestamp::from_millis(entry_index as i64),
-                },
-            )
+            .map(|(workspace_id, name, path)| WorkspaceEntry {
+                workspace_id: id(workspace_id),
+                name: (*name).to_string(),
+                path: path.display().to_string(),
+                added_at: Timestamp::from_millis(0),
+            })
             .collect();
         let file = WorkspaceListFile {
-            version: 1,
+            version: 2,
             revision: 1,
             workspaces,
-            aliases: None,
         };
         std::fs::write(
             self.root().join("workspaces/workspace_list.json"),
@@ -102,7 +88,7 @@ fn a_26_char_non_ulid_is_a_name() {
 fn a_dotted_name_resolves_as_a_name() {
     let fixture = Fixture::new();
     let root = fixture.dir("proj");
-    fixture.write(&[(PROJ, "v1.2", &[&root])]);
+    fixture.write(&[(PROJ, "v1.2", &root)]);
 
     let catalog = Catalog::load(&fixture.root()).expect("catalog");
     let found = resolve_handle(&catalog, "v1.2").expect("resolve");
@@ -110,28 +96,27 @@ fn a_dotted_name_resolves_as_a_name() {
 }
 
 #[test]
-fn a_path_looking_name_wins_over_the_path() {
-    let fixture = Fixture::new();
-    let root = fixture.dir("proj");
-    fixture.write(&[(PROJ, "./proj", &[&root])]);
-
-    let catalog = Catalog::load(&fixture.root()).expect("catalog");
-    assert_eq!(
-        resolve_handle(&catalog, "./proj").expect("name first"),
-        id(PROJ)
-    );
-}
-
-#[test]
 fn an_absolute_path_resolves_by_root() {
     let fixture = Fixture::new();
     let primary = fixture.dir("proj");
-    fixture.write(&[(PROJ, "Proj", &[&primary])]);
+    fixture.write(&[(PROJ, "Proj", &primary)]);
 
     let catalog = Catalog::load(&fixture.root()).expect("catalog");
     assert_eq!(
         resolve_handle(&catalog, primary.to_str().expect("utf8")).expect("resolve"),
         id(PROJ)
+    );
+}
+
+#[test]
+fn an_unregistered_absolute_path_resolves_without_catalog_admission() {
+    let fixture = Fixture::new();
+    let other = fixture.dir("elsewhere");
+    let catalog = Catalog::load(&fixture.root()).expect("catalog");
+    let expected = WorkspaceId::ephemeral(&other.to_string_lossy());
+    assert_eq!(
+        resolve_handle(&catalog, other.to_str().expect("utf8")).expect("resolve"),
+        expected
     );
 }
 
@@ -142,12 +127,12 @@ fn a_tilde_path_expands_against_home() {
     let project = home.join("proj");
     std::fs::create_dir_all(&project).expect("project");
     let project = std::fs::canonicalize(project).expect("canonical");
-    fixture.write(&[(PROJ, "Proj", &[&project])]);
 
     let catalog = Catalog::load(&fixture.root()).expect("catalog");
+    let expected = WorkspaceId::ephemeral(&project.to_string_lossy());
     assert_eq!(
         resolve_handle_with(&catalog, "~/proj", Some(&home)).expect("resolve"),
-        id(PROJ)
+        expected
     );
     assert!(matches!(
         resolve_handle_with(&catalog, "~/proj", None),
@@ -159,10 +144,13 @@ fn a_tilde_path_expands_against_home() {
 }
 
 #[test]
-fn a_relative_path_handle_is_invalid() {
+fn a_relative_path_handle_without_cwd_is_invalid_and_with_cwd_resolves() {
     let fixture = Fixture::new();
+    let base = fixture.dir("base");
+    let sub = fixture.dir("base/sub");
     let catalog = Catalog::load(&fixture.root()).expect("catalog");
-    let error = resolve_handle(&catalog, "./proj").expect_err("relative");
+
+    let error = resolve_handle(&catalog, "./sub").expect_err("relative");
     assert_eq!(error.exit_code(), 2);
     assert!(matches!(
         error,
@@ -171,16 +159,40 @@ fn a_relative_path_handle_is_invalid() {
             ..
         }
     ));
+
+    let expected = WorkspaceId::ephemeral(&sub.to_string_lossy());
+    assert_eq!(
+        resolve_handle_in(&catalog, "./sub", Some(&base), None).expect("relative with cwd"),
+        expected
+    );
 }
 
 #[test]
-fn a_path_that_is_not_registered_is_unregistered() {
+fn a_missing_path_or_file_returns_invalid_path() {
     let fixture = Fixture::new();
-    let other = fixture.dir("elsewhere");
+    let file = fixture.root().join("plain.txt");
+    std::fs::write(&file, "hi").expect("file");
+    let missing = fixture.root().join("missing");
     let catalog = Catalog::load(&fixture.root()).expect("catalog");
-    let error = resolve_handle(&catalog, other.to_str().expect("utf8")).expect_err("unregistered");
-    assert!(matches!(error, ResolutionError::UnregisteredPath { .. }));
-    assert!(error.to_string().contains("workspace add"));
+
+    let err_missing =
+        resolve_handle(&catalog, missing.to_str().expect("utf8")).expect_err("missing");
+    assert!(matches!(
+        err_missing,
+        ResolutionError::InvalidPath {
+            reason: "not_found",
+            ..
+        }
+    ));
+
+    let err_file = resolve_handle(&catalog, file.to_str().expect("utf8")).expect_err("file");
+    assert!(matches!(
+        err_file,
+        ResolutionError::InvalidPath {
+            reason: "not_dir",
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -188,70 +200,40 @@ fn an_unknown_name_is_unknown() {
     let fixture = Fixture::new();
     let catalog = Catalog::load(&fixture.root()).expect("catalog");
     assert!(matches!(
-        resolve_handle(&catalog, "nobody"),
+        resolve_handle(&catalog, "not a workspace"),
         Err(ResolutionError::UnknownHandle { .. })
     ));
 }
 
 #[test]
-fn a_duplicate_name_resolves_to_the_newest_entry() {
+fn a_duplicate_name_returns_ambiguous_conflict() {
     let fixture = Fixture::new();
     let first = fixture.dir("first");
     let second = fixture.dir("second");
-    fixture.write(&[(PROJ, "Same", &[&first]), (SHARED, "Same", &[&second])]);
+    fixture.write(&[(PROJ, "Same", &first), (SHARED, "Same", &second)]);
 
     let catalog = Catalog::load(&fixture.root()).expect("catalog");
+    let err = resolve_handle(&catalog, "Same").expect_err("duplicate name");
+    assert!(matches!(err, ResolutionError::AmbiguousHandle { .. }));
+    assert_eq!(err.exit_code(), 6);
+}
+
+#[test]
+fn a_handle_naming_an_unlisted_id_resolves_without_catalog() {
+    let fixture = Fixture::new();
+    let catalog = Catalog::load(&fixture.root()).expect("catalog");
     assert_eq!(
-        resolve_handle(&catalog, "Same").expect("newest"),
-        id(SHARED)
+        resolve_handle(&catalog, OTHER).expect("unlisted id"),
+        id(OTHER)
     );
 }
 
 #[test]
-fn a_handle_naming_a_missing_id_is_unknown() {
+fn a_catalog_path_with_symlink_resolves_to_its_id() {
     let fixture = Fixture::new();
+    let root = fixture.dir("proj");
+    fixture.write(&[(PROJ, "Proj", &root)]);
     let catalog = Catalog::load(&fixture.root()).expect("catalog");
-    assert!(matches!(
-        resolve_handle(&catalog, OTHER),
-        Err(ResolutionError::UnknownHandle { .. })
-    ));
-}
-
-#[test]
-fn root_mode_is_not_part_of_the_handle() {
-    // Guards the fixture: a `ro` root still resolves by path.
-    let fixture = Fixture::new();
-    let root = fixture.dir("ro");
-    let file = WorkspaceListFile {
-        version: 1,
-        revision: 1,
-        workspaces: vec![WorkspaceEntry {
-            trust: rsia_protocol::WorkspaceTrust::Untrusted,
-            workspace_id: id(PROJ),
-            name: "Ro".into(),
-            primary_root: root.display().to_string(),
-            roots: vec![WorkspaceRootRecord {
-                path: root.display().to_string(),
-                mode: RootMode::Ro,
-                primary: true,
-            }],
-            default_agent_id: None,
-            generation: 1,
-            created_at: Timestamp::from_millis(0),
-        }],
-        aliases: None,
-    };
-    std::fs::write(
-        fixture.root().join("workspaces/workspace_list.json"),
-        serde_json::to_string_pretty(&file).expect("json"),
-    )
-    .expect("list");
-
-    let catalog = Catalog::load(&fixture.root()).expect("catalog");
-    assert_eq!(
-        catalog.get(id(PROJ)).expect("entry").roots[0].mode,
-        RootMode::Ro
-    );
     assert_eq!(
         resolve_handle(&catalog, root.to_str().expect("utf8")).expect("resolve"),
         id(PROJ)

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p45 acceptance for the frozen approval notification payloads (spec 45
 //! rules 10, 13-15).
 

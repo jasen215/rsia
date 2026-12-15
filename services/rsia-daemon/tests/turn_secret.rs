@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `turn.start` credential resolution (spec 33 §3, spec 38 §4 ruling 4).
 //!
 //! The fixture resolves a `secret_ref` from a real store. A missing entry is

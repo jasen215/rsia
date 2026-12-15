@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia config path`: the config file location and JSON envelope (spec 41).
 
 #![cfg(unix)]

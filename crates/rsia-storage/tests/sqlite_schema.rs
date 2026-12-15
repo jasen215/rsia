@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The v1 schema ships every table and index, and the pragmas are fixed.
 
 mod support;
@@ -32,6 +33,7 @@ fn schema_has_every_v1_table_and_index() {
         .map(|name| (*name).to_string())
         .collect();
     expected.push("workspace_order".to_string());
+    expected.push("workspace_trust".to_string());
     for name in [
         "channel_bindings",
         "channel_pairing",

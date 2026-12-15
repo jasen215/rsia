@@ -104,19 +104,15 @@ impl Catalog {
                 .map(|entry| CatalogEntry {
                     id: entry.workspace_id,
                     name: entry.name,
-                    primary_root: PathBuf::from(entry.primary_root),
-                    roots: entry
-                        .roots
-                        .into_iter()
-                        .map(|root| CatalogRoot {
-                            path: PathBuf::from(root.path),
-                            mode: root.mode,
-                            primary: root.primary,
-                        })
-                        .collect(),
-                    default_agent_id: entry.default_agent_id,
-                    generation: entry.generation,
-                    created_at: entry.created_at,
+                    primary_root: PathBuf::from(&entry.path),
+                    roots: vec![CatalogRoot {
+                        path: PathBuf::from(&entry.path),
+                        mode: RootMode::Rw,
+                        primary: true,
+                    }],
+                    default_agent_id: None,
+                    generation: 1,
+                    created_at: entry.added_at,
                 })
                 .collect(),
         })

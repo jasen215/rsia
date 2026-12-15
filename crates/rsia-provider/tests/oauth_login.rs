@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Authorization-code and device-code login (spec 137).
 //!
 //! Every test drives `login` through the shared doubles: a recording prompter,

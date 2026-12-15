@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Skill slash commands and the fixed read preamble.
 //!
 //! A visible skill is submitted as an ordinary prompt whose text is

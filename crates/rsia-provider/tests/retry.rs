@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Retry statuses, backoff, `Retry-After`, and cancellation (spec 32 rules 22;
 //! AC-4, AC-5).
 

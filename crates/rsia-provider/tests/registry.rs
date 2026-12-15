@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Provider set construction (spec 32 rules 5-6; AC-18).
 
 use std::sync::Arc;

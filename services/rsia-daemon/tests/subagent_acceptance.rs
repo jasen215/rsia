@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The 87.2 acceptance table (spec §4, AC-1, AC-4, AC-6, AC-8, AC-9, AC-12,
 //! plus the no-budget case).
 //!

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::tools::fs::{FsError, ReadRequest, digest_current, read_file};
 use rsia_extension::CancelToken;
 

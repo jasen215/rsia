@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Channel adapters resolve their credentials from the managed store (spec 33.4
 //! AC-1/3/4).
 

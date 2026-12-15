@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The user shell boundary (spec 268): local-only, host-backed, no approval.
 //!
 //! A `!` command is the local operator's own shell, so it runs as the daemon

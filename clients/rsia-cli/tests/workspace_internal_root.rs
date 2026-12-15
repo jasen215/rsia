@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The internal workspace root rule (spec 26.1 §3 rule 1).
 
 use std::path::Path;

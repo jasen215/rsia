@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `log.record` at the method layer (spec 66 §4).
 //!
 //! The fixture builds a real data root, so the assertions read the segment

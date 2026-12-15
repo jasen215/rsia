@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! OpenAI chat request mapping (spec 32 §4.1; AC-16, AC-21).
 
 use std::collections::BTreeMap;

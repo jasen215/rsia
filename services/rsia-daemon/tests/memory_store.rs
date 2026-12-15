@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `workspaces/<id>/MEMORY.md` reads, atomic writes, and the per-workspace
 //! lock (spec 128 §3.1, §4.3, §5, spec 34.2).
 

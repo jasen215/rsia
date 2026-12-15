@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Line-aware paging: complete-line pages, markers, and continuation facts (spec 141).
 
 use rsia_core::tools::output::{default_policy, process};

@@ -1,24 +1,16 @@
-//! Executing `rsia workspace ...` against the daemon (spec 40 §4, workspace
-//! list design §4).
-
-use std::sync::LazyLock;
+//! Executing `rsia workspace <list|add|remove|reorder|rename>` (spec 40 §4, spec 280).
 
 use rsia_client::{Client, ConnectOptions, Transport};
 use rsia_protocol::{
     Capability, WorkspaceId, WorkspaceListValue, WorkspaceRemovedView, WorkspaceSummary,
-    WorkspaceView, WorkspaceWriteAuthorizationView, WriteAuthorizationLifetime,
 };
 use serde_json::{Value, json};
+use std::path::Path;
 
 use crate::cli::{GlobalArgs, WorkspaceCommand, environment_workspace};
 use crate::commands::envelope::{CliError, success_envelope, write_json};
-use crate::commands::output::{render_list, render_view, row_of, update_params};
-use crate::workspace::{
-    Catalog, Profile, ResolutionInput, RootWarnings, WorkspaceResolution, cwd_outside_hint,
-    name_key, resolve,
-};
-
-static ROOT_WARNINGS: LazyLock<RootWarnings> = LazyLock::new(RootWarnings::default);
+use crate::commands::output::{render_list, render_view, row_of};
+use crate::workspace::{Catalog, Profile, ResolutionInput, cwd_outside_hint, name_key, resolve};
 
 /// Run one workspace subcommand; the return value is the exit code.
 pub async fn run(command: WorkspaceCommand) -> u8 {
@@ -40,11 +32,7 @@ async fn execute(command: WorkspaceCommand) -> Result<(), CliError> {
         } => list(current, json, &connection).await,
         WorkspaceCommand::Add {
             path,
-            to,
-            id,
             name,
-            mode,
-            trust,
             json,
             connection,
         } => {
@@ -53,43 +41,9 @@ async fn execute(command: WorkspaceCommand) -> Result<(), CliError> {
                 "path": path.display().to_string(),
                 "idempotency_key": new_key(),
             });
-            set(&mut params, "to", to.map(Value::from));
-            set(&mut params, "id", id.map(Value::from));
             set(&mut params, "name", name.map(Value::from));
-            set(&mut params, "mode", mode.map(|mode| json!(mode)));
-            set(
-                &mut params,
-                "trust",
-                trust.map(|trust| json!(trust.as_str())),
-            );
-            let view = view_of(request(&client, "workspace.add", params).await?)?;
-            print_view(&view, json)?;
-            close(&client).await;
-            Ok(())
-        }
-        WorkspaceCommand::Update {
-            handle,
-            workspace_root,
-            mode,
-            default_agent,
-            trust,
-            json,
-            connection,
-        } => {
-            let client = connect(&connection).await?;
-            let current =
-                view_of(request(&client, "workspace.get", json!({"handle": handle})).await?)?;
-            let mut params = serde_json::to_value(update_params(
-                &current,
-                workspace_root.as_deref(),
-                mode,
-                default_agent,
-                trust,
-            )?)
-            .map_err(|error| CliError::Io(error.to_string()))?;
-            params["idempotency_key"] = json!(new_key());
-            let view = view_of(request(&client, "workspace.update", params).await?)?;
-            print_view(&view, json)?;
+            let summary = summary_of(request(&client, "workspace.add", params).await?)?;
+            print_summary(&summary, json)?;
             close(&client).await;
             Ok(())
         }
@@ -103,75 +57,19 @@ async fn execute(command: WorkspaceCommand) -> Result<(), CliError> {
             json,
             connection,
         } => reorder(&handles, json, &connection).await,
-        WorkspaceCommand::Name {
+        WorkspaceCommand::Rename {
             handle,
             new_name,
             json,
             connection,
         } => {
             let client = connect(&connection).await?;
-            let params = json!({"handle": handle, "name": new_name, "idempotency_key": new_key()});
-            let view = view_of(request(&client, "workspace.update", params).await?)?;
-            print_view(&view, json)?;
-            close(&client).await;
-            Ok(())
-        }
-        WorkspaceCommand::Authorize {
-            handle,
-            lifetime,
-            expires_in_seconds,
-            session,
-            json,
-            connection,
-        } => {
-            let client = connect(&connection).await?;
-            let mut params = json!({
-                "action": "grant",
+            let params = json!({
                 "handle": handle,
-                "lifetime": lifetime.as_str(),
+                "name": new_name,
             });
-            set(
-                &mut params,
-                "expires_in_seconds",
-                expires_in_seconds.map(Value::from),
-            );
-            set(&mut params, "session_id", session.map(Value::from));
-            let view = write_authorization(&client, params).await?;
-            print_write_authorization(&view, json)?;
-            close(&client).await;
-            Ok(())
-        }
-        WorkspaceCommand::WriteAuthorization {
-            handle,
-            session,
-            json,
-            connection,
-        } => {
-            let client = connect(&connection).await?;
-            let mut params = json!({"action": "status", "handle": handle});
-            set(&mut params, "session_id", session.map(Value::from));
-            let view = write_authorization(&client, params).await?;
-            print_write_authorization(&view, json)?;
-            close(&client).await;
-            Ok(())
-        }
-        WorkspaceCommand::RevokeWrite {
-            handle,
-            session,
-            json,
-            connection,
-        } => {
-            let client = connect(&connection).await?;
-            let mut params = json!({"action": "revoke", "handle": handle});
-            match session {
-                Some(session) => {
-                    params["lifetime"] = json!("session");
-                    params["session_id"] = json!(session);
-                }
-                None => params["lifetime"] = json!("workspace"),
-            }
-            let view = write_authorization(&client, params).await?;
-            print_write_authorization(&view, json)?;
+            let summary = summary_of(request(&client, "workspace.rename", params).await?)?;
+            print_summary(&summary, json)?;
             close(&client).await;
             Ok(())
         }
@@ -260,16 +158,12 @@ fn resolve_summary(items: &[WorkspaceSummary], raw: &str) -> Result<WorkspaceId,
             "ambiguous workspace handle: {raw}"
         )));
     }
-    let path = std::path::Path::new(raw)
+    let path = Path::new(raw)
         .canonicalize()
         .map_err(|_| CliError::Usage(format!("unknown workspace handle: {raw}")))?;
     let by_path: Vec<&WorkspaceSummary> = items
         .iter()
-        .filter(|item| {
-            item.roots
-                .iter()
-                .any(|root| std::path::Path::new(&root.path) == path)
-        })
+        .filter(|item| Path::new(&item.path) == path)
         .collect();
     match by_path.as_slice() {
         [item] => WorkspaceId::parse(&item.handle).map_err(|error| CliError::Io(error.to_string())),
@@ -343,24 +237,6 @@ fn current_workspace(connection: &GlobalArgs) -> Result<WorkspaceId, CliError> {
         profile: &profile,
     };
     match resolve(&input, &catalog) {
-        Ok(WorkspaceResolution::RootMissing { id, path }) => {
-            if ROOT_WARNINGS.warn_once(&id) {
-                eprintln!(
-                    "workspace root {} is missing; run `rsia workspace add {}`",
-                    path.display(),
-                    path.display()
-                );
-            }
-            Ok(id)
-        }
-        Ok(WorkspaceResolution::Ephemeral(ephemeral)) => {
-            eprintln!(
-                "workspace not listed; using ephemeral workspace at {} (run `rsia workspace add {}` to list it)",
-                ephemeral.primary_root.display(),
-                ephemeral.primary_root.display()
-            );
-            Ok(ephemeral.id)
-        }
         Ok(resolution) => {
             let id = resolution
                 .id()
@@ -376,7 +252,7 @@ fn current_workspace(connection: &GlobalArgs) -> Result<WorkspaceId, CliError> {
     }
 }
 
-async fn connect(connection: &GlobalArgs) -> Result<Client, CliError> {
+pub(crate) async fn connect(connection: &GlobalArgs) -> Result<Client, CliError> {
     let socket = connection.socket()?;
     Client::connect(
         Transport::Unix(socket),
@@ -390,74 +266,38 @@ async fn connect(connection: &GlobalArgs) -> Result<Client, CliError> {
     .map_err(|error| CliError::Unavailable(format!("cannot connect to the daemon: {error}")))
 }
 
-async fn close(client: &Client) {
+pub(crate) async fn close(client: &Client) {
     let _ = client.close().await;
 }
 
-async fn request(client: &Client, method: &str, params: Value) -> Result<Value, CliError> {
+pub(crate) async fn request(
+    client: &Client,
+    method: &str,
+    params: Value,
+) -> Result<Value, CliError> {
     client
         .request(method, params)
         .await
         .map_err(CliError::from_client)
 }
 
-fn view_of(value: Value) -> Result<WorkspaceView, CliError> {
+fn summary_of(value: Value) -> Result<WorkspaceSummary, CliError> {
     serde_json::from_value(value)
         .map_err(|error| CliError::Io(format!("invalid workspace result: {error}")))
 }
 
-fn print_view(view: &WorkspaceView, json: bool) -> Result<(), CliError> {
+fn print_summary(summary: &WorkspaceSummary, json: bool) -> Result<(), CliError> {
     if json {
-        write_json(&success_envelope(serialize(view, "workspace result")?));
+        let data = serde_json::to_value(summary)
+            .map_err(|error| CliError::Io(format!("cannot serialize workspace result: {error}")))?;
+        write_json(&success_envelope(data));
     } else {
-        println!("{}", render_view(view));
+        println!("{}", render_view(summary));
     }
     Ok(())
 }
 
-async fn write_authorization(
-    client: &Client,
-    params: Value,
-) -> Result<WorkspaceWriteAuthorizationView, CliError> {
-    serde_json::from_value(request(client, "workspace.write_authorization", params).await?).map_err(
-        |error| {
-            CliError::Io(format!(
-                "invalid workspace write authorization result: {error}"
-            ))
-        },
-    )
-}
-
-fn print_write_authorization(
-    view: &WorkspaceWriteAuthorizationView,
-    json: bool,
-) -> Result<(), CliError> {
-    if json {
-        write_json(&success_envelope(serialize(
-            view,
-            "workspace write authorization result",
-        )?));
-        return Ok(());
-    }
-    println!("workspace write: {}", view.workspace_write);
-    println!("scope: {}", view.scope);
-    if view.lifetime == Some(WriteAuthorizationLifetime::Session) {
-        println!("expires: session");
-    } else if let Some(expires_at) = view.expires_at {
-        println!("expires: {expires_at}");
-    }
-    if let Some(reason) = &view.reason {
-        println!("reason: {reason}");
-    }
-    Ok(())
-}
-
-fn serialize<T: serde::Serialize>(view: &T, what: &str) -> Result<Value, CliError> {
-    serde_json::to_value(view)
-        .map_err(|error| CliError::Io(format!("cannot serialize {what}: {error}")))
-}
-
-fn set(params: &mut Value, key: &str, value: Option<Value>) {
+pub(crate) fn set(params: &mut Value, key: &str, value: Option<Value>) {
     if let Some(value) = value {
         params[key] = value;
     }

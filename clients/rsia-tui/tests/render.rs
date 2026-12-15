@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The render seam: `render_buffer` is the one entry point, and
 //! `render_frame` copies its result into the frame unchanged.
 

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Emergency stop acceptance (spec 58 §7, AC-1 through AC-8).
 //!
 //! These tests drive the real router against a real data root and a real turn

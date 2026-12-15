@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! AC-4 boundary: the CLI constructs no persistent secret backend.
 //!
 //! Every credential read and write goes through the daemon, so no CLI source

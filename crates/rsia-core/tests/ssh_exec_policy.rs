@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `ssh.exec` approval and pre-spawn refusal tests (spec 263 §4, §5.2).
 
 use std::path::PathBuf;

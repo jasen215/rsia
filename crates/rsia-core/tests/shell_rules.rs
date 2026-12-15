@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Command table, wrapper, hardline, and pipe rule tests (spec 52 rules 6-13).
 
 mod support;

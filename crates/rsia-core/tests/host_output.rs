@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Output boundary and sanitization: a tail cut must not invent a replacement
 //! character, and control or format characters never reach a model or a
 //! terminal.

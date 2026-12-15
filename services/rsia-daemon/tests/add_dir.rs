@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia ask --add-dir`: a Turn-scoped external root (spec 45.2 §3.4).
 //!
 //! The root is registered on `turn.start`, mounted for every call in that one

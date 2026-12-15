@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p38.0 §3.6: the monotonic, idempotent `sessions` row update written after
 //! `turn.end`.
 

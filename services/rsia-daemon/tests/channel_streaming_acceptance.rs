@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! End-to-end acceptance for the streaming draft over the real adapter.
 //!
 //! This test wires the production `FeishuAdapter` (real Card 2.0 render,

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Acceptance for 61.3: order, status authority, display name, static glyphs.
 
 mod support;

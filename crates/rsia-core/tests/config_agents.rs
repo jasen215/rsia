@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The `[agents.<id>]` table: defaults, structural rejections, and
 //! publication-time validation (spec 28.2 §3.1-§3.7).
 
@@ -27,6 +28,7 @@ fn agent(name: &str) -> AgentConfig {
         name: name.into(),
         workspace_mode: WorkspaceMode::Follow,
         default_workspace_id: None,
+        default_workspace: None,
         default_preset_id: None,
         allowed_preset_ids: Vec::new(),
         model: None,

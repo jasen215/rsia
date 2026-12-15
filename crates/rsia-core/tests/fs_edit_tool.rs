@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `fs.edit` execution (spec 50 §3.2, §3.3, §4).
 //!
 //! The tests drive the executor end to end against a temporary workspace: the

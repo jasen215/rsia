@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `git.fetch` execution against local repositories (spec 260 §3-§4).
 
 mod support;

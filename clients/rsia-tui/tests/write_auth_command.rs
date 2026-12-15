@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `/write-auth` reads the current workspace write authorization and writes it
 //! through `workspace.write_authorization` (spec 250).
 

@@ -24,7 +24,7 @@ pub fn internal_root(data_root: &Path, id: &WorkspaceId) -> PathBuf {
 pub use catalog::{Catalog, CatalogEntry, CatalogError, CatalogRoot};
 pub use error::ResolutionError;
 pub use git::git_root;
-pub use handle::{RawHandle, classify, resolve_handle, resolve_handle_with};
+pub use handle::{RawHandle, classify, resolve_handle, resolve_handle_in, resolve_handle_with};
 pub use name::name_key;
 pub use profile::{Profile, WorkspaceMode};
 pub use resolve::{

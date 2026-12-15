@@ -11,19 +11,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rsia_core::StorageError;
-use rsia_core::domain::{Workspace, WorkspaceHandle, WorkspaceRoot};
-use rsia_protocol::{Cursor, Page, RootMode, WorkspaceEntry, WorkspaceId};
+use rsia_core::domain::{Workspace, WorkspaceHandle};
+use rsia_protocol::{Cursor, Page, WorkspaceEntry, WorkspaceId};
 
 use crate::paths::fs::create_dir_all_private;
 
 use super::name_key;
 use super::page::{decode_cursor, encode_cursor, page_bounds};
-use super::paths::{git_root, normalize_root, path_leaf, roots_overlap};
-use super::workspace_list::{records_from_roots, workspace_from_entry};
+use super::paths::{git_root, normalize_root, path_leaf};
 use super::workspace_store::hydrate;
 use super::{
-    RegisterWorkspace, RegistryError, RegistryService, ReorderWorkspaces, UpdateWorkspace,
-    WorkspacePage, WorkspaceRemoved,
+    RegisterWorkspace, RegistryError, RegistryService, ReorderWorkspaces, WorkspacePage,
+    WorkspaceRemoved,
 };
 
 /// How many `-2`..`-99` suffixes a default name may try.
@@ -41,6 +40,7 @@ fn storage_io(path: &Path, error: impl std::fmt::Display) -> RegistryError {
 }
 
 /// The one roots-change error an internal workspace returns.
+#[allow(dead_code)]
 fn internal_single_root_error() -> RegistryError {
     RegistryError::Validation {
         field: "roots",
@@ -51,6 +51,7 @@ fn internal_single_root_error() -> RegistryError {
 impl RegistryService {
     /// Whether `workspace` is internal: its primary root is exactly
     /// `<reserved_root>/workspaces/<workspace id>`.
+    #[allow(dead_code)]
     fn is_internal_workspace(&self, workspace: &Workspace) -> bool {
         matches!(
             rsia_core::permissions::internal_workspace_id(
@@ -67,7 +68,7 @@ impl RegistryService {
     /// A path that names the internal shape but resolves elsewhere (a symlink,
     /// or a symlinked `workspaces/`) is `PathEscaped`. The parent directory is
     /// created so a first registration can canonicalize it.
-    fn internal_workspace_candidate(
+    pub(crate) fn internal_workspace_candidate(
         &self,
         path: &Path,
     ) -> Result<Option<(WorkspaceId, PathBuf)>, RegistryError> {
@@ -149,38 +150,14 @@ impl RegistryService {
         Ok(())
     }
 
-    /// Register a root, or attach an auxiliary root with `to`.
+    /// Add or idempotently update a pure display bookmark.
     pub(crate) fn workspace_register(
         &self,
         req: RegisterWorkspace,
     ) -> Result<Workspace, RegistryError> {
         self.ensure_reconciled()?;
         let _writer = self.lock_writer();
-        if req.to.is_some() && req.id.is_some() {
-            return Err(RegistryError::InvalidParams {
-                field: "id",
-                detail: "id_and_to_are_exclusive".into(),
-            });
-        }
-        if let Some(target) = &req.to {
-            return self.workspace_add_root(target.clone(), &req);
-        }
-
-        let requested_id = req
-            .id
-            .as_deref()
-            .map(WorkspaceId::parse_user)
-            .transpose()
-            .map_err(RegistryError::Domain)?;
         let internal = self.internal_workspace_candidate(&req.path)?;
-        if let Some((path_id, _)) = &internal
-            && requested_id.as_ref().is_some_and(|id| id != path_id)
-        {
-            return Err(RegistryError::PathEscaped {
-                path: req.path.clone(),
-                reason: "reserved_root",
-            });
-        }
         let primary_root = match &internal {
             Some((_, root)) => root.clone(),
             None => {
@@ -194,35 +171,43 @@ impl RegistryService {
                 git_root(&path).unwrap_or(path)
             }
         };
+        if internal.is_some() {
+            self.prepare_internal_dir(&primary_root)?;
+        }
         let primary_text = text(&primary_root);
+        let identity = self.workspace_identity(&primary_root)?;
         let mut file = self.load_workspace_list()?;
-        if let Some(existing) = file
+        if let Some(index) = file
             .workspaces
             .iter()
-            .find(|entry| entry.primary_root == primary_text)
+            .position(|entry| entry.workspace_id == identity.id || entry.path == primary_text)
         {
-            if requested_id
-                .as_ref()
-                .is_some_and(|id| id != &existing.workspace_id)
-            {
-                return Err(RegistryError::Conflict {
-                    reason: "id_taken",
-                    detail: existing.workspace_id.to_string(),
-                });
+            let mut entry = file.workspaces[index].clone();
+            let mut changed = false;
+            if entry.path != primary_text {
+                entry.path = primary_text;
+                changed = true;
             }
-            return Ok(hydrate(workspace_from_entry(existing)));
+            if let Some(name) = req.name {
+                if name_taken(&file, &name_key(&name), Some(entry.workspace_id.clone())) {
+                    return Err(RegistryError::Conflict {
+                        reason: "name_taken",
+                        detail: name,
+                    });
+                }
+                if entry.name != name {
+                    entry.name = name;
+                    changed = true;
+                }
+            }
+            if changed {
+                file.workspaces[index] = entry.clone();
+                file.revision = file.next_revision();
+                self.save_workspace_list(&file)?;
+                self.project_logged(&file);
+            }
+            return self.hydrate_workspace(&entry);
         }
-        let id = match requested_id {
-            Some(id) => id,
-            None => default_workspace_id(&primary_root)?,
-        };
-        if file.find(&id).is_some() {
-            return Err(RegistryError::Conflict {
-                reason: "id_taken",
-                detail: id.to_string(),
-            });
-        }
-        self.check_root_available(&file, &primary_root, None)?;
 
         let name = match req.name {
             Some(name) => {
@@ -237,44 +222,73 @@ impl RegistryService {
             None => available_name(&file, &path_leaf(&primary_root))?,
         };
 
-        let created_at = self.now();
-        if let Some((_, root)) = &internal {
-            self.prepare_internal_dir(root)?;
-        }
-        let roots = vec![WorkspaceRoot {
-            path: primary_root.clone(),
-            mode: req.mode.unwrap_or(RootMode::Rw),
-            primary: true,
-        }];
-        let generation = self.ensure_generation_for(id.clone(), &roots, created_at)?;
-        let workspace = Workspace {
-            id,
+        let entry = WorkspaceEntry {
+            workspace_id: identity.id,
             name,
-            primary_root: primary_root.clone(),
-            roots,
-            default_agent_id: None,
-            generation,
-            trust: req.trust.unwrap_or_default(),
-            created_at,
-            missing: false,
+            path: primary_text,
+            added_at: self.now(),
         };
-        file.workspaces.push(entry_from_workspace(&workspace));
+        file.workspaces.push(entry.clone());
         file.revision = file.next_revision();
         self.save_workspace_list(&file)?;
         self.project_logged(&file);
-        Ok(hydrate(workspace))
+        self.hydrate_workspace(&entry)
     }
 
     /// Read one listed workspace and compute `missing` from the filesystem.
+    pub(crate) fn workspace_update(
+        &self,
+        req: super::UpdateWorkspace,
+    ) -> Result<Workspace, RegistryError> {
+        let current = self.workspace_get(req.id.clone())?;
+        let roots = req.roots.unwrap_or_else(|| current.roots.clone());
+        if let Some(expected) = req.expected_generation
+            && expected != current.generation
+        {
+            return Err(RegistryError::Conflict {
+                reason: "stale_generation",
+                detail: expected.to_string(),
+            });
+        }
+        self.ensure_generation_for(req.id.clone(), &roots, self.now())?;
+        if let Some(name) = req.name {
+            self.workspace_rename(req.id.clone(), name)?;
+        }
+        if let Some(trust) = req.trust {
+            self.workspace_trust_set(&req.id, trust)?;
+        }
+        self.workspace_get(req.id)
+    }
+
     pub(crate) fn workspace_get(&self, id: WorkspaceId) -> Result<Workspace, RegistryError> {
-        self.ensure_reconciled()?;
-        let file = self.load_workspace_list()?;
-        file.find(&id)
-            .map(|entry| hydrate(workspace_from_entry(entry)))
-            .ok_or_else(|| RegistryError::NotFound {
-                what: "workspace",
-                id: id.to_string(),
-            })
+        self.migrate_workspace_list_v1()?;
+        let definition =
+            self.latest_definition(id.clone())?
+                .ok_or_else(|| RegistryError::NotFound {
+                    what: "workspace",
+                    id: id.to_string(),
+                })?;
+        let primary = definition
+            .roots
+            .iter()
+            .find(|root| root.primary)
+            .ok_or_else(|| RegistryError::Validation {
+                field: "workspace_generation",
+                detail: "primary_root_missing".into(),
+            })?;
+        let display = self.load_workspace_list_if_present().ok().flatten();
+        let entry = display.as_ref().and_then(|file| file.find(&id));
+        Ok(hydrate(Workspace {
+            id: id.clone(),
+            name: entry.map_or_else(|| path_leaf(&primary.path), |e| e.name.clone()),
+            primary_root: primary.path.clone(),
+            roots: definition.roots,
+            default_agent_id: None,
+            generation: definition.generation,
+            trust: self.workspace_trust_value(&id)?,
+            created_at: definition.created_at,
+            missing: false,
+        }))
     }
 
     /// Resolve a handle by id, then name key, then canonical root.
@@ -287,7 +301,8 @@ impl RegistryService {
         match handle {
             WorkspaceHandle::Id(id) => file
                 .find(id)
-                .map(|entry| hydrate(workspace_from_entry(entry)))
+                .map(|entry| self.hydrate_workspace(entry))
+                .transpose()?
                 .ok_or_else(|| RegistryError::NotFound {
                     what: "workspace",
                     id: id.to_string(),
@@ -301,7 +316,7 @@ impl RegistryService {
                     .collect();
                 let latest = matches
                     .iter()
-                    .max_by_key(|entry| entry.created_at)
+                    .max_by_key(|entry| entry.added_at)
                     .ok_or_else(|| RegistryError::NotFound {
                         what: "workspace",
                         id: name.clone(),
@@ -314,16 +329,14 @@ impl RegistryService {
                         "workspace name is not unique; using the most recently created"
                     );
                 }
-                Ok(hydrate(workspace_from_entry(latest)))
+                self.hydrate_workspace(latest)
             }
             WorkspaceHandle::Path(path) => {
                 let root = normalize_root(path)?;
-                let mut matches = file.workspaces.iter().filter(|entry| {
-                    entry
-                        .roots
-                        .iter()
-                        .any(|entry| Path::new(&entry.path) == root)
-                });
+                let mut matches = file
+                    .workspaces
+                    .iter()
+                    .filter(|entry| Path::new(&entry.path) == root);
                 let first = matches.next().ok_or_else(|| RegistryError::NotFound {
                     what: "workspace",
                     id: path.display().to_string(),
@@ -334,7 +347,7 @@ impl RegistryService {
                         detail: path.display().to_string(),
                     });
                 }
-                Ok(hydrate(workspace_from_entry(first)))
+                self.hydrate_workspace(first)
             }
         }
     }
@@ -373,18 +386,19 @@ impl RegistryService {
             page: Page {
                 items: page
                     .into_iter()
-                    .map(|(_, entry)| hydrate(workspace_from_entry(entry)))
-                    .collect(),
+                    .map(|(_, entry)| self.hydrate_workspace(entry))
+                    .collect::<Result<Vec<_>, _>>()?,
                 next_cursor,
                 has_more,
             },
         })
     }
 
-    /// Apply an update. Only a roots change bumps the generation.
-    pub(crate) fn workspace_update(
+    /// Rename a listed workspace display entry.
+    pub(crate) fn workspace_rename(
         &self,
-        req: UpdateWorkspace,
+        id: WorkspaceId,
+        name: String,
     ) -> Result<Workspace, RegistryError> {
         self.ensure_reconciled()?;
         let _writer = self.lock_writer();
@@ -392,68 +406,23 @@ impl RegistryService {
         let index = file
             .workspaces
             .iter()
-            .position(|entry| entry.workspace_id == req.id)
+            .position(|entry| entry.workspace_id == id)
             .ok_or_else(|| RegistryError::NotFound {
                 what: "workspace",
-                id: req.id.to_string(),
+                id: id.to_string(),
             })?;
-        if let Some(expected) = req.expected_generation
-            && expected != file.workspaces[index].generation
-        {
-            return Err(RegistryError::VersionConflict {
-                expected,
-                actual: file.workspaces[index].generation,
+        if name_taken(&file, &name_key(&name), Some(id.clone())) {
+            return Err(RegistryError::Conflict {
+                reason: "name_taken",
+                detail: name,
             });
         }
-
-        let mut workspace = workspace_from_entry(&file.workspaces[index]);
-        if req.roots.is_some() && self.is_internal_workspace(&workspace) {
-            return Err(internal_single_root_error());
-        }
-        if let Some(name) = req.name {
-            if name_taken(&file, &name_key(&name), Some(workspace.id.clone())) {
-                return Err(RegistryError::Conflict {
-                    reason: "name_taken",
-                    detail: name,
-                });
-            }
-            workspace.name = name;
-        }
-
-        if let Some(roots) = req.roots {
-            let normalized =
-                self.validate_roots(&file, workspace.id.clone(), &workspace.primary_root, &roots)?;
-            if normalized != workspace.roots {
-                workspace.roots = normalized;
-                workspace.generation =
-                    self.ensure_generation_for(workspace.id.clone(), &workspace.roots, self.now())?;
-            }
-        }
-
-        if let Some(default) = req.default_agent_id {
-            if let Some(agent) = &default
-                && !self.agent_exists(agent.clone())?
-            {
-                return Err(RegistryError::NotFound {
-                    what: "agent",
-                    id: agent.to_string(),
-                });
-            }
-            workspace.default_agent_id = default;
-        }
-
-        if let Some(trust) = req.trust {
-            workspace.trust = trust;
-        }
-
-        let entry = entry_from_workspace(&workspace);
-        if entry != file.workspaces[index] {
-            file.workspaces[index] = entry;
-            file.revision = file.next_revision();
-            self.save_workspace_list(&file)?;
-            self.project_logged(&file);
-        }
-        Ok(hydrate(workspace))
+        file.workspaces[index].name = name;
+        let entry = file.workspaces[index].clone();
+        file.revision = file.next_revision();
+        self.save_workspace_list(&file)?;
+        self.project_logged(&file);
+        self.hydrate_workspace(&entry)
     }
 
     /// Remove only the list entry. Generations, sessions, and data stay.
@@ -478,7 +447,7 @@ impl RegistryService {
         self.project_logged(&file);
         Ok(WorkspaceRemoved {
             workspace_id: id,
-            path: PathBuf::from(entry.primary_root),
+            path: PathBuf::from(entry.path),
         })
     }
 
@@ -530,8 +499,8 @@ impl RegistryService {
         let items = file
             .workspaces
             .iter()
-            .map(|entry| hydrate(workspace_from_entry(entry)))
-            .collect();
+            .map(|entry| self.hydrate_workspace(entry))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(WorkspacePage {
             revision: file.revision,
             page: Page {
@@ -548,152 +517,6 @@ impl RegistryService {
         if let Err(error) = self.project_workspace_list(file) {
             tracing::warn!(%error, "workspace projection failed; the list file is authoritative");
         }
-    }
-
-    fn workspace_add_root(
-        &self,
-        target: WorkspaceId,
-        req: &RegisterWorkspace,
-    ) -> Result<Workspace, RegistryError> {
-        let mut file = self.load_workspace_list()?;
-        let index = file
-            .workspaces
-            .iter()
-            .position(|entry| entry.workspace_id == target)
-            .ok_or_else(|| RegistryError::NotFound {
-                what: "workspace",
-                id: target.to_string(),
-            })?;
-        let mut workspace = workspace_from_entry(&file.workspaces[index]);
-        if self.is_internal_workspace(&workspace) {
-            return Err(internal_single_root_error());
-        }
-        let root = normalize_root(&req.path)?;
-        if rsia_core::permissions::is_internal_workspace_root(&root, &self.reserved_root) {
-            return Err(internal_single_root_error());
-        }
-        if root.starts_with(&self.reserved_root) {
-            return Err(RegistryError::PathEscaped {
-                path: root,
-                reason: "reserved_root",
-            });
-        }
-        if workspace.roots.iter().any(|entry| entry.path == root) {
-            return Ok(hydrate(workspace));
-        }
-        self.check_root_available(&file, &root, Some(target))?;
-        workspace.roots.push(WorkspaceRoot {
-            path: root,
-            mode: req.mode.unwrap_or(RootMode::Rw),
-            primary: false,
-        });
-        workspace.generation =
-            self.ensure_generation_for(workspace.id.clone(), &workspace.roots, self.now())?;
-        file.workspaces[index] = entry_from_workspace(&workspace);
-        file.revision = file.next_revision();
-        self.save_workspace_list(&file)?;
-        self.project_logged(&file);
-        Ok(hydrate(workspace))
-    }
-
-    fn validate_roots(
-        &self,
-        file: &rsia_protocol::WorkspaceListFile,
-        target: WorkspaceId,
-        primary_root: &Path,
-        roots: &[WorkspaceRoot],
-    ) -> Result<Vec<WorkspaceRoot>, RegistryError> {
-        let mut normalized: Vec<WorkspaceRoot> = Vec::with_capacity(roots.len());
-        for root in roots {
-            let path = normalize_root(&root.path)?;
-            if rsia_core::permissions::is_internal_workspace_root(&path, &self.reserved_root) {
-                return Err(internal_single_root_error());
-            }
-            if path.starts_with(&self.reserved_root) {
-                return Err(RegistryError::PathEscaped {
-                    path,
-                    reason: "reserved_root",
-                });
-            }
-            let entry = WorkspaceRoot {
-                path,
-                mode: root.mode,
-                primary: root.primary,
-            };
-            if !normalized
-                .iter()
-                .any(|existing| existing.path == entry.path)
-            {
-                normalized.push(entry);
-            }
-        }
-        if normalized.iter().filter(|root| root.primary).count() != 1 {
-            return Err(RegistryError::Validation {
-                field: "roots",
-                detail: "primary_root_missing".into(),
-            });
-        }
-        let primary = normalized
-            .iter()
-            .find(|root| root.primary)
-            .expect("exactly one primary root was checked above");
-        if primary.path != primary_root {
-            return Err(RegistryError::Validation {
-                field: "roots",
-                detail: "primary_root_changed".into(),
-            });
-        }
-        for (index, root) in normalized.iter().enumerate() {
-            for other in &normalized[index + 1..] {
-                if roots_overlap(&root.path, &other.path) {
-                    return Err(RegistryError::Conflict {
-                        reason: "root_overlap",
-                        detail: root.path.display().to_string(),
-                    });
-                }
-            }
-            self.check_root_available(file, &root.path, Some(target.clone()))?;
-        }
-        Ok(normalized)
-    }
-
-    /// Refuse a root that overlaps any listed workspace, except `target`.
-    pub(crate) fn check_root_available(
-        &self,
-        file: &rsia_protocol::WorkspaceListFile,
-        root: &Path,
-        except: Option<WorkspaceId>,
-    ) -> Result<(), RegistryError> {
-        for workspace in &file.workspaces {
-            if Some(&workspace.workspace_id) == except.as_ref() {
-                continue;
-            }
-            if workspace
-                .roots
-                .iter()
-                .any(|entry| roots_overlap(root, Path::new(&entry.path)))
-            {
-                return Err(RegistryError::Conflict {
-                    reason: "root_overlap",
-                    detail: root.display().to_string(),
-                });
-            }
-        }
-        Ok(())
-    }
-}
-
-/// The list entry form of a workspace.
-pub(crate) fn entry_from_workspace(workspace: &Workspace) -> WorkspaceEntry {
-    WorkspaceEntry {
-        workspace_id: workspace.id.clone(),
-        name: workspace.name.clone(),
-        primary_root: text(&workspace.primary_root),
-        roots: records_from_roots(&workspace.roots),
-        default_agent_id: workspace.default_agent_id.clone(),
-        generation: workspace.generation,
-        trust: workspace.trust,
-        created_at: workspace.created_at,
     }
 }
 
@@ -731,6 +554,7 @@ pub(crate) fn available_name(
 }
 
 /// The id a new workspace gets when the caller did not pass one.
+#[allow(dead_code)]
 fn default_workspace_id(primary_root: &Path) -> Result<WorkspaceId, RegistryError> {
     let leaf = path_leaf(primary_root);
     let candidate = WorkspaceId::suggest(&leaf).ok_or_else(|| RegistryError::Validation {

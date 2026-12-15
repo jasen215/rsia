@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The read-only deployment projection `rsia init` reads (spec 134).
 //!
 //! The tests sit in a `config_view` module so `cargo nextest run -p

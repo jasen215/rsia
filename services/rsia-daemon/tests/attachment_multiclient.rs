@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Multi-client attachment acceptance (feature 69, spec §7).
 //!
 //! These tests drive the real `session.attach` handler and commit events

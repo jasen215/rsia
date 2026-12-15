@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::tools::{validate_args, validate_call_args};
 use rsia_extension::ToolSpec;
 

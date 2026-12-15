@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The channel conversation vocabulary shared by every later adapter task
 //! (spec 110.2 group chat).
 

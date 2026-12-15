@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! OAuth refresh classification and token revocation (spec 137).
 //!
 //! A refresh posts the stored refresh token and classifies the response into a

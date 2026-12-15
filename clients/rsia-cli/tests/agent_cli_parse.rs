@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Parsing for `rsia agent ...` (spec 143.1 §3.1, §3.3).
 //!
 //! The helper keeps the words verbatim, so a quoted value with spaces

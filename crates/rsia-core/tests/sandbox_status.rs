@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::sandbox::status::view_of;
 use rsia_core::sandbox::{
     AttemptOutcome, BackendPreference, DimensionState, NetworkEgress, ProbeAttempt, ProbeReport,

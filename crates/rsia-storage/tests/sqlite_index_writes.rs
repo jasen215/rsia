@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! End-to-end coverage for the SQLite index write and query paths.
 //!
 //! Every durable append must land one row in `events_index`, and every message

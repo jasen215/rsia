@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Policy-carrying path classification (spec 268 §8).
 
 use std::path::PathBuf;

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Turn-start prefetch and freeze for model limits (spec 32.1 §3.6, §3.8).
 //!
 //! The fixture builds a real data root, index, registry, and turn-context
@@ -24,7 +25,7 @@ use rsia_core::domain::WorkspaceMode;
 use rsia_daemon::model_limits::ModelLimitsService;
 use rsia_daemon::turn_context::{TurnContextService, TurnStart, TurnStartOptions};
 use rsia_extension::{CredentialHandle, SeamFuture};
-use rsia_protocol::{AgentId, ClientId, RootMode, SessionId, TurnId};
+use rsia_protocol::{AgentId, ClientId, SessionId, TurnId};
 use rsia_provider::OpenAiCompatibleProvider;
 use rsia_provider::catalog::{CatalogOutcome, ModelCatalog};
 use rsia_provider::diagnostics::NoDiagnostics;
@@ -250,11 +251,7 @@ max_output_tokens = 8192
     let workspace = registry
         .register_workspace(RegisterWorkspace {
             path: project.path().to_path_buf(),
-            to: None,
-            id: None,
             name: None,
-            mode: Some(RootMode::Rw),
-            trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
         })
         .expect("workspace");
     let session = registry

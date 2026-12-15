@@ -81,6 +81,15 @@ pub struct Workspace {
     pub missing: bool,
 }
 
+/// A directory-derived workspace identity and its immutable generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceIdentity {
+    pub id: WorkspaceId,
+    pub primary_root: PathBuf,
+    pub generation: u64,
+    pub created_at: Timestamp,
+}
+
 /// A workspace discovered from a working directory without a registry row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EphemeralWorkspace {

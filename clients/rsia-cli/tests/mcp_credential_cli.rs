@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia mcp set-key|clear-key|logout` (specs 33.5 and 33.6).
 //!
 //! Credential writes are daemon methods only: every case drives the real

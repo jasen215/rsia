@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Shift+Enter degradation notes.
 
 use rsia_tui::NewlineSupport;

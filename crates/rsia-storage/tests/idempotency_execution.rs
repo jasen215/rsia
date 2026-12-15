@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use std::cell::Cell;
 
 use rsia_protocol::{AgentId, ErrorCode, IdempotencyKey, Timestamp};

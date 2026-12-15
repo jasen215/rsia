@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! End-to-end coverage for the turn context store (spec 37 AC-4, AC-25, AC-30).
 //!
 //! A saved context is three artifacts: blobs, a payload file, and a row. These

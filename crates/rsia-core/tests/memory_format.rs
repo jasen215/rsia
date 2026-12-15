@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The workspace memory line grammar and snapshot parsing (spec 34.2 §3.3).
 
 use rsia_core::context::estimate_tokens;

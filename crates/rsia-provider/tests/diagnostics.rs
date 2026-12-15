@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Redacted provider diagnostics (spec 32 rule 27; AC-3).
 
 use std::sync::Arc;

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The local shell card renders output safely (spec 147 AC-10 render half).
 
 mod support;

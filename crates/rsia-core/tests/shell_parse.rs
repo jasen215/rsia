@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Quote-aware command lexer tests (spec 52 rule 6).
 
 mod support;

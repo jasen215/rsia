@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The p37 hash golden (spec 37 AC-29, rule 15).
 //!
 //! The fixture names every input that decides the four frozen hashes. Both the

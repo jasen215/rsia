@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Long-session replay for append-only history (spec 35.1 AC-9, AC-10).
 //!
 //! The committed regression is synthetic: a goal followed by 120 turns of

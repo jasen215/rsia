@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::config::{ConfigError, TuiTheme, load_deployment};
 
 fn error_of(text: &str) -> ConfigError {

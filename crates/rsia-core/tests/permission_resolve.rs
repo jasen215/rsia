@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Resolver ordering (spec 45.2 §3.3), one branch per test.
 
 use std::path::{Path, PathBuf};

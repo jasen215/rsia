@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The daemon's active-turn registry (p39 turn cancel and budget abort).
 //!
 //! [`ActiveTurnRegistry`] keeps one entry per session while a turn runs, so

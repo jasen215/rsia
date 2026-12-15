@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Process acceptance for protocol routing, the version gate, oversized
 //! frames, and the connection ceiling.
 //!
@@ -25,7 +26,7 @@ fn ac4_out_of_catalog_is_minus_32601_and_unwired_is_1035() {
     let socket = paths(&temp).socket;
     let _daemon = spawn_ready(temp.path(), &socket);
 
-    let unknown = call(&socket, "workspace.rename", json!({}));
+    let unknown = call(&socket, "agent.rename", json!({}));
     assert_eq!(
         error_code(&unknown),
         -32601,

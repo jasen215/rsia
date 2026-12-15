@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! End-to-end pipeline test (spec 34): assemble a context request, run the
 //! real contributors plus a test-local safety/base pair, and pin the byte
 //! output and cross-module seams (AC-1, AC-2, AC-10, AC-12, AC-19, AC-20,

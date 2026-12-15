@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Classification of truncated and empty completions (spec 38.1 §3.2, §3.3).
 
 use rsia_core::turn::{

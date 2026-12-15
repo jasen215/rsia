@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Approvals are bound to the execution backend and the exact request.
 
 mod support;

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `config.models` catalogue rules (spec 60.1 §3.6).
 
 use rsia_core::config::{AgentConfig, DeploymentConfig, PublicationSnapshot};
@@ -51,6 +52,7 @@ fn agent(model: Option<serde_json::Value>) -> AgentConfig {
         name: "Test".to_owned(),
         workspace_mode: WorkspaceMode::Follow,
         default_workspace_id: None,
+        default_workspace: None,
         default_preset_id: None,
         allowed_preset_ids: Vec::new(),
         model: model.map(|model| serde_json::from_value(model).unwrap()),

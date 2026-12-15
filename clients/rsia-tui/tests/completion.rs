@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The pure command-token completion helper.
 
 use rsia_tui::{Editor, apply_editor_completion};

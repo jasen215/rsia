@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Approval selection: focus, one-press decisions, the debounce and close
 //! guards, and `approval.respond` (spec 60.16, 45.2 §3.6).
 

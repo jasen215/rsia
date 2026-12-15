@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The host executor: argv-first launching, inherited environment, stdin
 //! null, deadline, cancellation, and process-group termination.
 

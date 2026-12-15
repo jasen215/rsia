@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Acceptance suite for p61 (spec 61 §7, AC-1..AC-16).
 //!
 //! The TUI never matches `tool.call` / `tool.result`: AC-1 feeds the shared

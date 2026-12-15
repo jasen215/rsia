@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Property-style invariants over the output pipeline (spec 46).
 //!
 //! These are not golden cases. They walk a deterministic matrix of budgets,

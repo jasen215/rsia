@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p45 acceptance for the fixed pre-approval order (spec 45 §5): estop, turn
 //! budget, limits, capabilities, paths, preconditions, then approval.
 

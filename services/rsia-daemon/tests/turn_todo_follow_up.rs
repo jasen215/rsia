@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Follow-up pokes delivered as synthetic Turns (spec 57 rules 9-13).
 //!
 //! These tests drive the real method layer and the real turn loop: a

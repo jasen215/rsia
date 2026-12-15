@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::context::goal::{PIN_FRAME, PinRender, branch_history, derive_goal, history_pin};
 use rsia_protocol::{
     ContentBlock, ContextForm, Event, EventId, MessageId, MessageRole, MessageSource, SessionEvent,

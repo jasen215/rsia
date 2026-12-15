@@ -39,9 +39,33 @@ impl Registry for RegistryService {
     fn register_workspace(&self, req: RegisterWorkspace) -> Result<Workspace, RegistryError> {
         self.workspace_register(req)
     }
+    fn update_workspace(&self, req: UpdateWorkspace) -> Result<Workspace, RegistryError> {
+        self.workspace_update(req)
+    }
 
     fn get_workspace(&self, id: WorkspaceId) -> Result<Workspace, RegistryError> {
         self.workspace_get(id)
+    }
+    fn resolve_workspace_identity(
+        &self,
+        cwd: &std::path::Path,
+    ) -> Result<rsia_core::domain::WorkspaceIdentity, RegistryError> {
+        self.workspace_identity(cwd)
+    }
+
+    fn get_workspace_trust(
+        &self,
+        id: &WorkspaceId,
+    ) -> Result<Option<rsia_protocol::WorkspaceTrust>, RegistryError> {
+        self.workspace_trust_get(id)
+    }
+
+    fn set_workspace_trust(
+        &self,
+        id: &WorkspaceId,
+        trust: rsia_protocol::WorkspaceTrust,
+    ) -> Result<Option<rsia_protocol::WorkspaceTrust>, RegistryError> {
+        self.workspace_trust_set(id, trust)
     }
 
     fn is_workspace_listed(&self, id: WorkspaceId) -> Result<bool, RegistryError> {
@@ -60,8 +84,8 @@ impl Registry for RegistryService {
         self.workspace_list(cursor, limit)
     }
 
-    fn update_workspace(&self, req: UpdateWorkspace) -> Result<Workspace, RegistryError> {
-        self.workspace_update(req)
+    fn rename_workspace(&self, id: WorkspaceId, name: String) -> Result<Workspace, RegistryError> {
+        self.workspace_rename(id, name)
     }
 
     fn remove_workspace(&self, id: WorkspaceId) -> Result<WorkspaceRemoved, RegistryError> {

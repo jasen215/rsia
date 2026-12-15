@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::sandbox::classify::Classified;
 use rsia_core::sandbox::{
     AttemptOutcome, BackendPreference, ContainerSignals, DimensionState, Launcher, LauncherKind,

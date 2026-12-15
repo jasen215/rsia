@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `fs.read` execution and its `file_reads` side effect (spec 49 §3).
 
 mod support;

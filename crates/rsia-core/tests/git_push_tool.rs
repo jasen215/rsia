@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `git.push` execution against local bare repositories (spec 258 §3.4).
 
 mod support;

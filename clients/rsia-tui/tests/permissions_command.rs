@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `/permissions` renders rules and sends the exact list/add/revoke requests.
 
 mod support;

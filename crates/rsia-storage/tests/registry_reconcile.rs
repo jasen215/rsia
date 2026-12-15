@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Reconcile rebuilds workspace rows and reports unbound sessions; it never
 //! touches agent rows, which come from the published deployment
 //! (spec 26 §3.1; spec 28.2 §3.3).
@@ -18,11 +19,7 @@ fn register(service: &RegistryService) -> rsia_core::domain::Workspace {
     service
         .register_workspace(RegisterWorkspace {
             path: project.path().to_path_buf(),
-            to: None,
-            id: None,
             name: None,
-            mode: None,
-            trust: None,
         })
         .expect("register")
 }

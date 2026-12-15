@@ -7,7 +7,10 @@ use rsia_client::permissions::PermissionsRequest;
 use rsia_protocol::{AddDirParams, AgentId};
 
 use super::global::GlobalArgs;
-use super::{AgentCommand, ChannelCommand, CronCommand, GoalCommand, WorkspaceCommand};
+use super::{
+    AgentCommand, ChannelCommand, CronCommand, GoalCommand, TrustCommand, WorkspaceCommand,
+    WriteAuthCommand,
+};
 
 /// One parsed command.
 ///
@@ -93,6 +96,12 @@ pub enum Command {
     /// manage registered workspaces
     #[command(skip)]
     Workspace(WorkspaceCommand),
+    /// inspect or set workspace trust
+    #[command(skip)]
+    Trust(TrustCommand),
+    /// grant, inspect, or revoke workspace write authorization
+    #[command(skip)]
+    WriteAuth(WriteAuthCommand),
     /// create an Agent or list Agents
     #[command(skip)]
     Agent(AgentCommand),
@@ -202,6 +211,8 @@ impl Command {
                 connection: slot, ..
             } => *slot = connection,
             Self::Workspace(_)
+            | Self::Trust(_)
+            | Self::WriteAuth(_)
             | Self::Agent(_)
             | Self::Channel { .. }
             | Self::Cron { .. }

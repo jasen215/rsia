@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia agent create` against a fake daemon (spec 143.1).
 //!
 //! Every test writes the authored `config.toml` under the fake daemon's root,
@@ -130,7 +131,7 @@ fn workspace(handle: &str, name: &str, root: &str) -> Value {
     json!({
         "handle": handle,
         "name": name,
-        "roots": [{ "path": root, "mode": "rw", "primary": true }],
+        "path": root,
     })
 }
 
@@ -223,7 +224,7 @@ async fn create_with_workspace_writes_the_bot_skeleton() {
 
     let content = applied_content(&running);
     assert!(
-        content.contains("default_workspace_id = \"ws-home\""),
+        content.contains("default_workspace = \"/home/user/project\""),
         "{content}"
     );
     assert!(content.contains("[channels.feishu.scout]"), "{content}");

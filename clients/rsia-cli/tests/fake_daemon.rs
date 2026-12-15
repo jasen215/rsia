@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Smoke tests for the scriptable fake daemon test harness (spec 41).
 
 #![cfg(unix)]

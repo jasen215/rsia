@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! End-to-end coverage for rebuilding the SQLite index from the JSONL logs.
 //!
 //! Rebuild is the recovery path: it reconstructs `events_index` and

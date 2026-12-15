@@ -48,6 +48,7 @@ pub fn agent_config(name: &str) -> AgentConfig {
     AgentConfig {
         name: name.to_owned(),
         workspace_mode: WorkspaceMode::Fixed,
+        default_workspace: None,
         default_workspace_id: None,
         default_preset_id: None,
         allowed_preset_ids: Vec::new(),
@@ -95,6 +96,7 @@ fn projected(registry: &RegistryService) -> BTreeMap<AgentId, AgentConfig> {
             let config = AgentConfig {
                 name: agent.name,
                 workspace_mode: agent.workspace_mode,
+                default_workspace: None,
                 default_workspace_id: agent.default_workspace_id,
                 default_preset_id: agent.default_preset_id,
                 allowed_preset_ids: agent.allowed_preset_ids,

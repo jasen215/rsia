@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `/trust` reads the current workspace trust and writes it through the
 //! existing `workspace.update` path (spec 249).
 

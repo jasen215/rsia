@@ -32,7 +32,9 @@ use crate::commands::agent_content::{
     AgentTable, derive_bot_id, feishu_bot_ids, feishu_master_enabled, placeholder_secret_ref,
     unique_bot_id, with_agent_table, with_bot_skeleton,
 };
-use crate::commands::agent_workspace::{fetch_workspaces, resolve_workspace};
+use crate::commands::agent_workspace::{
+    fetch_workspaces, resolve_workspace, resolve_workspace_binding,
+};
 use crate::commands::client::connect_one_shot;
 use crate::commands::deployment::{self, Authored};
 use crate::commands::envelope::{CliError, failure_envelope, success_envelope, write_json};
@@ -236,7 +238,7 @@ async fn create(options: AgentCreateOptions) -> Result<(), CliError> {
     let resolved = match &options.workspace {
         Some(raw) => {
             let items = fetch_workspaces(&client).await?;
-            Some(resolve_workspace(&items, raw)?)
+            Some(resolve_workspace_binding(&items, raw)?)
         }
         None => None,
     };
@@ -268,12 +270,13 @@ async fn create(options: AgentCreateOptions) -> Result<(), CliError> {
         agent_id: &options.id,
         name: options.name.as_deref(),
         workspace_mode: "follow",
-        default_workspace_id: resolved.as_ref(),
+        default_workspace_id: None,
+        default_workspace: resolved.as_ref().map(|(_, path)| path.as_str()),
         preset_id: &preset,
         model,
     };
     let mut candidate = with_agent_table(&text, &table)?;
-    if let (Some(workspace_id), Some(bot_id)) = (&resolved, &bot_id) {
+    if let (Some((workspace_id, _)), Some(bot_id)) = (&resolved, &bot_id) {
         candidate = with_bot_skeleton(&candidate, bot_id, &options.id, workspace_id)?;
     }
 
@@ -290,7 +293,7 @@ async fn create(options: AgentCreateOptions) -> Result<(), CliError> {
     // 11. Render.
     let created = Created {
         agent_id: options.id,
-        workspace_id: resolved,
+        workspace_id: resolved.map(|(id, _)| id),
         bot_id,
         generation: view.generation,
         config_path: std::path::absolute(&path).unwrap_or(path),

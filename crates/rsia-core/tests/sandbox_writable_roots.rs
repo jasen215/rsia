@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The effective writable-root snapshot (spec 274).
 
 use std::path::{Path, PathBuf};

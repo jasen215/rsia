@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Deployment model aliases (spec 148 §3.1-§3.5).
 
 use std::collections::BTreeMap;

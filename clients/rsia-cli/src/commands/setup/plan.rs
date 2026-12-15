@@ -799,19 +799,10 @@ fn workspace_step(input: &PlanInputs<'_>) -> SetupStep {
             // The daemon registers canonicalized roots (`/var` is a symlink to
             // `/private/var` on macOS), so compare canonical forms on both
             // sides; a raw flag path would never match its own registration.
-            else {
-                let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-                if input
-                    .local
-                    .catalog
-                    .by_root(&canonical)
-                    .iter()
-                    .any(|entry| entry.primary_root == canonical)
-                {
-                    StepStatus::Satisfied
-                } else {
-                    StepStatus::Missing
-                }
+            else if path.is_dir() {
+                StepStatus::Satisfied
+            } else {
+                StepStatus::Missing
             }
         }
     };
@@ -1141,22 +1132,19 @@ mod tests {
         }
     }
 
-    fn catalog_with(primary_root: &str, default_agent_id: Option<AgentId>) -> Catalog {
+    fn catalog_with(primary_root: &str, _default_agent_id: Option<AgentId>) -> Catalog {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join("workspaces")).expect("workspace directory");
         std::fs::write(
             dir.path().join("workspaces/workspace_list.json"),
             serde_json::json!({
-                "version": 1,
+                "version": 2,
                 "revision": 1,
                 "workspaces": [{
                     "workspace_id": WORKSPACE,
                     "name": "project",
-                    "primary_root": primary_root,
-                    "roots": [{ "path": primary_root, "mode": "rw", "primary": true }],
-                    "default_agent_id": default_agent_id,
-                    "generation": 1,
-                    "created_at": 0
+                    "path": primary_root,
+                    "added_at": 0
                 }]
             })
             .to_string(),
@@ -1241,7 +1229,7 @@ mod tests {
         let local = LocalState {
             deployment: Some(deployment("moonshot", MODEL, Some("keychain:moonshot"))),
             agents: vec![agent_document()],
-            catalog: catalog_with("/tmp/project", Some(agent_id())),
+            catalog: catalog_with("/tmp", Some(agent_id())),
             ..LocalState::default()
         };
         let selection = Selection {
@@ -1249,7 +1237,7 @@ mod tests {
             model: ValuePick::Existing(MODEL.into()),
             base_url: ValuePick::Existing(BASE_URL.into()),
             secret_ref: ValuePick::Existing("keychain:moonshot".into()),
-            workspace: ValuePick::Existing(PathBuf::from("/tmp/project")),
+            workspace: ValuePick::Existing(PathBuf::from("/tmp")),
             agent_name: ValuePick::Existing("Scout".into()),
             agent_id: ValuePick::Existing(agent_id()),
             preset: ValuePick::Default(PresetId::standard()),

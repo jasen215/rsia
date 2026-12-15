@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Transcript rebuild and submit recovery across a reconnect (spec 60.8).
 
 mod support;

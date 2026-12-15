@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_protocol::methods::NotificationSpec;
 use rsia_protocol::ui_page::{
     TODO_NOTIFICATION_MAX_BYTES, TODO_NOTIFICATION_MAX_ITEMS, todo_notification_payload,

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! One test per acceptance criterion in spec 18 §7.
 
 mod support;

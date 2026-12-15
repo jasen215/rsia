@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The `WorkspaceMemory` snapshot segment (spec 128 §3.3, §3.4).
 
 use std::sync::Arc;

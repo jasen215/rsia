@@ -59,36 +59,41 @@ pub fn resolve_handle_with(
     raw: &str,
     home: Option<&Path>,
 ) -> Result<WorkspaceId, ResolutionError> {
-    if let Ok(id) = WorkspaceId::parse_user(raw)
-        && let Some(entry) = catalog.get(id)
-    {
-        return Ok(entry.id.clone());
-    }
+    resolve_handle_in(catalog, raw, None, home)
+}
 
-    let names = catalog.by_name(raw);
-    if let Some(entry) = newest(&names) {
-        if names.len() > 1 {
-            eprintln!(
-                "warning: {} workspaces are named {raw:?}; using {}",
-                names.len(),
-                entry.id
-            );
-        }
-        return Ok(entry.id.clone());
+/// Resolve a handle with optional `cwd` (for relative paths) and injected home directory.
+///
+/// Priority: ID first, then path (without requiring catalog admission), then unique display name.
+///
+/// # Errors
+///
+/// [`ResolutionError`] when the path is invalid/missing/not a directory, the name matches
+/// no workspace or matches multiple workspaces.
+pub fn resolve_handle_in(
+    catalog: &Catalog,
+    raw: &str,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+) -> Result<WorkspaceId, ResolutionError> {
+    if let Ok(id) = WorkspaceId::parse_user(raw) {
+        return Ok(id);
     }
 
     if looks_like_path(raw) {
-        return resolve_path(catalog, PathBuf::from(raw), home);
+        return resolve_path(catalog, PathBuf::from(raw), cwd, home);
     }
-    Err(ResolutionError::UnknownHandle {
-        handle: raw.to_string(),
-    })
-}
 
-fn newest<'a>(
-    entries: &[&'a super::catalog::CatalogEntry],
-) -> Option<&'a super::catalog::CatalogEntry> {
-    entries.iter().copied().max_by_key(|entry| entry.created_at)
+    let names = catalog.by_name(raw);
+    match names.as_slice() {
+        [entry] => Ok(entry.id.clone()),
+        [] => Err(ResolutionError::UnknownHandle {
+            handle: raw.to_string(),
+        }),
+        _ => Err(ResolutionError::AmbiguousHandle {
+            handle: raw.to_string(),
+        }),
+    }
 }
 
 fn looks_like_path(raw: &str) -> bool {
@@ -103,23 +108,42 @@ fn looks_like_path(raw: &str) -> bool {
 fn resolve_path(
     catalog: &Catalog,
     path: PathBuf,
+    cwd: Option<&Path>,
     home: Option<&Path>,
 ) -> Result<WorkspaceId, ResolutionError> {
     let expanded = expand_home(&path, home)?;
-    if !expanded.is_absolute() {
+    let candidate = if expanded.is_relative() {
+        match cwd {
+            Some(base) => base.join(&expanded),
+            None => {
+                return Err(ResolutionError::InvalidPath {
+                    path,
+                    reason: "not_absolute",
+                });
+            }
+        }
+    } else {
+        expanded
+    };
+    let canonical =
+        std::fs::canonicalize(&candidate).map_err(|error| ResolutionError::InvalidPath {
+            path: candidate.clone(),
+            reason: if error.kind() == std::io::ErrorKind::NotFound {
+                "not_found"
+            } else {
+                "unreadable"
+            },
+        })?;
+    if !canonical.is_dir() {
         return Err(ResolutionError::InvalidPath {
-            path,
-            reason: "not_absolute",
+            path: canonical,
+            reason: "not_dir",
         });
     }
-    let canonical =
-        std::fs::canonicalize(&expanded).map_err(|_| ResolutionError::UnregisteredPath {
-            path: expanded.clone(),
-        })?;
     let matches = catalog.by_root(&canonical);
     match matches.as_slice() {
         [entry] => Ok(entry.id.clone()),
-        [] => Err(ResolutionError::UnregisteredPath { path: canonical }),
+        [] => Ok(WorkspaceId::ephemeral(&canonical.to_string_lossy())),
         _ => Err(ResolutionError::AmbiguousHandle {
             handle: canonical.display().to_string(),
         }),

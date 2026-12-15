@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Rebuilding a missing `sessions` row from its log header (spec 27.2 §3.2).
 
 mod support;

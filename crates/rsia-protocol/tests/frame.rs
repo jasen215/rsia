@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Frame codec acceptance tests (feature 13 AC-7 to AC-9).
 
 use rsia_protocol::frame::{

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p53 acceptance for the model-visible policy context and the high-risk
 //! audit event (spec 53 §4.4, §4.5).
 //!

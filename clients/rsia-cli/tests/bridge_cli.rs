@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia __sandbox-bridge`: the hidden supervisor a bridged bubblewrap
 //! execution runs under (spec 139.2).
 //!

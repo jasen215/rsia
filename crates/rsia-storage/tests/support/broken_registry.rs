@@ -15,8 +15,8 @@ use rsia_protocol::{
 };
 use rsia_storage::registry::{
     CreateSession, CreateSubagentSession, ReconcileReport, RegisterWorkspace, Registry,
-    RegistryError, RegistryService, ReorderWorkspaces, SandboxSnapshotSource, UpdateWorkspace,
-    WorkspacePage, WorkspaceRemoved,
+    RegistryError, RegistryService, ReorderWorkspaces, SandboxSnapshotSource, WorkspacePage,
+    WorkspaceRemoved,
 };
 
 /// Behaves like `inner` except that `get_agent` reports a storage failure,
@@ -32,6 +32,12 @@ impl BrokenRegistry {
 }
 
 impl Registry for BrokenRegistry {
+    fn update_workspace(
+        &self,
+        req: rsia_storage::registry::UpdateWorkspace,
+    ) -> Result<rsia_core::domain::Workspace, RegistryError> {
+        self.inner.update_workspace(req)
+    }
     fn project_agents(&self, agents: &BTreeMap<AgentId, AgentConfig>) -> Result<(), RegistryError> {
         self.inner.project_agents(agents)
     }
@@ -53,6 +59,25 @@ impl Registry for BrokenRegistry {
     fn get_workspace(&self, id: WorkspaceId) -> Result<Workspace, RegistryError> {
         self.inner.get_workspace(id)
     }
+    fn resolve_workspace_identity(
+        &self,
+        cwd: &std::path::Path,
+    ) -> Result<rsia_core::domain::WorkspaceIdentity, RegistryError> {
+        self.inner.resolve_workspace_identity(cwd)
+    }
+    fn get_workspace_trust(
+        &self,
+        id: &WorkspaceId,
+    ) -> Result<Option<rsia_protocol::WorkspaceTrust>, RegistryError> {
+        self.inner.get_workspace_trust(id)
+    }
+    fn set_workspace_trust(
+        &self,
+        id: &WorkspaceId,
+        trust: rsia_protocol::WorkspaceTrust,
+    ) -> Result<Option<rsia_protocol::WorkspaceTrust>, RegistryError> {
+        self.inner.set_workspace_trust(id, trust)
+    }
     fn is_workspace_listed(&self, id: WorkspaceId) -> Result<bool, RegistryError> {
         self.inner.is_workspace_listed(id)
     }
@@ -66,8 +91,8 @@ impl Registry for BrokenRegistry {
     ) -> Result<WorkspacePage, RegistryError> {
         self.inner.list_workspaces(cursor, limit)
     }
-    fn update_workspace(&self, req: UpdateWorkspace) -> Result<Workspace, RegistryError> {
-        self.inner.update_workspace(req)
+    fn rename_workspace(&self, id: WorkspaceId, name: String) -> Result<Workspace, RegistryError> {
+        self.inner.rename_workspace(id, name)
     }
     fn remove_workspace(&self, id: WorkspaceId) -> Result<WorkspaceRemoved, RegistryError> {
         self.inner.remove_workspace(id)

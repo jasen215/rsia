@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Clap usage errors are printed by clap and exit 2 (spec 41.13).
 //!
 //! Only semantic refusals (`approvals`, the separator guard, the old
@@ -91,7 +92,7 @@ fn an_error_before_help_is_clap_direct() {
 fn a_missing_flag_value_is_clap_direct() {
     for args in [
         &["init", "--workspace-root"][..],
-        &["workspace", "update", "proj", "--workspace-root"][..],
+        &["workspace", "add", "--name"][..],
         &[
             "channel",
             "approve",

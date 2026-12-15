@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The assignment rule meets real credential names (spec 46.1 §4.4, AC-1/AC-3/AC-4).
 //!
 //! `POSITIVES` and `NEGATIVES` are the spec's fixture tables copied verbatim.

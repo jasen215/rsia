@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_protocol::{
     ConfigModelsParams, EffortSourceView, ErrorCode, Method, ModelCatalogView, ModelChoiceView,
     ModelSourceView, Params, SessionEffortParams, SessionId, SessionModelParams, validate_params,

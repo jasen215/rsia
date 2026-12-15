@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Route identity and the v2 model-limit cache document (spec 32.1 §3.8).
 
 use std::collections::BTreeMap;

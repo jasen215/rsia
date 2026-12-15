@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The eight `cron.*` protocol methods (spec 130 §3.3).
 //!
 //! Every case drives the production router, so a method that is missing from

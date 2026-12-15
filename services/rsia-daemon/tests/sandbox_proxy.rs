@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The loopback proxy refuses and forwards exactly what the policy says
 //! (spec 139.1).
 

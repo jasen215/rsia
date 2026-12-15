@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The unified panel's key contract at the TUI boundary (spec 60.18).
 //!
 //! An info panel owns input through the picker layer, but it is read-only:

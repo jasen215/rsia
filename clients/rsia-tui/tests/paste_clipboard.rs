@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Clipboard attachment paste end to end (spec 70.1).
 //!
 //! Every test injects a fake [`ClipboardReader`], so none of them touch the

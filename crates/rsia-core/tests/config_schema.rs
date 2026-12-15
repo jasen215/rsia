@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The typed config schema and its wire spellings (spec 28 §3, AC-1/AC-21).
 
 use rsia_core::config::{

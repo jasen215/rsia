@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Acceptance suite for p150: `/model <alias>` switches the session model
 //! through the daemon's alias table without a catalogue request.
 

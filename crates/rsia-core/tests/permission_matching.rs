@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Rule matching and ranking (spec 45.2 §3.3).
 //!
 //! Every logical test path is mapped into one canonical temporary directory so

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The goal round driver end to end (spec 144 §3.4).
 //!
 //! These tests drive the real method layer, the real turn loop, and the real

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Acceptance suite for p60.1 local slash commands and the Enter dispatch
 //! point. Query-backed commands are unavailable until a later task.
 

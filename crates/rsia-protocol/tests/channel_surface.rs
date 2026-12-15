@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The channel protocol surface: identifiers, reserved ids, error code, the
 //! six frozen methods, and the two whitelisted views.
 

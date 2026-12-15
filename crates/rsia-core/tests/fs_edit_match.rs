@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! BOM- and EOL-aware exact replacement for `fs.edit` (spec 50).
 
 use rsia_core::tools::fs::write::apply_edit;

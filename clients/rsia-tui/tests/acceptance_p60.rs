@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Acceptance suite for p60 (spec 60 §7, AC-1..AC-14).
 //!
 //! Every test names the AC it proves. Process-level behavior runs against the

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_storage::{MIGRATIONS, SCHEMA_VERSION, SqliteIndex};
 
 #[test]

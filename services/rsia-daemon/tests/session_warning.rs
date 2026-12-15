@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p59 §3.5/§5 rule 7: threshold dedupe keyed by (session, dimension).
 
 use rsia_core::turn::{BudgetWarning, SessionBudgetDimension};

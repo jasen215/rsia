@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::tools::output::{default_policy, effective_max_bytes, process};
 use rsia_extension::tool::output::*;
 

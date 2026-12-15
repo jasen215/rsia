@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p37 acceptance sweep for the immutable turn context and its build pipeline
 //! (spec 37 rules 5, 6, 8, 14).
 //!

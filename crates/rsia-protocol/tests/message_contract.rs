@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_protocol::{
     BlobRef, ContentBlock, ContextForm, MessageId, MessageRole, MessageSource, SessionMessage,
     Timestamp, ToolCallId,

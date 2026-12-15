@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Executable host SSH contracts against a local sshd (spec 259 §10).
 
 mod support;

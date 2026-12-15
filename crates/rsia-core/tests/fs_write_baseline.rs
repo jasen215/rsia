@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Read-baseline gate and post-write baseline record for `fs.write` (spec 50 §4).
 
 mod support;

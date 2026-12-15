@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Startup recovery closes a turn the previous process left open (spec 38 §3,
 //! AC-5 and AC-13).
 //!

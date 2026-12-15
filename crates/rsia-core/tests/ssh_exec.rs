@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `ssh.exec` acceptance against a local sshd (spec 263 §5).
 
 mod support;

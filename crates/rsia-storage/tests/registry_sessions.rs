@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Session create, list, archive, and restore (spec 26 §3.2 rules 11-12, 16;
 //! plan Task 9).
 
@@ -44,11 +45,7 @@ fn fixture() -> Fixture {
     let workspace = service
         .register_workspace(RegisterWorkspace {
             path: project.path().to_path_buf(),
-            to: None,
-            id: None,
             name: None,
-            mode: None,
-            trust: None,
         })
         .expect("workspace");
     Fixture {

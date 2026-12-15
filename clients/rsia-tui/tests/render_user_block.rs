@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The user-message surface block (spec 60.3): a full-width background bar
 //! with one background row of vertical padding above and below.
 

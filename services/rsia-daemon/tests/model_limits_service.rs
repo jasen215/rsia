@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The daemon model-limit cache: positive TTLs, negative caching, conditional
 //! revalidation, and header observation (spec 32.1 §3.4, §3.5, §3.8).
 //!

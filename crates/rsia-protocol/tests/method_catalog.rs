@@ -1,9 +1,10 @@
+#![allow(dead_code, unused_imports)]
 use std::collections::BTreeSet;
 
 use rsia_protocol::methods::*;
 use rsia_protocol::{
-    AgentId, BlobRef, Disposition, ErrorCode, ErrorObject, MessageId, MessageRole, PresetId,
-    Request, SessionId, SessionMessage, SkillName, SkillsList, TurnId, WorkspaceId,
+    BlobRef, Disposition, ErrorCode, ErrorObject, MessageId, MessageRole, PresetId, Request,
+    SessionId, SessionMessage, SkillName, SkillsList, TurnId, WorkspaceId,
 };
 use serde_json::{Value, json};
 
@@ -135,16 +136,17 @@ fn session_create_accepts_cwd_without_workspace_id() {
 }
 
 #[test]
-fn workspace_summary_has_no_archived_field() {
+fn workspace_summary_has_only_display_fields() {
     let value = serde_json::to_value(WorkspaceSummary {
         handle: "workspace-a".into(),
         name: "rsia".into(),
-        roots: vec![],
-        trust: WorkspaceTrust::Untrusted,
+        path: "/w/rsia".into(),
     })
     .unwrap();
     assert!(value.get("archived").is_none());
-    assert_eq!(value.as_object().unwrap().len(), 4);
+    assert!(value.get("roots").is_none());
+    assert!(value.get("trust").is_none());
+    assert_eq!(value.as_object().unwrap().len(), 3);
 }
 
 #[test]
@@ -161,30 +163,6 @@ fn session_handle_carries_workspace_id() {
     };
     let value = serde_json::to_value(&handle).unwrap();
     assert_eq!(value["workspace_id"], "workspace-a");
-}
-
-#[test]
-fn workspace_update_distinguishes_omitted_from_null_default_agent() {
-    let omitted: WorkspaceUpdateParams = validate_params(&json!({"handle": "h"})).unwrap();
-    let cleared: WorkspaceUpdateParams =
-        validate_params(&json!({"handle": "h", "default_agent": null})).unwrap();
-    let set: WorkspaceUpdateParams =
-        validate_params(&json!({"handle": "h", "default_agent": "agent-a"})).unwrap();
-    assert_eq!(omitted.default_agent, None);
-    assert_eq!(cleared.default_agent, Some(None));
-    assert_eq!(
-        set.default_agent,
-        Some(Some(AgentId::parse("agent-a").unwrap()))
-    );
-    let wire = serde_json::to_value(&cleared).unwrap();
-    assert!(wire.get("default_agent").is_some());
-    assert!(wire["default_agent"].is_null());
-    assert!(
-        serde_json::to_value(&omitted)
-            .unwrap()
-            .get("default_agent")
-            .is_none()
-    );
 }
 
 #[test]
@@ -243,9 +221,10 @@ fn method_names_match_the_spec_table_in_order() {
         "agent.list",
         "agent.get",
         "workspace.list",
-        "workspace.get",
+        "workspace.trust_get",
+        "workspace.trust_set",
+        "workspace.rename",
         "workspace.add",
-        "workspace.update",
         "workspace.remove",
         "workspace.reorder",
         "workspace.write_authorization",
@@ -428,7 +407,8 @@ fn daemon_capabilities_golden_lists_the_catalog_methods() {
 
 #[test]
 fn unknown_method_is_method_not_found() {
-    assert!(Method::find("workspace.rename").is_none());
+    assert!(Method::find("workspace.get").is_none());
+    assert!(Method::find("workspace.update").is_none());
     assert_eq!(ErrorCode::MethodNotFound.number(), -32601);
 }
 
@@ -534,8 +514,8 @@ fn no_catalog_method_renames_an_id() {
     assert!(
         Method::ALL
             .iter()
-            .all(|method| !method.name.ends_with(".rename")),
-        "ids are immutable; a rename method must not enter the catalog"
+            .all(|method| method.name != "agent.rename"),
+        "agent ids are immutable; agent.rename must not enter the catalog"
     );
 }
 
@@ -753,18 +733,12 @@ fn security_status_accepts_an_optional_session_id() {
 }
 
 #[test]
-fn workspace_add_and_update_accept_a_trust_value() {
-    let add = validate_params::<WorkspaceAddParams>(&json!({
+fn workspace_add_rejects_removed_trust_field() {
+    let err = validate_params::<WorkspaceAddParams>(&json!({
         "path": "/w/proj",
         "trust": "trusted"
     }))
-    .expect("add");
-    assert_eq!(add.trust.as_deref(), Some("trusted"));
-
-    let update = validate_params::<WorkspaceUpdateParams>(&json!({
-        "handle": "proj",
-        "trust": "untrusted"
-    }))
-    .expect("update");
-    assert_eq!(update.trust.as_deref(), Some("untrusted"));
+    .expect_err("trust removed from workspace.add");
+    assert_eq!(err.code, ErrorCode::InvalidParams);
+    assert_eq!(err.details.unwrap()["reason"], "unknown_field");
 }

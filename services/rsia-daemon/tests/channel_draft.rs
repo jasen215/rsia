@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The streaming draft driver (spec 110.5 §3.1 and §4).
 //!
 //! Every test drives the real `DraftRegistry` over a scripted adapter on a

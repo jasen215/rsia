@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The delete-channel safe set (spec 45.7 §3.5, AC-7, AC-13, AC-14).
 
 mod support;

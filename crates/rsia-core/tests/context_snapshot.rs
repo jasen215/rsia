@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p38.0 §3.4: the three snapshot modes, `outbound_history`, and the
 //! canonical `rsia.request/v1` content hash.
 

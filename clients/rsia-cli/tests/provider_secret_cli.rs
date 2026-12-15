@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Local secret capture behaviour (spec 33 §4).
 //!
 //! Every test uses the in-memory store: no test touches a real keychain.

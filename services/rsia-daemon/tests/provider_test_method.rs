@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `provider.test` through the router (spec 32 rule 25; AC-2, AC-7, AC-21).
 
 use std::sync::Arc;

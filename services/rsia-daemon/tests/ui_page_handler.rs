@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `session.ui_page` reports the live facts the handler wires together
 //! (spec 60.0 §4.3).
 //!

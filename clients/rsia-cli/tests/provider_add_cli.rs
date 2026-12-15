@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia provider add` (spec 143.4).
 //!
 //! The definition bytes are inspected from the one published `config.apply`

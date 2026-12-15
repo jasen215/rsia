@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The capability subset check against the registry grant (plan Task 7).
 
 mod support;

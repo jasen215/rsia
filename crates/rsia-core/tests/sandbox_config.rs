@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::config::{DeploymentConfig, load_deployment};
 use rsia_core::sandbox::{
     BackendPreference, KNOWN_TOOL_IDS, NetworkEgress, NetworkOnDenied, NetworkPolicy,

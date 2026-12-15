@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Migration 0004 shapes `turn_contexts`, `events_index.turn_context_id`, and
 //! the seeded permission presets, and the config generation reader.
 

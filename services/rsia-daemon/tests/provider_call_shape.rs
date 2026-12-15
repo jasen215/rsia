@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `provider.call` shape evidence: the text line, the structured record, and
 //! the guarantee that neither carries the message or the credential.
 

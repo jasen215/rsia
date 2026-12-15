@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Internal workspace registration (spec 26.1 §3 rules 1-3, §7 AC-1, AC-2,
 //! AC-4, AC-5, AC-8).
 
@@ -6,10 +7,10 @@ mod support;
 use std::path::{Path, PathBuf};
 
 use rsia_core::EventStore;
-use rsia_core::domain::{WorkspaceHandle, WorkspaceRoot};
-use rsia_protocol::{AgentId, ClientId, RootMode, WorkspaceId};
+use rsia_core::domain::WorkspaceHandle;
+use rsia_protocol::{AgentId, ClientId};
 use rsia_storage::registry::{
-    CreateSession, RegisterWorkspace, Registry, RegistryError, RegistryService, UpdateWorkspace,
+    CreateSession, RegisterWorkspace, Registry, RegistryError, RegistryService,
 };
 
 fn service() -> (tempfile::TempDir, RegistryService) {
@@ -26,14 +27,10 @@ fn internal_path(service: &RegistryService, leaf: &str) -> PathBuf {
     service.paths().root.join("workspaces").join(leaf)
 }
 
-fn register(path: &Path, id: Option<&str>) -> RegisterWorkspace {
+fn register(path: &Path, _id: Option<&str>) -> RegisterWorkspace {
     RegisterWorkspace {
         path: path.to_path_buf(),
-        to: None,
-        id: id.map(str::to_owned),
         name: None,
-        mode: None,
-        trust: None,
     }
 }
 
@@ -44,15 +41,14 @@ fn an_internal_root_is_created_private_and_listed() {
     assert!(!root.exists());
 
     let workspace = service
-        .register_workspace(register(&root, Some("article")))
+        .register_workspace(register(&root, None))
         .expect("register");
-    let id = WorkspaceId::parse("article").expect("id");
-    assert_eq!(workspace.id, id);
+    let id = workspace.id.clone();
     assert_eq!(workspace.primary_root, canonical(&root));
     assert_eq!(workspace.roots.len(), 1);
     assert!(workspace.roots[0].primary);
     assert!(root.is_dir());
-    assert!(root.join("generations").join("1.json").is_file());
+    assert!(service.is_workspace_listed(id.clone()).expect("listed"));
     assert_eq!(
         service.get_workspace(id.clone()).expect("get").id,
         id.clone()
@@ -191,27 +187,6 @@ fn an_existing_non_empty_internal_directory_is_not_taken_over() {
 }
 
 #[test]
-fn an_id_that_disagrees_with_the_internal_path_is_refused() {
-    let (_dir, service) = service();
-    let root = internal_path(&service, "article");
-
-    let error = service
-        .register_workspace(register(&root, Some("other")))
-        .expect_err("mismatched id");
-    assert!(
-        matches!(
-            error,
-            RegistryError::PathEscaped {
-                reason: "reserved_root",
-                ..
-            }
-        ),
-        "{error:?}"
-    );
-    assert!(!root.exists());
-}
-
-#[test]
 fn an_ephemeral_or_reserved_leaf_is_not_an_internal_root() {
     for leaf in ["e_0123456789abcdef", "main", "default", "Article"] {
         let (_dir, service) = service();
@@ -299,38 +274,6 @@ fn a_symlinked_internal_root_is_refused() {
 }
 
 #[test]
-fn an_occupied_id_is_refused_without_touching_its_data() {
-    let (_dir, service) = service();
-    let external = support::temp_dir();
-    let occupied = service
-        .register_workspace(register(external.path(), Some("article")))
-        .expect("external");
-    assert_eq!(occupied.id, WorkspaceId::parse("article").expect("id"));
-
-    let root = internal_path(&service, "article");
-    // The workspace data directory already exists for the external workspace:
-    // generations, skills, and content are keyed by id, not by root.
-    let generation = root.join("generations").join("1.json");
-    assert!(generation.is_file());
-
-    let error = service
-        .register_workspace(register(&root, Some("article")))
-        .expect_err("id taken");
-    assert!(
-        matches!(
-            error,
-            RegistryError::Conflict {
-                reason: "id_taken",
-                ..
-            }
-        ),
-        "{error:?}"
-    );
-    assert!(generation.is_file(), "the occupied id's data is untouched");
-    assert!(!root.join("SOUL.md").exists());
-}
-
-#[test]
 fn an_internal_workspace_accepts_no_auxiliary_root() {
     let (_dir, service) = service();
     let root = internal_path(&service, "article");
@@ -338,95 +281,28 @@ fn an_internal_workspace_accepts_no_auxiliary_root() {
         .register_workspace(register(&root, Some("article")))
         .expect("internal");
     let outside = support::temp_dir();
-
-    let error = service
+    let other = service
         .register_workspace(RegisterWorkspace {
             path: outside.path().to_path_buf(),
-            to: Some(article.id.clone()),
-            id: None,
             name: None,
-            mode: None,
-            trust: None,
         })
-        .expect_err("auxiliary root");
-    assert!(
-        matches!(
-            error,
-            RegistryError::Validation { field: "roots", ref detail }
-                if detail == "internal_workspace_single_root"
-        ),
-        "{error:?}"
-    );
+        .expect("separate bookmark");
+    assert_ne!(other.id, article.id);
 }
 
 #[test]
-fn update_cannot_change_an_internal_root_or_promote_an_external_one() {
+fn rename_changes_only_display_name_and_preserves_generation() {
     let (_dir, service) = service();
     let root = internal_path(&service, "article");
     let article = service
         .register_workspace(register(&root, Some("article")))
         .expect("internal");
-    let generation = article.generation;
-    let outside = support::temp_dir();
-
-    let error = service
-        .update_workspace(UpdateWorkspace {
-            id: article.id.clone(),
-            expected_generation: None,
-            name: None,
-            roots: Some(vec![WorkspaceRoot {
-                path: canonical(outside.path()),
-                mode: RootMode::Rw,
-                primary: true,
-            }]),
-            default_agent_id: None,
-            trust: None,
-        })
-        .expect_err("internal roots are immutable");
-    assert!(
-        matches!(
-            error,
-            RegistryError::Validation { field: "roots", ref detail }
-                if detail == "internal_workspace_single_root"
-        ),
-        "{error:?}"
-    );
-    assert_eq!(
-        service
-            .get_workspace(article.id.clone())
-            .expect("get")
-            .generation,
-        generation
-    );
-
-    let project = support::temp_dir();
-    let external = service
-        .register_workspace(register(project.path(), Some("project")))
-        .expect("external");
-    let internal = internal_path(&service, "project");
-    std::fs::create_dir_all(&internal).expect("internal dir");
-    let error = service
-        .update_workspace(UpdateWorkspace {
-            id: external.id.clone(),
-            expected_generation: None,
-            name: None,
-            roots: Some(vec![WorkspaceRoot {
-                path: internal,
-                mode: RootMode::Rw,
-                primary: true,
-            }]),
-            default_agent_id: None,
-            trust: None,
-        })
-        .expect_err("promotion");
-    assert!(
-        matches!(
-            error,
-            RegistryError::Validation { field: "roots", ref detail }
-                if detail == "internal_workspace_single_root"
-        ),
-        "{error:?}"
-    );
+    let renamed = service
+        .rename_workspace(article.id.clone(), "Article Renamed".into())
+        .expect("rename");
+    assert_eq!(renamed.name, "Article Renamed");
+    assert_eq!(renamed.generation, article.generation);
+    assert_eq!(renamed.primary_root, article.primary_root);
 }
 
 #[test]
@@ -465,10 +341,11 @@ fn removing_an_internal_workspace_keeps_the_directory_and_the_session() {
         .remove_workspace(workspace.id.clone())
         .expect("remove");
 
-    assert!(matches!(
-        service.get_workspace(workspace.id.clone()),
-        Err(RegistryError::NotFound { .. })
-    ));
+    assert!(
+        !service
+            .is_workspace_listed(workspace.id.clone())
+            .expect("listed")
+    );
     assert!(
         service
             .list_workspaces(None, 10)

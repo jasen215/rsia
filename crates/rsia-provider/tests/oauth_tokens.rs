@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;

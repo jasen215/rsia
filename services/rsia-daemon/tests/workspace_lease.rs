@@ -1,9 +1,11 @@
+#![allow(dead_code, unused_imports)]
 //! The daemon's `WriteLease` adapter over the SQLite lease manager (spec 51).
 //!
 //! Every test drives a real `SqliteIndex` in memory. The tools are executed
 //! end to end so the assertions cover the path the model actually sees: the
 //! rendered error code and details, and the row count the database keeps.
 
+use rsia_protocol::RootMode;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,7 +22,7 @@ use rsia_core::turn::Clock;
 use rsia_daemon::{SweepReport, WorkspaceLeases};
 use rsia_extension::tool::output::{RedactionMode, RedactionPolicy, SourceKind};
 use rsia_extension::{CallCtx, CancelToken, Limits, SeamFuture, ToolResult};
-use rsia_protocol::{RootMode, SessionId, Timestamp, ToolCallId, WorkspaceId};
+use rsia_protocol::{SessionId, Timestamp, ToolCallId, WorkspaceId};
 use rsia_storage::{
     JsonlEventStore, LeaseError as StoreLeaseError, SqliteIndex, SqliteLeaseManager,
 };

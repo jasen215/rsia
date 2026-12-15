@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Built-in wrapper profiles (spec 138 §3.2, §3.4).
 
 use std::ffi::OsString;

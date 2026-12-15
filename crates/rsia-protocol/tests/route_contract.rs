@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_protocol::{
     CUSTOM_KIND_WHITELIST, CandidateRef, ROUTE_ATTEMPT_KIND, ROUTE_DECISION_KIND,
     RouteAttemptOutcome, RouteAttemptPayload, RouteEntry, RouteFailure, RoutePlan, RouteSkip,

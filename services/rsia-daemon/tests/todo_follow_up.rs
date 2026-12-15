@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The per-session stale follow-up state in the daemon todo store (spec 57).
 
 use std::sync::{Arc, Mutex};

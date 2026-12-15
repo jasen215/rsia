@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The session-scoped `todo_write` store and tool result contract (spec 56).
 
 use std::sync::mpsc;

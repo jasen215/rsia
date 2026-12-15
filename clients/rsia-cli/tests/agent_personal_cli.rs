@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia agent create --personal` against a fake daemon (spec 143.2).
 //!
 //! Each test writes the authored `config.toml` under the fake daemon's root,
@@ -15,10 +16,8 @@ use std::sync::Arc;
 use rsia_cli::workspace::{
     Catalog, Profile, ResolutionError, ResolutionInput, WorkspaceMode, resolve,
 };
-use rsia_protocol::workspace_list::{
-    WORKSPACE_LIST_VERSION, WorkspaceEntry, WorkspaceListFile, WorkspaceRootRecord,
-};
-use rsia_protocol::{AgentId, ErrorCode, RootMode, Timestamp, WorkspaceId};
+use rsia_protocol::workspace_list::{WorkspaceEntry, WorkspaceListFile};
+use rsia_protocol::{AgentId, ErrorCode, Timestamp, WorkspaceId};
 use serde_json::{Value, json};
 use support::fake_daemon::{FakeDaemon, Reply, Script};
 
@@ -101,7 +100,7 @@ fn fixture(behavior: Behavior) -> Fixture {
             };
         }
         let params = &request.params;
-        let id = params["id"].as_str().expect("id").to_string();
+        let id = params["name"].as_str().expect("name").to_string();
         let path = PathBuf::from(params["path"].as_str().expect("path"));
         std::fs::create_dir_all(&path).expect("workspace dir");
         #[cfg(unix)]
@@ -153,18 +152,10 @@ fn workspace_entry(name: &str, path: &Path) -> WorkspaceEntry {
     // does not exist yet (name-conflict fixtures) keeps its written form.
     let stored = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     WorkspaceEntry {
-        trust: rsia_protocol::WorkspaceTrust::Untrusted,
         workspace_id: WorkspaceId::parse(name).expect("workspace id"),
         name: name.to_string(),
-        primary_root: stored.display().to_string(),
-        roots: vec![WorkspaceRootRecord {
-            path: stored.display().to_string(),
-            mode: RootMode::Rw,
-            primary: true,
-        }],
-        default_agent_id: None,
-        generation: 1,
-        created_at: Timestamp::from_millis(0),
+        path: stored.display().to_string(),
+        added_at: Timestamp::from_millis(0),
     }
 }
 
@@ -175,10 +166,9 @@ fn record_workspace(root: &Path, name: &str, path: &Path) {
     let mut file = match std::fs::read_to_string(&file_path) {
         Ok(text) => serde_json::from_str::<WorkspaceListFile>(&text).expect("workspace list"),
         Err(_) => WorkspaceListFile {
-            version: WORKSPACE_LIST_VERSION,
+            version: 2,
             revision: 0,
             workspaces: Vec::new(),
-            aliases: None,
         },
     };
     file.revision += 1;
@@ -191,10 +181,9 @@ fn record_workspace(root: &Path, name: &str, path: &Path) {
 /// Write a valid `workspaces/workspace_list.json` holding these entries.
 fn write_workspace_list(root: &Path, workspaces: Vec<WorkspaceEntry>) {
     let file = WorkspaceListFile {
-        version: WORKSPACE_LIST_VERSION,
+        version: 2,
         revision: 1,
         workspaces,
-        aliases: None,
     };
     let path = root.join("workspaces");
     std::fs::create_dir_all(&path).expect("workspaces dir");
@@ -272,7 +261,7 @@ async fn a_personal_create_writes_the_drafts_and_a_fixed_agent() {
     assert!(config.contains("[agents.article]\n"), "{config}");
     assert!(config.contains("workspace_mode = \"fixed\"\n"), "{config}");
     assert!(
-        config.contains("default_workspace_id = \"article\"\n"),
+        config.contains("default_workspace = \"") && config.contains("workspaces/article"),
         "{config}"
     );
     assert!(config.contains("[channels.feishu.article]\n"), "{config}");
@@ -286,8 +275,8 @@ async fn a_personal_create_writes_the_drafts_and_a_fixed_agent() {
     let added = fx.daemon.requests_named("workspace.add");
     assert_eq!(added.len(), 1, "one registration");
     let params = &added[0].params;
-    assert_eq!(params["id"], "article");
-    assert_eq!(params["name"], Value::Null);
+    assert_eq!(params["id"], Value::Null);
+    assert_eq!(params["name"], "article");
     assert_eq!(
         params["path"].as_str().expect("path"),
         fx.root().join("workspaces/article").display().to_string()
@@ -470,10 +459,15 @@ async fn the_created_agent_is_fixed_to_its_internal_workspace() {
     assert_eq!(profile.workspace_mode, WorkspaceMode::Fixed);
     assert_eq!(
         profile
-            .default_workspace_id
+            .default_workspace
             .as_ref()
-            .map(ToString::to_string),
-        Some("article".to_string())
+            .map(|p| p.to_string_lossy().into_owned()),
+        Some(
+            fx.root()
+                .join("workspaces/article")
+                .to_string_lossy()
+                .into_owned()
+        )
     );
 
     let catalog = Catalog::load(&fx.root()).expect("catalog");
@@ -510,8 +504,9 @@ async fn the_created_agent_is_fixed_to_its_internal_workspace() {
         &catalog,
     )
     .expect("the internal workspace resolves");
+    let canonical = std::fs::canonicalize(&inside).expect("canonical internal workspace");
     assert_eq!(
         resolution.id().map(|id| id.to_string()),
-        Some("article".to_string())
+        Some(WorkspaceId::ephemeral(&canonical.to_string_lossy()).to_string())
     );
 }

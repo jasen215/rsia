@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The reshaped create path: `CreateSession` fields, the `SessionHandle`
 //! return, and the preset-combination translation (plan Task 5).
 
@@ -115,11 +116,7 @@ fn register(service: &RegistryService, path: &Path) -> Workspace {
     service
         .register_workspace(RegisterWorkspace {
             path: path.to_path_buf(),
-            to: None,
-            id: None,
             name: None,
-            mode: None,
-            trust: None,
         })
         .expect("register")
 }
@@ -189,19 +186,21 @@ fn generation_root(path: &Path) -> WorkspaceRoot {
 }
 
 fn write_alias(service: &RegistryService, from: &WorkspaceId, to: &WorkspaceId) {
-    let path = service.paths().workspace_list();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).expect("workspace list dir");
-    }
-    let mut file = rsia_protocol::WorkspaceListFile::read(&path).unwrap_or_default();
-    file.aliases
-        .get_or_insert_with(Default::default)
-        .insert(from.to_string(), to.to_string());
-    std::fs::write(
-        &path,
-        serde_json::to_vec_pretty(&file).expect("serialize list"),
-    )
-    .expect("write list");
+    let source = service
+        .paths()
+        .workspaces
+        .join(to.as_str())
+        .join("generations/1.json");
+    let target = service
+        .paths()
+        .workspaces
+        .join(from.as_str())
+        .join("generations/1.json");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(source).unwrap()).unwrap();
+    value["workspace_id"] = serde_json::json!(from);
+    std::fs::write(target, serde_json::to_vec(&value).unwrap()).unwrap();
 }
 
 #[test]
@@ -463,12 +462,12 @@ fn an_unlisted_alias_resolves_to_the_current_workspace_and_generation() {
     let root_text = canonical(root.path());
     let old = WorkspaceId::parse("old-workspace").expect("old id");
     let new = WorkspaceId::parse("new-workspace").expect("new id");
-    write_alias(&r, &old, &new);
     write_generation(&r, &new, 1, &[generation_root(Path::new(&root_text))]);
+    write_alias(&r, &old, &new);
     let handle = r
-        .create_session(session_request(agent, Some(old), None))
+        .create_session(session_request(agent, Some(old.clone()), None))
         .expect("create");
-    assert_eq!(handle.workspace_id, new);
+    assert_eq!(handle.workspace_id, old);
     assert_eq!(handle.workspace_generation, 1);
     let header = read_header(&r, handle.session_id);
     assert_eq!(header.cwd.as_deref(), Some(root_text.as_str()));

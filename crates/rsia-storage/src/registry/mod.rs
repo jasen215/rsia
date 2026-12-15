@@ -12,6 +12,7 @@ mod frontmatter;
 mod generation;
 mod identity;
 mod keys;
+mod migration;
 mod page;
 mod paths;
 mod port;
@@ -22,6 +23,7 @@ mod sandbox;
 mod session;
 mod session_create;
 mod session_store;
+mod trust;
 mod workspace;
 mod workspace_list;
 mod workspace_store;
@@ -40,7 +42,7 @@ use rsia_core::Capability;
 use rsia_core::StorageError;
 use rsia_core::config::AgentConfig;
 use rsia_core::domain::{
-    Agent, ResolvedWorkspace, Session, SessionBinding, Workspace, WorkspaceHandle, WorkspaceRoot,
+    Agent, ResolvedWorkspace, Session, SessionBinding, Workspace, WorkspaceHandle,
 };
 use rsia_core::sandbox::SandboxConfig;
 use rsia_protocol::{
@@ -82,7 +84,25 @@ pub trait Registry: Send + Sync {
 
     // Workspace
     fn register_workspace(&self, req: RegisterWorkspace) -> Result<Workspace, RegistryError>;
+    fn update_workspace(&self, _req: UpdateWorkspace) -> Result<Workspace, RegistryError> {
+        Err(RegistryError::Storage(rsia_core::StorageError::Database {
+            detail: "workspace update unavailable".into(),
+        }))
+    }
     fn get_workspace(&self, id: WorkspaceId) -> Result<Workspace, RegistryError>;
+    fn resolve_workspace_identity(
+        &self,
+        cwd: &std::path::Path,
+    ) -> Result<rsia_core::domain::WorkspaceIdentity, RegistryError>;
+    fn get_workspace_trust(
+        &self,
+        id: &WorkspaceId,
+    ) -> Result<Option<rsia_protocol::WorkspaceTrust>, RegistryError>;
+    fn set_workspace_trust(
+        &self,
+        id: &WorkspaceId,
+        trust: rsia_protocol::WorkspaceTrust,
+    ) -> Result<Option<rsia_protocol::WorkspaceTrust>, RegistryError>;
     /// Whether `id` is an entry in `workspace_list.json` right now.
     fn is_workspace_listed(&self, id: WorkspaceId) -> Result<bool, RegistryError>;
     fn resolve_workspace(&self, handle: &WorkspaceHandle) -> Result<Workspace, RegistryError>;
@@ -91,7 +111,7 @@ pub trait Registry: Send + Sync {
         cursor: Option<Cursor>,
         limit: u16,
     ) -> Result<WorkspacePage, RegistryError>;
-    fn update_workspace(&self, req: UpdateWorkspace) -> Result<Workspace, RegistryError>;
+    fn rename_workspace(&self, id: WorkspaceId, name: String) -> Result<Workspace, RegistryError>;
     fn remove_workspace(&self, id: WorkspaceId) -> Result<WorkspaceRemoved, RegistryError>;
     fn reorder_workspaces(&self, req: ReorderWorkspaces) -> Result<WorkspacePage, RegistryError>;
     fn resolve_workspace_generation(
@@ -183,36 +203,25 @@ pub trait Registry: Send + Sync {
     fn reconcile(&self) -> Result<ReconcileReport, RegistryError>;
 }
 
-/// `workspace.register` (workspace-list design §4.3).
+/// `workspace.add` (pure display bookmark).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisterWorkspace {
-    /// Absolute. An external root must exist and be a directory. The one
+    /// Absolute. An external path must exist and be a directory. The one
     /// data-root exception, `<root>/workspaces/<id>`, may be missing: the
     /// registry creates it with mode `0700`.
     pub path: PathBuf,
-    /// Add an auxiliary root to this listed workspace.
-    pub to: Option<WorkspaceId>,
-    /// The explicit id; omitted means the sanitized primary-root leaf.
-    pub id: Option<String>,
     /// Omitted means the leaf of the primary root.
     pub name: Option<String>,
-    pub mode: Option<rsia_protocol::RootMode>,
-    /// `None` registers as `Untrusted`; an already listed workspace keeps
-    /// its stored trust (use `UpdateWorkspace` to change it).
-    pub trust: Option<WorkspaceTrust>,
 }
 
-/// `workspace.update`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Test compatibility for changing a workspace generation definition.
+#[derive(Debug, Clone)]
 pub struct UpdateWorkspace {
     pub id: WorkspaceId,
-    /// `None` means no read-modify-write protection.
     pub expected_generation: Option<u64>,
     pub name: Option<String>,
-    pub roots: Option<Vec<WorkspaceRoot>>,
-    /// `Some(None)` clears the default agent.
+    pub roots: Option<Vec<rsia_core::domain::WorkspaceRoot>>,
     pub default_agent_id: Option<Option<AgentId>>,
-    /// `None` leaves the stored trust unchanged.
     pub trust: Option<WorkspaceTrust>,
 }
 
@@ -411,6 +420,7 @@ impl RegistryService {
 
 impl RegistryService {
     /// Whether `table` has a row with `id`.
+    #[allow(dead_code)]
     pub(crate) fn row_exists(&self, table: &str, id: &str) -> Result<bool, RegistryError> {
         let sql = format!("SELECT count(*) FROM {table} WHERE id = ?1");
         let count = self

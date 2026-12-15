@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! A submit returns the viewport to the newest output (spec 237).
 
 mod support;

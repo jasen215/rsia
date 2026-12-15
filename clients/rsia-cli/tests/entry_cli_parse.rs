@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Parsing the entry subcommands (spec 41 §2).
 
 use std::path::Path;

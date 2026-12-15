@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Failure, cancel, and budget tails of one turn (spec 38 §5).
 //!
 //! Every test drives the real `run_turn` against a temp log and index, so the

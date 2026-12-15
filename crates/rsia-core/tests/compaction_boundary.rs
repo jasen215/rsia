@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Safe compaction boundary selection tests (spec 65 §4).
 
 mod support;

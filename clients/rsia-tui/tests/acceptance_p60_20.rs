@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Acceptance suite for p60.20: `/effort` sets a session-scoped reasoning
 //! effort, the picker lists only supported levels, and Enter writes nothing
 //! outside the event log.

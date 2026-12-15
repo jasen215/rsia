@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Process startup: the real binary, its ready line, its permissions, and its
 //! usage exit codes.
 //!

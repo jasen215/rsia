@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_protocol::{
     AbortCauseView, AgentId, CUSTOM_KIND_WHITELIST, ErrorCode, Event, EventId, EventKind,
     PROVIDER_RETRY_KIND, ParsedEvent, PresetId, SandboxMode, SessionEvent, SessionHeader,

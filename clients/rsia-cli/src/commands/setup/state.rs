@@ -10,7 +10,6 @@ use std::path::Path;
 
 use rsia_protocol::{
     AgentId, AgentView, ConfigStatusView, ModelCatalogView, PresetId, ResolvedPresetView,
-    WorkspaceView,
 };
 use rsia_provider::config::{DeploymentReadError, DeploymentView, read_deployment};
 use serde::de::DeserializeOwned;
@@ -145,9 +144,15 @@ pub async fn daemon_reads(
     }
 
     if let Some(handle) = workspace {
-        // `workspace.get` is the narrow read; Verify only needs presence.
-        match read::<WorkspaceView>(client, "workspace.get", json!({ "handle": handle })).await {
-            Ok(view) => facts.workspace = Some(view.handle),
+        match read::<rsia_protocol::WorkspaceListValue>(client, "workspace.list", json!({})).await {
+            Ok(view) => {
+                facts.workspace = view
+                    .page
+                    .items
+                    .into_iter()
+                    .find(|item| item.handle == handle)
+                    .map(|item| item.handle)
+            }
             Err(message) => facts.errors.push(message),
         }
     }
@@ -266,22 +271,19 @@ mod tests {
     }
 
     #[test]
-    fn a_workspace_entry_records_its_default_agent() {
+    fn a_workspace_entry_is_pure_display() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join("workspaces")).expect("workspace directory");
         std::fs::write(
             dir.path().join("workspaces/workspace_list.json"),
             serde_json::json!({
-                "version": 1,
+                "version": 2,
                 "revision": 1,
                 "workspaces": [{
                     "workspace_id": WORKSPACE,
                     "name": "project",
-                    "primary_root": "/tmp/project",
-                    "roots": [{ "path": "/tmp/project", "mode": "rw", "primary": true }],
-                    "default_agent_id": AGENT,
-                    "generation": 1,
-                    "created_at": 0
+                    "path": "/tmp/project",
+                    "added_at": 0
                 }]
             })
             .to_string(),
@@ -291,9 +293,6 @@ mod tests {
         let state = read_local(dir.path()).expect("read_local");
 
         assert!(state.catalog_error.is_none());
-        assert_eq!(
-            state.catalog.entries()[0].default_agent_id,
-            Some(agent_id())
-        );
+        assert_eq!(state.catalog.entries()[0].default_agent_id, None);
     }
 }

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Acceptance suite for p60.17: activating a model choice persists the
 //! deployment default pair and publishes it with one `config.apply`.
 

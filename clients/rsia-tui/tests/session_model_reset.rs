@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! A session switch drops the old session's model override (spec 60.19).
 
 mod support;

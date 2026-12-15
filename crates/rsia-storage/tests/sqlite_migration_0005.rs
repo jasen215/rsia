@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Migration 0005: `acquired_at` and one row per workspace (spec 51 §3).
 mod support;
 

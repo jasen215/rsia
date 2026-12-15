@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The three-layer preset resolution (spec 26 §3.2 rule 8, AC-15; plan Task 7).
 
 mod support;

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p45 acceptance for approval policy composition, the denial breaker, and
 //! the refusal text (spec 45 rules 4-7, 15).
 

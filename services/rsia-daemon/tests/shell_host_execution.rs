@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The host backend boundary for `shell.exec` (spec 268).
 //!
 //! The turn-level choice between host and process lives in
@@ -5,6 +6,7 @@
 //! the success payload, the refusal payload, the escalation rule, and the
 //! audit line.
 
+use rsia_protocol::RootMode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -21,7 +23,7 @@ use rsia_extension::tool::output::{RedactionMode, SourceKind};
 use rsia_extension::{
     CallCtx, CancelToken, Limits, SeamFuture, ToolCall, ToolId, ToolProvider, ToolResult,
 };
-use rsia_protocol::{RootMode, SandboxMode, ToolCallId};
+use rsia_protocol::{SandboxMode, ToolCallId};
 use serde_json::Value;
 
 /// A shell audit sink that keeps every event for inspection.

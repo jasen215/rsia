@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Offline garbage collection for content-addressed blobs.
 //!
 //! The reference set is read from everything that can name a blob: session

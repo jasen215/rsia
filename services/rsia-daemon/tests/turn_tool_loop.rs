@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Tool rounds inside one turn (spec 44.1 §4.2-4.4).
 //!
 //! These tests drive the real method layer: `turn.start` spawns `run_turn`

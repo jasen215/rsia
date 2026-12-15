@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Daemon lifecycle: accept, the connection ceiling, and ordered shutdown.
 //!
 //! Every test runs the real supervisor in process against a realistic data

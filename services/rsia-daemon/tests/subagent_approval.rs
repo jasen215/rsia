@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Child approvals routed to the delegation root (spec 87.3 §4).
 //!
 //! A delegated child has no attached connection, so its approval request must

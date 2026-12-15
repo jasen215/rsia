@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Assistant Markdown wiring, row pairing, and the transcript frame (spec 60.12).
 
 mod support;

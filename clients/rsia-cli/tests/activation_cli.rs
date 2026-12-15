@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `status` and `doctor` never start the daemon (spec 194 AC-13).
 
 #![cfg(unix)]

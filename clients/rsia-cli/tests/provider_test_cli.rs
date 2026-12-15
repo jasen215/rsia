@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! CLI parsing and exit codes (spec 32 §5).
 
 #![cfg(unix)]

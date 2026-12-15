@@ -22,6 +22,31 @@ pub enum WorkspaceTrust {
     Untrusted,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceTrustSource {
+    Explicit,
+    PersonalDefault,
+    InteractiveDefault,
+    FailClosedDefault,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceTrustView {
+    pub workspace_id: WorkspaceId,
+    pub trust: WorkspaceTrust,
+    pub source: WorkspaceTrustSource,
+    pub has_project_resources: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceTrustSetView {
+    pub workspace_id: WorkspaceId,
+    pub old_trust: WorkspaceTrust,
+    pub trust: WorkspaceTrust,
+    pub effective_from: String,
+}
+
 impl WorkspaceTrust {
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
@@ -73,10 +98,7 @@ pub struct AgentView {
 pub struct WorkspaceSummary {
     pub handle: String,
     pub name: String,
-    pub roots: Vec<WorkspaceRootView>,
-    /// The persisted trust; an old payload decodes as `Untrusted`.
-    #[serde(default)]
-    pub trust: WorkspaceTrust,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,9 +109,8 @@ pub struct WorkspaceView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_agent_id: Option<AgentId>,
     pub generation: u64,
-    /// The persisted trust; an old payload decodes as `Untrusted`.
     #[serde(default)]
-    pub trust: WorkspaceTrust,
+    pub trust: crate::WorkspaceTrust,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

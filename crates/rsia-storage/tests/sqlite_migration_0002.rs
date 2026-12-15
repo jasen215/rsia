@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Migration 0002 adds the registry columns, the unique name keys, and the two
 //! builtin presets (spec 26 §3.3, AC-19, plan Task 2).
 

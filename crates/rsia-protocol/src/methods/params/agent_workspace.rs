@@ -8,7 +8,17 @@ use crate::{
 
 use super::Params;
 use crate::methods::common::{Capability, Cursor, Field};
-use crate::methods::views::{RootMode, WorkspaceRootView};
+use crate::methods::views::WorkspaceRootView;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceUpdateParams {
+    pub handle: String,
+    pub name: Option<String>,
+    pub roots: Option<Vec<WorkspaceRootView>>,
+    pub default_agent: Option<Option<AgentId>>,
+    pub expected_generation: Option<u64>,
+    pub trust: Option<String>,
+}
 
 /// `daemon.capabilities`. `client_name` is diagnostic only and grants nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,34 +88,12 @@ impl Params for WorkspaceListParams {
     }];
 }
 
-/// `workspace.get`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceGetParams {
-    pub handle: String,
-}
-
-impl Params for WorkspaceGetParams {
-    const FIELDS: &'static [Field] = &[Field {
-        name: "handle",
-        required: true,
-    }];
-}
-
 /// `workspace.add`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceAddParams {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<RootMode>,
-    /// Parsed by the daemon so an unknown value names `field = "trust"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trust: Option<String>,
 }
 
 impl Params for WorkspaceAddParams {
@@ -115,50 +103,20 @@ impl Params for WorkspaceAddParams {
             required: true,
         },
         Field {
-            name: "to",
-            required: false,
-        },
-        Field {
-            name: "id",
-            required: false,
-        },
-        Field {
             name: "name",
-            required: false,
-        },
-        Field {
-            name: "mode",
-            required: false,
-        },
-        Field {
-            name: "trust",
             required: false,
         },
     ];
 }
 
-/// `workspace.update`. This is the only place `null` differs from absence.
+/// `workspace.rename`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceUpdateParams {
+pub struct WorkspaceRenameParams {
     pub handle: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub roots: Option<Vec<WorkspaceRootView>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "double_option"
-    )]
-    pub default_agent: Option<Option<AgentId>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_generation: Option<u64>,
-    /// Parsed by the daemon so an unknown value names `field = "trust"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trust: Option<String>,
+    pub name: String,
 }
 
-impl Params for WorkspaceUpdateParams {
+impl Params for WorkspaceRenameParams {
     const FIELDS: &'static [Field] = &[
         Field {
             name: "handle",
@@ -166,23 +124,7 @@ impl Params for WorkspaceUpdateParams {
         },
         Field {
             name: "name",
-            required: false,
-        },
-        Field {
-            name: "roots",
-            required: false,
-        },
-        Field {
-            name: "default_agent",
-            required: false,
-        },
-        Field {
-            name: "expected_generation",
-            required: false,
-        },
-        Field {
-            name: "trust",
-            required: false,
+            required: true,
         },
     ];
 }
@@ -191,6 +133,53 @@ impl Params for WorkspaceUpdateParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceRemoveParams {
     pub handle: String,
+}
+
+/// `workspace.trust_get`: omit both fields for the connection's workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceTrustGetParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+impl Params for WorkspaceTrustGetParams {
+    const FIELDS: &'static [Field] = &[
+        Field {
+            name: "workspace_id",
+            required: false,
+        },
+        Field {
+            name: "path",
+            required: false,
+        },
+    ];
+}
+
+/// `workspace.trust_set`: set one workspace trust value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceTrustSetParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub trust: crate::WorkspaceTrust,
+}
+impl Params for WorkspaceTrustSetParams {
+    const FIELDS: &'static [Field] = &[
+        Field {
+            name: "workspace_id",
+            required: false,
+        },
+        Field {
+            name: "path",
+            required: false,
+        },
+        Field {
+            name: "trust",
+            required: true,
+        },
+    ];
 }
 
 impl Params for WorkspaceRemoveParams {
@@ -256,27 +245,4 @@ impl Params for WorkspaceWriteAuthorizationParams {
             required: false,
         },
     ];
-}
-
-mod double_option {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    use crate::AgentId;
-
-    pub fn serialize<S>(value: &Option<Option<AgentId>>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match value {
-            Some(inner) => inner.serialize(serializer),
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Option<AgentId>>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Ok(Some(Option::<AgentId>::deserialize(deserializer)?))
-    }
 }

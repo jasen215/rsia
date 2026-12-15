@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! 87.2 startup recovery for interrupted children (spec 87.2 §3.7; AC-22).
 //!
 //! The test builds the exact state a crash leaves: an active child session with

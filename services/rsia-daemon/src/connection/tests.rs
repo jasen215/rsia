@@ -283,7 +283,7 @@ async fn an_unknown_method_is_minus_32601() {
         .client
         .send_frame(&request(
             "r1",
-            "workspace.rename",
+            "agent.rename",
             json!({"protocol_version": "1.0"}),
         ))
         .await;

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p37 acceptance for turn start (spec 37 AC-8, AC-9, AC-10, AC-12, AC-15,
 //! AC-17, AC-28).
 //!
@@ -13,6 +14,7 @@
 
 #![cfg(unix)]
 
+use rsia_protocol::RootMode;
 pub mod support;
 
 use std::path::PathBuf;
@@ -29,8 +31,8 @@ use rsia_core::tools::{TASK_COMPLETE_ID, builtin_tool_specs};
 use rsia_daemon::turn_context::{TurnContextClock, TurnContextError, TurnContextService};
 use rsia_extension::SegmentKind;
 use rsia_protocol::{
-    AgentId, ClientId, ErrorCode, PresetId, PromptMode, RootMode, SandboxMode, SessionId,
-    Timestamp, TurnId, WorkspaceId,
+    AgentId, ClientId, ErrorCode, PresetId, PromptMode, SandboxMode, SessionId, Timestamp, TurnId,
+    WorkspaceId,
 };
 use rsia_storage::registry::{
     CreateSession, RegisterWorkspace, Registry, RegistryError, RegistryService, SystemClock,
@@ -234,11 +236,7 @@ impl Fixture {
         let workspace = registry
             .register_workspace(RegisterWorkspace {
                 path: project.path().to_path_buf(),
-                to: None,
-                id: None,
                 name: None,
-                mode: Some(RootMode::Rw),
-                trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
             })
             .expect("workspace");
         let project_root = workspace.roots[0].path.clone();
@@ -591,6 +589,10 @@ fn workspace_generation_and_cwd_are_frozen() {
 #[test]
 fn instruction_edits_change_the_next_turn_only() {
     let fixture = Fixture::new();
+    fixture
+        .registry
+        .set_workspace_trust(&fixture.workspace, rsia_protocol::WorkspaceTrust::Trusted)
+        .expect("trust");
     // `AGENTS.md` in the workspace root is a plain instruction document. The
     // retired `AGENT.md` is not read as an instruction file at all.
     let instruction = fixture.project_root.join("AGENTS.md");
@@ -801,6 +803,10 @@ async fn the_policy_segment_states_the_probed_sandbox_facts() {
 #[test]
 fn the_memory_scope_freezes_for_the_turn_and_follows_the_list_next_turn() {
     let fixture = Fixture::new();
+    fixture
+        .registry
+        .set_workspace_trust(&fixture.workspace, rsia_protocol::WorkspaceTrust::Trusted)
+        .expect("trust");
     let first = fixture
         .service
         .start(fixture.session, TurnId::new())
@@ -829,7 +835,10 @@ fn the_memory_scope_freezes_for_the_turn_and_follows_the_list_next_turn() {
         .service
         .start(fixture.session, TurnId::new())
         .expect("the session continues");
-    assert_eq!(second.build.context.memory_scope(), None);
+    assert_eq!(
+        second.build.context.memory_scope(),
+        Some(&fixture.workspace)
+    );
 }
 
 #[test]
@@ -837,13 +846,16 @@ fn a_session_whose_slug_workspace_left_the_list_has_no_memory_scope() {
     let fixture = Fixture::new();
     fixture
         .registry
+        .set_workspace_trust(&fixture.workspace, rsia_protocol::WorkspaceTrust::Trusted)
+        .expect("trust");
+    fixture
+        .registry
         .remove_workspace(fixture.workspace.clone())
         .expect("the workspace is removed");
-    assert!(!fixture.workspace.is_ephemeral(), "the id is still a slug");
 
     let turn = fixture
         .service
         .start(fixture.session, TurnId::new())
         .expect("the pinned generation still starts the turn");
-    assert_eq!(turn.build.context.memory_scope(), None);
+    assert_eq!(turn.build.context.memory_scope(), Some(&fixture.workspace));
 }

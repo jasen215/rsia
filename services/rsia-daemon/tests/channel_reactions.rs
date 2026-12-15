@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The acknowledgement-reaction lifecycle (spec 110 §4.1 and §4.2 rule 7).
 //!
 //! Every test drives the real `ReactionService` over an in-memory index with a

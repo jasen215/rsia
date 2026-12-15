@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::context::compaction::{CompactionPolicy, SummarizerKind, Trigger, latest_summary};
 use rsia_protocol::{Event, EventId, SessionEvent, SessionId, Timestamp};
 

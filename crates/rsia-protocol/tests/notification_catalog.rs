@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_protocol::methods::{NotificationSource, NotificationSpec, validate_notification};
 use rsia_protocol::{CUSTOM_KIND_WHITELIST, EventKind, Notification, NotificationScope};
 

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The channel approval prompt is fixed and leak-free (spec 45.3 rule 5,
 //! 110.2 §3.7).
 

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::sandbox::{BackendPreference, SandboxConfig, SandboxTable};
 use rsia_protocol::PresetRef;
 use rsia_storage::registry::{

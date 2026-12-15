@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! A rebound sandbox grows exactly the external root an approval granted
 //! (spec 45.7 §3.3, AC-2).
 //!

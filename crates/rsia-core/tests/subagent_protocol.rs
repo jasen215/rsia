@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! 87.1 acceptance for the subagent prompt segment (spec 87.1 §3.2, §3.3).
 
 use std::sync::Arc;

@@ -8,7 +8,7 @@
 
 #![cfg(unix)]
 
-#[allow(dead_code)]
+use rsia_protocol::RootMode;
 mod support;
 
 use std::path::PathBuf;
@@ -50,7 +50,7 @@ use rsia_extension::{
 use rsia_protocol::{
     AgentId, ApprovalDecidedPayload, ApprovalId, ApprovalPolicy, ApprovalRequestedPayload, BlobRef,
     Budget, ContentBlock, ConversationKey, MessageRole, Notification, PresetId, PromptMode,
-    PromptRole, RootMode, SandboxMode, SessionEvent, Timestamp, ToolCallId, TurnContextId, TurnId,
+    PromptRole, SandboxMode, SessionEvent, Timestamp, ToolCallId, TurnContextId, TurnId,
     WorkspaceTrust,
 };
 use rsia_storage::registry::Registry;

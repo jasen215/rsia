@@ -10,6 +10,7 @@ use rsia_core::host_ssh::{capability_view, resolve_ssh};
 use rsia_core::memory::{memory_slice, snapshot_tokens};
 use rsia_core::sandbox::proxy::SessionProxy;
 use rsia_core::sandbox::status::{PROCESS_DEFAULT_POLICY, SESSION_POLICY_SNAPSHOT, insert_reason};
+use rsia_protocol::methods::params::{Params, validate_params};
 use rsia_protocol::methods::views::HostCapabilityState;
 use rsia_protocol::{
     Ack, Capability, ClientCapabilitiesParams, DaemonHealthView, DomainError, ErrorCode,
@@ -19,7 +20,6 @@ use rsia_protocol::{
 use rsia_storage::LogRecord;
 use rsia_storage::registry::{Registry, RegistryError};
 use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::approval::ApprovalHub;
@@ -49,13 +49,38 @@ pub(crate) fn wire(error: RegistryError) -> ErrorObject {
 }
 
 /// Decode a body the router already canonicalized.
-pub(crate) fn decode_params<T: DeserializeOwned>(value: Value) -> Result<T, ErrorObject> {
-    serde_json::from_value(value).map_err(|_| {
-        ErrorObject::from_code(
-            ErrorCode::InvalidParams,
-            ErrorCode::InvalidParams.default_message(),
-        )
-    })
+pub(crate) fn decode_params<T: Params>(value: Value) -> Result<T, ErrorObject> {
+    validate_params::<T>(&value).map_err(ErrorObject::from)
+}
+
+#[cfg(test)]
+mod parameter_diagnostic_tests {
+    use super::decode_params;
+    use rsia_protocol::WorkspaceAddParams;
+    use serde_json::json;
+
+    #[test]
+    fn missing_path_names_field_reason_and_detail() {
+        let error = decode_params::<WorkspaceAddParams>(json!({})).unwrap_err();
+        assert_eq!(error.code, rsia_protocol::ErrorCode::InvalidParams.number());
+        assert_eq!(error.data.as_ref().unwrap()["details"]["field"], "path");
+        assert_eq!(
+            error.data.as_ref().unwrap()["details"]["reason"],
+            "missing_field"
+        );
+        assert!(error.data.as_ref().unwrap()["details"]["detail"].is_string());
+    }
+
+    #[test]
+    fn unknown_field_is_named_instead_of_ignored() {
+        let error =
+            decode_params::<WorkspaceAddParams>(json!({"path":"/x","bogus":1})).unwrap_err();
+        assert_eq!(error.data.as_ref().unwrap()["details"]["field"], "bogus");
+        assert_eq!(
+            error.data.as_ref().unwrap()["details"]["reason"],
+            "unknown_field"
+        );
+    }
 }
 
 /// Encode a handler result.
@@ -682,16 +707,8 @@ mod tests {
         rsia_protocol::WorkspaceEntry {
             workspace_id: rsia_protocol::WorkspaceId::parse(id).unwrap(),
             name: id.to_owned(),
-            primary_root: root.to_owned(),
-            roots: vec![rsia_protocol::WorkspaceRootRecord {
-                path: root.to_owned(),
-                mode: rsia_protocol::RootMode::Rw,
-                primary: true,
-            }],
-            default_agent_id: None,
-            generation: 1,
-            trust: rsia_protocol::WorkspaceTrust::Untrusted,
-            created_at: rsia_protocol::Timestamp::from_millis(0),
+            path: root.to_owned(),
+            added_at: rsia_protocol::Timestamp::from_millis(0),
         }
     }
 
@@ -768,7 +785,6 @@ mod tests {
                 listed_workspace("article", "/tmp/rsia-article"),
                 listed_workspace("tight", "/tmp/rsia-tight"),
             ],
-            aliases: None,
         };
         std::fs::create_dir_all(paths.workspaces.clone()).unwrap();
         std::fs::write(paths.workspace_list(), serde_json::to_vec(&list).unwrap()).unwrap();
@@ -823,7 +839,6 @@ mod tests {
                 listed_workspace("invalid", "/tmp/rsia-invalid"),
                 listed_workspace("missing", "/tmp/rsia-missing"),
             ],
-            aliases: None,
         };
         std::fs::create_dir_all(paths.workspaces.clone()).unwrap();
         std::fs::write(paths.workspace_list(), serde_json::to_vec(&list).unwrap()).unwrap();

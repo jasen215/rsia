@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p37 acceptance for the durable turn context (spec 37 AC-3, AC-5, AC-20,
 //! AC-24).
 //!

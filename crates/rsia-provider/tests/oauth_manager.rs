@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The daemon OAuth refresh manager (spec 137).
 //!
 //! Concurrent resolutions must refresh once and share the rotated bundle, a

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The env override layer and its dotted path grammar (spec 28.2 §3.3).
 
 use std::collections::BTreeMap;

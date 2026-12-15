@@ -18,7 +18,7 @@ use rsia_client::{
 use rsia_keymap::Binding;
 use rsia_protocol::{
     AgentId, Capability, ClientId, ErrorCode, SessionCreateParams, SessionHandle, SessionId,
-    WorkspaceGetParams, WorkspaceId, WorkspaceTrust, WorkspaceView,
+    WorkspaceId, WorkspaceTrustGetParams, WorkspaceTrustView,
 };
 use rsia_ui_model::wire::UiPageWire;
 use rsia_ui_model::{UiFacts, UiPage, from_wire};
@@ -159,7 +159,7 @@ pub struct OpenedSession {
     /// The workspace's trust at startup, when it could be read. `None` on a
     /// session switch and whenever the read failed or the workspace is
     /// ephemeral.
-    pub workspace_trust: Option<WorkspaceTrust>,
+    pub workspace_trust: Option<WorkspaceTrustView>,
 }
 
 /// What one page fetch can conclude.
@@ -351,15 +351,11 @@ pub async fn start(
     // One read at startup, before the throwaway client closes. The prompt
     // only opens when this says untrusted; every failure degrades to no
     // prompt and no write.
-    let workspace_trust = if page.workspace_id.is_ephemeral() {
-        None
-    } else {
-        read_workspace_trust(&page.workspace_id, |params| {
-            client.request_with_timeout("workspace.get", params, TRUST_READ_TIMEOUT)
-        })
-        .await
-        .ok()
-    };
+    let workspace_trust = read_workspace_trust(&page.workspace_id, |params| {
+        client.request_with_timeout("workspace.trust_get", params, TRUST_READ_TIMEOUT)
+    })
+    .await
+    .ok();
 
     // The page is already in hand; a failed close of the throwaway client is
     // not a startup failure. The resume client below is a fresh connection.
@@ -408,19 +404,19 @@ pub async fn start(
 pub(crate) async fn read_workspace_trust<F, Fut, E>(
     workspace: &WorkspaceId,
     request: F,
-) -> Result<WorkspaceTrust, String>
+) -> Result<WorkspaceTrustView, String>
 where
     F: FnOnce(Value) -> Fut,
     Fut: Future<Output = Result<Value, E>>,
     E: std::fmt::Display,
 {
-    let params = serde_json::to_value(WorkspaceGetParams {
-        handle: workspace.to_string(),
+    let params = serde_json::to_value(WorkspaceTrustGetParams {
+        workspace_id: Some(workspace.clone()),
+        path: None,
     })
     .map_err(|error| error.to_string())?;
     let value = request(params).await.map_err(|error| error.to_string())?;
-    let view = serde_json::from_value::<WorkspaceView>(value).map_err(|error| error.to_string())?;
-    Ok(view.trust)
+    serde_json::from_value::<WorkspaceTrustView>(value).map_err(|error| error.to_string())
 }
 
 /// Whether the handshake advertised `session.ui_page`.

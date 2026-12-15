@@ -1,13 +1,14 @@
+#![allow(dead_code, unused_imports)]
 //! The resolution order and its gates (spec 40 §3-§5).
 
 use std::path::{Path, PathBuf};
 
 use rsia_cli::workspace::{
-    Catalog, EphemeralResolution, Profile, ResolutionError, ResolutionInput, WorkspaceMode,
-    WorkspaceResolution, cwd_outside_hint, git_root, resolve,
+    Catalog, Profile, ResolutionError, ResolutionInput, WorkspaceMode, WorkspaceResolution,
+    cwd_outside_hint, git_root, resolve,
 };
-use rsia_protocol::workspace_list::{WorkspaceEntry, WorkspaceListFile, WorkspaceRootRecord};
-use rsia_protocol::{RootMode, Timestamp, WorkspaceId};
+use rsia_protocol::workspace_list::{WorkspaceEntry, WorkspaceListFile};
+use rsia_protocol::{Timestamp, WorkspaceId};
 use tempfile::TempDir;
 
 const PROJ: &str = "workspace-a";
@@ -17,8 +18,7 @@ fn id(text: &str) -> WorkspaceId {
     WorkspaceId::parse(text).expect("id")
 }
 
-type RootSpec<'a> = (&'a Path, bool);
-type EntrySpec<'a> = (&'a str, &'a str, &'a [RootSpec<'a>], u64);
+type EntrySpec<'a> = (&'a str, &'a str, &'a Path);
 
 struct Fixture {
     temp: TempDir,
@@ -44,32 +44,17 @@ impl Fixture {
     fn write(&self, entries: &[EntrySpec<'_>]) {
         let workspaces = entries
             .iter()
-            .map(|(workspace_id, name, roots, generation)| WorkspaceEntry {
-                trust: rsia_protocol::WorkspaceTrust::Untrusted,
+            .map(|(workspace_id, name, path)| WorkspaceEntry {
                 workspace_id: id(workspace_id),
                 name: (*name).to_string(),
-                primary_root: roots
-                    .iter()
-                    .find(|(_, primary)| *primary)
-                    .map_or_else(String::new, |(path, _)| path.display().to_string()),
-                roots: roots
-                    .iter()
-                    .map(|(path, primary)| WorkspaceRootRecord {
-                        path: path.display().to_string(),
-                        mode: RootMode::Rw,
-                        primary: *primary,
-                    })
-                    .collect(),
-                default_agent_id: None,
-                generation: *generation,
-                created_at: Timestamp::from_millis(0),
+                path: path.display().to_string(),
+                added_at: Timestamp::from_millis(0),
             })
             .collect();
         let file = WorkspaceListFile {
-            version: 1,
+            version: 2,
             revision: 1,
             workspaces,
-            aliases: None,
         };
         std::fs::write(
             self.root().join("workspaces/workspace_list.json"),
@@ -98,7 +83,7 @@ fn canonical(path: &Path) -> PathBuf {
 }
 
 #[test]
-fn an_unlisted_directory_resolves_to_an_ephemeral_workspace() {
+fn an_unlisted_directory_resolves_to_a_path_workspace() {
     let dir = tempfile::tempdir().expect("tempdir");
     let project = dir.path().join("loose");
     std::fs::create_dir_all(&project).expect("loose");
@@ -106,14 +91,14 @@ fn an_unlisted_directory_resolves_to_an_ephemeral_workspace() {
     let profile = Profile::default();
 
     let out = resolve(&input(&profile, None, None, &project), &catalog).expect("resolve");
-    let WorkspaceResolution::Ephemeral(ephemeral) = out else {
-        panic!("expected ephemeral, found {out:?}")
-    };
+    let canonical_project = canonical(&project);
     assert_eq!(
-        ephemeral.id,
-        WorkspaceId::ephemeral(&canonical(&project).to_string_lossy())
+        out,
+        WorkspaceResolution::FromPath {
+            id: WorkspaceId::ephemeral(&canonical_project.to_string_lossy()),
+            root: canonical_project,
+        }
     );
-    assert_eq!(ephemeral.cwd, canonical(&project));
 }
 
 #[test]
@@ -126,11 +111,14 @@ fn git_subdirectory_resolves_to_the_repo_root_identity() {
     let profile = Profile::default();
 
     let out = resolve(&input(&profile, None, None, &repo.join("sub")), &catalog).expect("resolve");
-    let WorkspaceResolution::Ephemeral(ephemeral) = out else {
-        panic!("expected ephemeral, found {out:?}")
-    };
-    assert_eq!(ephemeral.primary_root, canonical(&repo));
-    assert_eq!(ephemeral.cwd, canonical(&repo.join("sub")));
+    let canonical_repo = canonical(&repo);
+    assert_eq!(
+        out,
+        WorkspaceResolution::FromPath {
+            id: WorkspaceId::ephemeral(&canonical_repo.to_string_lossy()),
+            root: canonical_repo,
+        }
+    );
 }
 
 #[test]
@@ -138,15 +126,12 @@ fn explicit_flag_wins_over_everything_else() {
     let fixture = Fixture::new();
     let first = fixture.dir("first");
     let second = fixture.dir("second");
-    fixture.write(&[
-        (PROJ, "proj", &[(&first, true)], 1),
-        (OTHER, "other", &[(&second, true)], 1),
-    ]);
+    fixture.write(&[(PROJ, "proj", &first), (OTHER, "other", &second)]);
     let catalog = Catalog::load(&fixture.root()).expect("catalog");
     let profile = Profile::default();
 
     let out = resolve(
-        &input(&profile, Some("other"), Some("proj"), second.as_path()),
+        &input(&profile, Some(OTHER), Some("proj"), second.as_path()),
         &catalog,
     )
     .expect("resolve");
@@ -157,13 +142,13 @@ fn explicit_flag_wins_over_everything_else() {
 fn the_environment_is_second() {
     let fixture = Fixture::new();
     let root = fixture.dir("env");
-    fixture.write(&[(PROJ, "env-name", &[(&root, true)], 1)]);
+    fixture.write(&[(PROJ, "env name", &root)]);
     let catalog = Catalog::load(&fixture.root()).expect("catalog");
     let profile = Profile::default();
     let elsewhere = fixture.dir("elsewhere");
 
     let out = resolve(
-        &input(&profile, None, Some("env-name"), &elsewhere),
+        &input(&profile, None, Some("env name"), &elsewhere),
         &catalog,
     )
     .expect("resolve");
@@ -171,136 +156,29 @@ fn the_environment_is_second() {
 }
 
 #[test]
-fn a_registered_root_resolves() {
+fn a_corrupt_display_list_does_not_block_path_or_id_resolution() {
     let fixture = Fixture::new();
-    let primary = fixture.dir("proj");
-    std::fs::create_dir_all(primary.join("src")).expect("src");
-    fixture.write(&[(PROJ, "proj", &[(&primary, true)], 1)]);
-    let catalog = Catalog::load(&fixture.root()).expect("catalog");
+    let project = fixture.dir("proj");
+    std::fs::write(
+        fixture.root().join("workspaces/workspace_list.json"),
+        "{not valid json",
+    )
+    .expect("corrupt");
+    let catalog = Catalog::default();
     let profile = Profile::default();
 
-    let out =
-        resolve(&input(&profile, None, None, &primary.join("src")), &catalog).expect("resolve");
+    let by_cwd = resolve(&input(&profile, None, None, &project), &catalog).expect("cwd");
     assert_eq!(
-        out,
-        WorkspaceResolution::FromRegistryRoot {
-            id: id(PROJ),
-            matched: primary.clone()
-        }
+        by_cwd.id(),
+        Some(WorkspaceId::ephemeral(&project.to_string_lossy()))
     );
-    assert_eq!(out.id(), Some(id(PROJ)));
-    assert_eq!(out.source_label(), "registry-root");
-}
 
-#[test]
-fn the_longest_root_wins() {
-    let fixture = Fixture::new();
-    let work = fixture.dir("work");
-    let proj = fixture.dir("work/proj");
-    std::fs::create_dir_all(proj.join("src")).expect("src");
-    fixture.write(&[
-        (OTHER, "work", &[(&work, true)], 1),
-        (PROJ, "proj", &[(&proj, true)], 1),
-    ]);
-    let catalog = Catalog::load(&fixture.root()).expect("catalog");
-    let profile = Profile::default();
+    let by_path =
+        resolve(&input(&profile, project.to_str(), None, &project), &catalog).expect("path");
+    assert_eq!(by_path.id(), by_cwd.id());
 
-    let out = resolve(&input(&profile, None, None, &proj.join("src")), &catalog).expect("resolve");
-    assert_eq!(out.id(), Some(id(PROJ)));
-}
-
-#[test]
-fn a_symlinked_cwd_matches_its_real_root() {
-    let fixture = Fixture::new();
-    let primary = fixture.dir("proj");
-    std::fs::create_dir_all(primary.join("src")).expect("src");
-    fixture.write(&[(PROJ, "proj", &[(&primary, true)], 1)]);
-    let link = fixture.temp.path().join("link");
-    std::os::unix::fs::symlink(&primary, &link).expect("symlink");
-    let catalog = Catalog::load(&fixture.root()).expect("catalog");
-    let profile = Profile::default();
-
-    let out = resolve(&input(&profile, None, None, &link.join("src")), &catalog).expect("resolve");
-    assert_eq!(out.id(), Some(id(PROJ)));
-}
-
-#[test]
-fn a_text_prefix_sibling_resolves_to_an_ephemeral_workspace() {
-    let fixture = Fixture::new();
-    let primary = fixture.dir("proj");
-    let sibling = fixture.dir("proj2");
-    fixture.write(&[(PROJ, "proj", &[(&primary, true)], 1)]);
-    let catalog = Catalog::load(&fixture.root()).expect("catalog");
-    let profile = Profile::default();
-
-    let out = resolve(&input(&profile, None, None, &sibling), &catalog).expect("resolve");
-    assert!(matches!(out, WorkspaceResolution::Ephemeral(_)));
-}
-
-#[test]
-fn a_git_root_matches_a_listed_workspace() {
-    let fixture = Fixture::new();
-    let primary = fixture.dir("proj");
-    std::fs::create_dir_all(primary.join("src")).expect("src");
-    std::fs::create_dir(primary.join(".git")).expect("git");
-    let alias = fixture.temp.path().join("alias");
-    std::os::unix::fs::symlink(fixture.temp.path(), &alias).expect("symlink");
-    let stored = alias.join("proj");
-    fixture.write(&[(PROJ, "proj", &[(&stored, true)], 1)]);
-    let catalog = Catalog::load(&fixture.root()).expect("catalog");
-    let profile = Profile::default();
-
-    let out =
-        resolve(&input(&profile, None, None, &stored.join("src")), &catalog).expect("resolve");
-    assert!(matches!(out, WorkspaceResolution::FromGitRoot { id: found, .. } if found == id(PROJ)));
-}
-
-#[test]
-fn the_profile_default_is_the_last_resort() {
-    let fixture = Fixture::new();
-    let root = fixture.dir("proj");
-    fixture.write(&[(PROJ, "proj", &[(&root, true)], 1)]);
-    let elsewhere = fixture.dir("elsewhere");
-    let catalog = Catalog::load(&fixture.root()).expect("catalog");
-    let profile = Profile {
-        default_workspace_id: Some(id(PROJ)),
-        ..Profile::default()
-    };
-
-    let out = resolve(&input(&profile, None, None, &elsewhere), &catalog).expect("resolve");
-    assert_eq!(out, WorkspaceResolution::FromProfileDefault(id(PROJ)));
-}
-
-#[test]
-fn no_match_and_no_default_is_ephemeral() {
-    let fixture = Fixture::new();
-    let root = fixture.dir("proj");
-    let elsewhere = fixture.dir("elsewhere");
-    fixture.write(&[(PROJ, "proj", &[(&root, true)], 1)]);
-    let catalog = Catalog::load(&fixture.root()).expect("catalog");
-    let profile = Profile::default();
-
-    let out = resolve(&input(&profile, None, None, &elsewhere), &catalog).expect("resolve");
-    let WorkspaceResolution::Ephemeral(ephemeral) = out else {
-        panic!("expected ephemeral, found {out:?}")
-    };
-    assert_eq!(ephemeral.cwd, elsewhere);
-}
-
-#[test]
-fn a_default_that_is_not_listed_is_ignored() {
-    let fixture = Fixture::new();
-    let root = fixture.dir("proj");
-    let elsewhere = fixture.dir("elsewhere");
-    fixture.write(&[(PROJ, "proj", &[(&root, true)], 1)]);
-    let catalog = Catalog::load(&fixture.root()).expect("catalog");
-    let profile = Profile {
-        default_workspace_id: Some(id(OTHER)),
-        ..Profile::default()
-    };
-
-    let out = resolve(&input(&profile, None, None, &elsewhere), &catalog).expect("resolve");
-    assert!(matches!(out, WorkspaceResolution::Ephemeral(_)));
+    let by_id = resolve(&input(&profile, Some(PROJ), None, &project), &catalog).expect("id");
+    assert_eq!(by_id, WorkspaceResolution::Explicit(id(PROJ)));
 }
 
 #[test]
@@ -308,10 +186,7 @@ fn fixed_mode_refuses_another_workspace() {
     let fixture = Fixture::new();
     let first = fixture.dir("first");
     let second = fixture.dir("second");
-    fixture.write(&[
-        (PROJ, "first", &[(&first, true)], 1),
-        (OTHER, "other", &[(&second, true)], 1),
-    ]);
+    fixture.write(&[(PROJ, "first", &first), (OTHER, "other", &second)]);
     let catalog = Catalog::load(&fixture.root()).expect("catalog");
     let profile = Profile {
         default_workspace_id: Some(id(PROJ)),
@@ -319,8 +194,7 @@ fn fixed_mode_refuses_another_workspace() {
         ..Profile::default()
     };
 
-    let error =
-        resolve(&input(&profile, Some("other"), None, &second), &catalog).expect_err("fixed");
+    let error = resolve(&input(&profile, Some(OTHER), None, &second), &catalog).expect_err("fixed");
     assert!(matches!(
         error,
         ResolutionError::Forbidden {
@@ -332,44 +206,26 @@ fn fixed_mode_refuses_another_workspace() {
 }
 
 #[test]
-fn fixed_mode_accepts_its_default() {
+fn fixed_mode_accepts_its_default_path() {
     let fixture = Fixture::new();
     let root = fixture.dir("proj");
     let elsewhere = fixture.dir("elsewhere");
-    fixture.write(&[(PROJ, "proj", &[(&root, true)], 1)]);
     let catalog = Catalog::load(&fixture.root()).expect("catalog");
     let profile = Profile {
-        default_workspace_id: Some(id(PROJ)),
+        default_workspace: Some(root.clone()),
         workspace_mode: WorkspaceMode::Fixed,
         ..Profile::default()
     };
 
-    let out = resolve(&input(&profile, None, None, &elsewhere), &catalog).expect("resolve");
-    assert_eq!(out.id(), Some(id(PROJ)));
-}
-
-#[test]
-fn a_missing_root_is_reported_not_hidden() {
-    let fixture = Fixture::new();
-    let primary = fixture.dir("proj");
-    let elsewhere = fixture.dir("elsewhere");
-    fixture.write(&[(PROJ, "proj", &[(&primary, true)], 1)]);
-    std::fs::remove_dir_all(&primary).expect("remove root");
-    let catalog = Catalog::load(&fixture.root()).expect("catalog");
-    let profile = Profile::default();
-
-    let out = resolve(
-        &input(&profile, Some(&id(PROJ).to_string()), None, &elsewhere),
-        &catalog,
-    )
-    .expect("resolve");
-    assert!(
-        matches!(&out, WorkspaceResolution::RootMissing { id: found, .. } if found == &id(PROJ))
-    );
-    let WorkspaceResolution::RootMissing { path, .. } = out else {
-        unreachable!()
-    };
-    assert_eq!(path, primary);
+    let error = resolve(&input(&profile, None, None, &elsewhere), &catalog)
+        .expect_err("fixed cwd is rejected");
+    assert!(matches!(
+        error,
+        rsia_cli::workspace::ResolutionError::Forbidden {
+            reason: "workspace_fixed",
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -377,7 +233,7 @@ fn cwd_outside_every_root_is_a_hint() {
     let fixture = Fixture::new();
     let root = fixture.dir("proj");
     let outside = fixture.dir("outside");
-    fixture.write(&[(PROJ, "proj", &[(&root, true)], 1)]);
+    fixture.write(&[(PROJ, "proj", &root)]);
     let catalog = Catalog::load(&fixture.root()).expect("catalog");
     let entry = catalog.get(id(PROJ)).expect("entry");
 
@@ -431,11 +287,10 @@ fn a_leftover_marker_is_ignored_and_kept() {
     let out = resolve(&input(&profile, None, None, &project), &catalog).expect("resolve");
     assert_eq!(
         out,
-        WorkspaceResolution::Ephemeral(EphemeralResolution {
+        WorkspaceResolution::FromPath {
             id: WorkspaceId::ephemeral(&project.to_string_lossy()),
-            cwd: project.clone(),
-            primary_root: project.clone(),
-        })
+            root: project.clone(),
+        }
     );
     assert!(
         project.join(".rsia/WORKSPACE.md").is_file(),
@@ -444,10 +299,10 @@ fn a_leftover_marker_is_ignored_and_kept() {
 }
 
 #[test]
-fn a_renamed_directory_is_ephemeral_not_the_old_workspace() {
+fn a_renamed_directory_resolves_to_its_new_path_identity() {
     let fixture = Fixture::new();
     let old = fixture.dir("proj");
-    fixture.write(&[(PROJ, "proj", &[(&old, true)], 1)]);
+    fixture.write(&[(PROJ, "proj", &old)]);
     let renamed = fixture.temp.path().join("proj-renamed");
     std::fs::rename(&old, &renamed).expect("rename");
     let renamed = canonical(&renamed);
@@ -459,10 +314,13 @@ fn a_renamed_directory_is_ephemeral_not_the_old_workspace() {
     let profile = Profile::default();
 
     let out = resolve(&input(&profile, None, None, &renamed), &catalog).expect("resolve");
-    let WorkspaceResolution::Ephemeral(ephemeral) = out else {
-        panic!("expected ephemeral, found {out:?}")
-    };
-    assert_ne!(ephemeral.id, id(PROJ));
-    assert_eq!(ephemeral.cwd, renamed);
-    assert_eq!(ephemeral.primary_root, renamed);
+    let expected_id = WorkspaceId::ephemeral(&renamed.to_string_lossy());
+    assert_ne!(expected_id, id(PROJ));
+    assert_eq!(
+        out,
+        WorkspaceResolution::FromPath {
+            id: expected_id,
+            root: renamed,
+        }
+    );
 }

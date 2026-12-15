@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::config::CatalogTrust;
 use rsia_core::context::budget::ContextBudgetError;
 use rsia_core::context::model_limits::{

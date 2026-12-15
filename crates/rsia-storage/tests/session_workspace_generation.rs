@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Workspace generation validation in `create_session` (spec 27 §rule 9, plan
 //! Task 6): a request pins the current generation when omitted, rejects a stale
 //! one before writing anything, and resolves the generation definition before

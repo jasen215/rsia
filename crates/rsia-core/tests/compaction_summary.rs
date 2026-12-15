@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Summary prompt, validation, redaction, and rule fallback (spec 65 §4d-4g).
 
 use rsia_core::context::compaction::{

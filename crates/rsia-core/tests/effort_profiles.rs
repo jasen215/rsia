@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use std::collections::BTreeSet;
 
 use rsia_core::config::{

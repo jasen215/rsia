@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! 87.2 task and result contracts (spec 87.2 §3.2, §3.5, 87.1 §3.4).
 
 use rsia_core::delegation::{

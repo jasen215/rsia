@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The `GoalRound` snapshot segment (spec 144 §3.7).
 
 use rsia_core::context::contributors::GoalRoundContributor;

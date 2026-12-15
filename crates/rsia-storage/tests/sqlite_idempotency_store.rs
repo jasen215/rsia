@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The SQLite idempotency store persists records per `(agent_id, key)` and
 //! purges by expiry (spec 27).
 

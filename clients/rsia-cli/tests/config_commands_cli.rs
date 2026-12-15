@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia config status`, `rsia config validate`, and `rsia config apply`
 //! against a fake daemon (spec 29, spec 41).
 

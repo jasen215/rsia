@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Immutable workspace generation definitions: file first, row second, and a
 //! read that never falls back to the current `workspaces` row
 //! (workspace-list design §3.4; plan Task 8).
@@ -6,7 +7,7 @@ mod support;
 
 use rsia_core::domain::WorkspaceRoot;
 use rsia_protocol::RootMode;
-use rsia_storage::registry::{Registry, RegistryError, UpdateWorkspace};
+use rsia_storage::registry::{Registry, RegistryError};
 
 use support::session::{fixture, generation_file};
 
@@ -31,43 +32,6 @@ fn registering_writes_generation_one() {
     assert_eq!(
         resolved.roots,
         vec![root(canonical_project, RootMode::Rw, true)]
-    );
-}
-
-#[test]
-fn a_root_mode_change_writes_a_new_generation_and_keeps_the_old_one() {
-    let f = fixture();
-    let updated = f
-        .service
-        .update_workspace(UpdateWorkspace {
-            id: f.workspace.clone(),
-            expected_generation: Some(1),
-            name: None,
-            roots: Some(vec![root(
-                f.project.path().to_path_buf(),
-                RootMode::Ro,
-                true,
-            )]),
-            default_agent_id: None,
-            trust: None,
-        })
-        .expect("update");
-    assert_eq!(updated.generation, 2);
-    assert_eq!(
-        f.service
-            .resolve_workspace_generation(f.workspace.clone(), 1)
-            .expect("old")
-            .roots[0]
-            .mode,
-        RootMode::Rw
-    );
-    assert_eq!(
-        f.service
-            .resolve_workspace_generation(f.workspace.clone(), 2)
-            .expect("new")
-            .roots[0]
-            .mode,
-        RootMode::Ro
     );
 }
 

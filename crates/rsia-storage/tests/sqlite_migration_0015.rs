@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Migration 0015 adds `sessions.security_profile` with the three seed names.
 
 use rsia_storage::SCHEMA_VERSION;
@@ -6,7 +7,7 @@ use rusqlite::Connection;
 
 #[test]
 fn migration_0015_adds_the_nullable_profile_column() {
-    assert_eq!(SCHEMA_VERSION, 15);
+    assert_eq!(SCHEMA_VERSION, 16);
     let conn = Connection::open_in_memory().unwrap();
     Migrator::with_migrations(&conn, &MIGRATIONS[..14])
         .run()

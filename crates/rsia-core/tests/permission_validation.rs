@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Rule creation validation and server-side suggestions (spec 45.2 §3.2, §3.6).
 
 use std::fs;

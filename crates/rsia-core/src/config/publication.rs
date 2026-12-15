@@ -530,6 +530,7 @@ mod tests {
             name: name.to_owned(),
             workspace_mode: crate::domain::WorkspaceMode::Follow,
             default_workspace_id: None,
+            default_workspace: None,
             default_preset_id: None,
             allowed_preset_ids: Vec::new(),
             model: None,

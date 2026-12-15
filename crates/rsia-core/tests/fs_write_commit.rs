@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The atomic commit protocol shared by `fs.write` and `fs.edit`
 //! (spec 50 §3.4).
 

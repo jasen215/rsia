@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Routed turns at the method layer (spec 124, AC-1 to AC-10).
 //!
 //! Every test builds the real data root, reconciles a multi-provider

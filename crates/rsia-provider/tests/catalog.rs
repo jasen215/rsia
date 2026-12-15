@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The provider model catalog seam (spec 32.1 §3.4).
 
 use std::collections::VecDeque;

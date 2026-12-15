@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia permissions list|add|revoke` (spec 45.2 §3.8).
 //!
 //! The fake daemon pins the wire contract: the CLI must send the same request

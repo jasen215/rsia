@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `shell.exec` execution tests (spec 52 §4-5).
 
 mod support;

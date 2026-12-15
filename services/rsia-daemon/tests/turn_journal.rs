@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The turn journal continues the session log and stamps every event it
 //! appends (spec 38 §3).
 //!

@@ -275,11 +275,12 @@ impl RegistryService {
                 let file = self.load_workspace_list()?;
                 let cwd = cwd.map(canonical_cwd).transpose()?;
                 if let Some(entry) = file.find(&id) {
-                    let generation = req.workspace_generation.unwrap_or(entry.generation);
-                    let cwd = cwd.unwrap_or_else(|| PathBuf::from(&entry.primary_root));
+                    let generation = req
+                        .workspace_generation
+                        .unwrap_or(self.latest_generation(id.clone())?.unwrap_or(1));
+                    let cwd = cwd.unwrap_or_else(|| PathBuf::from(&entry.path));
                     return Ok((id, generation, Some(cwd)));
                 }
-                let id = file.resolve_alias(id);
                 let generation = match req.workspace_generation {
                     Some(generation) => generation,
                     None => self.latest_generation(id.clone())?.ok_or_else(|| {

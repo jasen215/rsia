@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 pub mod support;
 
 use base64::Engine as _;

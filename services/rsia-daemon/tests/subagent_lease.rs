@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! 87.2 lease behavior (spec 87.2 §3.1, §4; AC-15).
 
 pub mod support;

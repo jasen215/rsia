@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Redaction ruleset acceptance tests (spec 46, Task 3).
 
 use rsia_core::tools::output::{default_policy, redact};

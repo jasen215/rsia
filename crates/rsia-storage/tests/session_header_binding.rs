@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `create_session` writes the pinned binding into the header (spec 27.2
 //! §3.1 rule 4, §4 rule 1).
 

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Truncated and empty completions continue inside one turn (spec 38.1).
 //!
 //! Every test drives the real `run_turn` over a temp log, index, and session

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The `[channels]` table: parsing, syntax, and pure validation
 //! (spec 110 §3.5, §3.6 rules 1, 2, 13, 16).
 

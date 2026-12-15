@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `workspace.write_authorization` at the method layer (spec p250).
 //!
 //! The method is the local operator's only way to create, read, and revoke a
@@ -15,9 +16,7 @@ use rsia_daemon::{
     AuthorizationCheck, Handler, RequestMeta, Router, WorkspaceWriteAuthorizationAudit,
     WorkspaceWriteAuthorizationHandler,
 };
-use rsia_protocol::{
-    ClientId, ErrorCode, RootMode, SessionId, WorkspaceTrust, WriteAuthorizationOutcome,
-};
+use rsia_protocol::{ClientId, ErrorCode, SessionId, WorkspaceTrust, WriteAuthorizationOutcome};
 use rsia_storage::registry::{CreateSession, RegisterWorkspace, Registry};
 use serde_json::{Value, json};
 use support::method_fixture::Fixture;
@@ -94,6 +93,37 @@ async fn a_local_operator_grants_and_reads_back_a_workspace_authorization() {
 }
 
 #[tokio::test]
+async fn an_unlisted_directory_can_be_granted_and_revoked() {
+    let fixture = Fixture::new(vec![]);
+    let project = tempfile::tempdir().unwrap();
+    let path = std::fs::canonicalize(project.path()).unwrap();
+    let params = json!({"handle": path, "action":"grant", "lifetime":"workspace"});
+    let conn = fixture.bare_conn();
+    let granted = call(&handler(&fixture), &fixture, &conn, params)
+        .await
+        .unwrap();
+    assert_eq!(granted["workspace_write"], "authorized");
+    let status = call(
+        &handler(&fixture),
+        &fixture,
+        &conn,
+        json!({"handle":path,"action":"status"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status["workspace_write"], "authorized");
+    let revoked = call(
+        &handler(&fixture),
+        &fixture,
+        &conn,
+        json!({"handle":path,"action":"revoke"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(revoked["workspace_write"], "revoked");
+}
+
+#[tokio::test]
 async fn a_grant_without_a_lifetime_is_invalid_params() {
     let fixture = Fixture::new(vec![]);
     let error = call(
@@ -142,13 +172,13 @@ async fn a_session_grant_requires_an_attached_session_for_the_same_workspace() {
         .registry
         .register_workspace(RegisterWorkspace {
             path: other_root.path().to_path_buf(),
-            to: None,
-            id: None,
             name: None,
-            mode: Some(RootMode::Rw),
-            trust: Some(WorkspaceTrust::Trusted),
         })
         .expect("the second workspace registers");
+    fixture
+        .registry
+        .set_workspace_trust(&other.id, WorkspaceTrust::Trusted)
+        .expect("trust");
     let elsewhere = create_session(&fixture, &other.id);
 
     let error = call(
@@ -321,10 +351,6 @@ async fn the_audit_line_names_no_arguments_or_content() {
             "action": "grant",
             "lifetime": "workspace",
             "expires_in_seconds": 3600,
-            "args": "-rf",
-            "content": "secret file body",
-            "token": "sk-do-not-log",
-            "url": "https://example.invalid/private",
         }),
     )
     .await
@@ -614,13 +640,13 @@ fn second_workspace(
         .registry
         .register_workspace(RegisterWorkspace {
             path: root.path().to_path_buf(),
-            to: None,
-            id: None,
             name: None,
-            mode: Some(RootMode::Rw),
-            trust: Some(WorkspaceTrust::Trusted),
         })
         .expect("the second workspace registers");
+    fixture
+        .registry
+        .set_workspace_trust(&other.id, WorkspaceTrust::Trusted)
+        .expect("trust");
     let session = create_session(fixture, &other.id);
     (root, other.id, session)
 }

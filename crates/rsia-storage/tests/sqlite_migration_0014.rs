@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Migration 0014 keys the workspace lease on `(workspace_id, checkout_root)`.
 
 use rsia_storage::SCHEMA_VERSION;
@@ -24,7 +25,7 @@ fn index_exists(conn: &Connection, name: &str) -> bool {
 
 #[test]
 fn migration_0014_adds_the_scope_key() {
-    assert_eq!(SCHEMA_VERSION, 15);
+    assert_eq!(SCHEMA_VERSION, 16);
     let conn = Connection::open_in_memory().unwrap();
     Migrator::with_migrations(&conn, &MIGRATIONS[..13])
         .run()

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The `GroupBacklog` snapshot segment (spec 110.2 §3.3).
 //!
 //! The backlog is context a group produced while the bot was not addressed. It

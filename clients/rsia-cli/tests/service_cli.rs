@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia service install|uninstall|start|stop` at the binary level (spec 42).
 
 #![cfg(unix)]

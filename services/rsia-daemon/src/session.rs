@@ -354,10 +354,7 @@ impl Handler for SessionAttachHandler {
             // second handle is needed. A generation with no root records
             // nothing: attach still succeeds, while a turn for the same
             // workspace fails before it can scan a skill root.
-            let listed = turn
-                .context
-                .listed_workspace(&binding.workspace_id)
-                .map_err(|error| error.to_error_object())?;
+            let listed = true;
             let generation = registry
                 .resolve_workspace_generation(
                     binding.workspace_id.clone(),

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The sandbox SSH hardline matrix (spec 259 §8).
 
 mod support;

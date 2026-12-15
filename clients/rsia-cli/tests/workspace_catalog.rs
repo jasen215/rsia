@@ -1,10 +1,11 @@
+#![allow(dead_code, unused_imports)]
 //! The read-only registry catalog the CLI resolver uses (spec 40 §3).
 
 use std::path::{Path, PathBuf};
 
 use rsia_cli::workspace::{Catalog, CatalogError, Profile, WorkspaceMode};
-use rsia_protocol::workspace_list::{WorkspaceEntry, WorkspaceListFile, WorkspaceRootRecord};
-use rsia_protocol::{AgentId, RootMode, Timestamp, WorkspaceId};
+use rsia_protocol::workspace_list::{WorkspaceEntry, WorkspaceListFile};
+use rsia_protocol::{AgentId, Timestamp, WorkspaceId};
 use tempfile::TempDir;
 
 const PROJ: &str = "workspace-a";
@@ -20,8 +21,7 @@ fn agent(text: &str) -> AgentId {
     AgentId::parse(text).expect("agent id")
 }
 
-type RootSpec<'a> = (&'a Path, RootMode, bool);
-type EntrySpec<'a> = (&'a str, &'a str, &'a [RootSpec<'a>], u64);
+type EntrySpec<'a> = (&'a str, &'a str, &'a Path);
 
 struct Fixture {
     temp: TempDir,
@@ -47,32 +47,17 @@ impl Fixture {
     fn write(&self, entries: &[EntrySpec<'_>]) {
         let workspaces = entries
             .iter()
-            .map(|(workspace_id, name, roots, generation)| WorkspaceEntry {
-                trust: rsia_protocol::WorkspaceTrust::Untrusted,
+            .map(|(workspace_id, name, path)| WorkspaceEntry {
                 workspace_id: id(workspace_id),
                 name: (*name).to_string(),
-                primary_root: roots
-                    .iter()
-                    .find(|(_, _, primary)| *primary)
-                    .map_or_else(String::new, |(path, _, _)| path.display().to_string()),
-                roots: roots
-                    .iter()
-                    .map(|(path, mode, primary)| WorkspaceRootRecord {
-                        path: path.display().to_string(),
-                        mode: *mode,
-                        primary: *primary,
-                    })
-                    .collect(),
-                default_agent_id: None,
-                generation: *generation,
-                created_at: Timestamp::from_millis(0),
+                path: path.display().to_string(),
+                added_at: Timestamp::from_millis(0),
             })
             .collect();
         let file = WorkspaceListFile {
-            version: 1,
+            version: 2,
             revision: 1,
             workspaces,
-            aliases: None,
         };
         std::fs::write(
             self.root().join("workspaces/workspace_list.json"),
@@ -109,10 +94,7 @@ fn catalog_reads_the_list_file_in_order() {
     let fixture = Fixture::new();
     let first = fixture.dir("first");
     let second = fixture.dir("second");
-    fixture.write(&[
-        (PROJ, "b", &[(&first, RootMode::Rw, true)], 1),
-        (OTHER, "a", &[(&second, RootMode::Rw, true)], 1),
-    ]);
+    fixture.write(&[(PROJ, "b", &first), (OTHER, "a", &second)]);
 
     let catalog = Catalog::load(&fixture.root()).expect("catalog");
     assert_eq!(
@@ -126,24 +108,17 @@ fn catalog_reads_the_list_file_in_order() {
 }
 
 #[test]
-fn loads_roots_primary_root_and_generation() {
+fn loads_path_and_id_from_v2_list() {
     let fixture = Fixture::new();
     let primary = fixture.dir("proj");
-    let aux = fixture.dir("aux");
-    fixture.write(&[(
-        PROJ,
-        "Proj",
-        &[(&primary, RootMode::Rw, true), (&aux, RootMode::Ro, false)],
-        3,
-    )]);
+    fixture.write(&[(PROJ, "Proj", &primary)]);
 
     let catalog = Catalog::load(&fixture.root()).expect("catalog");
     let entry = catalog.get(id(PROJ)).expect("entry");
-    assert_eq!((entry.name.as_str(), entry.generation), ("Proj", 3));
+    assert_eq!(entry.name, "Proj");
     assert_eq!(entry.primary_root, primary);
     assert_eq!(entry.roots[0].path, primary);
     assert!(entry.roots[0].primary);
-    assert_eq!(entry.roots[1].mode, RootMode::Ro);
 }
 
 #[test]
@@ -161,8 +136,7 @@ fn an_invalid_document_is_an_error() {
     let fixture = Fixture::new();
     let path = fixture.root().join("workspaces/workspace_list.json");
     let text = format!(
-        r#"{{"version":1,"revision":1,"workspaces":[{{"workspace_id":"{PROJ}","name":"x","\
-           primary_root":"relative","roots":[],"generation":1,"created_at":0}}]}}"#
+        r#"{{"version":2,"revision":1,"workspaces":[{{"workspace_id":"{PROJ}","name":"x","path":"relative","added_at":0}}]}}"#
     );
     std::fs::write(&path, text).expect("invalid doc");
 
@@ -174,7 +148,7 @@ fn an_invalid_document_is_an_error() {
 fn name_lookup_is_case_insensitive_and_nfc_insensitive() {
     let fixture = Fixture::new();
     let root = fixture.dir("proj");
-    fixture.write(&[(PROJ, "Caf\u{e9}", &[(&root, RootMode::Rw, true)], 1)]);
+    fixture.write(&[(PROJ, "Caf\u{e9}", &root)]);
 
     let catalog = Catalog::load(&fixture.root()).expect("catalog");
     assert_eq!(catalog.by_name("CAFE\u{301}").len(), 1);
@@ -186,10 +160,7 @@ fn the_longest_registered_root_wins() {
     let fixture = Fixture::new();
     let work = fixture.dir("work");
     let proj = fixture.dir("work/proj");
-    fixture.write(&[
-        (OTHER, "Work", &[(&work, RootMode::Rw, true)], 1),
-        (PROJ, "Proj", &[(&proj, RootMode::Rw, true)], 1),
-    ]);
+    fixture.write(&[(OTHER, "Work", &work), (PROJ, "Proj", &proj)]);
     let deep = proj.join("src");
 
     let catalog = Catalog::load(&fixture.root()).expect("catalog");
@@ -203,7 +174,7 @@ fn the_longest_registered_root_wins() {
 fn a_sibling_path_with_a_shared_text_prefix_does_not_match() {
     let fixture = Fixture::new();
     let proj = fixture.dir("work/proj");
-    fixture.write(&[(PROJ, "Proj", &[(&proj, RootMode::Rw, true)], 1)]);
+    fixture.write(&[(PROJ, "Proj", &proj)]);
     let sibling = fixture.dir("work/proj2");
 
     let catalog = Catalog::load(&fixture.root()).expect("catalog");
@@ -221,13 +192,9 @@ fn a_missing_list_file_is_an_empty_catalog() {
 fn root_lookup_ignores_the_workspace_id() {
     let fixture = Fixture::new();
     let root = fixture.dir("ro");
-    fixture.write(&[(PROJ, "Ro", &[(&root, RootMode::Ro, true)], 1)]);
+    fixture.write(&[(PROJ, "Ro", &root)]);
 
     let catalog = Catalog::load(&fixture.root()).expect("catalog");
-    assert_eq!(
-        catalog.get(id(PROJ)).expect("entry").roots[0].mode,
-        RootMode::Ro
-    );
     assert_eq!(catalog.by_root(&root).len(), 1);
 }
 

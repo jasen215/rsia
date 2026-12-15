@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Migration 0003 adds the generation table, the capability column, and the
 //! agent-scoped idempotency key (spec 27).
 

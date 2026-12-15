@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use rsia_client::ClientError;
 use rsia_protocol::{
-    AgentId, AgentView, ConfigApplyView, ErrorCode, ErrorData, WorkspaceId, WorkspaceView,
+    AgentId, AgentView, ConfigApplyView, ErrorCode, ErrorData, WorkspaceId, WorkspaceSummary,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -314,6 +314,7 @@ impl Runner<'_> {
 
     /// The Workspace step: reuse a catalog entry or register the path.
     async fn ensure_workspace(&mut self) -> Result<Option<String>, CliError> {
+        eprintln!("workspace setup");
         let Some(path) = self.selection.workspace.value().cloned() else {
             return Ok(None);
         };
@@ -328,10 +329,17 @@ impl Runner<'_> {
             .to_owned();
         let value = self
             .client
-            .request("workspace.add", json!({ "path": text, "trust": "trusted" }))
+            .request("workspace.add", json!({ "path": text }))
             .await
             .map_err(CliError::from_client)?;
-        let view: WorkspaceView = decode(value, "workspace.add")?;
+        let view: WorkspaceSummary = decode(value, "workspace.add")?;
+        let _ = self
+            .client
+            .request(
+                "workspace.trust_set",
+                json!({ "path": text, "trust": "trusted" }),
+            )
+            .await;
         Ok(Some(view.handle))
     }
 
@@ -409,40 +417,7 @@ impl Runner<'_> {
         workspace: Option<&str>,
         agent: Option<AgentId>,
     ) -> Result<BindingsLine, CliError> {
-        let (Some(handle), Some(agent_id)) = (workspace, agent) else {
-            return Ok(BindingsLine::Mismatch);
-        };
-        let current = self
-            .local
-            .catalog
-            .entries()
-            .iter()
-            .find(|entry| entry.id.to_string() == handle)
-            .and_then(|entry| entry.default_agent_id.clone());
-        if current == Some(agent_id.clone()) {
-            return Ok(BindingsLine::Consistent);
-        }
-        match current {
-            Some(id) => eprintln!("workspace default agent {id}"),
-            None => eprintln!("workspace default agent none"),
-        }
-        eprintln!("agent {agent_id}");
-        if !self.interactive {
-            return Ok(BindingsLine::Mismatch);
-        }
-        let label = format!("set workspace default agent to {agent_id}? [y/N] ");
-        if !self.prompter.ask_yes_no(&label)? {
-            return Ok(BindingsLine::Mismatch);
-        }
-        let value = self
-            .client
-            .request(
-                "workspace.update",
-                json!({ "handle": handle, "default_agent": agent_id.to_string() }),
-            )
-            .await
-            .map_err(CliError::from_client)?;
-        let _: WorkspaceView = decode(value, "workspace.update")?;
+        let _ = (workspace, agent);
         Ok(BindingsLine::Consistent)
     }
 

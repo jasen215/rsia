@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Execution-axis settlement from turn-end notices: the announcer pump, the
 //! failure streak and auto-pause, idempotent settlement, and the async force
 //! marker.

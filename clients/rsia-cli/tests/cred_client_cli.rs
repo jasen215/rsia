@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 #![cfg(unix)]
 
 use std::io::{Read as _, Write as _};

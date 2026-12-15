@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 mod support;
 
 use rsia_tui::command::{CommandError, config_panel_lines, status_panel_lines};

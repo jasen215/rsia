@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The declared command model (specs 41.10, 41.13): single-value checks run in
 //! clap and print clap's multi-line error; semantic refusals stay one line.
 

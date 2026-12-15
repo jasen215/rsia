@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The `memory.write` contract (spec 128 §3.2).
 
 use serde_json::json;

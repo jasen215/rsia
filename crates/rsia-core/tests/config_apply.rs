@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Apply-time validation seams (spec 28.2 §3.3, §3.7).
 
 use std::collections::BTreeMap;

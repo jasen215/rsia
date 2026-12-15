@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `cron.create/get/list/update/delete/runs/status` (spec 130 §3.2-§3.4).
 //!
 //! The harness builds the real data root and `CronService`; assertions read the

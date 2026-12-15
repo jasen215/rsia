@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The `Deny` precondition and `Confirm` approval hook (spec 52 rules 10-11,
 //! 14, 20).
 

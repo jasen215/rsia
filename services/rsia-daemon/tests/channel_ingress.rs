@@ -9,7 +9,6 @@
 #![cfg(unix)]
 
 // The shared fixtures are compiled whole; each test binary uses a subset.
-#[allow(dead_code)]
 mod support;
 
 use rsia_channel::{ChannelError, IngestOutcome, RejectReason};

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Cron delivery into the session that created the job: a real cron turn,
 //! the busy-session wait, an archived target, and the cron tool exclusion.
 

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `skills.list` serves the merged catalog of the global root and every known
 //! workspace root without descriptions (spec 126).
 
@@ -9,9 +10,7 @@ use std::sync::Arc;
 
 use rsia_daemon::skills::SkillsListHandler;
 use rsia_daemon::{ConnectionContext, DaemonShared, Handler, RequestMeta};
-use rsia_protocol::{
-    ErrorCode, RootMode, SessionId, SkillName, SkillsList, WorkspaceId, WorkspaceTrust,
-};
+use rsia_protocol::{ErrorCode, SessionId, SkillName, SkillsList, WorkspaceId, WorkspaceTrust};
 use rsia_storage::registry::{RegisterWorkspace, Registry};
 use serde_json::json;
 use support::method_fixture::Fixture;
@@ -310,11 +309,7 @@ async fn a_bound_connection_lists_only_its_session_catalog() {
         .registry
         .register_workspace(RegisterWorkspace {
             path: b_project.path().to_path_buf(),
-            to: None,
-            id: Some("workspace-b".to_owned()),
             name: None,
-            mode: Some(RootMode::Rw),
-            trust: Some(WorkspaceTrust::Trusted),
         })
         .unwrap();
     for index in 0..5 {

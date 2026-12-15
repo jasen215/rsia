@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The `todo.write` contract (spec 56): identity, schema, normalization, and
 //! the frozen success and rejection shapes.
 

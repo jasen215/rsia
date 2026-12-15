@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p45 acceptance for the approval router, the pending table, and response
 //! ownership (spec 45 §3, rule 13).
 

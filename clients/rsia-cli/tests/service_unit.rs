@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Unit rendering, unit paths, and log entry points (spec 42 §3).
 
 #![cfg(unix)]

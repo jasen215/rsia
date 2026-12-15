@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Strict publication loading (spec 29 rules 1, 7; 28.2 §3.6).
 //!
 //! A publication reads only `config.toml` and its `[agents.<id>]` tables. Old

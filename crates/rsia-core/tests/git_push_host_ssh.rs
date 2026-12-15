@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Host-side SSH push against a real local sshd (spec 258 §6, AC-4/5/9).
 //!
 //! The fixture starts a real `sshd`; nothing about the SSH layer is mocked.

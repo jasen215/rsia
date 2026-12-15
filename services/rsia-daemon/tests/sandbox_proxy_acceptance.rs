@@ -1,5 +1,7 @@
+#![allow(dead_code, unused_imports)]
 //! Acceptance evidence for the `proxy` egress target policy (spec 139.1).
 
+use rsia_protocol::RootMode;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,7 +16,7 @@ use rsia_daemon::sandbox_proxy::{ProxyEnv, ProxyServer, ProxyStartError};
 #[cfg(target_os = "macos")]
 use rsia_extension::SeamFuture;
 use rsia_extension::{CallCtx, CancelToken, Limits, SandboxOutput, SandboxRequest};
-use rsia_protocol::{RootMode, SandboxMode};
+use rsia_protocol::SandboxMode;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(target_os = "macos")]

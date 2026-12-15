@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The one effective-name key the registry and the config validator share
 //! (spec 28.2 §3.3).
 

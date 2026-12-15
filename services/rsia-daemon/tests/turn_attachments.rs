@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `turn.start` refuses an attachment set that its message does not describe.
 //!
 //! The protocol carries bytes through `blob.put`, so acceptance checks only the

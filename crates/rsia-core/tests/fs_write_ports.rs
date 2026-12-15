@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The write-path ports: per-file locks and the lease contract (spec 50).
 
 mod support;

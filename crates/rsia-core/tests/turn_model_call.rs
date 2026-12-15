@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p38 acceptance for the per-model-call context rebuild (spec 38 rules 10-12).
 //!
 //! A turn freezes its prompt inputs once, then every model call rebuilds the

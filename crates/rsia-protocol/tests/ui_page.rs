@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_protocol::ErrorCode;
 use rsia_protocol::methods::{Method, SessionUiPageParams, validate_params};
 use rsia_protocol::ui_page::{ToolStatusWire, UiFactsWire, UiNodeKindWire, UiNodeWire, UiPageWire};

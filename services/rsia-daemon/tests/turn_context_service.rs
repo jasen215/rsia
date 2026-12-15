@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Turn start reads the session binding, the pinned workspace generation, and
 //! the layered configuration, then freezes and persists one context (spec 37
 //! rules 1, 5, 17).
@@ -8,6 +9,7 @@
 
 #![cfg(unix)]
 
+use rsia_protocol::RootMode;
 pub mod support;
 
 use std::sync::Arc;
@@ -27,8 +29,8 @@ use rsia_daemon::{DaemonLog, SkillCache};
 use rsia_extension::ProxyEndpoint;
 use rsia_extension::SegmentKind;
 use rsia_protocol::{
-    AgentId, ApprovalPolicy, CandidateRef, ClientId, ErrorCode, PromptMode, RootMode, SandboxMode,
-    SessionId, Timestamp, TurnId, WorkspaceId, WorkspaceTrust,
+    AgentId, ApprovalPolicy, CandidateRef, ClientId, ErrorCode, PromptMode, SandboxMode, SessionId,
+    Timestamp, TurnId, WorkspaceId, WorkspaceTrust,
 };
 use rsia_storage::registry::{
     CreateSession, PresetFileSandboxSource, RegisterWorkspace, Registry, RegistryService,
@@ -109,13 +111,12 @@ impl Fixture {
         let workspace = registry
             .register_workspace(RegisterWorkspace {
                 path: project.path().to_path_buf(),
-                to: None,
-                id: None,
                 name: None,
-                mode: Some(RootMode::Rw),
-                trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
             })
             .expect("workspace");
+        registry
+            .set_workspace_trust(&workspace.id, WorkspaceTrust::Trusted)
+            .expect("trust");
         // The registry canonicalizes the root, and the frozen runtime facts use
         // that resolved path.
         let project_root = workspace.roots[0].path.clone();
@@ -1208,11 +1209,7 @@ fn an_internal_workspace_scans_its_central_and_global_roots() {
         .registry
         .register_workspace(RegisterWorkspace {
             path: internal_root.clone(),
-            to: None,
-            id: None,
             name: None,
-            mode: Some(RootMode::Rw),
-            trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
         })
         .expect("internal workspace");
     write_skill(

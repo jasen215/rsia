@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Config saved/applied publication detail (spec 29).
 
 use rsia_protocol::{

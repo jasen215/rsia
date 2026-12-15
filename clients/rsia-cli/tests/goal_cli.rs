@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia goal show|clear` over the fake daemon (spec 144 §3.8).
 //!
 //! The scripted daemon pins the two request paths: `show` reads one goal or

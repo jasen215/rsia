@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Migration 0011: the two cron tables of spec 130 §3.2.
 
 use rsia_storage::{SCHEMA_VERSION, SqliteIndex};
@@ -6,7 +7,7 @@ use rsia_storage::{SCHEMA_VERSION, SqliteIndex};
 fn migration_0011_adds_the_two_cron_tables() {
     let index = SqliteIndex::open_in_memory().unwrap();
     assert_eq!(index.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 15);
+    assert_eq!(SCHEMA_VERSION, 16);
     index.with_connection(|conn| {
         for table in ["cron_jobs", "cron_runs"] {
             let count: i64 = conn

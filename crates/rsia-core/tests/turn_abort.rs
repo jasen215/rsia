@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Abort causes and the budget-dimension check (p39 turn cancel and budget
 //! abort), free of any runtime.
 

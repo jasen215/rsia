@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The composer status line: runtime states, detail segment, animation input.
 
 mod support;

@@ -4,7 +4,7 @@
 //! is the reference implementation. This crate keeps only what the fake daemon
 //! needs: line framing plus a Unix-socket reader/writer pair.
 
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 #![cfg(unix)]
 
 pub mod fake_daemon;
@@ -13,9 +13,9 @@ pub mod service;
 
 use std::path::Path;
 
-use rsia_protocol::workspace_list::{WorkspaceEntry, WorkspaceListFile, WorkspaceRootRecord};
+use rsia_protocol::workspace_list::{WorkspaceEntry, WorkspaceListFile};
 use rsia_protocol::{
-    AgentId, Incoming, Notification, Outgoing, Request, Response, RootMode, Timestamp, WorkspaceId,
+    AgentId, Incoming, Notification, Outgoing, Request, Response, Timestamp, WorkspaceId,
 };
 use rsia_protocol::{decode_frame, encode_frame};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
@@ -72,23 +72,14 @@ pub fn write_catalog(root: &Path) -> (AgentId, WorkspaceId) {
     let workspaces_dir = root.join("workspaces");
     std::fs::create_dir_all(&workspaces_dir).expect("workspaces dir");
     let list = WorkspaceListFile {
-        version: 1,
+        version: 2,
         revision: 1,
         workspaces: vec![WorkspaceEntry {
-            trust: rsia_protocol::WorkspaceTrust::Untrusted,
             workspace_id: workspace_id.clone(),
             name: "Project".into(),
-            primary_root: primary_root.clone(),
-            roots: vec![WorkspaceRootRecord {
-                path: primary_root,
-                mode: RootMode::Rw,
-                primary: true,
-            }],
-            default_agent_id: None,
-            generation: 1,
-            created_at: Timestamp::from_millis(0),
+            path: primary_root,
+            added_at: Timestamp::from_millis(0),
         }],
-        aliases: None,
     };
     std::fs::write(
         workspaces_dir.join("workspace_list.json"),

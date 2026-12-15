@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::sandbox::backend::HandleProtected;
 use rsia_core::sandbox::writable::EffectiveWritableRoots;
 use rsia_core::sandbox::{

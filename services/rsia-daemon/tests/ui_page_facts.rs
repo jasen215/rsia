@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The live session facts `session.ui_page` carries (spec 60.0 §4.3).
 
 use rsia_core::config::{

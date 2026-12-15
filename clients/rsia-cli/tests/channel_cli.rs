@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia channel approve|deny|bindings|status` (spec 110 §4.3).
 //!
 //! The fake daemon pins the wire contract: queries carry no idempotency key,

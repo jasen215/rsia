@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Shell path classification tests (spec 52 rule 5).
 
 mod support;

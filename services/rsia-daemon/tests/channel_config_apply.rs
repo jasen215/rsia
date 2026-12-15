@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Channel target validation at `config.apply` (spec 110 rules 13, 16; AC-4,
 //! AC-5) and the generation feed a channel runtime subscribes to.
 
@@ -12,7 +13,7 @@ use rsia_daemon::{
     ConfigApplyRequest, ConfigService, ConfigServiceDeps, ConfigServiceError, DaemonLog,
     ProviderFactory, PublicationStore, PublicationWriter,
 };
-use rsia_protocol::{AgentId, ErrorCode, RootMode, WorkspaceId};
+use rsia_protocol::{AgentId, ErrorCode, WorkspaceId};
 use rsia_provider::ProviderBuilder;
 use rsia_provider::diagnostics::NoDiagnostics;
 use rsia_provider::reqwest_transport::ReqwestTransport;
@@ -64,11 +65,7 @@ impl Harness {
         let workspace = registry
             .register_workspace(RegisterWorkspace {
                 path: project.path().to_path_buf(),
-                to: None,
-                id: None,
                 name: None,
-                mode: Some(RootMode::Rw),
-                trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
             })
             .expect("workspace")
             .id;

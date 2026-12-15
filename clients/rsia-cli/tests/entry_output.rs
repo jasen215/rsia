@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The p41 output envelope, NDJSON vocabulary, and exit-code table.
 
 use rsia_cli::cli::exit_code_for_code;

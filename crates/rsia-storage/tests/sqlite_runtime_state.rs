@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Coverage for reading `runtime_security_state` rows through the index.
 //!
 //! The daemon reads runtime security state (for example whether the emergency

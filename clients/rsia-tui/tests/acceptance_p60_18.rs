@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Acceptance suite for the unified panel contract (spec 60.18, AC-1..AC-11).
 //!
 //! Each test names the AC it proves. Pure view and frame invariants run

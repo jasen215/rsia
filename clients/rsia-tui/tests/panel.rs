@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use ratatui::style::{Modifier, Style};
 use rsia_tui::view::focus_row;
 use rsia_tui::view::panel::{

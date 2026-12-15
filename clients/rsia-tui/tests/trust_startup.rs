@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The one-time local startup prompt for workspace trust (spec 249).
 
 mod support;
@@ -87,7 +88,7 @@ async fn ac4_choosing_trust_writes_the_existing_update_path() {
 
     let requests = harness.daemon.workspace_update_requests();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0]["handle"], "workspace-a");
+    assert_eq!(requests[0]["workspace_id"], "workspace-a");
     assert_eq!(requests[0]["trust"], "trusted");
     assert!(
         requests[0]["idempotency_key"].is_string(),

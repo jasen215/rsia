@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Layer resolution and previous-value fallback (spec 28 rules 7, 21;
 //! 28.2 §3.3).
 

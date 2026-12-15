@@ -18,10 +18,6 @@ use crate::commands::provider_config::CliModelWriter;
 
 /// `rsia tui`: open the full-screen session UI.
 ///
-/// An unlisted directory starts in an ephemeral workspace: the daemon derives
-/// the identity from `cwd` (spec 152). The ephemeral warning from
-/// `resolve_context` is the same line `ask`/`chat` print.
-///
 /// Returns the exit code: 2 when stdin is not a terminal (before any
 /// connection), the context error's code, the loop's own code, or 1 when the
 /// terminal loop fails.

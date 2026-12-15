@@ -349,3 +349,12 @@ pub(crate) fn missing(flag: &str) -> UsageError {
 fn parse_approval(text: &str) -> Result<ApprovalPolicy, UsageError> {
     text.parse().map_err(UsageError::new)
 }
+
+pub(crate) fn optional_handle(words: Vec<String>) -> Result<Option<String>, UsageError> {
+    let mut words = words.into_iter();
+    let first = words.next();
+    if let Some(extra) = words.next() {
+        return Err(UsageError::new(format!("unexpected argument: {extra}")));
+    }
+    Ok(first)
+}

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Ctrl+L clears the viewport without touching state or the daemon.
 
 mod support;

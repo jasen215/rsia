@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_protocol::{Incoming, ProtocolVersion, Request, Response, V1, parse_frame};
 
 const REQUEST_GOLDEN: &str = include_str!("contract/envelope/request.json");

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::tools::fs::{CoverageInput, ReadCoverage, ReadRecord, merge_coverage};
 use rsia_protocol::{SessionId, Timestamp, WorkspaceId};
 

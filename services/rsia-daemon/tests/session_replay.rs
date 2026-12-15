@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `session.attach` replay at the method layer (spec p27.3 AC-3, AC-4, AC-14).
 
 #![cfg(unix)]

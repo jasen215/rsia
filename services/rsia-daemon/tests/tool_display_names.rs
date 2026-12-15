@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Every registered tool normalizes both spellings to one displayed name
 //! (spec 239 AC-2).
 //!

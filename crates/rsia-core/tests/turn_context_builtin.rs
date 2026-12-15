@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p37 acceptance for the code-built prompt segments (spec 34 §3, spec 37
 //! rule 6).
 //!
