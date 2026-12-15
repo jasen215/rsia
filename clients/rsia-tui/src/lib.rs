@@ -574,19 +574,6 @@ fn paint_panel(
     Some(visible_rows)
 }
 
-/// Truncates to `width` characters, appending `…` when anything was dropped.
-pub(crate) fn truncate_chars(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return text.to_string();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let mut truncated = text.chars().take(width - 1).collect::<String>();
-    truncated.push('…');
-    truncated
-}
-
 /// Copies [`render_buffer`] into an existing frame.
 pub fn render_frame(view: &TuiView, frame: &mut ratatui::Frame<'_>) {
     let area = frame.area();

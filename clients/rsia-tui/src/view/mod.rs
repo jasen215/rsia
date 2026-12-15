@@ -106,12 +106,8 @@ pub fn transcript_frame(view: &TuiView, width: u16) -> TranscriptFrame {
     let content_width = width
         .saturating_sub(u16::try_from(surface::SURFACE_PAD * 2).unwrap_or(u16::MAX))
         .max(1);
-    // A tool card is capped at 80% of the composer text width so a long
-    // command or path leaves a visible right margin instead of running to the
-    // edge (spec 61.6). The cap counts the surface inset, so the card body
-    // gets the cap minus the left pad. The row is still padded to the full
-    // frame width.
-    let tool_width = content_width.min(tool_body_width(width)).max(1);
+    // Tool cards use the full message column like every other non-user node;
+    // the row is still padded to the full frame width by `frame_inset`.
     let cards = nodes.iter().filter(|node| is_tool_card(node)).count();
     let collapsed = cards.saturating_sub(MAX_TOOL_CARDS);
     let mut skipped = 0_usize;
@@ -212,13 +208,7 @@ pub fn transcript_frame(view: &TuiView, width: u16) -> TranscriptFrame {
         }
         let expanded = view.expanded_tool.as_ref() == Some(&node.id);
         let user = matches!(node.kind, UiNodeKind::UserMessage { .. });
-        let render_width = if user {
-            width
-        } else if is_tool_card(node) {
-            tool_width
-        } else {
-            content_width
-        };
+        let render_width = if user { width } else { content_width };
         let rendered = node_rows(node, view.detail, render_width, expanded, active_turn);
         debug_assert!(
             rendered
@@ -415,11 +405,4 @@ fn assistant_has_visible_body(node: &UiNode, detail: DetailLevel) -> bool {
                 detail == DetailLevel::All && !surface::clean_text(text).trim().is_empty()
             }
         })
-}
-
-/// The widest a tool card body renders: 80% of the composer's text width,
-/// minus the left surface inset, in whole columns (spec 61.6).
-fn tool_body_width(width: u16) -> u16 {
-    let cap = surface::editor_text_width(usize::from(width)) * 4 / 5;
-    u16::try_from(cap.saturating_sub(surface::SURFACE_PAD)).unwrap_or(0)
 }
