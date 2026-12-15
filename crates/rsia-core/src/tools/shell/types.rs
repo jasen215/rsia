@@ -554,6 +554,10 @@ pub struct CommandPolicy {
     pub origin: ShellOrigin,
     /// Roots whose contents are disposable (spec 45.7 §3.5).
     pub temp_roots: Vec<PathBuf>,
+    /// This call's private temp root, when one exists. The workspace-bounded
+    /// posture exempts deletes under this root only, never under a shared
+    /// system temp directory.
+    pub private_temp: Option<PathBuf>,
     /// Environment keys passed to the child.
     pub shell_env_passthrough: Vec<String>,
     /// Where the child environment comes from.
@@ -608,6 +612,7 @@ impl CommandPolicy {
             execution: ExecutionBackend::Process,
             origin: ShellOrigin::Agent,
             temp_roots: default_temp_roots(),
+            private_temp: None,
             shell_env_passthrough: default_env_passthrough(),
             env_model: EnvModel::Whitelist,
             max_command_bytes: DEFAULT_MAX_COMMAND_BYTES,
@@ -697,6 +702,7 @@ impl CommandPolicy {
             if !next.write_roots.contains(&host) {
                 next.write_roots.push(host.clone());
             }
+            next.private_temp = Some(host.clone());
             next.temp_roots = vec![host];
         }
         next

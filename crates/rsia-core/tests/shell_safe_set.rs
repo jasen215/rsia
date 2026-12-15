@@ -216,6 +216,7 @@ fn an_ordinary_file_in_a_writable_root_is_exempt_under_the_posture() {
                 temp_roots: &[],
             },
             posture: &posture,
+            private_temp: None,
         }
     ));
 }
@@ -240,6 +241,7 @@ fn deleting_the_writable_root_itself_is_not_exempt() {
                 temp_roots: &[],
             },
             posture: &posture,
+            private_temp: None,
         }
     ));
 }
@@ -265,6 +267,7 @@ fn a_protected_target_is_never_exempt_under_the_posture() {
             temp_roots: &[],
         },
         posture: &posture,
+        private_temp: None,
     };
     for target in [
         vec![".git/HEAD".to_owned()],
@@ -296,6 +299,7 @@ fn the_private_temp_stays_exempt_inside_the_data_root() {
                 temp_roots: std::slice::from_ref(&private_temp),
             },
             posture: &posture,
+            private_temp: Some(&private_temp),
         }
     ));
 }
@@ -326,6 +330,7 @@ fn a_workspace_under_a_temp_root_does_not_exempt_protected_paths_under_the_postu
             temp_roots: std::slice::from_ref(&temp_root),
         },
         posture: &posture,
+        private_temp: None,
     };
     for target in [
         vec![".git/HEAD".to_owned()],
@@ -360,6 +365,7 @@ fn globs_unresolved_paths_and_special_files_are_not_exempt() {
             temp_roots: &[],
         },
         posture: &posture,
+        private_temp: None,
     };
 
     assert!(!exempts_bounded(&["src/*.rs".to_owned()], &scope));
@@ -384,4 +390,87 @@ fn no_posture_means_no_bounded_exemption() {
     let plan =
         evaluate(&request(&["rm", "src/old.rs"]), &policy, &fixture.rw, None).expect("evaluates");
     assert_eq!(plan.verdict.level, RiskLevel::Confirm);
+}
+
+#[test]
+fn a_private_temp_delete_is_exempt_when_cwd_is_its_ancestor() {
+    let temp = tempfile::tempdir().expect("temp root");
+    let data_root = temp.path().join("data");
+    let home = temp.path().join("home");
+    let private_temp = data_root.join("tmp/exec/call");
+    std::fs::create_dir_all(&private_temp).expect("private temp");
+    std::fs::create_dir_all(&home).expect("home");
+    let posture = posture_for(&data_root, &home);
+    assert!(exempts_bounded(
+        &[private_temp.join("ordinary.txt").display().to_string()],
+        &BoundedScope {
+            scope: SafeScope {
+                cwd: &data_root,
+                write_roots: std::slice::from_ref(&data_root),
+                temp_roots: std::slice::from_ref(&private_temp),
+            },
+            posture: &posture,
+            private_temp: Some(&private_temp),
+        }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_private_temp_socket_is_never_exempt_under_the_posture() {
+    use std::os::unix::net::UnixListener;
+    let temp = tempfile::tempdir().expect("temp root");
+    let data_root = temp.path().join("data");
+    let home = temp.path().join("home");
+    let private_temp = data_root.join("tmp/exec/call");
+    std::fs::create_dir_all(&private_temp).expect("private temp");
+    std::fs::create_dir_all(&home).expect("home");
+    let socket = private_temp.join("tool.sock");
+    let _listener = UnixListener::bind(&socket).expect("bind socket");
+    let posture = posture_for(&data_root, &home);
+    assert!(!exempts_bounded(
+        &[socket.display().to_string()],
+        &BoundedScope {
+            scope: SafeScope {
+                cwd: &home,
+                write_roots: std::slice::from_ref(&data_root),
+                temp_roots: std::slice::from_ref(&private_temp),
+            },
+            posture: &posture,
+            private_temp: Some(&private_temp),
+        }
+    ));
+}
+
+#[test]
+fn a_shared_temp_root_delete_is_never_exempt_under_the_posture() {
+    // `temp_roots` may carry shared system temp roots next to the private
+    // temp; only the private temp exempts under the bounded posture.
+    let temp = tempfile::tempdir().expect("temp root");
+    let data_root = temp.path().join("data");
+    let home = temp.path().join("home");
+    let shared_temp = temp.path().join("shared-tmp");
+    let private_temp = data_root.join("tmp/exec/call");
+    std::fs::create_dir_all(&private_temp).expect("private temp");
+    std::fs::create_dir_all(&shared_temp).expect("shared temp");
+    std::fs::create_dir_all(&home).expect("home");
+    let posture = posture_for(&data_root, &home);
+    let temp_roots = [shared_temp.clone(), private_temp.clone()];
+    let scope = BoundedScope {
+        scope: SafeScope {
+            cwd: &home,
+            write_roots: std::slice::from_ref(&data_root),
+            temp_roots: &temp_roots,
+        },
+        posture: &posture,
+        private_temp: Some(&private_temp),
+    };
+    assert!(!exempts_bounded(
+        &[shared_temp.join("victim.txt").display().to_string()],
+        &scope
+    ));
+    assert!(exempts_bounded(
+        &[private_temp.join("ordinary.txt").display().to_string()],
+        &scope
+    ));
 }

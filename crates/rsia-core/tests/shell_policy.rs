@@ -1350,3 +1350,78 @@ fn ro_roots_and_workspace_outside_targets_keep_their_existing_paths() {
     .expect("evaluates");
     assert_eq!(outside_del.verdict.level, RiskLevel::Confirm);
 }
+
+#[test]
+fn a_protected_scratch_delete_is_never_contained_with_enforced_sandbox() {
+    let fixture = fixture();
+    let data_root = fixture.rw.parent().expect("parent").join("data");
+    let home = fixture.rw.parent().expect("parent").join("home");
+    std::fs::create_dir_all(fixture.rw.join(".git")).expect("git dir");
+    std::fs::create_dir_all(fixture.rw.join(".rsia")).expect("rsia dir");
+    std::fs::create_dir_all(&data_root).expect("data root");
+    std::fs::create_dir_all(&home).expect("home");
+    let mut policy = bounded_policy(&fixture, &data_root, &home);
+    policy.capabilities = SandboxCapabilities::enforced();
+    for target in [".git/foo.tmp", ".git/tmp-a", ".rsia/foo.tmp"] {
+        let plan = evaluate(&request_argv(&["rm", target]), &policy, &fixture.rw, None)
+            .expect("protected delete evaluates");
+        assert_eq!(plan.verdict.level, RiskLevel::Confirm, "{target}");
+        assert!(
+            plan.verdict
+                .rule_ids()
+                .iter()
+                .any(|id| id == "shell.path.protected")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_absent_private_temp_root_under_a_symlink_ancestor_matches_its_target() {
+    let fixture = fixture();
+    let physical = fixture.rw.parent().expect("parent").join("physical");
+    std::fs::create_dir_all(&physical).expect("physical temp parent");
+    let alias = fixture.rw.parent().expect("parent").join("temp-alias");
+    std::os::unix::fs::symlink(&physical, &alias).expect("symlinked temp parent");
+    let data_root = fixture.rw.parent().expect("parent").join("data");
+    let home = fixture.rw.parent().expect("parent").join("home");
+    std::fs::create_dir_all(&data_root).expect("data root");
+    std::fs::create_dir_all(&home).expect("home");
+    let writable = rsia_core::sandbox::writable::EffectiveWritableRoots::resolve(
+        &[rsia_core::domain::WorkspaceRoot {
+            path: fixture.rw.clone(),
+            mode: rsia_protocol::RootMode::Rw,
+            primary: true,
+        }],
+        SandboxMode::WorkspaceWrite,
+        &[],
+        &[],
+        Some(rsia_core::sandbox::writable::PrivateTempRoot {
+            host_base: alias.join("data/tmp/exec"),
+            child: rsia_core::sandbox::writable::TempChildPath::PerCallHost,
+        }),
+    );
+    let mut policy = bounded_policy(&fixture, &data_root, &home).with_writable(writable);
+    policy.allow_shell_operators = true;
+    policy.write_approval = WriteApproval::All;
+    policy = policy.for_call(None);
+    let target = policy.temp_roots[0].join("ordinary.txt");
+    let plan = evaluate(
+        &request_command(&format!("echo x > {}", target.display())),
+        &policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("private temp write evaluates");
+    assert!(matches!(
+        plan.verdict.level,
+        RiskLevel::Low | RiskLevel::Contained
+    ));
+    assert!(
+        !plan
+            .verdict
+            .rule_ids()
+            .iter()
+            .any(|id| id == "shell.path.protected")
+    );
+}

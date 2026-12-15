@@ -149,6 +149,8 @@ fn in_artifact(resolved: &Path, cwd: &Path) -> bool {
 pub struct BoundedScope<'a> {
     /// The base safe-set scope (cwd, write roots, and temp roots).
     pub scope: SafeScope<'a>,
+    /// This call's private temp root, never a shared system temp directory.
+    pub private_temp: Option<&'a Path>,
     /// The workspace-bounded posture whose protected paths must not be hit.
     pub posture: &'a WorkspaceBoundExecution,
 }
@@ -167,15 +169,17 @@ pub fn exempts_bounded(targets: &[String], scope: &BoundedScope<'_>) -> bool {
         return false;
     }
     let resolved = ResolvedScope::from_safe_scope(&scope.scope);
-    targets
-        .iter()
-        .all(|target| exempt_target_bounded(target, &resolved, scope.posture))
+    let private_temp = scope.private_temp.map(canonical_path);
+    targets.iter().all(|target| {
+        exempt_target_bounded(target, &resolved, scope.posture, private_temp.as_deref())
+    })
 }
 
 fn exempt_target_bounded(
     raw: &str,
     scope: &ResolvedScope,
     posture: &WorkspaceBoundExecution,
+    private_temp: Option<&Path>,
 ) -> bool {
     if has_glob(raw) {
         return false;
@@ -183,8 +187,8 @@ fn exempt_target_bounded(
     let Some(resolved) = resolve_candidate(&scope.cwd, raw) else {
         return false;
     };
-    if in_temp(&resolved, scope) {
-        return true;
+    if private_temp.is_some_and(|root| resolved.starts_with(root)) {
+        return ordinary_target(&resolved);
     }
     if !under_any_root(&resolved, &scope.write_roots) {
         return false;
@@ -195,7 +199,11 @@ fn exempt_target_bounded(
     if posture.protects_canonical(&resolved, &scope.write_roots) {
         return false;
     }
-    match std::fs::symlink_metadata(&resolved) {
+    ordinary_target(&resolved)
+}
+
+fn ordinary_target(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             let file_type = meta.file_type();
             file_type.is_file() || file_type.is_dir() || file_type.is_symlink()
