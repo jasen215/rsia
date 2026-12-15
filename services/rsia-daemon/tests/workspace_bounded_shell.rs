@@ -264,8 +264,28 @@ async fn respond_body(
         .expect("approval response succeeds");
 }
 
+/// Check whether `/usr/bin/sandbox-exec` can apply a Seatbelt profile on this
+/// host.
+///
+/// Local macOS hosts pass and exercise the real Seatbelt boundary. Some
+/// virtualized macOS CI runners reject `sandbox_apply` with `Operation not
+/// permitted` (exit 71) on the deprecated `sandbox-exec` shim, so real-sandbox
+/// tests skip only when the host cannot apply even a minimal profile.
+fn seatbelt_available() -> bool {
+    if !cfg!(target_os = "macos") {
+        return true;
+    }
+    std::process::Command::new("/usr/bin/sandbox-exec")
+        .args(["-p", "(version 1)(allow default)", "true"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
 #[tokio::test]
 async fn an_authorized_python_write_and_delete_needs_no_approval() {
+    if !seatbelt_available() {
+        return;
+    }
     let target_name = "p276-probe.txt";
     let script =
         format!("open({target_name:?}, 'w').write('ok'); import os; os.remove({target_name:?})");
@@ -974,6 +994,9 @@ impl BoundaryHarness {
 
 #[tokio::test]
 async fn a_cron_turn_cannot_create_the_bounded_posture() {
+    if !seatbelt_available() {
+        return;
+    }
     // A cron-origin turn on an authorized workspace is non-local and carries
     // `cron_origin = true`; it never creates the workspace-bounded posture.
     let harness = BoundaryHarness::new(PromptRole::Parent, false);
@@ -991,6 +1014,9 @@ async fn a_cron_turn_cannot_create_the_bounded_posture() {
 
 #[tokio::test]
 async fn a_subagent_turn_never_carries_the_bounded_posture() {
+    if !seatbelt_available() {
+        return;
+    }
     // A subagent spawned from an authorized session never carries the bounded
     // posture, so its shell calls keep existing approval semantics.
     let harness = BoundaryHarness::new(PromptRole::Subagent, false);
