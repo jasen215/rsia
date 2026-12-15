@@ -757,7 +757,7 @@ async fn try_run_protected(
     let sandbox = session.sandbox.as_ref().expect("a selected backend");
     let limits = Limits::new(10_000, 64 * 1024);
     let cancel = CancelToken::new();
-    let ctx = CallCtx::new(Some(call_id), None, &limits, &cancel);
+    let ctx = CallCtx::new(None, Some(call_id), &limits, &cancel);
     let request = SandboxRequest::new(
         argv.iter().map(|arg| (*arg).to_owned()).collect(),
         cwd.display().to_string(),
@@ -1164,7 +1164,7 @@ async fn ac7_failures_close_without_host_fallback_or_residue() {
 
     let limits = rsia_extension::Limits::new(5_000, 4096);
     let cancel = rsia_extension::CancelToken::new();
-    let ctx = rsia_extension::CallCtx::new(Some(call_id), None, &limits, &cancel);
+    let ctx = rsia_extension::CallCtx::new(None, Some(call_id), &limits, &cancel);
     let req = rsia_extension::SandboxRequest::new(
         vec!["/bin/true".to_owned()],
         pf.fixture.workspace.display().to_string(),
@@ -1197,12 +1197,8 @@ async fn ac7_failures_close_without_host_fallback_or_residue() {
     let cancel_limits = rsia_extension::Limits::new(5_000, 4096);
     let cancel_token = rsia_extension::CancelToken::new();
     cancel_token.cancel();
-    let cancel_ctx = rsia_extension::CallCtx::new(
-        Some(cancel_call_id.clone()),
-        None,
-        &cancel_limits,
-        &cancel_token,
-    );
+    let cancel_ctx =
+        rsia_extension::CallCtx::new(None, Some(cancel_call_id), &cancel_limits, &cancel_token);
     let cancel_req = rsia_extension::SandboxRequest::new(
         vec!["/bin/sleep".to_owned(), "10".to_owned()],
         pf.fixture.workspace.display().to_string(),

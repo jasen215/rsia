@@ -1404,9 +1404,12 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
         &[],
         PrivateTempRoot::for_backend(SandboxBackend::Bubblewrap, &data_root),
     );
-    let protected = rsia_core::tools::shell::PolicyPathSet::from_roots(vec![data_root]);
-    let posture =
-        rsia_core::tools::shell::WorkspaceBoundExecution::new(writable.fingerprint, 7, protected);
+    let protected = rsia_core::tools::shell::PolicyPathSet::from_environment(&data_root, &home);
+    let posture = rsia_core::tools::shell::WorkspaceBoundExecution {
+        protected,
+        workspace_generation: 7,
+        authorization_id: None,
+    };
 
     let executor = Arc::new(RecordingExecutor::new(b"", b""));
     let mut config = ShellToolConfig {
@@ -1431,7 +1434,7 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
     let ctx = CallCtx::new(None, None, &limits, &cancel);
     let call_id = ToolCallId::new();
 
-    execute_shell(
+    rsia_core::tools::shell::execute_shell(
         &config,
         call_id,
         ShellRequest {
@@ -1446,22 +1449,23 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
     .await
     .expect("posture process run succeeds");
 
-    let calls = executor.calls.lock().unwrap();
-    assert_eq!(calls.len(), 1);
-    let plan = calls[0]
-        .protected_write
-        .as_ref()
-        .expect("protected_write plan must be attached under posture");
-    assert_eq!(plan.workspace_generation, 7);
-    assert_eq!(plan.roots_fingerprint, posture.roots_fingerprint);
-    assert_eq!(
-        plan.protected_fingerprint,
-        posture.protected.protected_fingerprint()
-    );
-    assert_eq!(plan.call_id, call_id.to_string());
-    assert_eq!(plan.approved.len(), 1);
-    assert!(!plan.approved[0].subtree);
-    drop(calls);
+    {
+        let calls = executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let plan = calls[0]
+            .protected_write
+            .as_ref()
+            .expect("protected_write plan must be attached under posture");
+        assert_eq!(plan.workspace_generation, 7);
+        assert_eq!(plan.roots_fingerprint, config.policy.writable.fingerprint);
+        assert_eq!(
+            plan.protected_fingerprint,
+            posture.protected.protected_fingerprint()
+        );
+        assert_eq!(plan.call_id, call_id.to_string());
+        assert_eq!(plan.approved.len(), 1);
+        assert!(!plan.approved[0].subtree);
+    }
 
     // Without the posture: no carrier.
     let host_executor = Arc::new(RecordingExecutor::new(b"", b""));
@@ -1469,7 +1473,7 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
     no_posture.executor =
         Arc::clone(&host_executor) as Arc<dyn rsia_core::tools::shell::CommandExecutor>;
     no_posture.policy.workspace_bound = None;
-    execute_shell(
+    rsia_core::tools::shell::execute_shell(
         &no_posture,
         ToolCallId::new(),
         ShellRequest {
@@ -1495,7 +1499,7 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
     host_cfg.executor =
         Arc::clone(&host_backend_executor) as Arc<dyn rsia_core::tools::shell::CommandExecutor>;
     host_cfg.execution = rsia_core::tools::shell::ExecutionBackend::Host;
-    execute_shell(
+    rsia_core::tools::shell::execute_shell(
         &host_cfg,
         ToolCallId::new(),
         ShellRequest {
@@ -1521,12 +1525,16 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
 async fn a_freeze_failure_refuses_before_execution() {
     let fixture = fixture();
     let data_root = fixture.rw.parent().expect("parent").join("data");
+    let home = fixture.rw.parent().expect("parent").join("home");
     std::fs::create_dir_all(&data_root).expect("data root");
+    std::fs::create_dir_all(&home).expect("home");
 
-    // Create a symlink inside the writable root that a protected path crosses.
+    // The protected enumeration spells <root>/.git logically; making .git a
+    // symlink inside the writable root must refuse the freeze before any
+    // execution (spec 278 §4.3).
     let elsewhere = fixture.rw.parent().expect("parent").join("elsewhere");
     std::fs::create_dir_all(elsewhere.join(".git")).expect("elsewhere .git");
-    std::os::unix::fs::symlink(&elsewhere, fixture.rw.join("linked")).expect("symlink");
+    std::os::unix::fs::symlink(&elsewhere, fixture.rw.join(".git")).expect("symlink");
 
     let workspace = [WorkspaceRoot {
         path: fixture.rw.clone(),
@@ -1540,10 +1548,12 @@ async fn a_freeze_failure_refuses_before_execution() {
         &[],
         PrivateTempRoot::for_backend(SandboxBackend::Bubblewrap, &data_root),
     );
-    let protected =
-        rsia_core::tools::shell::PolicyPathSet::from_roots(vec![elsewhere.join(".git")]);
-    let posture =
-        rsia_core::tools::shell::WorkspaceBoundExecution::new(writable.fingerprint, 1, protected);
+    let protected = rsia_core::tools::shell::PolicyPathSet::from_environment(&data_root, &home);
+    let posture = rsia_core::tools::shell::WorkspaceBoundExecution {
+        protected,
+        workspace_generation: 1,
+        authorization_id: None,
+    };
 
     let executor = Arc::new(RecordingExecutor::new(b"", b""));
     let audit = Arc::new(RecordingAudit::default());
@@ -1568,7 +1578,7 @@ async fn a_freeze_failure_refuses_before_execution() {
     let cancel = rsia_extension::CancelToken::new();
     let ctx = CallCtx::new(None, None, &limits, &cancel);
 
-    let result = execute_shell(
+    let result = rsia_core::tools::shell::execute_shell(
         &config,
         ToolCallId::new(),
         ShellRequest {
