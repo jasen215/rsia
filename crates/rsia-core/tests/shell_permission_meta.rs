@@ -89,6 +89,7 @@ fn plan_with_findings(findings: Vec<RiskFinding>, expanded_argv: Option<Vec<Stri
         verdict: RiskVerdict {
             level: RiskLevel::Confirm,
             findings,
+            protected_targets: Vec::new(),
             ruleset: rsia_core::tools::shell::RULESET_V1.to_owned(),
         },
         expanded_argv,

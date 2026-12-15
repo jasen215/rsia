@@ -43,6 +43,7 @@ fn request(plan: Plan, capture_max_bytes: usize) -> ExecRequest {
         grace_ms: 2_000,
         identity_registry: None,
         call_id: None,
+        protected_write: None,
     }
 }
 
@@ -102,6 +103,7 @@ async fn the_danger_full_access_shell_injects_the_agent_identity() {
                 grace_ms: 2_000,
                 identity_registry: None,
                 call_id: None,
+                protected_write: None,
             },
             CancelToken::new(),
         )

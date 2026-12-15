@@ -43,6 +43,17 @@ pub mod seatbelt;
 /// onto. Seatbelt needs no mount, so it uses the host directory instead.
 const EXEC_TMP: &str = bwrap::SELFTEST_TMP;
 
+/// The protected-write view frozen at prepare time (spec 278 §4.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandleProtected {
+    /// Digest of the turn's frozen protected set, compared at every launch.
+    pub protected_fingerprint: String,
+    /// The writable snapshot fingerprint the ruleset was compiled from.
+    pub roots_fingerprint: String,
+    /// The workspace generation the posture was checked against.
+    pub workspace_generation: u64,
+}
+
 /// Build the [`Sandbox`] a selected backend executes through.
 ///
 /// The builder receives the launcher-independent ruleset a candidate must
@@ -82,6 +93,19 @@ pub struct SystemCandidateBuilder {
     /// The host `gh` executable the credential listener queries, when one was
     /// resolved from the daemon's startup `PATH`.
     pub credential_gh: Option<PathBuf>,
+    /// The turn's frozen protected-write view, attached to every handle this
+    /// builder produces (spec 278 §4.1).
+    pub(crate) protected: Option<HandleProtected>,
+}
+
+impl SystemCandidateBuilder {
+    /// Attach the turn's frozen protected-write view to handles built by this
+    /// builder.
+    #[must_use]
+    pub fn with_protected(mut self, protected: Option<HandleProtected>) -> Self {
+        self.protected = protected;
+        self
+    }
 }
 
 impl CandidateBuilder for SystemCandidateBuilder {
@@ -106,19 +130,22 @@ impl CandidateBuilder for SystemCandidateBuilder {
                 detail: "supervisor_missing".to_owned(),
             });
         }
-        Ok(Arc::new(SandboxHandle::new(
-            backend,
-            dimensions_for(backend, config),
-            Arc::new(ruleset.clone()),
-            launcher,
-            self.data_root.clone(),
-            config,
-            HandleSeams {
-                supervisor: self.supervisor.clone(),
-                host_author: self.host_author.clone(),
-                credential_gh: self.credential_gh.clone(),
-            },
-        )))
+        Ok(Arc::new(
+            SandboxHandle::new(
+                backend,
+                dimensions_for(backend, config),
+                Arc::new(ruleset.clone()),
+                launcher,
+                self.data_root.clone(),
+                config,
+                HandleSeams {
+                    supervisor: self.supervisor.clone(),
+                    host_author: self.host_author.clone(),
+                    credential_gh: self.credential_gh.clone(),
+                },
+            )
+            .with_protected(self.protected.clone()),
+        ))
     }
 }
 
@@ -173,6 +200,8 @@ pub struct SandboxHandle {
     /// The host `gh` executable the credential listener queries, when one was
     /// resolved.
     credential_gh: Option<PathBuf>,
+    /// The turn's frozen protected-write view (spec 278 §4.1).
+    protected: Option<HandleProtected>,
 }
 
 /// The non-policy seams a handle carries: the supervisor executable, the host
@@ -264,7 +293,15 @@ impl SandboxHandle {
             supervisor,
             host_author,
             credential_gh,
+            protected: None,
         }
+    }
+
+    /// Attach the turn's frozen protected view before first execution.
+    #[must_use]
+    pub fn with_protected(mut self, protected: Option<HandleProtected>) -> Self {
+        self.protected = protected;
+        self
     }
 
     /// Attach or clear the bridge supervisor. A test hook and the builder's
@@ -361,9 +398,13 @@ impl SandboxHandle {
         grace_ms: u64,
         cancel: rsia_extension::CancelToken,
     ) -> Result<SandboxOutput, SandboxError> {
-        let exec_dir = super::writable::exec_base(&self.data_root).join(call_id);
+        let exec_dir = super::writable::exec_base(&self.data_root).join(&call_id);
         // Armed first: a failure after the directory exists must still remove it.
         let _guard = ExecDir(exec_dir.clone());
+        // Protected-write fail-closed sequence on Bubblewrap under a posture
+        // (spec 278 §4.1, §5.2, §9); see [`Self::protected_mounts_for`].
+        let (protected_args, _synthetic_guard) =
+            self.protected_mounts_for(&request, &exec_dir, &call_id)?;
         create_private_dir(&exec_dir).map_err(|error| {
             setup_failed(
                 &exec_dir,
@@ -409,8 +450,15 @@ impl SandboxHandle {
             max_output_bytes,
             grace_ms,
         };
-        self.launch(&request, &exec_dir, child_env, limits, cancel)
-            .await
+        self.launch(
+            &request,
+            &exec_dir,
+            child_env,
+            limits,
+            cancel,
+            protected_args.as_deref(),
+        )
+        .await
     }
 
     /// The credential client this execution exposes, or `None`.
@@ -461,13 +509,14 @@ impl SandboxHandle {
         child_env: Vec<(String, String)>,
         limits: ExecLimits,
         cancel: rsia_extension::CancelToken,
+        protected: Option<&[String]>,
     ) -> Result<SandboxOutput, SandboxError> {
         let ExecLimits {
             timeout_ms,
             max_output_bytes,
             grace_ms,
         } = limits;
-        let parts = self.command_parts(request, exec_dir, &child_env)?;
+        let parts = self.command_parts_with_plan(request, exec_dir, &child_env, protected)?;
         let mut command = Command::new(&parts.program);
         command
             .args(&parts.args)
@@ -495,12 +544,22 @@ impl SandboxHandle {
             && capture.status == BRIDGE_FAILURE_EXIT
             && stderr_has_bridge_prefix(&capture.stderr.tail)
         {
+            tracing::warn!(
+                stage = "payload",
+                status = capture.status,
+                "bubblewrap bridge supervisor reported failure"
+            );
             return Err(SandboxError::SandboxUnavailable);
         }
-        if matches!(
-            classify(self.backend, capture.status, &capture.stderr.tail),
-            Classified::RunnerFault { .. }
-        ) {
+        if let Classified::RunnerFault { marker } =
+            classify(self.backend, capture.status, &capture.stderr.tail)
+        {
+            tracing::warn!(
+                stage = "payload",
+                status = capture.status,
+                marker,
+                "sandbox runner fault classified from payload output"
+            );
             return Err(SandboxError::SandboxUnavailable);
         }
         let totals = exact_capture_totals(&capture.stdout, &capture.stderr);
@@ -510,6 +569,116 @@ impl SandboxHandle {
             output = output.with_capture(totals);
         }
         Ok(output)
+    }
+
+    /// The protected-write mounts and synthetic guard for one call.
+    ///
+    /// Fails closed on every disagreement: a carrier on a handle without the
+    /// frozen view, a call without a carrier on a handle that froze one, a
+    /// call-id or fingerprint mismatch, a launch-time symlink crossing, and
+    /// a mount-plan or guard registration failure all refuse the call before
+    /// spawn (spec 278 §9). Non-Bubblewrap backends ignore the carrier, so
+    /// macOS Seatbelt and Host execution are byte-for-byte unchanged.
+    fn protected_mounts_for(
+        &self,
+        request: &SandboxRequest,
+        exec_dir: &Path,
+        call_id: &str,
+    ) -> Result<
+        (
+            Option<Vec<String>>,
+            Option<super::protected_fs::mount_plan::SyntheticGuard>,
+        ),
+        SandboxError,
+    > {
+        if self.backend != SandboxBackend::Bubblewrap {
+            return Ok((None, None));
+        }
+        let Some(carrier) = request.protected_write.as_ref() else {
+            if self.protected.is_some() {
+                // A workspace-bounded turn prepared this handle with a frozen
+                // protected view; an execution that reaches Bubblewrap
+                // without a carrier would run unmasked under a posture that
+                // promises masking (spec 278 §11), so refuse instead of
+                // degrading to zero masks.
+                tracing::warn!(
+                    stage = "policy",
+                    call_id = %call_id,
+                    "workspace-bounded handle received a call without a protected_write carrier"
+                );
+                return Err(SandboxError::SandboxUnavailable);
+            }
+            return Ok((None, None));
+        };
+        if carrier.call_id != call_id {
+            tracing::warn!(
+                stage = "policy",
+                expected_call_id = %call_id,
+                carrier_call_id = %carrier.call_id,
+                "protected_write carrier call_id mismatch"
+            );
+            return Err(SandboxError::SandboxUnavailable);
+        }
+        let Some(handle_protected) = self.protected.as_ref() else {
+            tracing::warn!(
+                stage = "policy",
+                call_id = %call_id,
+                "protected_write carrier present on handle without frozen protected view"
+            );
+            return Err(SandboxError::SandboxUnavailable);
+        };
+        if carrier.roots_fingerprint != handle_protected.roots_fingerprint
+            || carrier.workspace_generation != handle_protected.workspace_generation
+            || carrier.protected_fingerprint != handle_protected.protected_fingerprint
+        {
+            tracing::warn!(
+                stage = "policy",
+                call_id = %call_id,
+                "protected_write carrier fingerprint or generation mismatch with handle"
+            );
+            return Err(SandboxError::SandboxUnavailable);
+        }
+        // Launch-time re-check of every entry: a writable component swapped
+        // into a symlink after the freeze still refuses the whole call
+        // (spec 278 §4.3).
+        for entry in &carrier.entries {
+            let path = Path::new(&entry.path);
+            if let Some(component) =
+                super::protected_fs::policy::writable_symlink_component(path, &self.ruleset.write)
+            {
+                tracing::warn!(
+                    stage = "policy",
+                    call_id = %call_id,
+                    path = %path.display(),
+                    component = %component.display(),
+                    "protected_write path crosses writable symlink at launch"
+                );
+                return Err(SandboxError::SandboxUnavailable);
+            }
+        }
+        let plan = super::protected_fs::mount_plan::build(carrier, &self.ruleset.write).map_err(
+            |error| {
+                tracing::warn!(
+                    stage = "mount",
+                    call_id = %call_id,
+                    %error,
+                    "protected_write mount plan build failed"
+                );
+                SandboxError::SandboxUnavailable
+            },
+        )?;
+        let super::protected_fs::mount_plan::MountPlan { args, placeholders } = plan;
+        let guard = super::protected_fs::mount_plan::SyntheticGuard::new(placeholders, exec_dir)
+            .map_err(|error| {
+                tracing::warn!(
+                    stage = "lifecycle",
+                    call_id = %call_id,
+                    %error,
+                    "protected_write synthetic guard registration failed"
+                );
+                SandboxError::SandboxUnavailable
+            })?;
+        Ok((Some(args), Some(guard)))
     }
 
     /// The proxy endpoint the payload's environment names.
@@ -552,7 +721,24 @@ impl SandboxHandle {
         exec_dir: &Path,
         child_env: &[(String, String)],
     ) -> Result<SandboxCommand, SandboxError> {
-        let args = self.backend_arguments(request, exec_dir, child_env)?;
+        self.command_parts_with_plan(request, exec_dir, child_env, None)
+    }
+
+    /// The program and argv one execution starts, with optional protected-write
+    /// mount arguments.
+    ///
+    /// # Errors
+    ///
+    /// Returns `SandboxUnavailable` when a bridged execution is missing its
+    /// supervisor or its socket path.
+    pub fn command_parts_with_plan(
+        &self,
+        request: &SandboxRequest,
+        exec_dir: &Path,
+        child_env: &[(String, String)],
+        protected: Option<&[String]>,
+    ) -> Result<SandboxCommand, SandboxError> {
+        let args = self.backend_arguments_with_plan(request, exec_dir, child_env, protected)?;
         if self.backend != SandboxBackend::Bubblewrap || self.network_egress != NetworkEgress::Proxy
         {
             return Ok(SandboxCommand {
@@ -605,6 +791,26 @@ impl SandboxHandle {
         exec_dir: &Path,
         child_env: &[(String, String)],
     ) -> Result<Vec<String>, SandboxError> {
+        self.backend_arguments_with_plan(request, exec_dir, child_env, None)
+    }
+
+    /// The launcher argv for this backend with optional protected-write mounts.
+    ///
+    /// Protected mounts are spliced after every deny mask and before `--chdir`,
+    /// ahead of the per-call private temp bind so `TMPDIR` keeps winning
+    /// (spec 278 §5.3).
+    ///
+    /// # Errors
+    ///
+    /// Returns `SandboxUnavailable` when the request and policy disagree, for
+    /// example a proxy execution without an endpoint.
+    pub fn backend_arguments_with_plan(
+        &self,
+        request: &SandboxRequest,
+        exec_dir: &Path,
+        child_env: &[(String, String)],
+        protected: Option<&[String]>,
+    ) -> Result<Vec<String>, SandboxError> {
         let egress = self.network_egress;
         match self.backend {
             SandboxBackend::Bubblewrap => {
@@ -612,6 +818,9 @@ impl SandboxHandle {
                 sandboxed.env = child_env.to_vec();
                 let mut args =
                     bwrap::arguments(&self.launcher, &self.ruleset, &sandboxed, EXEC_TMP, egress);
+                if let Some(protected) = protected {
+                    bwrap::insert_protected_mounts(&mut args, protected);
+                }
                 bwrap::insert_exec_bind(&mut args, exec_dir, EXEC_TMP);
                 Ok(args)
             }
@@ -717,7 +926,7 @@ fn write_host_gitconfig(dir: &Path, author: Option<&HostAuthor>) -> std::io::Res
 ///
 /// `create_new` is used for a name that may already exist from an earlier
 /// execution, so a planted symlink cannot redirect the write.
-fn open_private_file(path: &Path, create_new: bool) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_private_file(path: &Path, create_new: bool) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true);
     if create_new {

@@ -886,3 +886,44 @@ fn bwrap_args_ignore_private_ipc() {
         "{args:?}"
     );
 }
+
+#[test]
+fn protected_mounts_land_after_the_deny_masks_and_before_the_exec_bind() {
+    use rsia_core::sandbox::{SandboxBackend, SandboxConfig, SandboxHandle};
+
+    let request = SandboxRequest::new(vec!["/bin/true".into()], "/work/proj");
+    let exec = Path::new("/data/tmp/exec/1");
+    let handle = SandboxHandle::for_test_with_config(
+        SandboxBackend::Bubblewrap,
+        launcher(Some("0.9.0")),
+        ruleset(),
+        PathBuf::from("/data"),
+        &SandboxConfig::default(),
+    );
+    let protected = vec![
+        "--ro-bind".to_owned(),
+        "/work/proj/.git".to_owned(),
+        "/work/proj/.git".to_owned(),
+    ];
+    let args = handle
+        .backend_arguments_with_plan(&request, exec, &[], Some(&protected))
+        .unwrap();
+
+    let last_deny = adjacent(&args, "--ro-bind", "/dev/null").expect("deny mask");
+    let protected_pos = adjacent(&args, "--ro-bind", "/work/proj/.git").expect("protected mount");
+    let exec_bind = adjacent(&args, "--bind", "/data/tmp/exec/1").expect("exec bind");
+    let chdir = adjacent(&args, "--chdir", "/work/proj").expect("chdir");
+
+    assert!(
+        last_deny < protected_pos,
+        "protected mounts must land after deny masks: {args:?}"
+    );
+    assert!(
+        protected_pos < exec_bind,
+        "protected mounts must land before exec bind so private temp wins: {args:?}"
+    );
+    assert!(
+        exec_bind < chdir,
+        "exec bind must land before --chdir: {args:?}"
+    );
+}

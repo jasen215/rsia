@@ -25,6 +25,7 @@ pub mod launcher;
 pub mod platform;
 pub mod preset;
 pub mod probe;
+pub mod protected_fs;
 pub mod proxy;
 pub mod roots;
 pub mod ruleset;
@@ -38,8 +39,9 @@ pub mod text;
 pub mod types;
 pub mod writable;
 
+pub use crate::tools::shell::PolicyPathSet;
 pub use audit::{NoopAudit, SandboxAuditEvent, SandboxAuditKind, SandboxAuditSink};
-pub use backend::{CandidateBuilder, SandboxHandle, SystemCandidateBuilder};
+pub use backend::{CandidateBuilder, HandleProtected, SandboxHandle, SystemCandidateBuilder};
 pub use bridge::{
     AlwaysReadyBridge, BRIDGE_FAILURE_EXIT, BRIDGE_LISTEN, BRIDGE_PORT, BRIDGE_SOCKET_ENV,
     BRIDGE_STDERR_PREFIX, BRIDGE_SUBCOMMAND, BridgeFacts, BridgeProbe, BridgeProbeFailure,

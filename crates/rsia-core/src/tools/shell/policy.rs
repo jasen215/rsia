@@ -16,12 +16,12 @@ use super::paths::{PathChecker, canonical_roots, resolve_candidate, under_any_ro
 use super::policy_paths::PolicyPathKind;
 use super::rules::{
     OPAQUE_RULE_ID, PathArg, classify_program_at, classify_redirect, hardline_script_with,
-    path_args, pipeline_findings_with,
+    is_recursive_destructive, path_args, pipeline_findings_with,
 };
 use super::safe_set;
 use super::types::{
     Access, CommandPolicy, DEFAULT_TIMEOUT_MS, ExecutionBackend, Launch, MAX_PAYLOAD_DEPTH, Plan,
-    RiskLevel, RiskVerdict, SAFE_SINKS, ShellRequest, WriteApproval,
+    ProtectedTarget, RiskLevel, RiskVerdict, SAFE_SINKS, ShellRequest, WriteApproval,
 };
 use super::unwrap::{ProcessUnwrapEnv, UnwrapEnv, Unwrapped, UnwrappedKind, unwrap_segment_in};
 
@@ -141,40 +141,78 @@ pub fn evaluate(
         } else {
             Vec::new()
         };
-    let resolved_destructive: Vec<(&str, Option<PathBuf>)> = if has_workspace_bound {
+    let resolved_destructive: Vec<(&str, bool, Option<PathBuf>)> = if has_workspace_bound {
         destructive
             .iter()
-            .map(|target| (target.as_str(), resolve_candidate(&cwd, target)))
+            .map(|(target, recursive)| {
+                (target.as_str(), *recursive, resolve_candidate(&cwd, target))
+            })
             .collect()
     } else {
         Vec::new()
     };
+    let destructive_names: Vec<String> = destructive
+        .iter()
+        .map(|(target, _)| target.clone())
+        .collect();
     if let Some(posture) = policy.workspace_bound.as_ref() {
         let temp_roots = canonical_roots(&policy.temp_roots);
         let write_roots_slice = canonical_write_roots.as_deref().unwrap_or(&[]);
-        let protected_write = write_targets.iter().any(|(arg, resolved)| {
-            !arg.escalated
+        let mut protected_targets = Vec::new();
+        let mut protected_write = false;
+        for (arg, resolved) in &write_targets {
+            if !arg.escalated
                 && !resolved
                     .as_deref()
                     .is_some_and(|path| under_any_root(path, &temp_roots))
                 && resolved
                     .as_deref()
                     .is_none_or(|path| posture.protects_canonical(path, write_roots_slice))
-        });
-        let protected_delete = resolved_destructive.iter().any(|(_, resolved)| {
-            !resolved
+            {
+                protected_write = true;
+                if let Some(path) = resolved
+                    && path.is_absolute()
+                {
+                    let target = ProtectedTarget {
+                        path: path.clone(),
+                        subtree: path.is_dir(),
+                    };
+                    if !protected_targets.contains(&target) {
+                        protected_targets.push(target);
+                    }
+                }
+            }
+        }
+        let mut protected_delete = false;
+        for (_, recursive, resolved) in &resolved_destructive {
+            if !resolved
                 .as_deref()
                 .is_some_and(|path| under_any_root(path, &temp_roots))
                 && resolved
                     .as_deref()
                     .is_none_or(|path| posture.protects_canonical(path, write_roots_slice))
-        });
+            {
+                protected_delete = true;
+                if let Some(path) = resolved
+                    && path.is_absolute()
+                {
+                    let target = ProtectedTarget {
+                        path: path.clone(),
+                        subtree: path.is_dir() || *recursive,
+                    };
+                    if !protected_targets.contains(&target) {
+                        protected_targets.push(target);
+                    }
+                }
+            }
+        }
         if protected_write || protected_delete {
             verdict.add(
                 RiskLevel::Confirm,
                 "shell.path.protected",
                 "the command writes or deletes a protected path",
             );
+            verdict.protected_targets = protected_targets;
         }
     }
     if verdict.level == RiskLevel::Confirm
@@ -196,12 +234,12 @@ pub fn evaluate(
             temp_roots: &policy.temp_roots,
         };
         let exempt_unbounded =
-            bounded(&policy.capabilities) && safe_set::exempts(&destructive, &base_scope);
+            bounded(&policy.capabilities) && safe_set::exempts(&destructive_names, &base_scope);
         let exempt_bounded = !exempt_unbounded
             && policy.capabilities.files
             && policy.workspace_bound.as_ref().is_some_and(|posture| {
                 safe_set::exempts_bounded(
-                    &destructive,
+                    &destructive_names,
                     &safe_set::BoundedScope {
                         scope: base_scope,
                         posture,
@@ -378,7 +416,7 @@ pub fn evaluate(
         expanded_argv,
         unwrapped: unwrapped.first().cloned(),
         paths,
-        destructive_targets: destructive,
+        destructive_targets: destructive_names,
         policy_writes,
     })
 }
@@ -391,7 +429,7 @@ fn classify_script(
     context: ClassifyContext<'_>,
     verdict: &mut RiskVerdict,
     paths: &mut Vec<PathArg>,
-    destructive: &mut Vec<String>,
+    destructive: &mut Vec<(String, bool)>,
     depth: usize,
 ) -> Vec<Unwrapped> {
     let ClassifyContext { policy, env, .. } = context;
@@ -464,7 +502,7 @@ fn classify_unwrapped_with(
     context: ClassifyContext<'_>,
     verdict: &mut RiskVerdict,
     paths: &mut Vec<PathArg>,
-    destructive: &mut Vec<String>,
+    destructive: &mut Vec<(String, bool)>,
     depth: usize,
 ) {
     let ClassifyContext {
@@ -562,9 +600,10 @@ fn classify_unwrapped_with(
         verdict.add_kind(level, finding.kind, finding.rule_id, finding.reason);
     }
 
+    let recursive = is_recursive_destructive(&unwrapped.program, &unwrapped.args);
     for path in path_args(&unwrapped.program, &unwrapped.args) {
         if destructive_segment && path.access == Access::Write {
-            destructive.push(path.value.clone());
+            destructive.push((path.value.clone(), recursive));
         }
         match path.access {
             Access::Read | Access::Both => match checker.check_read(&path.value, cwd) {
@@ -679,7 +718,7 @@ fn classify_payload(
     context: ClassifyContext<'_>,
     verdict: &mut RiskVerdict,
     paths: &mut Vec<PathArg>,
-    destructive: &mut Vec<String>,
+    destructive: &mut Vec<(String, bool)>,
     depth: usize,
 ) {
     let ClassifyContext {

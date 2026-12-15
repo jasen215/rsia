@@ -1425,3 +1425,145 @@ fn an_absent_private_temp_root_under_a_symlink_ancestor_matches_its_target() {
             .any(|id| id == "shell.path.protected")
     );
 }
+
+#[test]
+fn a_confirm_verdict_names_the_protected_targets_it_asks_about() {
+    let fixture = fixture();
+    let data_root = fixture.rw.parent().expect("parent").join("data");
+    let home = fixture.rw.parent().expect("parent").join("home");
+    std::fs::create_dir_all(fixture.rw.join(".git")).expect(".git dir");
+    std::fs::write(fixture.rw.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    std::fs::write(fixture.rw.join("AGENTS.md"), "# rules\n").expect("AGENTS.md");
+    std::fs::create_dir_all(&data_root).expect("data root");
+    std::fs::create_dir_all(&home).expect("home");
+
+    let mut policy = bounded_policy(&fixture, &data_root, &home);
+    policy.allow_shell_operators = true;
+
+    let canonical_rw = std::fs::canonicalize(&fixture.rw).expect("canonical rw");
+
+    let rm_head = evaluate(
+        &request_argv(&["rm", ".git/HEAD"]),
+        &policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("rm .git/HEAD evaluates");
+    assert_eq!(rm_head.verdict.level, RiskLevel::Confirm);
+    assert_eq!(
+        rm_head.verdict.protected_targets,
+        vec![rsia_core::tools::shell::ProtectedTarget {
+            path: canonical_rw.join(".git/HEAD"),
+            subtree: false,
+        }]
+    );
+
+    let rm_git = evaluate(
+        &request_argv(&["rm", "-r", ".git"]),
+        &policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("rm -r .git evaluates");
+    assert_eq!(rm_git.verdict.level, RiskLevel::Confirm);
+    assert_eq!(
+        rm_git.verdict.protected_targets,
+        vec![rsia_core::tools::shell::ProtectedTarget {
+            path: canonical_rw.join(".git"),
+            subtree: true,
+        }]
+    );
+
+    let echo_agents = evaluate(
+        &request_command("echo x > AGENTS.md"),
+        &policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("echo x > AGENTS.md evaluates");
+    assert_eq!(echo_agents.verdict.level, RiskLevel::Confirm);
+    assert_eq!(
+        echo_agents.verdict.protected_targets,
+        vec![rsia_core::tools::shell::ProtectedTarget {
+            path: canonical_rw.join("AGENTS.md"),
+            subtree: false,
+        }]
+    );
+}
+
+#[test]
+fn contained_verdicts_carry_no_approved_targets() {
+    let fixture = fixture();
+    let data_root = fixture.rw.parent().expect("parent").join("data");
+    let home = fixture.rw.parent().expect("parent").join("home");
+    std::fs::write(fixture.rw.join("ordinary.txt"), "hello\n").expect("ordinary.txt");
+    std::fs::create_dir_all(&data_root).expect("data root");
+    std::fs::create_dir_all(&home).expect("home");
+
+    let policy = bounded_policy(&fixture, &data_root, &home);
+    let plan = evaluate(
+        &request_argv(&["rm", "ordinary.txt"]),
+        &policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("ordinary in-root delete evaluates");
+    assert_eq!(plan.verdict.level, RiskLevel::Contained);
+    assert!(
+        plan.verdict.protected_targets.is_empty(),
+        "contained verdict must not carry protected targets"
+    );
+}
+
+#[test]
+fn an_approval_without_named_targets_never_reopens_a_protected_path() {
+    let fixture = fixture();
+    let data_root = fixture.rw.parent().expect("parent").join("data");
+    let home = fixture.rw.parent().expect("parent").join("home");
+    std::fs::create_dir_all(fixture.rw.join(".git")).expect(".git dir");
+    std::fs::write(fixture.rw.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    std::fs::create_dir_all(&data_root).expect("data root");
+    std::fs::create_dir_all(&home).expect("home");
+
+    let mut policy = bounded_policy(&fixture, &data_root, &home);
+    policy.capabilities = rsia_core::tools::shell::SandboxCapabilities::host();
+    let posture = policy.workspace_bound.as_ref().expect("bounded posture");
+
+    // A Confirm verdict with no protected finding (e.g., opaque command like python3 -c)
+    // carries no protected targets.
+    let plan = evaluate(
+        &request_argv(&["python3", "-c", "print(1)"]),
+        &policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("opaque command evaluates");
+    assert_eq!(plan.verdict.level, RiskLevel::Confirm);
+    assert!(plan.verdict.protected_targets.is_empty());
+
+    let call_id = rsia_protocol::ToolCallId::new();
+    let approved: Vec<rsia_extension::ApprovedPath> = plan
+        .verdict
+        .protected_targets
+        .iter()
+        .map(|target| rsia_extension::ApprovedPath {
+            path: target.path.to_string_lossy().into_owned(),
+            subtree: target.subtree,
+        })
+        .collect();
+    let frozen = rsia_core::sandbox::protected_fs::policy::freeze(
+        posture,
+        &policy.writable,
+        &call_id,
+        &approved,
+    )
+    .expect("freeze succeeds");
+    assert!(frozen.approved.is_empty());
+    let canonical_git = std::fs::canonicalize(fixture.rw.join(".git")).expect("canonical .git");
+    assert!(
+        frozen
+            .entries
+            .iter()
+            .any(|entry| entry.path == canonical_git.to_string_lossy())
+    );
+}

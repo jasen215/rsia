@@ -16,7 +16,7 @@ use rsia_protocol::BlobRef;
 use rsia_protocol::SandboxMode;
 use rsia_protocol::methods::views::SandboxStatusView;
 
-use super::backend::CandidateBuilder;
+use super::backend::{CandidateBuilder, HandleProtected};
 use super::bridge::{AlwaysReadyBridge, BridgeProbe, SystemBridgeProbe, locate_supervisor};
 use super::cache::{ProbeCache, ProbeKey};
 use super::clock::{Clock, SystemClock};
@@ -27,6 +27,7 @@ use super::git::{HostAuthorProbe, NoHostAuthorProbe, SystemHostAuthorProbe};
 use super::launcher::{Locator, SystemLocator};
 use super::platform::{Platform, PlatformInfo};
 use super::probe::cheap_report;
+use super::protected_fs::mount_plan::SyntheticGuard;
 use super::ruleset::{ProbeError, RuleSet, SandboxPaths};
 use super::service_support::{
     AlwaysLocator, BuilderFactory, FixedBuilderFactory, FixedLauncherLocator, SelfTestPassBuilder,
@@ -425,6 +426,34 @@ impl SandboxService {
         mode: SandboxMode,
         proxy: Option<ProxySession>,
     ) -> Result<SandboxSession, ProbeError> {
+        self.prepare_with_protected(roots, mode, proxy, None).await
+    }
+
+    /// Return the cached session, optionally attaching the turn's frozen
+    /// protected-write view to the prepared handle (spec 278 §4.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProbeError`] when the ruleset cannot be built, the probe fails,
+    /// or the handle cannot be rebuilt with the protected view.
+    pub async fn prepare_with_protected(
+        &self,
+        roots: &[WorkspaceRoot],
+        mode: SandboxMode,
+        proxy: Option<ProxySession>,
+        protected: Option<HandleProtected>,
+    ) -> Result<SandboxSession, ProbeError> {
+        // Warn-only crash sweep of orphaned synthetic placeholders from dead sessions.
+        let exec_base = super::writable::exec_base(&self.paths.data_root);
+        let swept = SyntheticGuard::sweep_orphans(&exec_base);
+        if swept > 0 {
+            tracing::warn!(
+                stage = "lifecycle",
+                swept,
+                exec_base = %exec_base.display(),
+                "swept orphaned synthetic placeholders from dead sessions"
+            );
+        }
         if self.config.network_egress == super::NetworkEgress::Proxy
             && proxy.is_none()
             && !matches!(
@@ -448,21 +477,55 @@ impl SandboxService {
             self.run_full_probe(roots, mode, proxy.clone()).await
         };
         let session = self.cache.get_or_probe(key.clone(), probe).await?;
-        if egress_matches(&session.report, &self.config) {
+        let session = if egress_matches(&session.report, &self.config) {
+            session
+        } else {
+            // A stale policy: drop it and probe once more under the current config.
+            self.invalidate();
+            let session = self.cache.get_or_probe(key, probe).await?;
+            if egress_matches(&session.report, &self.config) {
+                session
+            } else {
+                // The probe cannot prove the current policy; never serve it.
+                self.invalidate();
+                return Err(ProbeError::Io {
+                    detail: "network_egress_mismatch".to_owned(),
+                });
+            }
+        };
+        self.attach_protected(session, roots, mode, protected)
+    }
+
+    fn attach_protected(
+        &self,
+        session: SandboxSession,
+        roots: &[WorkspaceRoot],
+        mode: SandboxMode,
+        protected: Option<HandleProtected>,
+    ) -> Result<SandboxSession, ProbeError> {
+        let Some(protected) = protected else {
+            return Ok(session);
+        };
+        if mode == SandboxMode::DangerFullAccess || session.sandbox.is_none() {
             return Ok(session);
         }
-        // A stale policy: drop it and probe once more under the current config.
-        self.invalidate();
-        let session = self.cache.get_or_probe(key, probe).await?;
-        if egress_matches(&session.report, &self.config) {
-            Ok(session)
-        } else {
-            // The probe cannot prove the current policy; never serve it.
-            self.invalidate();
-            Err(ProbeError::Io {
-                detail: "network_egress_mismatch".to_owned(),
-            })
-        }
+        let ruleset = RuleSet::build(&self.config, roots, mode, &self.paths, self.env.as_ref())?;
+        let builder = self.builder.build(
+            &self.config,
+            Arc::clone(&self.host_author),
+            self.cli.as_deref(),
+            self.credential_gh.as_deref(),
+            Some(protected),
+        );
+        let sandbox = builder
+            .build(session.report.selected, &ruleset, &self.config)
+            .map_err(|reason| ProbeError::Io {
+                detail: format!("{}: {}", reason.code, reason.detail),
+            })?;
+        Ok(SandboxSession {
+            report: session.report,
+            sandbox: Some(sandbox),
+        })
     }
 
     /// The cached full report, or the cheap report before the first prepare.
@@ -530,6 +593,25 @@ impl SandboxService {
         external: &[ExternalRoot],
         mode: SandboxMode,
     ) -> Result<SandboxSession, ProbeError> {
+        self.rebind_with_protected(session, roots, external, mode, None)
+    }
+
+    /// Rebuilds the sandbox for the same report with `external` roots mounted
+    /// and an optional frozen protected-write view carried onto the new handle
+    /// (spec 278 §4.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProbeError`] when the ruleset cannot be built or the selected
+    /// backend cannot be rebuilt.
+    pub fn rebind_with_protected(
+        &self,
+        session: &SandboxSession,
+        roots: &[WorkspaceRoot],
+        external: &[ExternalRoot],
+        mode: SandboxMode,
+        protected: Option<HandleProtected>,
+    ) -> Result<SandboxSession, ProbeError> {
         if mode == SandboxMode::DangerFullAccess || session.sandbox.is_none() {
             return Ok(session.clone());
         }
@@ -547,6 +629,7 @@ impl SandboxService {
             Arc::clone(&self.host_author),
             self.cli.as_deref(),
             self.credential_gh.as_deref(),
+            protected,
         );
         let sandbox = builder
             .build(session.report.selected, &ruleset, &self.config)
@@ -602,6 +685,7 @@ impl SandboxService {
             Arc::clone(&self.host_author),
             self.cli.as_deref(),
             self.credential_gh.as_deref(),
+            None,
         );
         let result = full_probe(
             &self.config,

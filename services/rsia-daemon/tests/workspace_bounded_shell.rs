@@ -1031,3 +1031,185 @@ async fn a_subagent_turn_never_carries_the_bounded_posture() {
     assert!(!log.contains("authorization=workspace_write"), "{log}");
     assert!(!log.contains("approval=contained"), "{log}");
 }
+
+#[tokio::test]
+async fn a_protected_write_prompts_and_the_approved_target_runs() {
+    let call = tool_call(
+        "shell_exec",
+        json!({ "argv": ["cp", "notes.txt", "AGENTS.md"] }),
+    );
+    let clock = Arc::new(FixedClock::new(NOW_MS));
+    let mut fixture = Fixture::new_with_write_authorizations_and_sandbox(
+        tool_turn(call),
+        files_only_sandbox(),
+        clock.as_clock(),
+    );
+    fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
+    grant_workspace(&fixture);
+    let cwd = workspace_root(&fixture);
+    std::fs::write(cwd.join("notes.txt"), "updated\n").expect("write notes.txt");
+    let agents = cwd.join("AGENTS.md");
+    std::fs::write(&agents, "initial\n").expect("write AGENTS.md");
+    let conn = accepting_conn(&fixture).await;
+
+    let (params, _) = user_message("update AGENTS.md");
+    fixture
+        .handler()
+        .handle(params, &local_meta(), &conn)
+        .await
+        .expect("the turn starts");
+    let requested = next_method(&mut fixture, "approval.requested").await;
+    let approval_id: ApprovalId =
+        serde_json::from_value(requested.params["payload"]["approval_id"].clone())
+            .expect("an approval id");
+    respond_body(&fixture, &conn, approval_id, json!({"decision": "allow"})).await;
+    let _ = next_method(&mut fixture, "turn.finished").await;
+
+    let lines = log_lines(&fixture);
+    let log = lines.join("\n");
+    assert!(
+        log.contains("approval.audit event=request") && log.contains("shell.path.protected"),
+        "protected write must prompt with shell.path.protected: {log}"
+    );
+    let executed = lines
+        .iter()
+        .find(|line| line.contains("shell.audit kind=Executed"))
+        .unwrap_or_else(|| panic!("an executed audit line; log:\n{log}"));
+    assert!(executed.contains("backend=process"), "{executed}");
+    assert!(
+        executed.contains("isolation=workspace_bounded"),
+        "{executed}"
+    );
+    assert!(executed.contains("shell.path.protected"), "{executed}");
+    assert_eq!(
+        std::fs::read_to_string(&agents).expect("read AGENTS.md"),
+        "initial\n",
+        "SelfTestPassSandbox does not mutate host files"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_unapproved_protected_target_stays_kernel_denied_on_linux() {
+    let python = sandbox_python3();
+    let second_script = format!("open({:?}, 'w').write('pwned')", ".git/objects/x");
+    let call1 = tool_call("shell_exec", json!({ "argv": ["rm", ".git/HEAD"] }));
+    let call2 = tool_call(
+        "shell_exec",
+        json!({ "argv": [python, "-c", second_script] }),
+    );
+    let turns = vec![ScriptedTurn::ToolCalls(vec![call1, call2]), text_turn()];
+    let clock = Arc::new(FixedClock::new(NOW_MS));
+    let mut fixture = Fixture::new_with_write_authorizations_and_real_sandbox(
+        turns,
+        files_only_sandbox(),
+        clock.as_clock(),
+    );
+    fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
+    grant_workspace(&fixture);
+    let cwd = workspace_root(&fixture);
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&cwd)
+        .status()
+        .expect("git init runs");
+    assert!(init.success(), "git init succeeds");
+    let object_file = cwd.join(".git/objects/x");
+    std::fs::create_dir_all(cwd.join(".git/objects")).expect("objects dir");
+    std::fs::write(&object_file, "keep\n").expect("seed object");
+    let conn = accepting_conn(&fixture).await;
+
+    let (params, _) = user_message("remove git head then try object");
+    fixture
+        .handler()
+        .handle(params, &local_meta(), &conn)
+        .await
+        .expect("the turn starts");
+    let requested = next_method(&mut fixture, "approval.requested").await;
+    let approval_id: ApprovalId =
+        serde_json::from_value(requested.params["payload"]["approval_id"].clone())
+            .expect("an approval id");
+    respond_body(&fixture, &conn, approval_id, json!({"decision": "allow"})).await;
+    let notices = drain_until(&mut fixture, "turn.finished").await;
+
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|notice| notice.method == "approval.requested")
+            .count(),
+        1,
+        "the second opaque call must not trigger a second prompt: {notices:?}"
+    );
+    assert!(
+        !cwd.join(".git/HEAD").exists(),
+        "the approved rm .git/HEAD ran"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&object_file).expect("read object"),
+        "keep\n",
+        "an unapproved protected target stays kernel-denied on Linux"
+    );
+}
+
+#[tokio::test]
+async fn a_generic_approval_does_not_open_the_protected_boundary() {
+    let outside_dir = tempfile::Builder::new()
+        .prefix("rsia-p278-generic-")
+        .tempdir_in("/tmp")
+        .expect("an external directory");
+    let outside = std::fs::canonicalize(outside_dir.path()).expect("canonical");
+    let agents_name = "AGENTS.md";
+    let script = format!("open({agents_name:?}, 'w').write('pwned')");
+    let python = sandbox_python3();
+    let call = tool_call(
+        "shell_exec",
+        json!({
+            "argv": [python, "-c", script],
+            "escalate": {"root": outside.display().to_string(), "access": "write"}
+        }),
+    );
+    let clock = Arc::new(FixedClock::new(NOW_MS));
+    let mut fixture = Fixture::new_with_write_authorizations_and_sandbox(
+        tool_turn(call),
+        rsia_core::sandbox::SandboxConfig::default(),
+        clock.as_clock(),
+    );
+    fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
+    grant_workspace(&fixture);
+    let agents = workspace_root(&fixture).join(agents_name);
+    std::fs::write(&agents, "policy-v1\n").expect("write AGENTS.md");
+    let conn = accepting_conn(&fixture).await;
+
+    let (params, _) = user_message("generic approval attempt");
+    fixture
+        .handler()
+        .handle(params, &local_meta(), &conn)
+        .await
+        .expect("the turn starts");
+    let requested = next_method(&mut fixture, "approval.requested").await;
+    let approval_id: ApprovalId =
+        serde_json::from_value(requested.params["payload"]["approval_id"].clone())
+            .expect("an approval id");
+    respond_body(&fixture, &conn, approval_id, json!({"grant": "once"})).await;
+    let _ = next_method(&mut fixture, "turn.finished").await;
+
+    let lines = log_lines(&fixture);
+    let executed = lines
+        .iter()
+        .find(|line| line.contains("shell.audit kind=Executed"))
+        .unwrap_or_else(|| panic!("an executed audit line; log:\n{}", lines.join("\n")));
+    assert!(executed.contains("backend=process"), "{executed}");
+    assert!(
+        executed.contains("isolation=workspace_bounded"),
+        "{executed}"
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            std::fs::read_to_string(&agents).expect("read AGENTS.md"),
+            "policy-v1\n",
+            "a generic approval without protected targets must not open the protected boundary"
+        );
+    }
+}

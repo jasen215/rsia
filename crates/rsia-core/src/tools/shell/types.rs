@@ -324,6 +324,15 @@ pub struct RiskFinding {
     pub kind: RiskKind,
 }
 
+/// One protected target the gate asked about (spec 278 §4.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectedTarget {
+    /// The canonical (or parent-resolved) target path.
+    pub path: PathBuf,
+    /// True when the target is a directory or the operation is recursive.
+    pub subtree: bool,
+}
+
 /// The classification result for one command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RiskVerdict {
@@ -334,6 +343,11 @@ pub struct RiskVerdict {
     /// Rule set identifier: [`RULESET_V2`] for new verdicts; a v1 record read
     /// from disk keeps its own value.
     pub ruleset: String,
+    /// The structured targets behind `shell.path.protected` findings (spec 278
+    /// §4.2). Non-empty only when that finding fired; the approval prompt names
+    /// them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_targets: Vec<ProtectedTarget>,
 }
 
 impl RiskVerdict {
@@ -344,6 +358,7 @@ impl RiskVerdict {
             level,
             findings: Vec::new(),
             ruleset: RULESET_V2.to_owned(),
+            protected_targets: Vec::new(),
         }
     }
 
@@ -404,6 +419,7 @@ impl RiskVerdict {
             return;
         }
         self.level = RiskLevel::Contained;
+        self.protected_targets.clear();
         self.findings.push(RiskFinding {
             rule_id: CONTAINED_RULE_ID.to_owned(),
             reason: "the command runs inside the enforced sandbox".to_owned(),

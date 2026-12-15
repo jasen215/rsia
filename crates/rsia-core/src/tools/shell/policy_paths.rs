@@ -29,7 +29,7 @@ pub const PROJECT_PROTECTED_FILES: &[&str] = &[
 pub const PROJECT_PROTECTED_DIRS: &[&str] = &[".git", ".rsia"];
 
 /// Home-relative paths that decide authorization.
-const HOME_POLICY_PATHS: &[&str] = &[
+pub const HOME_POLICY_PATHS: &[&str] = &[
     ".ssh",
     ".aws",
     ".config/gcloud",
@@ -111,6 +111,25 @@ impl PolicyPathSet {
     #[must_use]
     pub fn roots(&self) -> &[PathBuf] {
         &self.roots
+    }
+
+    /// A stable digest over the sorted canonical policy roots and the
+    /// project protected constants (spec 278 §4.1).
+    #[must_use]
+    pub fn protected_fingerprint(&self) -> String {
+        let roots: Vec<String> = self
+            .roots
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        let material = serde_json::json!({
+            "roots": roots,
+            "project_protected_files": PROJECT_PROTECTED_FILES,
+            "project_protected_dirs": PROJECT_PROTECTED_DIRS,
+        });
+        crate::context::blob_of(crate::context::canonical_json(&material).as_bytes())
+            .as_str()
+            .to_owned()
     }
 
     /// Fingerprints every file below every root.

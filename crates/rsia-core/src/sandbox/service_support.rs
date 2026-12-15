@@ -11,7 +11,7 @@ use rsia_extension::{
     CallCtx, Sandbox, SandboxEnforcement, SandboxError, SandboxOutput, SandboxRequest, SeamFuture,
 };
 
-use super::backend::{CandidateBuilder, SystemCandidateBuilder};
+use super::backend::{CandidateBuilder, HandleProtected, SystemCandidateBuilder};
 use super::git::HostAuthorProbe;
 use super::launcher::{Launcher, LauncherKind, Locator, RejectReason};
 use super::platform::Platform;
@@ -30,6 +30,7 @@ pub(super) trait BuilderFactory: Send + Sync {
         host_author: Arc<dyn HostAuthorProbe>,
         cli: Option<&Path>,
         credential_gh: Option<&Path>,
+        protected: Option<HandleProtected>,
     ) -> Arc<dyn CandidateBuilder>;
 }
 
@@ -59,21 +60,26 @@ impl BuilderFactory for SystemBuilders {
         host_author: Arc<dyn HostAuthorProbe>,
         cli: Option<&Path>,
         credential_gh: Option<&Path>,
+        protected: Option<HandleProtected>,
     ) -> Arc<dyn CandidateBuilder> {
         let supervisor = match config.network_egress {
             super::NetworkEgress::Proxy => cli.map(Path::to_path_buf),
             _ => None,
         };
-        Arc::new(SystemCandidateBuilder {
-            platform: self.platform,
-            workspace_cwd: self.workspace_cwd.clone(),
-            locator: Arc::clone(&self.locator),
-            data_root: self.paths.data_root.clone(),
-            probe_timeout_ms: config.probe_timeout_ms,
-            supervisor,
-            host_author,
-            credential_gh: credential_gh.map(Path::to_path_buf),
-        })
+        Arc::new(
+            SystemCandidateBuilder {
+                platform: self.platform,
+                workspace_cwd: self.workspace_cwd.clone(),
+                locator: Arc::clone(&self.locator),
+                data_root: self.paths.data_root.clone(),
+                probe_timeout_ms: config.probe_timeout_ms,
+                supervisor,
+                host_author,
+                credential_gh: credential_gh.map(Path::to_path_buf),
+                protected: None,
+            }
+            .with_protected(protected),
+        )
     }
 }
 
@@ -87,6 +93,7 @@ impl BuilderFactory for FixedBuilderFactory {
         _host_author: Arc<dyn HostAuthorProbe>,
         _cli: Option<&Path>,
         _credential_gh: Option<&Path>,
+        _protected: Option<HandleProtected>,
     ) -> Arc<dyn CandidateBuilder> {
         Arc::clone(&self.0)
     }
