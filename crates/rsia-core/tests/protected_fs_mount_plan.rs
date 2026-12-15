@@ -862,11 +862,17 @@ mod linux_probe {
         );
         assert!(
             out.status.success(),
-            "stdout={} stderr={}",
+            "stdout={} stderr={} argv={:?}",
             String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+            String::from_utf8_lossy(&out.stderr),
+            built.args
         );
-        assert_eq!(fs::read_to_string(&head).unwrap(), "ref: refs/heads/dev\n");
+        assert_eq!(
+            fs::read_to_string(&head).unwrap(),
+            "ref: refs/heads/dev\n",
+            "the approved reopen must let the payload write .git/HEAD; argv={:?}",
+            built.args
+        );
         assert!(!git_dir.join("objects").exists());
     }
 

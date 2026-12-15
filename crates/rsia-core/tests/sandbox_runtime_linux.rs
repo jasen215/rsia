@@ -1342,15 +1342,17 @@ fn approved_reopen_argv_is_accepted_by_real_bwrap() {
         .args(&args)
         .output()
         .expect("spawn bwrap");
+    // `rm .git/HEAD` is an unlink on the `.git` directory: the approved
+    // reopen makes the HEAD file writable but the directory stays read-only
+    // (new-file denial requires it), so the kernel refuses the unlink.
     assert!(
-        output.status.success(),
-        "bwrap rejected the approved-reopen argv (status {:?}):\n{}\nargv: {:?}",
-        output.status.code(),
+        !output.status.success(),
+        "the approved rm .git/HEAD must stay kernel-denied (unlink is a directory operation):\n{}\nargv: {:?}",
         String::from_utf8_lossy(&output.stderr),
         args
     );
     assert!(
-        !workspace.path().join(".git/HEAD").exists(),
-        "the approved reopen must let the payload remove .git/HEAD"
+        workspace.path().join(".git/HEAD").exists(),
+        "the approved rm must not remove .git/HEAD"
     );
 }

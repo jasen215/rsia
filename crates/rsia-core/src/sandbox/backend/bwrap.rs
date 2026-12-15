@@ -156,6 +156,11 @@ pub fn arguments(
         .unwrap_or_default();
     for overlay in git_read_only_overlays(ruleset) {
         if protected_masked.contains(&overlay) {
+            tracing::info!(
+                stage = "mount",
+                overlay = %overlay.display(),
+                "git read-only overlay skipped: the protected-write mask covers it"
+            );
             continue;
         }
         ro_bind(&mut args, &overlay);

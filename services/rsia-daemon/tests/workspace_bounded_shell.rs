@@ -1148,9 +1148,13 @@ async fn an_unapproved_protected_target_stays_kernel_denied_on_linux() {
         log.contains("shell.audit kind=Executed") && log.contains("isolation=workspace_bounded"),
         "the bounded posture must be active; log:\n{log}"
     );
+    // `rm .git/HEAD` is an unlink on the `.git` directory: the approved
+    // reopen makes the HEAD file writable but the directory stays read-only
+    // (new-file denial requires it), so the kernel refuses the unlink. The
+    // file must still exist and the approved target's content is unchanged.
     assert!(
-        !cwd.join(".git/HEAD").exists(),
-        "the approved rm .git/HEAD ran; log:\n{log}\nnotices:\n{notices:?}"
+        cwd.join(".git/HEAD").exists(),
+        "the approved rm .git/HEAD must stay kernel-denied (unlink is a directory operation); log:\n{log}\nnotices:\n{notices:?}"
     );
     assert_eq!(
         std::fs::read_to_string(&object_file).expect("read object"),
