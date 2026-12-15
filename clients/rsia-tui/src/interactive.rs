@@ -1514,6 +1514,8 @@ impl Running {
         let projection = Projection::new();
 
         self.state.page = page;
+        // The rows the old offset named belong to the old page (spec 237).
+        self.state.transcript_scroll = 0;
         self.state.agent = self.state.page.agent_id.to_string();
         self.state.workspace = self.state.page.workspace_id.to_string();
         self.state.session = SessionRef::from_page(&self.state.page);
@@ -3372,6 +3374,10 @@ fn submit_shell(running: &mut Running, command: String, recall: String) -> Input
             .show_note(NoteKind::Submit, "a shell command is already running");
         return InputEffect::Unchanged;
     }
+    // The run is the user asking to see the latest output; the card is
+    // anchored at the watermark and may still sit above the window (spec 147
+    // §4.6, spec 237 §5).
+    running.state.transcript_scroll = 0;
     running.history.push(recall);
     running.editor.clear();
     running.sync_draft();
@@ -3473,7 +3479,15 @@ fn send_prompt(running: &mut Running, prompt: String, recall: String) -> InputEf
             // the editor clears on the daemon's receipt.
             running.history.push(recall);
             running.sender.submit(message, attachments, add_dirs, key);
-            InputEffect::Unchanged
+            // A submitted turn is the user asking to see their own message: the
+            // viewport returns to the newest output and follows again
+            // (spec 237, 60.5 §3.4). Already following draws nothing.
+            if running.state.transcript_scroll == 0 {
+                InputEffect::Unchanged
+            } else {
+                running.state.transcript_scroll = 0;
+                InputEffect::Draw
+            }
         }
     }
 }
@@ -4493,22 +4507,25 @@ fn apply_notice(running: &mut Running, notice: SessionNotice) {
                 .state
                 .show_note(NoteKind::Error, format!("reconnect failed: {reason}"));
         }
-        SessionNotice::PageReloaded(PageFetch::Page(page)) => {
-            // The page this selection addressed is gone (spec 60.13 §3.8).
+        SessionNotice::PageReloaded(fetched) => {
+            // The rows this selection and this offset named are gone (spec
+            // 60.13 §3.8, spec 237). The two receipts share this entrance, so
+            // an unsupported reload resets too.
             running.clear_selection_if_any();
-            running.prefetch_pending = page.has_more;
-            install_reloaded_page(&mut running.state, page);
-            running.projection.cancel_replay();
-            running.reload_in_flight = false;
-            if running.state.page.facts.pending_interaction.is_some() {
-                close_lower_layers_for_approval(&mut running.state);
+            running.state.transcript_scroll = 0;
+            match fetched {
+                PageFetch::Page(page) => {
+                    running.prefetch_pending = page.has_more;
+                    install_reloaded_page(&mut running.state, page);
+                }
+                PageFetch::Unsupported => {
+                    // No page API: an empty page keeps the watermark so the
+                    // replay's output starts from the bottom.
+                    let last_seq = running.state.page.last_seq;
+                    running.state.page = empty_like(&running.state.page);
+                    running.state.page.last_seq = last_seq;
+                }
             }
-        }
-        SessionNotice::PageReloaded(PageFetch::Unsupported) => {
-            running.clear_selection_if_any();
-            let last_seq = running.state.page.last_seq;
-            running.state.page = empty_like(&running.state.page);
-            running.state.page.last_seq = last_seq;
             running.projection.cancel_replay();
             running.reload_in_flight = false;
             if running.state.page.facts.pending_interaction.is_some() {

@@ -220,6 +220,9 @@ impl Projection {
     /// (spec 60.8 §3.7 rule 5). A normal reconnect never calls this.
     pub fn begin_rebuild(&mut self, state: &mut TuiState) {
         state.page.clear_transcript();
+        // A rebuilt page has none of the rows the old offset addressed
+        // (spec 237).
+        state.transcript_scroll = 0;
         state.session_model.clear();
         state.session_effort.clear();
         self.begin_full_replay();

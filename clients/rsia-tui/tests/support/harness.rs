@@ -493,13 +493,7 @@ impl Harness {
     /// Starts the loop against a page whose single message has 120 lines, so
     /// the transcript overflows the window and both edges have scroll room.
     pub fn tall_transcript(width: u16, height: u16) -> Self {
-        // Blank lines keep every line a hard paragraph; the markdown renderer
-        // joins soft-wrapped single newlines into one paragraph.
-        let text = (0..120)
-            .map(|index| format!("line {index:03}"))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let harness = Self::new(fake_with_page_text(&text), width, height);
+        let harness = Self::new(fake_with_page_text(&super::tall_page_text()), width, height);
         harness.prime_frame(width, height);
         harness
     }

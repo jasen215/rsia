@@ -526,3 +526,45 @@ async fn ac3_new_carries_the_current_session_security_profile() {
     assert_eq!(creates.len(), 1);
     assert_eq!(creates[0]["security_profile"], "read-only");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_switch_does_not_inherit_the_previous_offset() {
+    let (factory, daemon) = support::fake_daemon::fake_with_page_text(&support::tall_page_text());
+    let daemon = daemon
+        .with_created_session()
+        .with_created_page_text(&support::tall_page_text());
+    let mut harness = support::harness::Harness::with_daemon(factory, daemon, 80, 24);
+    harness.run_until_quiet().await;
+
+    harness.push(rsia_tui::InputEvent::Scroll(60));
+    let target = harness.draws() + 1;
+    harness.run_until_draws(target).await;
+    let scrolled = rsia_tui::last_frame_geometry().expect("geometry");
+    assert!(
+        scrolled.first_visible_row > 0,
+        "the fixture must scroll away from the newest output"
+    );
+
+    harness.type_text("/new").await;
+    harness.enter().await;
+    let created = harness
+        .daemon
+        .created_session_id()
+        .expect("the created session id");
+    harness
+        .wait_until("the switched session page", |frames, _| {
+            frames.last().is_some_and(|frame| {
+                frame.page.session_id == created && frame.page.nodes.len() == 1
+            })
+        })
+        .await;
+    harness.run_until_quiet().await;
+
+    let geometry = rsia_tui::last_frame_geometry().expect("geometry");
+    assert_eq!(
+        geometry.first_visible_row + usize::from(geometry.area.height),
+        geometry.rows.len(),
+        "a switched session starts at its newest output, not the old offset"
+    );
+    harness.close_input();
+}
