@@ -712,3 +712,137 @@ async fn deny_egress_also_leaves_ssh_disabled() {
     let text = probe_text(&execute_with_proxy(&handle).await.unwrap());
     assert_disabled(&text);
 }
+
+fn gh_probe_launcher(root: &std::path::Path) -> Launcher {
+    launcher_script(
+        root,
+        "printf 'gh=%s|github=%s' \"${GH_TOKEN-unset}\" \"${GITHUB_TOKEN-unset}\"",
+    )
+}
+
+fn fake_gh(root: &std::path::Path, body: &str) -> PathBuf {
+    let path = root.join("gh");
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn workspace_write_with_a_gh_injects_the_token() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("w");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let gh = fake_gh(root.path(), "echo host-token");
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Seatbelt,
+        gh_probe_launcher(root.path()),
+        forwarding_ruleset(workspace, None),
+        root.path().join("data"),
+        NetworkEgress::Deny,
+    )
+    .with_credential_gh(Some(gh));
+    let text = String::from_utf8_lossy(&execute(&handle).await.unwrap().stdout).into_owned();
+    assert_eq!(text, "gh=host-token|github=unset", "{text}");
+}
+
+#[tokio::test]
+async fn read_only_never_injects_the_token() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("w");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let gh = fake_gh(root.path(), "echo host-token");
+    let mut set = forwarding_ruleset(workspace, None);
+    set.mode = SandboxMode::ReadOnly;
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Seatbelt,
+        gh_probe_launcher(root.path()),
+        set,
+        root.path().join("data"),
+        NetworkEgress::Deny,
+    )
+    .with_credential_gh(Some(gh));
+    let text = String::from_utf8_lossy(&execute(&handle).await.unwrap().stdout).into_owned();
+    assert_eq!(text, "gh=unset|github=unset", "{text}");
+}
+
+#[tokio::test]
+async fn a_missing_gh_injects_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("w");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Seatbelt,
+        gh_probe_launcher(root.path()),
+        forwarding_ruleset(workspace, None),
+        root.path().join("data"),
+        NetworkEgress::Deny,
+    );
+    let text = String::from_utf8_lossy(&execute(&handle).await.unwrap().stdout).into_owned();
+    assert_eq!(text, "gh=unset|github=unset", "{text}");
+}
+
+#[tokio::test]
+async fn a_failing_or_empty_gh_injects_nothing() {
+    for body in ["exit 1", "true"] {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("w");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let gh = fake_gh(root.path(), body);
+        let handle = SandboxHandle::for_test(
+            SandboxBackend::Seatbelt,
+            gh_probe_launcher(root.path()),
+            forwarding_ruleset(workspace, None),
+            root.path().join("data"),
+            NetworkEgress::Deny,
+        )
+        .with_credential_gh(Some(gh));
+        let text = String::from_utf8_lossy(&execute(&handle).await.unwrap().stdout).into_owned();
+        assert_eq!(text, "gh=unset|github=unset", "body: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_forged_client_token_never_survives() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("w");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Seatbelt,
+        gh_probe_launcher(root.path()),
+        forwarding_ruleset(workspace, None),
+        root.path().join("data"),
+        NetworkEgress::Deny,
+    );
+    let limits = Limits::new(2_000, 4096);
+    let cancel = CancelToken::new();
+    let ctx = CallCtx::new(None, None, &limits, &cancel);
+    let mut request = SandboxRequest::new(vec!["/bin/echo".into(), "hi".into()], "/");
+    request.env = vec![
+        ("GH_TOKEN".to_owned(), "forged".to_owned()),
+        ("GITHUB_TOKEN".to_owned(), "forged".to_owned()),
+    ];
+    let text =
+        String::from_utf8_lossy(&handle.execute(request, &ctx).await.unwrap().stdout).into_owned();
+    assert_eq!(text, "gh=unset|github=unset", "{text}");
+}
+
+#[tokio::test]
+async fn injection_does_not_depend_on_the_forwarder() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("w");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let gh = fake_gh(root.path(), "echo host-token");
+    // tool: None means credential_plan refuses (cli_missing); the injection
+    // must still run.
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Seatbelt,
+        gh_probe_launcher(root.path()),
+        forwarding_ruleset(workspace, None),
+        root.path().join("data"),
+        NetworkEgress::Deny,
+    )
+    .with_credential_gh(Some(gh));
+    let text = String::from_utf8_lossy(&execute(&handle).await.unwrap().stdout).into_owned();
+    assert_eq!(text, "gh=host-token|github=unset", "{text}");
+}

@@ -437,7 +437,7 @@ impl SandboxHandle {
                 Cow::Owned(patched)
             }
         };
-        let child_env = env::sanitize_with_author(
+        let mut child_env = env::sanitize_with_author(
             &env_input,
             &sandbox_tmp,
             self.child_proxy_endpoint(&request),
@@ -445,6 +445,7 @@ impl SandboxHandle {
             credentials.as_ref().map(|plan| plan.client.as_str()),
             None,
         );
+        self.inject_gh_token(&mut child_env).await;
         let limits = ExecLimits {
             timeout_ms,
             max_output_bytes,
@@ -459,6 +460,28 @@ impl SandboxHandle {
             protected_args.as_deref(),
         )
         .await
+    }
+
+    /// Inject the host `gh` token as `GH_TOKEN` for this execution (spec 256).
+    ///
+    /// Runs only for `workspace_write` with a resolved host `gh`, independently
+    /// of the 241 forwarder. The client's own `GH_TOKEN` was already removed by
+    /// the sanitizer; the explicit retain-then-push keeps the key unique even if
+    /// that ever changes.
+    async fn inject_gh_token(&self, child_env: &mut Vec<(String, String)>) {
+        if self.ruleset.mode != SandboxMode::WorkspaceWrite {
+            return;
+        }
+        let Some(gh) = self.credential_gh.as_deref() else {
+            return;
+        };
+        let (token, result) =
+            credential::query_token(gh, "github.com", credential::TOKEN_TIMEOUT).await;
+        tracing::info!(host = "github.com", result = result, "gh.token");
+        if let Some(token) = token {
+            child_env.retain(|(key, _)| key != "GH_TOKEN");
+            child_env.push(("GH_TOKEN".to_owned(), token));
+        }
     }
 
     /// The credential client this execution exposes, or `None`.
