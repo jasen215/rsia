@@ -1,15 +1,9 @@
 //! Workspace directory resolution. Display-list membership never grants capability.
 use super::paths::{git_root, normalize_root};
 use super::{RegistryError, RegistryService};
-use rsia_core::domain::{EphemeralWorkspace, Workspace, WorkspaceRoot};
-use rsia_protocol::{AgentId, RootMode, WorkspaceId};
+use rsia_core::domain::WorkspaceRoot;
+use rsia_protocol::{RootMode, WorkspaceId};
 use std::path::{Path, PathBuf};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WorkspaceIdentity {
-    Listed(Workspace),
-    Ephemeral(EphemeralWorkspace),
-}
 
 impl RegistryService {
     pub(crate) fn workspace_identity(
@@ -85,35 +79,6 @@ impl RegistryService {
             generation,
             created_at,
         })
-    }
-    pub(crate) fn resolve_identity(
-        &self,
-        cwd: &Path,
-        _agent: Option<AgentId>,
-    ) -> Result<WorkspaceIdentity, RegistryError> {
-        let cwd = normalize_root(cwd)?;
-        let git = git_root(&cwd);
-        let file = self.load_workspace_list()?;
-        let root = git.as_ref().cloned().unwrap_or_else(|| cwd.clone());
-        if let Some(entry) = file
-            .workspaces
-            .iter()
-            .find(|entry| Path::new(&entry.path) == root)
-        {
-            return Ok(WorkspaceIdentity::Listed(self.hydrate_workspace(entry)?));
-        }
-        let id = WorkspaceId::ephemeral(&root.to_string_lossy());
-        let roots = vec![WorkspaceRoot {
-            path: root.clone(),
-            mode: RootMode::Rw,
-            primary: true,
-        }];
-        Ok(WorkspaceIdentity::Ephemeral(EphemeralWorkspace {
-            id,
-            canonical_cwd: cwd,
-            primary_root: root.clone(),
-            roots,
-        }))
     }
     pub(crate) fn workspace_is_listed(&self, id: WorkspaceId) -> Result<bool, RegistryError> {
         Ok(self

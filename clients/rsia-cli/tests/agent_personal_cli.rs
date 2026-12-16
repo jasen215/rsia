@@ -506,7 +506,10 @@ async fn the_created_agent_is_fixed_to_its_internal_workspace() {
     .expect("the internal workspace resolves");
     let canonical = std::fs::canonicalize(&inside).expect("canonical internal workspace");
     assert_eq!(
-        resolution.id().map(|id| id.to_string()),
-        Some(WorkspaceId::ephemeral(&canonical.to_string_lossy()).to_string())
+        resolution,
+        rsia_cli::workspace::WorkspaceResolution::FromPath {
+            root: canonical.clone(),
+            cwd: canonical
+        }
     );
 }

@@ -1035,3 +1035,53 @@ async fn deleting_a_session_removes_its_snapshot() {
 
     assert!(fixture.runtime.client_env.get(fixture.session).is_none());
 }
+
+#[tokio::test]
+async fn a_null_path_target_creates_a_real_identity_and_generation_without_a_list() {
+    let fixture = Fixture::new(Vec::new());
+    let path = fixture.registry.paths().workspace_list();
+    std::fs::remove_file(&path).unwrap();
+    let repo = support::temp_root();
+    std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+    std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(repo.path().join("sub")).unwrap();
+    let cwd = std::fs::canonicalize(repo.path().join("sub")).unwrap();
+    for _ in 0..2 {
+        let value = handler(&fixture)
+            .handle(
+                json!({
+                    "agent_id": fixture.agent,
+                    "workspace_id": null,
+                    "workspace_generation": null,
+                    "cwd": cwd,
+                    "client_id": ClientId::new(),
+                }),
+                &local_meta(),
+                &fixture.bare_conn(),
+            )
+            .await
+            .expect("path session");
+        let handle: SessionHandle = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            handle.workspace_id,
+            WorkspaceId::ephemeral(
+                &std::fs::canonicalize(repo.path())
+                    .unwrap()
+                    .to_string_lossy()
+            )
+        );
+        assert_eq!(handle.workspace_generation, 1);
+        let page = fixture
+            .registry
+            .store()
+            .replay_page(handle.session_id, 1, 1)
+            .unwrap();
+        match &page.entries[0].event.event {
+            SessionEvent::Header(header) => {
+                assert_eq!(header.cwd.as_deref(), Some(cwd.to_str().unwrap()))
+            }
+            other => panic!("expected header, got {other:?}"),
+        }
+    }
+    assert!(!path.exists());
+}

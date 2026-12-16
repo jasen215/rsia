@@ -598,9 +598,6 @@ async fn ask_resolves_an_unlisted_directory_without_ephemeral_warning() {
     .unwrap();
     let elsewhere = dir.path().join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
-    let expected_id = rsia_protocol::WorkspaceId::ephemeral(
-        &std::fs::canonicalize(&elsewhere).unwrap().to_string_lossy(),
-    );
     let daemon = RunningDaemon {
         daemon: streaming_script(vec!["hi"], TurnEndReason::Completed).start(dir.path()),
         _dir: dir,
@@ -609,9 +606,8 @@ async fn ask_resolves_an_unlisted_directory_without_ephemeral_warning() {
     let out = run_binary_in(&daemon.root(), &elsewhere, &["ask", "hi"]).await;
     assert_eq!(out.status, 0, "stderr: {}", out.stderr);
     let create = daemon.daemon.requests_named("session.create");
-    assert_eq!(
-        create[0].params["workspace_id"],
-        expected_id.to_string(),
+    assert!(
+        create[0].params["workspace_id"].is_null(),
         "session.create params: {}",
         create[0].params
     );
