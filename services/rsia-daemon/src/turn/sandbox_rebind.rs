@@ -5,7 +5,9 @@ use std::sync::Arc;
 use rsia_core::domain::WorkspaceRoot;
 use rsia_core::permissions::ExternalRoot;
 use rsia_core::sandbox::proxy::SessionProxy;
-use rsia_core::sandbox::{SandboxAuditSink, SandboxService, SandboxSession, diagnose};
+use rsia_core::sandbox::{
+    HandleProtected, SandboxAuditSink, SandboxService, SandboxSession, diagnose,
+};
 use rsia_core::tools::shell::{
     CommandExecutor, ExecutorAudit, SandboxExecutor, SandboxRebinder, ShellError,
 };
@@ -28,6 +30,7 @@ pub(super) struct DaemonSandboxRebinder {
     pub(super) context: ExecutorAudit,
     pub(super) log: Arc<DaemonLog>,
     pub(super) proxy: Option<Arc<dyn SessionProxy>>,
+    pub(super) protected: Option<HandleProtected>,
 }
 
 impl SandboxRebinder for DaemonSandboxRebinder {
@@ -42,10 +45,13 @@ impl SandboxRebinder for DaemonSandboxRebinder {
                     diagnosis: diagnose(None, self.service.config(), self.mode),
                 });
             };
-            let rebound = match self
-                .service
-                .rebind(session, workspace_roots, external, self.mode)
-            {
+            let rebound = match self.service.rebind_with_protected(
+                session,
+                workspace_roots,
+                external,
+                self.mode,
+                self.protected.clone(),
+            ) {
                 Ok(rebound) => rebound,
                 Err(error) => {
                     self.log.line(&format!(

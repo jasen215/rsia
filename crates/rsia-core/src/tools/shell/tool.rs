@@ -198,6 +198,73 @@ pub fn execute_shell<'a>(
             Err(error) => return Ok(error.into_tool_result(call_id)),
         };
 
+        let protected_write = if let Some(posture) = policy.workspace_bound.as_ref()
+            && config.execution == ExecutionBackend::Process
+            && cfg!(target_os = "linux")
+        {
+            // An approval target that cannot resolve is dropped (fail closed:
+            // the mask stays in force), but never silently — the operator
+            // approved something this call could not reopen.
+            let mut approved: Vec<rsia_extension::ApprovedPath> = Vec::new();
+            for target in &plan.verdict.protected_targets {
+                match crate::sandbox::protected_fs::policy::resolve_target(&target.path) {
+                    Ok(resolved) => approved.push(rsia_extension::ApprovedPath {
+                        path: resolved.to_string_lossy().into_owned(),
+                        subtree: target.subtree,
+                    }),
+                    Err(error) => tracing::warn!(
+                        stage = "policy",
+                        path = %target.path.display(),
+                        error = ?error,
+                        "approved protected target could not be resolved; keeping its mask"
+                    ),
+                }
+            }
+            match crate::sandbox::protected_fs::policy::freeze(
+                posture,
+                &policy.writable,
+                &call_id,
+                &approved,
+            ) {
+                Ok(frozen) => Some(frozen),
+                Err(error) => {
+                    tracing::warn!(
+                        stage = "policy",
+                        error = ?error,
+                        "protected write freeze failed before execution"
+                    );
+                    config.audit.record(ShellAuditEvent {
+                        kind: ShellAuditKind::Blocked,
+                        origin: config.origin,
+                        backend: config.execution,
+                        isolation: isolation.clone(),
+                        approval: ApprovalDisclosure::NotRequired,
+                        started: false,
+                        group_kill: crate::process::lifecycle::GroupKill::Unobserved,
+                        policy_writes: Vec::new(),
+                        run_id: None,
+                        authorization: authorization.clone(),
+                        roots_fingerprint: roots_fingerprint.clone(),
+                        generation,
+                        level: RiskLevel::Deny,
+                        ruleset: RULESET_V2.to_owned(),
+                        rule_ids: vec!["shell.protected.freeze".to_owned()],
+                        fingerprint: fingerprint(&args, &config.cwd, RULESET_V2, &writable),
+                    });
+                    return Ok(ShellError::SandboxUnavailable {
+                        diagnosis: crate::sandbox::SandboxUnavailableDiagnosis {
+                            class: crate::sandbox::DiagnosisClass::GateRefused,
+                            reasons: vec!["protected_write_freeze_failed".to_owned()],
+                            missing: Vec::new(),
+                        },
+                    }
+                    .into_tool_result(call_id));
+                }
+            }
+        } else {
+            None
+        };
+
         let approval =
             if policy.workspace_bound.is_some() && plan.verdict.level == RiskLevel::Contained {
                 ApprovalDisclosure::Contained
@@ -239,6 +306,7 @@ pub fn execute_shell<'a>(
                     grace_ms: super::exec::SIGTERM_GRACE_MS,
                     identity_registry: None,
                     call_id: Some(call_id),
+                    protected_write,
                 },
                 ctx.cancel.clone(),
             )

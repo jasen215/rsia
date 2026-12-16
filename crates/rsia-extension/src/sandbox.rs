@@ -146,6 +146,81 @@ pub struct ClientEnv {
     pub ssh_auth_sock: Option<PathBuf>,
 }
 
+/// One frozen protected-write call context (spec 278 §4.1).
+///
+/// Internal seam type, not a wire type: it travels from the shell gate to
+/// the sandbox handle inside one process and is never filled by a model.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectedWritePlan {
+    /// The workspace generation the snapshot was frozen against.
+    pub workspace_generation: u64,
+    /// The writable-roots snapshot fingerprint (p274).
+    pub roots_fingerprint: String,
+    /// The protected-set fingerprint (digest over policy roots and the
+    /// project protected constants).
+    pub protected_fingerprint: String,
+    /// The tool call this plan belongs to.
+    pub call_id: String,
+    /// Protected entries still in force after target-level approvals.
+    pub entries: Vec<ProtectedEntry>,
+    /// The exact paths an approval reopened; re-bound writable after masks.
+    pub approved: Vec<ApprovedPath>,
+}
+
+impl ProtectedWritePlan {
+    /// Builds a frozen protected-write plan (required because the struct is
+    /// `#[non_exhaustive]`).
+    #[must_use]
+    pub fn new(
+        workspace_generation: u64,
+        roots_fingerprint: impl Into<String>,
+        protected_fingerprint: impl Into<String>,
+        call_id: impl Into<String>,
+        entries: Vec<ProtectedEntry>,
+        approved: Vec<ApprovedPath>,
+    ) -> Self {
+        Self {
+            workspace_generation,
+            roots_fingerprint: roots_fingerprint.into(),
+            protected_fingerprint: protected_fingerprint.into(),
+            call_id: call_id.into(),
+            entries,
+            approved,
+        }
+    }
+}
+
+/// One protected path entry of the frozen view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectedEntry {
+    /// Absolute lexical path (canonical where it exists).
+    pub path: String,
+    /// How the mount plan treats the entry.
+    pub kind: ProtectedKind,
+}
+
+/// The masking shape of one protected entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectedKind {
+    /// A protected file path.
+    File,
+    /// A protected directory path.
+    Dir,
+    /// A protected directory whose entire subtree is masked.
+    Subtree,
+}
+
+/// One target-level approval (spec 278 §4.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedPath {
+    /// The exact canonical target the approval named.
+    pub path: String,
+    /// True when the approval declared a subtree, false for a file.
+    pub subtree: bool,
+}
+
 /// One command to run in a sandbox.
 ///
 /// Non-exhaustive: the kernel may add fields such as stdin or a resource
@@ -174,6 +249,13 @@ pub struct SandboxRequest {
     /// Absent for cron runs and for clients that reported no environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_env: Option<ClientEnv>,
+    /// The frozen protected-write plan for one call under workspace-bounded
+    /// Bubblewrap enforcement.
+    ///
+    /// Internal seam carrier, not a wire type: it travels from the shell gate
+    /// to the sandbox handle inside one process and is never exposed over RPC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_write: Option<ProtectedWritePlan>,
 }
 
 impl SandboxRequest {
@@ -188,7 +270,15 @@ impl SandboxRequest {
             origin: SandboxOrigin::Turn,
             git_author: None,
             client_env: None,
+            protected_write: None,
         }
+    }
+
+    /// Attaches the frozen protected-write plan for this execution.
+    #[must_use]
+    pub fn with_protected_write(mut self, plan: ProtectedWritePlan) -> Self {
+        self.protected_write = Some(plan);
+        self
     }
 
     /// Attaches the agent identity this execution must use.

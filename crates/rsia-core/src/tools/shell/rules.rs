@@ -519,6 +519,21 @@ pub fn pipeline_findings_with(
     findings
 }
 
+/// Whether a destructive command declares a recursive operation on its targets.
+#[must_use]
+pub(crate) fn is_recursive_destructive(program: &str, args: &[String]) -> bool {
+    match basename(program).as_str() {
+        "rm" => has_flag(args, &["-r", "-R", "--recursive"]) || has_short(args, 'r'),
+        "chmod" | "chown" | "chgrp" | "cp" => {
+            has_flag(args, &["-r", "-R", "--recursive"])
+                || has_short(args, 'r')
+                || has_short(args, 'R')
+        }
+        "find" => has_flag(args, &["-delete"]) || args.iter().any(|arg| arg == "-exec"),
+        _ => false,
+    }
+}
+
 fn hardline_program(unwrapped: &Unwrapped, findings: &mut Vec<(RiskLevel, RiskFinding)>) {
     let program = unwrapped.program.as_str();
     let args = &unwrapped.args;

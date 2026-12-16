@@ -6,8 +6,8 @@ use rsia_core::config::DeploymentConfig;
 use rsia_core::domain::WorkspaceRoot;
 use rsia_core::sandbox::proxy::SessionProxy;
 use rsia_core::sandbox::{
-    NetworkEgress, ProbeReport, ProxySession, SandboxAuditSink, SandboxService, SandboxSession,
-    SandboxUnavailableDiagnosis, diagnose,
+    HandleProtected, NetworkEgress, ProbeReport, ProxySession, SandboxAuditSink, SandboxService,
+    SandboxSession, SandboxUnavailableDiagnosis, diagnose,
 };
 use rsia_core::tools::shell::{CommandExecutor, ExecutorAudit, SandboxExecutor};
 use rsia_protocol::{LogSource, SandboxMode, SessionId, TurnId};
@@ -30,6 +30,9 @@ pub(super) struct SandboxPrep<'a> {
     /// The deployment whose provider, MCP, and channel URLs feed the derived
     /// allowlist.
     pub(super) deployment: &'a DeploymentConfig,
+    /// The turn's frozen protected-write view when a workspace-bounded posture
+    /// is active (spec 278 §4.1).
+    pub(super) protected: Option<HandleProtected>,
 }
 
 /// Prepares the sandbox exactly once and returns the turn's view of it.
@@ -99,13 +102,14 @@ pub(super) async fn prepare_sandbox(
     };
     let prepared = prep
         .service
-        .prepare_with_proxy(
+        .prepare_with_protected(
             prep.roots,
             prep.mode,
             handle.as_ref().map(|handle| ProxySession {
                 endpoint: handle.endpoint(),
                 bridge_socket: handle.bridge_socket(),
             }),
+            prep.protected,
         )
         .await;
     match prepared {

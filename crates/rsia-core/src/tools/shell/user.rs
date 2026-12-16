@@ -202,6 +202,7 @@ pub async fn execute_user_shell(
                 grace_ms: super::exec::SIGTERM_GRACE_MS,
                 identity_registry: None,
                 call_id: None,
+                protected_write: None,
             },
             cancel,
         )
