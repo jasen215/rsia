@@ -22,60 +22,24 @@ pub struct ResolutionInput<'a> {
     pub profile: &'a Profile,
 }
 
-/// An unlisted directory and the identity derived from it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EphemeralResolution {
-    pub id: WorkspaceId,
-    pub cwd: PathBuf,
-    pub primary_root: PathBuf,
-}
-
 /// The outcome of one resolution pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceResolution {
     Explicit(WorkspaceId),
     FromEnv(WorkspaceId),
-    FromPath {
-        id: WorkspaceId,
-        root: PathBuf,
-    },
+    FromPath { root: PathBuf, cwd: PathBuf },
     FromProfileDefault(WorkspaceId),
-    /// Kept for compatibility with callers not yet migrated; never produced by [`resolve`].
-    #[doc(hidden)]
-    FromRegistryRoot {
-        id: WorkspaceId,
-        matched: PathBuf,
-    },
-    /// Kept for compatibility with callers not yet migrated; never produced by [`resolve`].
-    #[doc(hidden)]
-    FromGitRoot {
-        id: WorkspaceId,
-        root: PathBuf,
-    },
-    /// Kept for compatibility with callers not yet migrated; never produced by [`resolve`].
-    #[doc(hidden)]
-    Ephemeral(EphemeralResolution),
-    /// Kept for compatibility with callers not yet migrated; never produced by [`resolve`].
-    #[doc(hidden)]
-    RootMissing {
-        id: WorkspaceId,
-        path: PathBuf,
-    },
 }
 
 impl WorkspaceResolution {
-    /// The chosen Workspace, when there is one.
+    /// Map a resolved target without deriving a runtime ID for a path.
     #[must_use]
-    pub fn id(&self) -> Option<WorkspaceId> {
+    pub fn session_target(&self, current_cwd: &Path) -> (Option<WorkspaceId>, PathBuf) {
         match self {
-            Self::Explicit(id)
-            | Self::FromEnv(id)
-            | Self::FromProfileDefault(id)
-            | Self::FromPath { id, .. }
-            | Self::FromRegistryRoot { id, .. }
-            | Self::FromGitRoot { id, .. }
-            | Self::RootMissing { id, .. } => Some(id.clone()),
-            Self::Ephemeral(ephemeral) => Some(ephemeral.id.clone()),
+            Self::Explicit(id) | Self::FromEnv(id) | Self::FromProfileDefault(id) => {
+                (Some(id.clone()), current_cwd.to_path_buf())
+            }
+            Self::FromPath { cwd, .. } => (None, cwd.clone()),
         }
     }
 
@@ -86,11 +50,7 @@ impl WorkspaceResolution {
             Self::Explicit(_) => "explicit",
             Self::FromEnv(_) => "environment",
             Self::FromPath { .. } => "path",
-            Self::FromRegistryRoot { .. } => "registry-root",
-            Self::FromGitRoot { .. } => "git-root",
             Self::FromProfileDefault(_) => "profile-default",
-            Self::Ephemeral(_) => "ephemeral",
-            Self::RootMissing { .. } => "root-missing",
         }
     }
 }
@@ -146,15 +106,8 @@ pub fn resolve(
 
     if let Some(default_path) = &input.profile.default_workspace {
         let canonical_default = canonicalize_dir(default_path)?;
-        let default_id = WorkspaceId::ephemeral(&canonical_default.to_string_lossy());
         let cwd_root = git_root(&cwd).unwrap_or_else(|| cwd.clone());
-        if cwd_root == canonical_default {
-            return Ok(WorkspaceResolution::FromPath {
-                id: default_id,
-                root: canonical_default,
-            });
-        }
-        if input.profile.workspace_mode == WorkspaceMode::Fixed {
+        if cwd_root != canonical_default && input.profile.workspace_mode == WorkspaceMode::Fixed {
             return Err(ResolutionError::Forbidden {
                 reason: "workspace_fixed",
                 detail: format!(
@@ -163,7 +116,15 @@ pub fn resolve(
                 ),
             });
         }
-        return Ok(WorkspaceResolution::FromProfileDefault(default_id));
+        let target_cwd = if cwd_root == canonical_default {
+            cwd
+        } else {
+            canonical_default.clone()
+        };
+        return Ok(WorkspaceResolution::FromPath {
+            root: canonical_default,
+            cwd: target_cwd,
+        });
     }
 
     if let Some(id) = input.profile.default_workspace_id.clone() {
@@ -173,12 +134,9 @@ pub fn resolve(
     }
 
     let primary_root = git_root(&cwd).unwrap_or_else(|| cwd.clone());
-    let id = WorkspaceId::ephemeral(&primary_root.to_string_lossy());
-    finish(input.profile, id.clone(), || {
-        WorkspaceResolution::FromPath {
-            id,
-            root: primary_root,
-        }
+    Ok(WorkspaceResolution::FromPath {
+        root: primary_root,
+        cwd,
     })
 }
 

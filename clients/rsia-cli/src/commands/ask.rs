@@ -299,8 +299,7 @@ pub(crate) struct ResolvedContext {
     pub root: PathBuf,
     pub socket: PathBuf,
     pub agent_id: AgentId,
-    /// `None` for an unlisted directory: `session.create` omits the id and the
-    /// daemon derives an ephemeral workspace from `cwd`.
+    /// `None` for a path target: daemon/storage bind identity and generation.
     pub workspace_id: Option<WorkspaceId>,
     pub cwd: PathBuf,
     pub gate: ApprovalGate,
@@ -345,7 +344,8 @@ pub(crate) fn resolve_context(
         env: env.as_deref(),
         profile: &profile,
     };
-    let workspace_id = resolve_workspace(&input, &catalog)?;
+    let resolution = resolve(&input, &catalog).map_err(CliError::from)?;
+    let (workspace_id, cwd) = resolution.session_target(&cwd);
 
     let agent_id = profile.agent_id.ok_or_else(|| {
         CliError::Usage("no agent configured; run `rsia init` or configure an agent".into())
@@ -375,20 +375,6 @@ pub(crate) fn resolve_context(
         cwd,
         gate,
     })
-}
-
-/// Resolve the current Workspace, mapping resolution failures to [`CliError`].
-fn resolve_workspace(
-    input: &ResolutionInput<'_>,
-    catalog: &Catalog,
-) -> Result<Option<WorkspaceId>, CliError> {
-    match resolve(input, catalog) {
-        Ok(resolution) => resolution
-            .id()
-            .map(Some)
-            .ok_or_else(|| CliError::Usage("no workspace resolved from here".into())),
-        Err(error) => Err(CliError::Resolution(error)),
-    }
 }
 
 /// Render one notification according to the output mode and stream flag.

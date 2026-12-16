@@ -17,7 +17,7 @@ use rsia_protocol::{
     SessionHeader, SessionId, WorkspaceId,
 };
 
-use super::identity::{WorkspaceIdentity, canonical_cwd};
+use super::identity::canonical_cwd;
 use super::paths::path_within;
 use super::sandbox::encode_session_sandbox;
 use super::session_store::insert_session;
@@ -76,8 +76,7 @@ impl RegistryService {
         req: CreateSession,
     ) -> Result<SessionHandle, RegistryError> {
         self.agent_get(req.agent_id.clone())?;
-        let created_now = self.now();
-        let (workspace_id, generation, cwd) = self.resolve_session_target(&req, created_now)?;
+        let (workspace_id, generation, cwd) = self.resolve_session_target(&req)?;
         let resolved = self.resolve_workspace_generation(workspace_id.clone(), generation)?;
         let cwd = match cwd {
             Some(cwd) => cwd,
@@ -256,15 +255,10 @@ impl RegistryService {
 
     /// Resolve `(workspace_id, generation, cwd)` for a create request.
     ///
-    /// A listed id uses its own generation and defaults to the list entry's
-    /// primary root when `cwd` is omitted; an unlisted id resolves its alias
-    /// and generation and returns `None` for an omitted `cwd`, so the caller
-    /// can take the generation's primary root; a bare `cwd` resolves an
-    /// identity and writes an ephemeral generation only when one is needed.
+    /// Explicit IDs use generation definitions; bare paths use path identity.
     fn resolve_session_target(
         &self,
         req: &CreateSession,
-        created_at: rsia_protocol::Timestamp,
     ) -> Result<(WorkspaceId, u64, Option<PathBuf>), RegistryError> {
         match (req.workspace_id.clone(), req.cwd.as_deref()) {
             (None, None) => Err(RegistryError::Validation {
@@ -272,15 +266,7 @@ impl RegistryService {
                 detail: "workspace_id or cwd is required".into(),
             }),
             (Some(id), cwd) => {
-                let file = self.load_workspace_list()?;
                 let cwd = cwd.map(canonical_cwd).transpose()?;
-                if let Some(entry) = file.find(&id) {
-                    let generation = req
-                        .workspace_generation
-                        .unwrap_or(self.latest_generation(id.clone())?.unwrap_or(1));
-                    let cwd = cwd.unwrap_or_else(|| PathBuf::from(&entry.path));
-                    return Ok((id, generation, Some(cwd)));
-                }
                 let generation = match req.workspace_generation {
                     Some(generation) => generation,
                     None => self.latest_generation(id.clone())?.ok_or_else(|| {
@@ -294,18 +280,9 @@ impl RegistryService {
             }
             (None, Some(cwd)) => {
                 let cwd = canonical_cwd(cwd)?;
-                match self.resolve_identity(&cwd, Some(req.agent_id.clone()))? {
-                    WorkspaceIdentity::Listed(workspace) => {
-                        let generation = req.workspace_generation.unwrap_or(workspace.generation);
-                        Ok((workspace.id, generation, Some(cwd)))
-                    }
-                    WorkspaceIdentity::Ephemeral(ephemeral) => {
-                        let id = ephemeral.id.clone();
-                        let generation =
-                            self.ensure_generation_for(id.clone(), &ephemeral.roots, created_at)?;
-                        Ok((id, generation, Some(ephemeral.canonical_cwd)))
-                    }
-                }
+                let identity = self.workspace_identity(&cwd)?;
+                let generation = req.workspace_generation.unwrap_or(identity.generation);
+                Ok((identity.id, generation, Some(cwd)))
             }
         }
     }

@@ -27,7 +27,4 @@ pub use git::git_root;
 pub use handle::{RawHandle, classify, resolve_handle, resolve_handle_in, resolve_handle_with};
 pub use name::name_key;
 pub use profile::{Profile, WorkspaceMode};
-pub use resolve::{
-    EphemeralResolution, ResolutionInput, RootWarnings, WorkspaceResolution, cwd_outside_hint,
-    resolve,
-};
+pub use resolve::{ResolutionInput, RootWarnings, WorkspaceResolution, cwd_outside_hint, resolve};

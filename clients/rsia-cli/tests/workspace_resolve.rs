@@ -95,10 +95,57 @@ fn an_unlisted_directory_resolves_to_a_path_workspace() {
     assert_eq!(
         out,
         WorkspaceResolution::FromPath {
-            id: WorkspaceId::ephemeral(&canonical_project.to_string_lossy()),
-            root: canonical_project,
+            root: canonical_project.clone(),
+            cwd: canonical_project
         }
     );
+}
+
+#[test]
+fn an_implicit_git_subdirectory_sends_only_its_actual_cwd() {
+    let fixture = Fixture::new();
+    let repo = fixture.dir("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let sub = fixture.dir("repo/sub");
+    let out = resolve(
+        &input(&Profile::default(), None, None, &sub),
+        &Catalog::default(),
+    )
+    .unwrap();
+    assert_eq!(out.session_target(&sub), (None, sub));
+}
+
+#[test]
+fn a_follow_profile_from_another_root_targets_the_default_path() {
+    let fixture = Fixture::new();
+    let root = fixture.dir("default");
+    let elsewhere = fixture.dir("elsewhere");
+    let profile = Profile {
+        default_workspace: Some(root.clone()),
+        ..Profile::default()
+    };
+    let out = resolve(
+        &input(&profile, None, None, &elsewhere),
+        &Catalog::default(),
+    )
+    .unwrap();
+    assert_eq!(out.session_target(&elsewhere), (None, root));
+}
+
+#[test]
+fn a_follow_profile_preserves_a_git_subdirectory_cwd() {
+    let fixture = Fixture::new();
+    let root = fixture.dir("repo");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let sub = fixture.dir("repo/sub");
+    let profile = Profile {
+        default_workspace: Some(root.clone()),
+        workspace_mode: WorkspaceMode::Fixed,
+        ..Profile::default()
+    };
+    let out = resolve(&input(&profile, None, None, &sub), &Catalog::default()).unwrap();
+    assert_eq!(out.session_target(&sub), (None, sub));
 }
 
 #[test]
@@ -115,8 +162,8 @@ fn git_subdirectory_resolves_to_the_repo_root_identity() {
     assert_eq!(
         out,
         WorkspaceResolution::FromPath {
-            id: WorkspaceId::ephemeral(&canonical_repo.to_string_lossy()),
             root: canonical_repo,
+            cwd: canonical(&repo.join("sub"))
         }
     );
 }
@@ -168,14 +215,14 @@ fn a_corrupt_display_list_does_not_block_path_or_id_resolution() {
     let profile = Profile::default();
 
     let by_cwd = resolve(&input(&profile, None, None, &project), &catalog).expect("cwd");
-    assert_eq!(
-        by_cwd.id(),
-        Some(WorkspaceId::ephemeral(&project.to_string_lossy()))
-    );
+    assert_eq!(by_cwd.session_target(&project), (None, project.clone()));
 
     let by_path =
         resolve(&input(&profile, project.to_str(), None, &project), &catalog).expect("path");
-    assert_eq!(by_path.id(), by_cwd.id());
+    assert_eq!(
+        by_path,
+        WorkspaceResolution::Explicit(WorkspaceId::ephemeral(&project.to_string_lossy()))
+    );
 
     let by_id = resolve(&input(&profile, Some(PROJ), None, &project), &catalog).expect("id");
     assert_eq!(by_id, WorkspaceResolution::Explicit(id(PROJ)));
@@ -288,8 +335,8 @@ fn a_leftover_marker_is_ignored_and_kept() {
     assert_eq!(
         out,
         WorkspaceResolution::FromPath {
-            id: WorkspaceId::ephemeral(&project.to_string_lossy()),
             root: project.clone(),
+            cwd: project.clone()
         }
     );
     assert!(
@@ -314,13 +361,11 @@ fn a_renamed_directory_resolves_to_its_new_path_identity() {
     let profile = Profile::default();
 
     let out = resolve(&input(&profile, None, None, &renamed), &catalog).expect("resolve");
-    let expected_id = WorkspaceId::ephemeral(&renamed.to_string_lossy());
-    assert_ne!(expected_id, id(PROJ));
     assert_eq!(
         out,
         WorkspaceResolution::FromPath {
-            id: expected_id,
-            root: renamed,
+            root: renamed.clone(),
+            cwd: renamed
         }
     );
 }

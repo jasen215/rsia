@@ -238,9 +238,14 @@ fn current_workspace(connection: &GlobalArgs) -> Result<WorkspaceId, CliError> {
     };
     match resolve(&input, &catalog) {
         Ok(resolution) => {
-            let id = resolution
-                .id()
-                .ok_or_else(|| CliError::Usage("no workspace resolved from here".into()))?;
+            let id = match resolution {
+                crate::workspace::WorkspaceResolution::Explicit(id)
+                | crate::workspace::WorkspaceResolution::FromEnv(id)
+                | crate::workspace::WorkspaceResolution::FromProfileDefault(id) => id,
+                crate::workspace::WorkspaceResolution::FromPath { root, .. } => {
+                    WorkspaceId::ephemeral(&root.to_string_lossy())
+                }
+            };
             if let Some(entry) = catalog.get(id.clone())
                 && let Some(hint) = cwd_outside_hint(entry, &cwd)
             {

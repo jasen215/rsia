@@ -54,7 +54,6 @@ use rsia_protocol::{
 use crate::{DataPaths, JsonlEventStore, SqliteIdempotencyStore, SqliteIndex};
 
 pub use error::RegistryError;
-pub use identity::WorkspaceIdentity;
 
 /// Flatten a `rusqlite` failure so `RegistryError` stays `Clone + PartialEq`.
 pub(crate) fn db(error: rusqlite::Error) -> RegistryError {

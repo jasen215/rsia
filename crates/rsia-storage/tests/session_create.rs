@@ -545,3 +545,179 @@ fn a_security_profile_request_is_stored_and_echoed() {
         .expect("the created session is listed");
     assert_eq!(listed.security_profile.as_deref(), Some("read-only"));
 }
+
+#[test]
+fn display_list_corruption_does_not_block_explicit_session_creation() {
+    for list in [
+        None,
+        Some(br#"{"version":2,"revision":0,"workspaces":[]}"#.as_slice()),
+        Some(b"{broken display list".as_slice()),
+    ] {
+        let f = fixture();
+        let path = f.service.paths().workspace_list();
+        if let Some(bytes) = list {
+            std::fs::write(&path, bytes).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let handle = f
+            .service
+            .create_session(f.request())
+            .expect("explicit create");
+        assert_eq!(handle.workspace_id, f.workspace);
+        assert_eq!(handle.workspace_generation, f.workspace_generation);
+        assert_eq!(std::fs::read(&path).ok().as_deref(), list);
+    }
+}
+
+#[test]
+fn display_list_corruption_does_not_block_implicit_session_creation() {
+    for list in [
+        None,
+        Some(br#"{"version":2,"revision":0,"workspaces":[]}"#.as_slice()),
+        Some(b"{broken display list".as_slice()),
+    ] {
+        let f = fixture();
+        let path = f.service.paths().workspace_list();
+        if let Some(bytes) = list {
+            std::fs::write(&path, bytes).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let project = support::temp_dir();
+        let cwd = canonical(project.path());
+        let handle = f
+            .service
+            .create_session(session_request(f.agent.clone(), None, Some(cwd.clone())))
+            .expect("path create");
+        assert_eq!(handle.workspace_id, WorkspaceId::ephemeral(&cwd));
+        assert_eq!(handle.workspace_generation, 1);
+        assert_eq!(read_header(&f.service, handle.session_id).cwd, Some(cwd));
+        assert_eq!(std::fs::read(&path).ok().as_deref(), list);
+    }
+}
+
+#[test]
+fn implicit_git_subdirectories_reuse_identity_generation_and_actual_cwd() {
+    let (_dir, r, agent) = agent_service();
+    let repo = support::temp_dir();
+    std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+    std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let sub = repo.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let root = canonical(repo.path());
+    let sub = canonical(&sub);
+    for _ in 0..2 {
+        let handle = r
+            .create_session(session_request(agent.clone(), None, Some(sub.clone())))
+            .expect("create");
+        assert_eq!(handle.workspace_id, WorkspaceId::ephemeral(&root));
+        assert_eq!(handle.workspace_generation, 1);
+        assert_eq!(read_header(&r, handle.session_id).cwd, Some(sub.clone()));
+    }
+}
+
+#[test]
+fn an_explicit_unknown_generation_never_falls_back_to_generation_one() {
+    let (_dir, r, agent) = agent_service();
+    let root = support::temp_dir();
+    let id = WorkspaceId::parse("known-workspace").unwrap();
+    write_generation(&r, &id, 1, &[generation_root(root.path())]);
+    let mut request = session_request(agent, Some(id), None);
+    request.workspace_generation = Some(7);
+    assert!(matches!(
+        r.create_session(request),
+        Err(RegistryError::NotFound {
+            what: "workspace_generation",
+            ..
+        })
+    ));
+    assert!(r.store().sessions_on_disk().unwrap().is_empty());
+}
+
+#[test]
+fn an_explicit_unknown_id_does_not_create_a_path_identity() {
+    let (_dir, r, agent) = agent_service();
+    let root = support::temp_dir();
+    let id = WorkspaceId::parse("unknown-workspace").unwrap();
+    let cwd = canonical(root.path());
+    assert!(matches!(
+        r.create_session(session_request(agent, Some(id), Some(cwd.clone()))),
+        Err(RegistryError::NotFound {
+            what: "workspace_generation",
+            ..
+        })
+    ));
+    assert!(
+        !r.paths()
+            .workspaces
+            .join(WorkspaceId::ephemeral(&cwd).as_str())
+            .exists()
+    );
+    assert!(r.store().sessions_on_disk().unwrap().is_empty());
+}
+
+#[test]
+fn duplicate_primary_root_definitions_remain_ambiguous() {
+    let (_dir, r, agent) = agent_service();
+    let root = support::temp_dir();
+    let first = WorkspaceId::parse("first-workspace").unwrap();
+    let second = WorkspaceId::parse("second-workspace").unwrap();
+    let cwd = canonical(root.path());
+    write_generation(&r, &first, 1, &[generation_root(Path::new(&cwd))]);
+    write_generation(&r, &second, 1, &[generation_root(Path::new(&cwd))]);
+    assert!(matches!(
+        r.create_session(session_request(agent, None, Some(cwd))),
+        Err(RegistryError::Conflict {
+            reason: "ambiguous_workspace_identity",
+            ..
+        })
+    ));
+    assert!(r.store().sessions_on_disk().unwrap().is_empty());
+}
+
+#[test]
+fn implicit_cwd_validation_is_preserved() {
+    let (_dir, r, agent) = agent_service();
+    let root = support::temp_dir();
+    let canonical_root = canonical(root.path());
+    let parent = root
+        .path()
+        .join("../")
+        .join(root.path().file_name().unwrap());
+    let cases = [
+        (root.path().join("missing"), "not found"),
+        (parent, "cwd_not_canonical"),
+        (
+            root.path().strip_prefix("/").unwrap().to_path_buf(),
+            "cwd_not_absolute",
+        ),
+    ];
+    for (cwd, expected) in cases {
+        let error = r
+            .create_session(session_request(
+                agent.clone(),
+                None,
+                Some(cwd.to_string_lossy().into_owned()),
+            ))
+            .expect_err("invalid cwd");
+        let actual = match error {
+            RegistryError::NotFound { what: "path", .. } => "not found".to_owned(),
+            RegistryError::Validation { detail, .. } => detail,
+            other => panic!("unexpected error: {other:?}"),
+        };
+        assert_eq!(actual, expected);
+    }
+    let file = root.path().join("file");
+    std::fs::write(&file, "data").unwrap();
+    assert!(matches!(
+        r.create_session(session_request(agent, None, Some(canonical(&file)))),
+        Err(RegistryError::Validation { field: "cwd", detail }) if detail == "cwd_not_dir"
+    ));
+    assert!(
+        !r.paths()
+            .workspaces
+            .join(WorkspaceId::ephemeral(&canonical_root).as_str())
+            .exists()
+    );
+}
