@@ -83,8 +83,9 @@ async fn sandboxed_git_reads_the_host_token_through_the_helper() {
     .await;
     assert_eq!(
         String::from_utf8_lossy(&probe.stdout).trim(),
-        "unset|unset",
-        "the token must not enter the environment or a home file"
+        format!("{TOKEN}|unset"),
+        "the host gh token must be injected as GH_TOKEN and never as GITHUB_TOKEN, \
+         and must not be written into any home file"
     );
 }
 

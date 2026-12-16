@@ -31,13 +31,13 @@ const MAX_REQUEST_BYTES: usize = 8 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The default deadline for one `gh` lookup.
-const TOKEN_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const TOKEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The retained bytes of one `gh` lookup stream.
-const TOKEN_MAX_BYTES: usize = 8 * 1024;
+pub(crate) const TOKEN_MAX_BYTES: usize = 8 * 1024;
 
 /// The SIGTERM grace for one `gh` lookup.
-const TOKEN_GRACE_MS: u64 = 500;
+pub(crate) const TOKEN_GRACE_MS: u64 = 500;
 
 /// The most cached hosts per execution.
 const CACHE_CAPACITY: usize = 32;
@@ -187,18 +187,17 @@ async fn handle(
     }
 }
 
-#[cfg(unix)]
-async fn query(
+/// Ask the host `gh` for one token; no cache, no logging, no fallback.
+///
+/// `found` means exit 0 with a non-empty token after trimming `\r` / `\n`;
+/// `timeout` means the deadline fired; everything else is `missing`. This is
+/// the single host-query implementation (spec 256); the 241 per-exec cache
+/// wraps it and the backend injection calls it directly.
+pub(crate) async fn query_token(
     gh: &Path,
-    cache: &mut Cache,
-    protocol: &str,
     host: &str,
     timeout: Duration,
-) -> (Option<(String, String)>, &'static str) {
-    let key = (protocol.to_owned(), host.to_owned());
-    if let Some(hit) = cache.get(&key) {
-        return (hit.clone(), if hit.is_some() { "found" } else { "missing" });
-    }
+) -> (Option<String>, &'static str) {
     let mut command = tokio::process::Command::new(gh);
     command
         .args(["auth", "token", "--hostname", host])
@@ -209,7 +208,7 @@ async fn query(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let outcome = match crate::process::exec::run(
+    match crate::process::exec::run(
         &mut command,
         u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
         rsia_extension::CancelToken::new(),
@@ -225,14 +224,30 @@ async fn query(
             if token.is_empty() {
                 (None, "missing")
             } else {
-                (
-                    Some(("x-access-token".to_owned(), token.to_owned())),
-                    "found",
-                )
+                (Some(token.to_owned()), "found")
             }
         }
         _ => (None, "missing"),
-    };
+    }
+}
+
+#[cfg(unix)]
+async fn query(
+    gh: &Path,
+    cache: &mut Cache,
+    protocol: &str,
+    host: &str,
+    timeout: Duration,
+) -> (Option<(String, String)>, &'static str) {
+    let key = (protocol.to_owned(), host.to_owned());
+    if let Some(hit) = cache.get(&key) {
+        return (hit.clone(), if hit.is_some() { "found" } else { "missing" });
+    }
+    let (token, result) = query_token(gh, host, timeout).await;
+    let outcome = (
+        token.map(|token| ("x-access-token".to_owned(), token)),
+        result,
+    );
     if cache.len() < CACHE_CAPACITY {
         cache.insert(key, outcome.0.clone());
     }
@@ -417,5 +432,57 @@ mod tests {
         let _guard = spawn(&socket, gh).await.unwrap();
         let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[tokio::test]
+    async fn query_token_returns_found_and_the_trimmed_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(dir.path(), "printf 'tok\\r\\n'");
+        let (token, result) = query_token(&gh, "github.com", TOKEN_TIMEOUT).await;
+        assert_eq!(token.as_deref(), Some("tok"));
+        assert_eq!(result, "found");
+    }
+
+    #[tokio::test]
+    async fn query_token_returns_missing_on_nonzero_or_empty_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let failing = fake_gh(dir.path(), "exit 1");
+        let (token, result) = query_token(&failing, "github.com", TOKEN_TIMEOUT).await;
+        assert!(token.is_none());
+        assert_eq!(result, "missing");
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty = fake_gh(empty_dir.path(), "true");
+        let (token, result) = query_token(&empty, "github.com", TOKEN_TIMEOUT).await;
+        assert!(token.is_none());
+        assert_eq!(result, "missing");
+    }
+
+    #[tokio::test]
+    async fn query_token_times_out_and_reports_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(dir.path(), "sleep 1; echo tok");
+        let (token, result) = query_token(&gh, "github.com", Duration::from_millis(50)).await;
+        assert!(token.is_none());
+        assert_eq!(result, "timeout");
+    }
+
+    #[tokio::test]
+    async fn query_token_strips_the_host_tokens_and_disables_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("env.txt");
+        let cwd = dir.path().join("cwd.txt");
+        let gh = fake_gh(
+            dir.path(),
+            &format!(
+                "printf '%s:%s:%s' \"${{GH_TOKEN-unset}}\" \"${{GITHUB_TOKEN-unset}}\" \"${{GH_PROMPT_DISABLED-unset}}\" > '{}'\npwd > '{}'\necho tok",
+                env.display(),
+                cwd.display()
+            ),
+        );
+        let (token, result) = query_token(&gh, "github.com", TOKEN_TIMEOUT).await;
+        assert_eq!(result, "found");
+        assert_eq!(token.as_deref(), Some("tok"));
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), "unset:unset:1");
+        assert_eq!(std::fs::read_to_string(&cwd).unwrap().trim(), "/");
     }
 }
