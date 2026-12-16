@@ -141,7 +141,28 @@ pub fn arguments(
         }
     }
 
+    // The p278 protected-write mask ro-binds the same .git paths later; the
+    // p276 overlay would sit before the p278 scratch view and force that view
+    // read-only, breaking approved reopens.
+    let protected_masked: std::collections::HashSet<std::path::PathBuf> = request
+        .protected_write
+        .as_ref()
+        .map(|plan| {
+            plan.entries
+                .iter()
+                .map(|entry| std::path::PathBuf::from(entry.path.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
     for overlay in git_read_only_overlays(ruleset) {
+        if protected_masked.contains(&overlay) {
+            tracing::info!(
+                stage = "mount",
+                overlay = %overlay.display(),
+                "git read-only overlay skipped: the protected-write mask covers it"
+            );
+            continue;
+        }
         ro_bind(&mut args, &overlay);
     }
 
@@ -194,6 +215,27 @@ fn mount_roots(ruleset: &RuleSet) -> Vec<PathBuf> {
     roots
 }
 
+/// Splice `insert` arguments into `args` immediately before `--chdir`.
+///
+/// Every late mount (deny masks, protected mounts, the per-call exec bind)
+/// uses this one position rule so the ordering contract stays in one place.
+fn splice_before_chdir(args: &mut Vec<String>, insert: &[String]) {
+    let index = args
+        .iter()
+        .position(|arg| arg == "--chdir")
+        .unwrap_or(args.len());
+    args.splice(index..index, insert.iter().cloned());
+}
+
+/// Splice the protected mounts after every deny mask and before `--chdir`,
+/// ahead of the exec bind so the private temp keeps winning (spec 278 §5.3).
+pub fn insert_protected_mounts(args: &mut Vec<String>, protected: &[String]) {
+    if protected.is_empty() {
+        return;
+    }
+    splice_before_chdir(args, protected);
+}
+
 /// Insert the per-execution directory bind after every deny mask and before
 /// the working-directory change.
 ///
@@ -202,16 +244,12 @@ fn mount_roots(ruleset: &RuleSet) -> Vec<PathBuf> {
 /// sandbox-visible temp path, so the child sees its private directory where the
 /// redirected `TMPDIR` points.
 pub fn insert_exec_bind(args: &mut Vec<String>, host_exec: &Path, sandbox_tmp: &str) {
-    let index = args
-        .iter()
-        .position(|arg| arg == "--chdir")
-        .unwrap_or(args.len());
     let bind = [
         "--bind".to_owned(),
         host_exec.to_string_lossy().into_owned(),
         sandbox_tmp.to_owned(),
     ];
-    args.splice(index..index, bind);
+    splice_before_chdir(args, &bind);
 }
 
 /// Whether a launcher understands `--argv0`, added in Bubblewrap 0.5.0.

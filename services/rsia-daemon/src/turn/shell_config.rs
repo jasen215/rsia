@@ -12,10 +12,10 @@ use std::sync::atomic::AtomicBool;
 
 use rsia_core::config::SecurityProfile;
 use rsia_core::domain::WorkspaceRoot;
-use rsia_core::sandbox::NetworkOnDenied;
-use rsia_core::sandbox::SandboxAuditSink;
-use rsia_core::sandbox::diagnose;
 use rsia_core::sandbox::writable::{EffectiveWritableRoots, PrivateTempRoot};
+use rsia_core::sandbox::{
+    HandleProtected, NetworkOnDenied, SandboxAuditSink, SandboxBackend, diagnose,
+};
 use rsia_core::tools::output::default_policy;
 use rsia_core::tools::policy::ApprovalRoute;
 use rsia_core::tools::shell::{
@@ -94,6 +94,26 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
     let policy_integrity: Option<Arc<dyn rsia_core::tools::shell::PolicyIntegrity>> = Some(
         super::policy_integrity::DaemonPolicyIntegrity::shared(deps.permissions.data_root(), home),
     );
+    let protected = if execution == ExecutionBackend::Process {
+        workspace_bound.as_ref().map(|posture| {
+            let bwrap_private_temp =
+                PrivateTempRoot::for_backend(SandboxBackend::Bubblewrap, deps.sandbox.data_root());
+            let writable = EffectiveWritableRoots::resolve(
+                roots,
+                mode,
+                &deps.sandbox.config().extra_write_paths,
+                &[],
+                bwrap_private_temp,
+            );
+            HandleProtected {
+                protected_fingerprint: posture.protected.protected_fingerprint(),
+                roots_fingerprint: writable.fingerprint,
+                workspace_generation: posture.workspace_generation,
+            }
+        })
+    } else {
+        None
+    };
     let (session, executor, handle) = if execution == ExecutionBackend::Host {
         let executor: Arc<dyn CommandExecutor> = Arc::new(HostExecutor::new(
             SIGTERM_GRACE_MS,
@@ -110,6 +130,7 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
             context: executor_audit.clone(),
             registry: deps.sandbox_proxy,
             deployment: deps.deployment,
+            protected: protected.clone(),
         })
         .await
     };
@@ -209,6 +230,7 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
             context: executor_audit,
             log: Arc::clone(deps.log),
             proxy,
+            protected,
         })
     };
     let config = ShellToolConfig {

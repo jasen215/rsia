@@ -1380,3 +1380,239 @@ fn a_host_call_never_reports_the_bounded_isolation() {
     assert!(!object.contains_key("roots_fingerprint"), "{serialized}");
     assert!(!object.contains_key("generation"), "{serialized}");
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
+    let fixture = fixture();
+    let data_root = fixture.rw.parent().expect("parent").join("data");
+    let home = fixture.rw.parent().expect("parent").join("home");
+    std::fs::create_dir_all(fixture.rw.join(".git")).expect(".git dir");
+    std::fs::write(fixture.rw.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    std::fs::create_dir_all(&data_root).expect("data root");
+    std::fs::create_dir_all(&home).expect("home");
+
+    let workspace = [WorkspaceRoot {
+        path: fixture.rw.clone(),
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let writable = EffectiveWritableRoots::resolve(
+        &workspace,
+        SandboxMode::WorkspaceWrite,
+        &[],
+        &[],
+        PrivateTempRoot::for_backend(SandboxBackend::Bubblewrap, &data_root),
+    );
+    let protected = rsia_core::tools::shell::PolicyPathSet::from_environment(&data_root, &home);
+    let posture = rsia_core::tools::shell::WorkspaceBoundExecution {
+        protected,
+        workspace_generation: 7,
+        authorization_id: None,
+    };
+
+    let executor = Arc::new(RecordingExecutor::new(b"", b""));
+    let mut config = ShellToolConfig {
+        policy: fixture.policy.clone(),
+        cwd: fixture.rw.clone(),
+        executor: Arc::clone(&executor) as Arc<dyn rsia_core::tools::shell::CommandExecutor>,
+        audit: Arc::new(RecordingAudit::default()),
+        redaction: redaction(),
+        roots: Vec::new(),
+        rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
+        git_author: None,
+        client_env: None,
+        origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        execution: rsia_core::tools::shell::ExecutionBackend::Process,
+        policy_integrity: None,
+    };
+    config.policy.writable = writable;
+    config.policy.workspace_bound = Some(posture.clone());
+
+    let limits = Limits::new(30_000, 64 * 1024);
+    let cancel = rsia_extension::CancelToken::new();
+    let ctx = CallCtx::new(None, None, &limits, &cancel);
+    let call_id = ToolCallId::new();
+
+    rsia_core::tools::shell::execute_shell(
+        &config,
+        call_id,
+        ShellRequest {
+            argv: Some(vec!["rm".into(), ".git/HEAD".into()]),
+            command: None,
+            cwd: None,
+            timeout_ms: None,
+            escalate: None,
+        },
+        &ctx,
+    )
+    .await
+    .expect("posture process run succeeds");
+
+    {
+        let calls = executor.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let plan = calls[0]
+            .protected_write
+            .as_ref()
+            .expect("protected_write plan must be attached under posture");
+        assert_eq!(plan.workspace_generation, 7);
+        assert_eq!(plan.roots_fingerprint, config.policy.writable.fingerprint);
+        assert_eq!(
+            plan.protected_fingerprint,
+            posture.protected.protected_fingerprint()
+        );
+        assert_eq!(plan.call_id, call_id.to_string());
+        assert_eq!(plan.approved.len(), 1);
+        assert!(!plan.approved[0].subtree);
+    }
+
+    // Without the posture: no carrier.
+    let host_executor = Arc::new(RecordingExecutor::new(b"", b""));
+    let mut no_posture = config.clone();
+    no_posture.executor =
+        Arc::clone(&host_executor) as Arc<dyn rsia_core::tools::shell::CommandExecutor>;
+    no_posture.policy.workspace_bound = None;
+    rsia_core::tools::shell::execute_shell(
+        &no_posture,
+        ToolCallId::new(),
+        ShellRequest {
+            argv: Some(vec!["rm".into(), ".git/HEAD".into()]),
+            command: None,
+            cwd: None,
+            timeout_ms: None,
+            escalate: None,
+        },
+        &ctx,
+    )
+    .await
+    .expect("no-posture run succeeds");
+    assert!(
+        host_executor.calls.lock().unwrap()[0]
+            .protected_write
+            .is_none()
+    );
+
+    // On Host backend even with posture: no carrier.
+    let host_backend_executor = Arc::new(RecordingExecutor::new(b"", b""));
+    let mut host_cfg = config.clone();
+    host_cfg.executor =
+        Arc::clone(&host_backend_executor) as Arc<dyn rsia_core::tools::shell::CommandExecutor>;
+    host_cfg.execution = rsia_core::tools::shell::ExecutionBackend::Host;
+    rsia_core::tools::shell::execute_shell(
+        &host_cfg,
+        ToolCallId::new(),
+        ShellRequest {
+            argv: Some(vec!["rm".into(), ".git/HEAD".into()]),
+            command: None,
+            cwd: None,
+            timeout_ms: None,
+            escalate: None,
+        },
+        &ctx,
+    )
+    .await
+    .expect("host run succeeds");
+    assert!(
+        host_backend_executor.calls.lock().unwrap()[0]
+            .protected_write
+            .is_none()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_freeze_failure_refuses_before_execution() {
+    let fixture = fixture();
+    let data_root = fixture.rw.parent().expect("parent").join("data");
+    let home = fixture.rw.parent().expect("parent").join("home");
+    std::fs::create_dir_all(&data_root).expect("data root");
+    std::fs::create_dir_all(&home).expect("home");
+
+    // The protected enumeration spells <root>/.git logically; making .git a
+    // symlink inside the writable root must refuse the freeze before any
+    // execution (spec 278 §4.3).
+    let elsewhere = fixture.rw.parent().expect("parent").join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join(".git")).expect("elsewhere .git");
+    std::os::unix::fs::symlink(&elsewhere, fixture.rw.join(".git")).expect("symlink");
+
+    let workspace = [WorkspaceRoot {
+        path: fixture.rw.clone(),
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let writable = EffectiveWritableRoots::resolve(
+        &workspace,
+        SandboxMode::WorkspaceWrite,
+        &[],
+        &[],
+        PrivateTempRoot::for_backend(SandboxBackend::Bubblewrap, &data_root),
+    );
+    let protected = rsia_core::tools::shell::PolicyPathSet::from_environment(&data_root, &home);
+    let posture = rsia_core::tools::shell::WorkspaceBoundExecution {
+        protected,
+        workspace_generation: 1,
+        authorization_id: None,
+    };
+
+    let executor = Arc::new(RecordingExecutor::new(b"", b""));
+    let audit = Arc::new(RecordingAudit::default());
+    let mut config = ShellToolConfig {
+        policy: fixture.policy.clone(),
+        cwd: fixture.rw.clone(),
+        executor: Arc::clone(&executor) as Arc<dyn rsia_core::tools::shell::CommandExecutor>,
+        audit: Arc::clone(&audit) as Arc<dyn rsia_core::tools::shell::ShellAuditSink>,
+        redaction: redaction(),
+        roots: Vec::new(),
+        rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
+        git_author: None,
+        client_env: None,
+        origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        execution: rsia_core::tools::shell::ExecutionBackend::Process,
+        policy_integrity: None,
+    };
+    config.policy.writable = writable;
+    config.policy.workspace_bound = Some(posture);
+
+    let limits = Limits::new(30_000, 64 * 1024);
+    let cancel = rsia_extension::CancelToken::new();
+    let ctx = CallCtx::new(None, None, &limits, &cancel);
+
+    let result = rsia_core::tools::shell::execute_shell(
+        &config,
+        ToolCallId::new(),
+        ShellRequest {
+            argv: Some(vec!["ls".into()]),
+            command: None,
+            cwd: None,
+            timeout_ms: None,
+            escalate: None,
+        },
+        &ctx,
+    )
+    .await
+    .expect("freeze failure returns a ToolResult error");
+
+    assert!(
+        result.is_error,
+        "freeze failure must be an error ToolResult"
+    );
+    assert_eq!(
+        executor.call_count(),
+        0,
+        "freeze failure must refuse before reaching the executor"
+    );
+    let events = audit.take();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].kind,
+        rsia_core::tools::shell::ShellAuditKind::Blocked
+    );
+    assert_eq!(events[0].level, RiskLevel::Deny);
+    assert!(
+        events[0]
+            .rule_ids
+            .iter()
+            .any(|id| id == "shell.protected.freeze" || id == "shell.path.protected")
+    );
+}

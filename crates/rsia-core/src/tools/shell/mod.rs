@@ -72,9 +72,9 @@ pub use tool::{
 pub use types::{
     Access, CommandPolicy, DEFAULT_MAX_COMMAND_BYTES, DEFAULT_TIMEOUT_MS, EnvModel,
     ExecutionBackend, Launch, MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES,
-    MAX_PARSE_SEGMENTS, MAX_PAYLOAD_DEPTH, MAX_WRAPPER_DEPTH, NetworkBoundary, Plan, RULESET_V1,
-    RULESET_V2, RiskFinding, RiskLevel, RiskVerdict, SAFE_SINKS, SandboxCapabilities,
-    SandboxPromise, ShellEscalation, ShellOrigin, ShellRequest, WriteApproval,
+    MAX_PARSE_SEGMENTS, MAX_PAYLOAD_DEPTH, MAX_WRAPPER_DEPTH, NetworkBoundary, Plan,
+    ProtectedTarget, RULESET_V1, RULESET_V2, RiskFinding, RiskLevel, RiskVerdict, SAFE_SINKS,
+    SandboxCapabilities, SandboxPromise, ShellEscalation, ShellOrigin, ShellRequest, WriteApproval,
     default_env_passthrough,
 };
 pub use unwrap::{

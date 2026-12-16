@@ -1,22 +1,25 @@
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-
+use rsia_core::sandbox::backend::HandleProtected;
+use rsia_core::sandbox::writable::EffectiveWritableRoots;
 use rsia_core::sandbox::{
-    AttemptOutcome, BackendPreference, BridgeFacts, DimensionState, GateOutcome, NetworkEgress,
-    ProbeAttempt, ProbeReport, SandboxAuditEvent, SandboxAuditKind, SandboxAuditSink,
-    SandboxBackend, SandboxConfig, SandboxDimensions, gate,
+    AttemptOutcome, BackendPreference, BridgeFacts, DimensionState, GateOutcome, Launcher,
+    LauncherKind, NetworkEgress, PolicyPathSet, ProbeAttempt, ProbeReport, RuleSet,
+    SandboxAuditEvent, SandboxAuditKind, SandboxAuditSink, SandboxBackend, SandboxConfig,
+    SandboxDimensions, SandboxHandle, gate,
 };
 use rsia_core::tools::shell::{
     CapturedStream, CommandExecutor, ExecRequest, ExecutorAudit, Launch,
     MAX_CAPTURE_BYTES_PER_STREAM, Plan, RiskLevel, RiskVerdict, STDERR_HEADER, STDOUT_HEADER,
-    SandboxExecutor, ShellError, merge_captures, sha256_hex,
+    SandboxExecutor, ShellError, WorkspaceBoundExecution, merge_captures, sha256_hex,
 };
 use rsia_extension::{
-    CallCtx, CancelToken, Limits, Sandbox, SandboxCaptureTotals, SandboxEnforcement, SandboxError,
-    SandboxOutput, SandboxRequest, SeamFuture,
+    CallCtx, CancelToken, Limits, ProtectedEntry, ProtectedKind, ProtectedWritePlan, Sandbox,
+    SandboxCaptureTotals, SandboxEnforcement, SandboxError, SandboxOutput, SandboxRequest,
+    SeamFuture,
 };
-use rsia_protocol::{SandboxMode, SessionId, Timestamp, TurnId};
+use rsia_protocol::{RootMode, SandboxMode, SessionId, Timestamp, ToolCallId, TurnId};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 fn report(
     config: &SandboxConfig,
@@ -145,6 +148,7 @@ async fn run(
                 grace_ms: 2_000,
                 identity_registry: None,
                 call_id: None,
+                protected_write: None,
             },
             cancel,
         )
@@ -937,4 +941,584 @@ async fn counts_smaller_than_the_window_are_internal_errors() {
     .await
     .unwrap_err();
     assert_eq!(error.code(), rsia_protocol::ErrorCode::InternalError);
+}
+
+struct CountingSandbox {
+    inner: SandboxHandle,
+    calls: AtomicUsize,
+}
+
+impl Sandbox for CountingSandbox {
+    fn execute<'a>(
+        &'a self,
+        req: SandboxRequest,
+        ctx: &CallCtx<'_>,
+    ) -> SeamFuture<'a, Result<SandboxOutput, SandboxError>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.execute(req, ctx)
+    }
+
+    fn enforcement(&self) -> SandboxEnforcement {
+        self.inner.enforcement()
+    }
+}
+
+#[tokio::test]
+async fn a_fingerprint_mismatch_between_carrier_and_handle_refuses_the_call() {
+    let workspace = tempfile::tempdir().unwrap();
+    let data_root = tempfile::tempdir().unwrap();
+    let call_id = ToolCallId::new();
+
+    let posture_a = WorkspaceBoundExecution {
+        protected: PolicyPathSet::from_environment(data_root.path(), workspace.path()),
+        workspace_generation: 1,
+        authorization_id: None,
+    };
+    let writable = EffectiveWritableRoots::resolve(
+        &[rsia_core::domain::WorkspaceRoot {
+            path: workspace.path().to_path_buf(),
+            mode: RootMode::Rw,
+            primary: false,
+        }],
+        SandboxMode::WorkspaceWrite,
+        &[],
+        &[],
+        None,
+    );
+    let carrier = ProtectedWritePlan::new(
+        posture_a.workspace_generation,
+        writable.fingerprint.clone(),
+        posture_a.protected.protected_fingerprint(),
+        call_id.to_string(),
+        vec![ProtectedEntry {
+            path: workspace
+                .path()
+                .join("AGENTS.md")
+                .to_string_lossy()
+                .into_owned(),
+            kind: ProtectedKind::File,
+        }],
+        vec![],
+    );
+
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Bubblewrap,
+        Launcher {
+            path: PathBuf::from("/nonexistent/bwrap"),
+            kind: LauncherKind::Bubblewrap,
+            version: Some("0.9.0".to_owned()),
+        },
+        RuleSet {
+            read: vec![],
+            write: vec![workspace.path().to_path_buf()],
+            deny: vec![],
+            temp_root: data_root.path().to_path_buf(),
+            mode: SandboxMode::WorkspaceWrite,
+            tool: None,
+        },
+        data_root.path().to_path_buf(),
+        NetworkEgress::Deny,
+    )
+    .with_protected(Some(HandleProtected {
+        protected_fingerprint: posture_a.protected.protected_fingerprint(),
+        // Deliberately mismatched roots_fingerprint.
+        roots_fingerprint: "different-roots-fingerprint".to_owned(),
+        workspace_generation: posture_a.workspace_generation,
+    }));
+
+    let sandbox = Arc::new(CountingSandbox {
+        inner: handle,
+        calls: AtomicUsize::new(0),
+    });
+    let executor = SandboxExecutor::new(
+        report(
+            &SandboxConfig::default(),
+            SandboxBackend::Bubblewrap,
+            full(),
+        ),
+        &SandboxConfig::default(),
+        SandboxMode::WorkspaceWrite,
+        Some(Arc::clone(&sandbox) as Arc<dyn Sandbox>),
+        Arc::new(rsia_core::sandbox::NoopAudit),
+        executor_audit(),
+    )
+    .unwrap();
+
+    let err = executor
+        .execute(
+            ExecRequest {
+                plan: plan(),
+                capture_max_bytes: TEST_CAPTURE_CEILING,
+                git_author: None,
+                client_env: None,
+                grace_ms: 2_000,
+                identity_registry: None,
+                call_id: Some(call_id),
+                protected_write: Some(carrier),
+            },
+            CancelToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ShellError::SandboxUnavailable { .. }),
+        "{err:?}"
+    );
+    assert_eq!(sandbox.calls.load(Ordering::Relaxed), 1);
+    // Verify no placeholder was created before refusal.
+    assert!(!workspace.path().join("AGENTS.md").exists());
+}
+
+#[tokio::test]
+async fn a_call_without_a_carrier_on_a_bounded_handle_is_refused() {
+    let workspace = tempfile::tempdir().unwrap();
+    let data_root = tempfile::tempdir().unwrap();
+    let call_id = ToolCallId::new();
+
+    let posture = WorkspaceBoundExecution {
+        protected: PolicyPathSet::from_environment(data_root.path(), workspace.path()),
+        workspace_generation: 1,
+        authorization_id: None,
+    };
+    let writable = EffectiveWritableRoots::resolve(
+        &[rsia_core::domain::WorkspaceRoot {
+            path: workspace.path().to_path_buf(),
+            mode: RootMode::Rw,
+            primary: false,
+        }],
+        SandboxMode::WorkspaceWrite,
+        &[],
+        &[],
+        None,
+    );
+
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Bubblewrap,
+        Launcher {
+            path: PathBuf::from("/nonexistent/bwrap"),
+            kind: LauncherKind::Bubblewrap,
+            version: Some("0.9.0".to_owned()),
+        },
+        RuleSet {
+            read: vec![],
+            write: vec![workspace.path().to_path_buf()],
+            deny: vec![],
+            temp_root: data_root.path().to_path_buf(),
+            mode: SandboxMode::WorkspaceWrite,
+            tool: None,
+        },
+        data_root.path().to_path_buf(),
+        NetworkEgress::Deny,
+    )
+    .with_protected(Some(HandleProtected {
+        protected_fingerprint: posture.protected.protected_fingerprint(),
+        roots_fingerprint: writable.fingerprint.clone(),
+        workspace_generation: posture.workspace_generation,
+    }));
+
+    let sandbox = Arc::new(CountingSandbox {
+        inner: handle,
+        calls: AtomicUsize::new(0),
+    });
+    let executor = SandboxExecutor::new(
+        report(
+            &SandboxConfig::default(),
+            SandboxBackend::Bubblewrap,
+            full(),
+        ),
+        &SandboxConfig::default(),
+        SandboxMode::WorkspaceWrite,
+        Some(Arc::clone(&sandbox) as Arc<dyn Sandbox>),
+        Arc::new(rsia_core::sandbox::NoopAudit),
+        executor_audit(),
+    )
+    .unwrap();
+
+    // A bounded handle with no carrier must refuse rather than run unmasked.
+    let err = executor
+        .execute(
+            ExecRequest {
+                plan: plan(),
+                capture_max_bytes: TEST_CAPTURE_CEILING,
+                git_author: None,
+                client_env: None,
+                grace_ms: 2_000,
+                identity_registry: None,
+                call_id: Some(call_id),
+                protected_write: None,
+            },
+            CancelToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ShellError::SandboxUnavailable { .. }),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_approved_reopen_carrier_passes_the_launch_gate() {
+    // The daemon flow approves a protected target, freezes the carrier with
+    // the reopen, and launches. A carrier with approved entries must pass
+    // every fail-closed branch and reach the spawn; only the spawn itself
+    // (an absent bwrap here) may fail.
+    let workspace = tempfile::tempdir().unwrap();
+    let data_root = tempfile::tempdir().unwrap();
+    let call_id = ToolCallId::new();
+
+    std::fs::create_dir(workspace.path().join(".git")).unwrap();
+    std::fs::write(workspace.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    let posture = WorkspaceBoundExecution {
+        protected: PolicyPathSet::from_environment(data_root.path(), workspace.path()),
+        workspace_generation: 1,
+        authorization_id: None,
+    };
+    let writable = EffectiveWritableRoots::resolve(
+        &[rsia_core::domain::WorkspaceRoot {
+            path: workspace.path().to_path_buf(),
+            mode: RootMode::Rw,
+            primary: false,
+        }],
+        SandboxMode::WorkspaceWrite,
+        &[],
+        &[],
+        None,
+    );
+    let head = std::fs::canonicalize(workspace.path().join(".git/HEAD")).unwrap();
+    let approved = vec![rsia_extension::ApprovedPath {
+        path: head.to_string_lossy().into_owned(),
+        subtree: false,
+    }];
+    let carrier =
+        rsia_core::sandbox::protected_fs::policy::freeze(&posture, &writable, &call_id, &approved)
+            .unwrap();
+    assert_eq!(carrier.approved.len(), 1);
+
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Bubblewrap,
+        Launcher {
+            path: PathBuf::from("/bin/echo"),
+            kind: LauncherKind::Bubblewrap,
+            version: Some("0.9.0".to_owned()),
+        },
+        RuleSet {
+            read: vec![],
+            write: vec![workspace.path().to_path_buf()],
+            deny: vec![],
+            temp_root: data_root.path().to_path_buf(),
+            mode: SandboxMode::WorkspaceWrite,
+            tool: None,
+        },
+        data_root.path().to_path_buf(),
+        NetworkEgress::Deny,
+    )
+    .with_protected(Some(HandleProtected {
+        protected_fingerprint: posture.protected.protected_fingerprint(),
+        roots_fingerprint: writable.fingerprint.clone(),
+        workspace_generation: posture.workspace_generation,
+    }));
+
+    let sandbox = Arc::new(CountingSandbox {
+        inner: handle,
+        calls: AtomicUsize::new(0),
+    });
+    let executor = SandboxExecutor::new(
+        report(
+            &SandboxConfig::default(),
+            SandboxBackend::Bubblewrap,
+            full(),
+        ),
+        &SandboxConfig::default(),
+        SandboxMode::WorkspaceWrite,
+        Some(Arc::clone(&sandbox) as Arc<dyn Sandbox>),
+        Arc::new(rsia_core::sandbox::NoopAudit),
+        executor_audit(),
+    )
+    .unwrap();
+
+    let err = executor
+        .execute(
+            ExecRequest {
+                plan: plan(),
+                capture_max_bytes: TEST_CAPTURE_CEILING,
+                git_author: None,
+                client_env: None,
+                grace_ms: 2_000,
+                identity_registry: None,
+                call_id: Some(call_id),
+                protected_write: Some(carrier),
+            },
+            CancelToken::new(),
+        )
+        .await
+        .expect("an approved carrier must pass the launch gate and spawn");
+    // The echo launcher prints the assembled argv: the directory-expansion
+    // masks must be present in the spawn.
+    let stdout = String::from_utf8_lossy(&err.stdout.tail);
+    assert!(
+        stdout.contains("--ro-bind"),
+        "the directory-expansion masks must be in the spawn argv: {stdout}"
+    );
+    assert_eq!(sandbox.calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_symlink_swapped_after_freeze_is_still_refused_at_launch() {
+    let workspace = tempfile::tempdir().unwrap();
+    let data_root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let call_id = ToolCallId::new();
+
+    let link = workspace.path().join("sub");
+    let target_inside = link.join("AGENTS.md");
+
+    let posture = WorkspaceBoundExecution {
+        protected: PolicyPathSet::from_environment(data_root.path(), workspace.path()),
+        workspace_generation: 2,
+        authorization_id: None,
+    };
+    let writable = EffectiveWritableRoots::resolve(
+        &[rsia_core::domain::WorkspaceRoot {
+            path: workspace.path().to_path_buf(),
+            mode: RootMode::Rw,
+            primary: false,
+        }],
+        SandboxMode::WorkspaceWrite,
+        &[],
+        &[],
+        None,
+    );
+    // Freeze succeeds while `sub` does not exist yet.
+    let carrier = ProtectedWritePlan::new(
+        posture.workspace_generation,
+        writable.fingerprint.clone(),
+        posture.protected.protected_fingerprint(),
+        call_id.to_string(),
+        vec![ProtectedEntry {
+            path: target_inside.to_string_lossy().into_owned(),
+            kind: ProtectedKind::File,
+        }],
+        vec![],
+    );
+
+    // Before launch, replace `sub` with a symlink inside the writable root.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Bubblewrap,
+        Launcher {
+            path: PathBuf::from("/nonexistent/bwrap"),
+            kind: LauncherKind::Bubblewrap,
+            version: Some("0.9.0".to_owned()),
+        },
+        RuleSet {
+            read: vec![],
+            write: vec![workspace.path().to_path_buf()],
+            deny: vec![],
+            temp_root: data_root.path().to_path_buf(),
+            mode: SandboxMode::WorkspaceWrite,
+            tool: None,
+        },
+        data_root.path().to_path_buf(),
+        NetworkEgress::Deny,
+    )
+    .with_protected(Some(HandleProtected {
+        protected_fingerprint: posture.protected.protected_fingerprint(),
+        roots_fingerprint: writable.fingerprint,
+        workspace_generation: posture.workspace_generation,
+    }));
+
+    let executor = SandboxExecutor::new(
+        report(
+            &SandboxConfig::default(),
+            SandboxBackend::Bubblewrap,
+            full(),
+        ),
+        &SandboxConfig::default(),
+        SandboxMode::WorkspaceWrite,
+        Some(Arc::new(handle) as Arc<dyn Sandbox>),
+        Arc::new(rsia_core::sandbox::NoopAudit),
+        executor_audit(),
+    )
+    .unwrap();
+
+    let err = executor
+        .execute(
+            ExecRequest {
+                plan: plan(),
+                capture_max_bytes: TEST_CAPTURE_CEILING,
+                git_author: None,
+                client_env: None,
+                grace_ms: 2_000,
+                identity_registry: None,
+                call_id: Some(call_id),
+                protected_write: Some(carrier),
+            },
+            CancelToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ShellError::SandboxUnavailable { .. }),
+        "{err:?}"
+    );
+    assert!(!outside.path().join("AGENTS.md").exists());
+}
+
+#[tokio::test]
+async fn a_carrier_for_another_call_id_is_refused() {
+    let workspace = tempfile::tempdir().unwrap();
+    let data_root = tempfile::tempdir().unwrap();
+    let call_a = ToolCallId::new();
+    let call_b = ToolCallId::new();
+
+    let posture = WorkspaceBoundExecution {
+        protected: PolicyPathSet::from_environment(data_root.path(), workspace.path()),
+        workspace_generation: 3,
+        authorization_id: None,
+    };
+    let writable = EffectiveWritableRoots::resolve(
+        &[rsia_core::domain::WorkspaceRoot {
+            path: workspace.path().to_path_buf(),
+            mode: RootMode::Rw,
+            primary: false,
+        }],
+        SandboxMode::WorkspaceWrite,
+        &[],
+        &[],
+        None,
+    );
+    let carrier = ProtectedWritePlan::new(
+        posture.workspace_generation,
+        writable.fingerprint.clone(),
+        posture.protected.protected_fingerprint(),
+        call_a.to_string(),
+        vec![ProtectedEntry {
+            path: workspace
+                .path()
+                .join("AGENTS.md")
+                .to_string_lossy()
+                .into_owned(),
+            kind: ProtectedKind::File,
+        }],
+        vec![],
+    );
+
+    let handle = SandboxHandle::for_test(
+        SandboxBackend::Bubblewrap,
+        Launcher {
+            path: PathBuf::from("/nonexistent/bwrap"),
+            kind: LauncherKind::Bubblewrap,
+            version: Some("0.9.0".to_owned()),
+        },
+        RuleSet {
+            read: vec![],
+            write: vec![workspace.path().to_path_buf()],
+            deny: vec![],
+            temp_root: data_root.path().to_path_buf(),
+            mode: SandboxMode::WorkspaceWrite,
+            tool: None,
+        },
+        data_root.path().to_path_buf(),
+        NetworkEgress::Deny,
+    )
+    .with_protected(Some(HandleProtected {
+        protected_fingerprint: posture.protected.protected_fingerprint(),
+        roots_fingerprint: writable.fingerprint,
+        workspace_generation: posture.workspace_generation,
+    }));
+
+    let executor = SandboxExecutor::new(
+        report(
+            &SandboxConfig::default(),
+            SandboxBackend::Bubblewrap,
+            full(),
+        ),
+        &SandboxConfig::default(),
+        SandboxMode::WorkspaceWrite,
+        Some(Arc::new(handle) as Arc<dyn Sandbox>),
+        Arc::new(rsia_core::sandbox::NoopAudit),
+        executor_audit(),
+    )
+    .unwrap();
+
+    let err = executor
+        .execute(
+            ExecRequest {
+                plan: plan(),
+                capture_max_bytes: TEST_CAPTURE_CEILING,
+                git_author: None,
+                client_env: None,
+                grace_ms: 2_000,
+                identity_registry: None,
+                call_id: Some(call_b),
+                protected_write: Some(carrier),
+            },
+            CancelToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ShellError::SandboxUnavailable { .. }),
+        "{err:?}"
+    );
+    assert!(!workspace.path().join("AGENTS.md").exists());
+}
+
+#[tokio::test]
+async fn seatbelt_executor_ignores_protected_write_carrier() {
+    let sandbox = Arc::new(CapturingRequestSandbox::default());
+    let executor = SandboxExecutor::new(
+        report(&SandboxConfig::default(), SandboxBackend::Seatbelt, full()),
+        &SandboxConfig::default(),
+        SandboxMode::WorkspaceWrite,
+        Some(Arc::clone(&sandbox) as Arc<dyn Sandbox>),
+        Arc::new(rsia_core::sandbox::NoopAudit),
+        executor_audit(),
+    )
+    .unwrap();
+    let carrier = ProtectedWritePlan::new(1, "rf", "pf", "c1", vec![], vec![]);
+    executor
+        .execute(
+            ExecRequest {
+                plan: plan(),
+                capture_max_bytes: TEST_CAPTURE_CEILING,
+                git_author: None,
+                client_env: None,
+                grace_ms: 2_000,
+                identity_registry: None,
+                call_id: Some(ToolCallId::new()),
+                protected_write: Some(carrier),
+            },
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
+    let seen = sandbox.0.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(
+        seen[0].protected_write.is_none(),
+        "Seatbelt must not receive the Bubblewrap protected_write carrier"
+    );
+}
+
+#[derive(Default)]
+struct CapturingRequestSandbox(Mutex<Vec<SandboxRequest>>);
+
+impl Sandbox for CapturingRequestSandbox {
+    fn execute<'a>(
+        &'a self,
+        req: SandboxRequest,
+        _ctx: &CallCtx<'_>,
+    ) -> SeamFuture<'a, Result<SandboxOutput, SandboxError>> {
+        self.0.lock().unwrap().push(req);
+        Box::pin(async { Ok(SandboxOutput::new(0, Vec::new(), Vec::new())) })
+    }
+
+    fn enforcement(&self) -> SandboxEnforcement {
+        SandboxEnforcement::Full
+    }
 }

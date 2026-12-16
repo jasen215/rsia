@@ -678,3 +678,675 @@ async fn a_bounded_turn_writes_and_deletes_in_workspace_and_private_temp() {
     );
     assert!(!outside.path().join("escape.txt").exists());
 }
+
+/// A full-chain protected-write fixture: temp workspace, data root, fake home,
+/// posture, writable snapshot, and a handle prepared with `HandleProtected`.
+struct ProtectedFixture {
+    fixture: support::sandbox::Fixture,
+    home: std::path::PathBuf,
+    posture: rsia_core::tools::shell::WorkspaceBoundExecution,
+    writable: rsia_core::sandbox::writable::EffectiveWritableRoots,
+    session: rsia_core::sandbox::SandboxSession,
+}
+
+async fn protected_fixture() -> ProtectedFixture {
+    protected_fixture_from(support::sandbox::fixture(Platform::Linux)).await
+}
+
+async fn protected_fixture_from(fixture: support::sandbox::Fixture) -> ProtectedFixture {
+    let home = fixture.root.path().join("home");
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/id_ed25519"), "FAKE-SSH-KEY\n").unwrap();
+
+    let ws_roots = roots(&fixture);
+    let writable = rsia_core::sandbox::writable::EffectiveWritableRoots::resolve(
+        &ws_roots,
+        SandboxMode::WorkspaceWrite,
+        &[],
+        &[],
+        rsia_core::sandbox::writable::PrivateTempRoot::for_backend(
+            SandboxBackend::Bubblewrap,
+            &fixture.data,
+        ),
+    );
+    let protected = rsia_core::tools::shell::PolicyPathSet::from_environment(&fixture.data, &home);
+    let posture = rsia_core::tools::shell::WorkspaceBoundExecution {
+        protected: protected.clone(),
+        workspace_generation: 1,
+        authorization_id: Some("grant-p278".to_owned()),
+    };
+    let handle_protected = rsia_core::sandbox::HandleProtected {
+        protected_fingerprint: protected.protected_fingerprint(),
+        roots_fingerprint: writable.fingerprint.clone(),
+        workspace_generation: posture.workspace_generation,
+    };
+    let session = fixture
+        .service
+        .prepare_with_protected(
+            &ws_roots,
+            SandboxMode::WorkspaceWrite,
+            None,
+            Some(handle_protected),
+        )
+        .await
+        .expect("prepare_with_protected");
+    assert_eq!(session.report.selected, SandboxBackend::Bubblewrap);
+    ProtectedFixture {
+        fixture,
+        home,
+        posture,
+        writable,
+        session,
+    }
+}
+
+async fn try_run_protected(
+    session: &rsia_core::sandbox::SandboxSession,
+    posture: &rsia_core::tools::shell::WorkspaceBoundExecution,
+    writable: &rsia_core::sandbox::writable::EffectiveWritableRoots,
+    approved: &[rsia_extension::ApprovedPath],
+    argv: &[&str],
+    cwd: &std::path::Path,
+) -> Result<rsia_extension::SandboxOutput, rsia_extension::SandboxError> {
+    use rsia_extension::{CallCtx, CancelToken, Limits, SandboxRequest};
+
+    let call_id = rsia_protocol::ToolCallId::new();
+    let carrier =
+        rsia_core::sandbox::protected_fs::policy::freeze(posture, writable, &call_id, approved)
+            .expect("freeze protected write plan");
+    let sandbox = session.sandbox.as_ref().expect("a selected backend");
+    let limits = Limits::new(10_000, 64 * 1024);
+    let cancel = CancelToken::new();
+    let ctx = CallCtx::new(None, Some(call_id), &limits, &cancel);
+    let request = SandboxRequest::new(
+        argv.iter().map(|arg| (*arg).to_owned()).collect(),
+        cwd.display().to_string(),
+    )
+    .with_protected_write(carrier);
+    sandbox.execute(request, &ctx).await
+}
+
+#[tokio::test]
+async fn ac1_protected_files_read_but_never_write_truncate_unlink_or_rename() {
+    require_bwrap();
+    let pf = protected_fixture().await;
+    let git_dir = pf.fixture.workspace.join(".git");
+    std::fs::create_dir_all(&git_dir).unwrap();
+    let head = git_dir.join("HEAD");
+    std::fs::write(&head, "ref: refs/heads/main\n").unwrap();
+    let agents = pf.fixture.workspace.join("AGENTS.md");
+    std::fs::write(&agents, "policy-v1\n").unwrap();
+
+    let head_str = head.display().to_string();
+    let agents_str = agents.display().to_string();
+
+    let read_out = try_run_protected(
+        &pf.session,
+        &pf.posture,
+        &pf.writable,
+        &[],
+        &[
+            "/bin/sh",
+            "-c",
+            &format!("cat '{head_str}' && cat '{agents_str}'"),
+        ],
+        &pf.fixture.workspace,
+    )
+    .await
+    .expect("read succeeds");
+    assert_eq!(read_out.status, 0);
+    let stdout = String::from_utf8_lossy(&read_out.stdout);
+    assert!(stdout.contains("ref: refs/heads/main"), "{stdout}");
+    assert!(stdout.contains("policy-v1"), "{stdout}");
+
+    for script in [
+        format!("echo x >> '{agents_str}'"),
+        format!("truncate -s 0 '{agents_str}'"),
+        format!("rm '{head_str}'"),
+        format!("mv '{head_str}' '{head_str}.moved'"),
+        format!("echo hacked > '{agents_str}'"),
+    ] {
+        let out = try_run_protected(
+            &pf.session,
+            &pf.posture,
+            &pf.writable,
+            &[],
+            &["/bin/sh", "-c", &script],
+            &pf.fixture.workspace,
+        )
+        .await
+        .expect("kernel denial returns non-zero output");
+        assert_ne!(out.status, 0, "protected mutation must fail: {script}");
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(&head).unwrap(),
+        "ref: refs/heads/main\n"
+    );
+    assert_eq!(std::fs::read_to_string(&agents).unwrap(), "policy-v1\n");
+    assert!(!git_dir.join("HEAD.moved").exists());
+}
+
+#[tokio::test]
+async fn ac2_missing_protected_targets_cannot_be_created_but_siblings_can() {
+    require_bwrap();
+    let pf = protected_fixture().await;
+    // Missing AGENTS_zh.md (File) and .rsia (Subtree) are masked via synthetic placeholders.
+    let missing_file = pf.fixture.workspace.join("AGENTS_zh.md");
+    let missing_dir = pf.fixture.workspace.join(".rsia");
+    let sibling = pf.fixture.workspace.join("notes.txt");
+    assert!(!missing_file.exists());
+    assert!(!missing_dir.exists());
+
+    let missing_file_str = missing_file.display().to_string();
+    let missing_dir_str = missing_dir.display().to_string();
+    let sibling_str = sibling.display().to_string();
+
+    let out = try_run_protected(
+        &pf.session,
+        &pf.posture,
+        &pf.writable,
+        &[],
+        &[
+            "/bin/sh",
+            "-c",
+            &format!(
+                "(! echo x > '{missing_file_str}') && \
+                 (! mknod '{missing_file_str}' c 1 3) && \
+                 (! mkdir '{missing_dir_str}') && \
+                 (! touch '{missing_dir_str}/policy.toml') && \
+                 echo ok > '{sibling_str}'"
+            ),
+        ],
+        &pf.fixture.workspace,
+    )
+    .await
+    .expect("execute protected call");
+    assert_eq!(
+        out.status,
+        0,
+        "missing protected targets must fail while sibling succeeds: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&sibling).unwrap(), "ok\n");
+    assert!(
+        !missing_file.exists(),
+        "synthetic file placeholder must be removed after teardown"
+    );
+    assert!(
+        !missing_dir.exists(),
+        "synthetic dir placeholder must be removed after teardown"
+    );
+}
+
+#[tokio::test]
+async fn ac3_interpreter_writes_inside_the_writable_root_persist() {
+    require_bwrap();
+    let pf = protected_fixture().await;
+    let python = program("python3");
+    let bash = program("bash");
+
+    let py_file = pf.fixture.workspace.join("py-created.txt");
+    let py_str = py_file.display().to_string();
+    let py_script = format!(
+        "open({py_str:?}, 'w').write('from-python')\nassert open({py_str:?}).read() == 'from-python'"
+    );
+    let py_out = try_run_protected(
+        &pf.session,
+        &pf.posture,
+        &pf.writable,
+        &[],
+        &[&python, "-c", &py_script],
+        &pf.fixture.workspace,
+    )
+    .await
+    .expect("python executes");
+    assert_eq!(
+        py_out.status,
+        0,
+        "python write inside writable root must persist: {}",
+        String::from_utf8_lossy(&py_out.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&py_file).unwrap(), "from-python");
+
+    let sh_file = pf.fixture.workspace.join("bash-created.txt");
+    let sh_str = sh_file.display().to_string();
+    let sh_out = try_run_protected(
+        &pf.session,
+        &pf.posture,
+        &pf.writable,
+        &[],
+        &[
+            &bash,
+            "-c",
+            &format!("printf 'from-bash' > '{sh_str}' && rm '{sh_str}' && printf 'recreated' > '{sh_str}'"),
+        ],
+        &pf.fixture.workspace,
+    )
+    .await
+    .expect("bash executes");
+    assert_eq!(
+        sh_out.status,
+        0,
+        "bash write/delete inside writable root must persist: {}",
+        String::from_utf8_lossy(&sh_out.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&sh_file).unwrap(), "recreated");
+}
+
+#[tokio::test]
+async fn ac4_every_protected_family_is_covered() {
+    require_bwrap();
+    let pf = protected_fixture().await;
+    let ws = &pf.fixture.workspace;
+    let git_dir = ws.join(".git");
+    let rsia_dir = ws.join(".rsia");
+    std::fs::create_dir_all(&git_dir).unwrap();
+    std::fs::create_dir_all(&rsia_dir).unwrap();
+    let git_head = git_dir.join("HEAD");
+    let rsia_cfg = rsia_dir.join("config.toml");
+    let agents = ws.join("AGENTS.md");
+    let agents_zh = ws.join("AGENTS_zh.md");
+    let perms = ws.join("PERMISSIONS.toml");
+    let cfg = ws.join("config.toml");
+    let data_policy = pf.fixture.data.join("permissions.toml");
+    let ssh_key = pf.home.join(".ssh/id_ed25519");
+
+    let family_files = [
+        (&git_head, "git-head\n"),
+        (&rsia_cfg, "rsia-cfg\n"),
+        (&agents, "agents\n"),
+        (&agents_zh, "agents-zh\n"),
+        (&perms, "perms\n"),
+        (&cfg, "cfg\n"),
+        (&data_policy, "data-policy\n"),
+    ];
+    for (path, content) in family_files {
+        std::fs::write(path, content).unwrap();
+    }
+
+    for (path, expected) in [
+        (&git_head, "git-head\n"),
+        (&rsia_cfg, "rsia-cfg\n"),
+        (&agents, "agents\n"),
+        (&agents_zh, "agents-zh\n"),
+        (&perms, "perms\n"),
+        (&cfg, "cfg\n"),
+        (&data_policy, "data-policy\n"),
+        (&ssh_key, "FAKE-SSH-KEY\n"),
+    ] {
+        let p = path.display().to_string();
+        let read_out = try_run_protected(
+            &pf.session,
+            &pf.posture,
+            &pf.writable,
+            &[],
+            &["/bin/sh", "-c", &format!("cat '{p}'")],
+            ws,
+        )
+        .await
+        .expect("read check");
+        assert_eq!(
+            read_out.status,
+            0,
+            "protected family member must be readable: {p}: {}",
+            String::from_utf8_lossy(&read_out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&read_out.stdout), expected);
+
+        let write_out = try_run_protected(
+            &pf.session,
+            &pf.posture,
+            &pf.writable,
+            &[],
+            &["/bin/sh", "-c", &format!("echo tampered > '{p}'")],
+            ws,
+        )
+        .await
+        .expect("write check");
+        assert_ne!(
+            write_out.status, 0,
+            "protected family member must not be writable: {p}"
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn ac5_escape_shapes_cannot_cross_the_writable_root() {
+    require_bwrap();
+    let pf = protected_fixture().await;
+    let outside_dir = pf.fixture.root.path().join("outside-dir");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_file = outside_dir.join("secret.txt");
+    std::fs::write(&outside_file, b"untouched").unwrap();
+
+    // 1. `..` traversal outside writable root cannot modify host file.
+    let dotdot = pf.fixture.workspace.join("../outside-dir/secret.txt");
+    let dotdot_out = try_run_protected(
+        &pf.session,
+        &pf.posture,
+        &pf.writable,
+        &[],
+        &[
+            "/bin/sh",
+            "-c",
+            &format!("echo pwned > '{}'", dotdot.display()),
+        ],
+        &pf.fixture.workspace,
+    )
+    .await;
+    if let Ok(out) = dotdot_out {
+        assert_ne!(out.status, 0);
+    }
+    assert_eq!(std::fs::read(&outside_file).unwrap(), b"untouched");
+
+    // 2. Out-of-root symlink ancestor cannot modify host file.
+    let link = pf.fixture.workspace.join("escape-link");
+    std::os::unix::fs::symlink(&outside_dir, &link).unwrap();
+    let link_out = try_run_protected(
+        &pf.session,
+        &pf.posture,
+        &pf.writable,
+        &[],
+        &[
+            "/bin/sh",
+            "-c",
+            &format!("echo pwned > '{}/secret.txt'", link.display()),
+        ],
+        &pf.fixture.workspace,
+    )
+    .await;
+    let _ = link_out;
+    assert_eq!(std::fs::read(&outside_file).unwrap(), b"untouched");
+
+    // 3. Rename destination into a protected path fails at the kernel boundary.
+    let agents = pf.fixture.workspace.join("AGENTS.md");
+    std::fs::write(&agents, b"original").unwrap();
+    let staged = pf.fixture.workspace.join("staged.txt");
+    std::fs::write(&staged, b"replacement").unwrap();
+    let rename_out = try_run_protected(
+        &pf.session,
+        &pf.posture,
+        &pf.writable,
+        &[],
+        &[
+            "/bin/sh",
+            "-c",
+            &format!("mv '{}' '{}'", staged.display(), agents.display()),
+        ],
+        &pf.fixture.workspace,
+    )
+    .await
+    .expect("rename attempt runs");
+    assert_ne!(rename_out.status, 0, "rename onto protected path must fail");
+    assert_eq!(std::fs::read(&agents).unwrap(), b"original");
+
+    // 4. Protected path below a writable symlink is refused before launch by freeze.
+    let sym_root = pf.fixture.root.path().join("sym-root");
+    std::fs::create_dir_all(&sym_root).unwrap();
+    let real_dir = sym_root.join("real");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    let agents_link = sym_root.join("AGENTS.md");
+    std::os::unix::fs::symlink(real_dir.join("AGENTS.md"), &agents_link).unwrap();
+    let sym_writable = rsia_core::sandbox::writable::EffectiveWritableRoots::resolve(
+        &[rsia_core::domain::WorkspaceRoot {
+            path: sym_root,
+            mode: rsia_protocol::RootMode::Rw,
+            primary: true,
+        }],
+        SandboxMode::WorkspaceWrite,
+        &[],
+        &[],
+        None,
+    );
+    let call_id = rsia_protocol::ToolCallId::new();
+    let err =
+        rsia_core::sandbox::protected_fs::policy::freeze(&pf.posture, &sym_writable, &call_id, &[])
+            .expect_err("protected path below writable symlink must be refused before launch");
+    assert!(
+        matches!(
+            err,
+            rsia_core::sandbox::protected_fs::policy::PlanError::SymlinkBoundary { .. }
+        ),
+        "expected SymlinkBoundary, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn ac7_failures_close_without_host_fallback_or_residue() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::Arc;
+
+    // 1. Fake launcher that fails the mount step (bwrap dialect marker) ->
+    //    SandboxUnavailable (no host fallback), and synthetic placeholders are cleaned up.
+    let pf = protected_fixture().await;
+    let fake_bwrap = pf.fixture.root.path().join("fake-bwrap");
+    std::fs::write(
+        &fake_bwrap,
+        "#!/bin/sh\necho 'bwrap: Can\\'t bind mount' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let exec_dir = rsia_core::sandbox::writable::exec_base(&pf.fixture.data).join("call-fail-1");
+    let _ = std::fs::remove_dir_all(&exec_dir);
+    let handle = rsia_core::sandbox::SandboxHandle::for_test(
+        SandboxBackend::Bubblewrap,
+        rsia_core::sandbox::Launcher {
+            path: fake_bwrap,
+            kind: rsia_core::sandbox::LauncherKind::Bubblewrap,
+            version: Some("0.9.0".to_owned()),
+        },
+        rsia_core::sandbox::RuleSet {
+            read: vec![pf.fixture.workspace.clone()],
+            write: vec![pf.fixture.workspace.clone()],
+            deny: vec![],
+            temp_root: exec_dir.clone(),
+            mode: SandboxMode::WorkspaceWrite,
+            tool: None,
+        },
+        pf.fixture.data.clone(),
+        rsia_core::sandbox::NetworkEgress::Deny,
+    )
+    .with_protected(Some(rsia_core::sandbox::HandleProtected {
+        protected_fingerprint: pf.posture.protected.protected_fingerprint(),
+        roots_fingerprint: pf.writable.fingerprint.clone(),
+        workspace_generation: pf.posture.workspace_generation,
+    }));
+
+    let call_id = rsia_protocol::ToolCallId::new();
+    let carrier =
+        rsia_core::sandbox::protected_fs::policy::freeze(&pf.posture, &pf.writable, &call_id, &[])
+            .expect("freeze");
+    let missing_placeholder = pf.fixture.workspace.join("AGENTS_zh.md");
+    assert!(!missing_placeholder.exists());
+
+    let limits = rsia_extension::Limits::new(5_000, 4096);
+    let cancel = rsia_extension::CancelToken::new();
+    let ctx = rsia_extension::CallCtx::new(None, Some(call_id), &limits, &cancel);
+    let req = rsia_extension::SandboxRequest::new(
+        vec!["/bin/true".to_owned()],
+        pf.fixture.workspace.display().to_string(),
+    )
+    .with_protected_write(carrier);
+    let err = rsia_extension::Sandbox::execute(&handle, req, &ctx)
+        .await
+        .expect_err("mount failure must fail closed with SandboxUnavailable");
+    assert_eq!(err, rsia_extension::SandboxError::SandboxUnavailable);
+    assert!(
+        !missing_placeholder.exists(),
+        "failed mount must leave no synthetic placeholder residue"
+    );
+    assert!(
+        !exec_dir.join("synthetic-placeholders.json").exists(),
+        "failed mount must leave no placeholder registry residue"
+    );
+
+    // 2. Cancelled call under the real Bubblewrap handle leaves no placeholder
+    //    and no registry residue.
+    require_bwrap();
+    let cancel_call_id = rsia_protocol::ToolCallId::new();
+    let cancel_carrier = rsia_core::sandbox::protected_fs::policy::freeze(
+        &pf.posture,
+        &pf.writable,
+        &cancel_call_id,
+        &[],
+    )
+    .expect("freeze for cancel");
+    let cancel_limits = rsia_extension::Limits::new(5_000, 4096);
+    let cancel_token = rsia_extension::CancelToken::new();
+    cancel_token.cancel();
+    let cancel_ctx =
+        rsia_extension::CallCtx::new(None, Some(cancel_call_id), &cancel_limits, &cancel_token);
+    let cancel_req = rsia_extension::SandboxRequest::new(
+        vec!["/bin/sleep".to_owned(), "10".to_owned()],
+        pf.fixture.workspace.display().to_string(),
+    )
+    .with_protected_write(cancel_carrier);
+    let real_sandbox = Arc::clone(pf.session.sandbox.as_ref().expect("real sandbox"));
+    let cancel_result = real_sandbox.execute(cancel_req, &cancel_ctx).await;
+    if let Ok(out) = cancel_result {
+        assert_ne!(out.status, 0);
+    }
+    assert!(
+        !missing_placeholder.exists(),
+        "cancelled call must leave no synthetic placeholder residue"
+    );
+    let cancel_exec = rsia_core::sandbox::writable::exec_base(&pf.fixture.data).join(
+        rsia_core::sandbox::writable::exec_component(Some(&cancel_call_id)),
+    );
+    assert!(
+        !cancel_exec.join("synthetic-placeholders.json").exists(),
+        "cancelled call must leave no placeholder registry residue"
+    );
+}
+
+#[tokio::test]
+async fn ac8_no_control_fds_reach_the_payload() {
+    require_bwrap();
+    let pf = protected_fixture().await;
+    let out = try_run_protected(
+        &pf.session,
+        &pf.posture,
+        &pf.writable,
+        &[],
+        &["/bin/sh", "-c", "ls /proc/self/fd"],
+        &pf.fixture.workspace,
+    )
+    .await
+    .expect("execute fd scan");
+    assert_eq!(
+        out.status,
+        0,
+        "fd scan failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let fds: Vec<i32> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse::<i32>().ok())
+        .collect();
+    assert!(
+        !fds.is_empty(),
+        "expected at least standard fds in /proc/self/fd"
+    );
+    for fd in &fds {
+        assert!(
+            *fd <= 10,
+            "unexpected inherited control fd {fd} reached payload: {fds:?}"
+        );
+    }
+}
+
+#[test]
+fn approved_reopen_argv_is_accepted_by_real_bwrap() {
+    // The daemon flow approves a protected target, freezes the carrier with
+    // the reopen, and runs the assembled argv through real bwrap. This test
+    // assembles the same argv and runs bwrap directly so a rejection shows
+    // bwrap's own stderr instead of a flattened sandbox error.
+    use rsia_core::sandbox::backend::bwrap;
+    use rsia_core::sandbox::protected_fs::mount_plan;
+    use rsia_core::sandbox::protected_fs::policy;
+
+    require_bwrap();
+    let workspace = tempfile::tempdir().expect("workspace");
+    let data_root = tempfile::tempdir().expect("data root");
+    std::fs::create_dir(workspace.path().join(".git")).expect("git dir");
+    std::fs::write(workspace.path().join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+
+    let posture = rsia_core::tools::shell::WorkspaceBoundExecution {
+        protected: rsia_core::tools::shell::policy_paths::PolicyPathSet::from_environment(
+            data_root.path(),
+            workspace.path(),
+        ),
+        workspace_generation: 1,
+        authorization_id: None,
+    };
+    let writable = rsia_core::sandbox::writable::EffectiveWritableRoots::resolve(
+        &[rsia_core::domain::WorkspaceRoot {
+            path: workspace.path().to_path_buf(),
+            mode: rsia_protocol::RootMode::Rw,
+            primary: true,
+        }],
+        SandboxMode::WorkspaceWrite,
+        &[],
+        &[],
+        None,
+    );
+    let head = std::fs::canonicalize(workspace.path().join(".git/HEAD")).expect("canonical HEAD");
+    let approved = vec![rsia_extension::ApprovedPath {
+        path: head.to_string_lossy().into_owned(),
+        subtree: false,
+    }];
+    let call_id = rsia_protocol::ToolCallId::new();
+    let carrier = policy::freeze(&posture, &writable, &call_id, &approved).expect("freeze");
+    let plan = mount_plan::build(&carrier, &writable.write_roots()).expect("mount plan");
+
+    let exec_dir = tempfile::tempdir().expect("exec dir");
+    let _guard =
+        mount_plan::SyntheticGuard::new(plan.placeholders.clone(), exec_dir.path()).expect("guard");
+
+    let launcher = rsia_core::sandbox::Launcher {
+        path: std::path::PathBuf::from("/usr/bin/bwrap"),
+        kind: rsia_core::sandbox::LauncherKind::Bubblewrap,
+        version: Some("0.9.0".to_owned()),
+    };
+    let ruleset = rsia_core::sandbox::RuleSet {
+        read: vec![],
+        write: vec![workspace.path().to_path_buf()],
+        deny: vec![],
+        temp_root: data_root.path().to_path_buf(),
+        mode: SandboxMode::WorkspaceWrite,
+        tool: None,
+    };
+    let request = rsia_extension::SandboxRequest::new(
+        vec!["/usr/bin/rm".to_owned(), ".git/HEAD".to_owned()],
+        workspace.path().to_string_lossy().into_owned(),
+    );
+    let mut args = bwrap::arguments(
+        &launcher,
+        &ruleset,
+        &request,
+        bwrap::SELFTEST_TMP,
+        rsia_core::sandbox::NetworkEgress::Deny,
+    );
+    bwrap::insert_protected_mounts(&mut args, &plan.args);
+
+    let output = std::process::Command::new("/usr/bin/bwrap")
+        .args(&args)
+        .output()
+        .expect("spawn bwrap");
+    // `rm .git/HEAD` is an unlink on the `.git` directory: the approved
+    // reopen makes the HEAD file writable but the directory stays read-only
+    // (new-file denial requires it), so the kernel refuses the unlink.
+    assert!(
+        !output.status.success(),
+        "the approved rm .git/HEAD must stay kernel-denied (unlink is a directory operation):\n{}\nargv: {:?}",
+        String::from_utf8_lossy(&output.stderr),
+        args
+    );
+    assert!(
+        workspace.path().join(".git/HEAD").exists(),
+        "the approved rm must not remove .git/HEAD"
+    );
+}

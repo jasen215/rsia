@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use rsia_extension::{
-    CallCtx, CancelToken, ClientEnv, GitAuthor, Limits, Sandbox, SandboxError, SandboxRequest,
-    SeamFuture,
+    CallCtx, CancelToken, ClientEnv, GitAuthor, Limits, ProtectedWritePlan, Sandbox, SandboxError,
+    SandboxRequest, SeamFuture,
 };
 use rsia_protocol::{SandboxMode, SessionId, ToolCallId, TurnId};
 use tokio::io::AsyncRead;
@@ -60,6 +60,9 @@ pub struct ExecRequest {
     /// The tool call this execution belongs to, used for the private exec
     /// directory. `None` for a run outside `shell.exec`.
     pub call_id: Option<ToolCallId>,
+    /// The frozen protected-write plan for Bubblewrap calls under an active
+    /// workspace-bounded posture (spec 278 §4.1).
+    pub protected_write: Option<ProtectedWritePlan>,
 }
 
 /// The status and bounded streams of one finished command.
@@ -375,6 +378,7 @@ impl SandboxExecutor {
             grace_ms: _,
             identity_registry: _,
             call_id,
+            protected_write,
         } = request;
         validate_env(&plan.env)?;
 
@@ -391,6 +395,11 @@ impl SandboxExecutor {
         sandbox_request.env = plan.env;
         sandbox_request.git_author = git_author;
         sandbox_request.client_env = client_env;
+        if self.backend == SandboxBackend::Bubblewrap
+            && let Some(protected_write) = protected_write
+        {
+            sandbox_request = sandbox_request.with_protected_write(protected_write);
+        }
         if self.network_egress == NetworkEgress::Proxy {
             sandbox_request.proxy = self.proxy.as_ref().map(|proxy| proxy.endpoint());
             if self.backend == SandboxBackend::Bubblewrap
