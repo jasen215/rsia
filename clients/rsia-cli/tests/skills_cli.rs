@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia skills list`: canonical names, one per line (spec 126 §6).
 
 #![cfg(unix)]

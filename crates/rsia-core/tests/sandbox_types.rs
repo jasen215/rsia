@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::sandbox::{DimensionState, SandboxDimensions};
 use rsia_extension::SandboxEnforcement;
 

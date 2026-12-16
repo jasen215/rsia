@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The group repository: frozen scopes, members, the pending backlog, and the
 //! outbox anchor (spec 110.2 §3.3).
 

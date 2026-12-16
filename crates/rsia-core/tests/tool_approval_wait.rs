@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p45 acceptance for the approval wait: deadline, routing failures, and
 //! lifecycle (spec 45 §3, rules 11-15).
 

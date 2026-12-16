@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! One turn from `turn.start` to `turn.end` (spec 38 §4).
 //!
 //! Every test drives the real `run_turn` against a temp log and index, so the

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Append-only model calls and the 95% emergency waterline (spec 35.1).
 
 #![cfg(unix)]

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Idempotent session creation (plan Task 8): the same `(agent_id, key)`
 //! inside the ten-minute window replays the stored handle without re-running
 //! validation, a changed request is a version conflict, and a row-write

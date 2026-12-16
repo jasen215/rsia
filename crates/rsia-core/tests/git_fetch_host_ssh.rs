@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Executable `git.fetch` contracts against a local sshd (spec 260 §7).
 //!
 //! Every test runs without an SSH agent. The fixture skips the test when the

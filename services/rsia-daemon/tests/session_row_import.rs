@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The startup import runs in `prepare` after recovery and before the socket
 //! binds (spec 27.2 §3.2, AC-4 and AC-11).
 

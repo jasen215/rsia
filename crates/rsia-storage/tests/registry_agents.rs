@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Agent projection, read/list, name uniqueness, and legacy-row cleanup
 //! (spec 26 §3.2 rules 1, 5; spec 28.2 §3.3; plan Task 5).
 

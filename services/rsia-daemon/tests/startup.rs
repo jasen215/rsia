@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Startup preparation: the lock, the schema, recovery, and the socket.
 //!
 //! Each test drives `prepare` against a real data root and asserts the failure

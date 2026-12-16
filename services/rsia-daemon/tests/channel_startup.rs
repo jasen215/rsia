@@ -88,11 +88,7 @@ async fn prepare_with_channels_builds_the_service_and_shuts_down() {
     let workspace = registry
         .register_workspace(rsia_storage::registry::RegisterWorkspace {
             path: workspace_root.path().to_path_buf(),
-            to: None,
-            id: None,
             name: None,
-            mode: Some(rsia_protocol::RootMode::Rw),
-            trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
         })
         .expect("the workspace")
         .id;

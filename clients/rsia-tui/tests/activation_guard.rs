@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Held and repeated keys must not leak into the next layer (spec 60.15 §3.5).
 
 mod support;

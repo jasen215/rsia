@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Acceptance suite for p60.21: first-argument completion for `/help`,
 //! `/permissions`, `/copy`, and `/attach`.
 

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Task 7: deterministic visible tool selection (spec 44).
 
 mod support;

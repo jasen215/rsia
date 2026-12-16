@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_protocol::methods::views::{
     BridgeStatusView, EnforcementView, HostCapabilityState, HostSshStatusView, McpServerState,
     McpServerStatusView, NetworkEgressView, NetworkProxyStatusView, SandboxBackendView,

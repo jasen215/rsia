@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! External roots reach the `fs.*` provider through the dispatch seam
 //! (spec 45.2 §3.5).
 //!
@@ -5,6 +6,7 @@
 //! test drives that same seam with the real provider so an external read rule
 //! reads its target and a write to a read-only root is refused.
 
+use rsia_protocol::RootMode;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -22,7 +24,7 @@ use rsia_core::tools::output::default_policy;
 use rsia_core::tools::policy::{PolicyClock, ToolDispatch};
 use rsia_extension::tool::output::{RedactionMode, RedactionPolicy, SourceKind};
 use rsia_extension::{CallCtx, CancelToken, Limits, SeamFuture, ToolCall, ToolId, ToolResult};
-use rsia_protocol::{PermissionRuleId, RootMode, SessionId, Timestamp, ToolCallId, WorkspaceId};
+use rsia_protocol::{PermissionRuleId, SessionId, Timestamp, ToolCallId, WorkspaceId};
 use serde_json::{Value, json};
 
 /// A read-record store that remembers nothing.

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The single-column layout plan and its height/width degradation.
 
 mod support;

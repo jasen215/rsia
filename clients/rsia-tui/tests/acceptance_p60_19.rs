@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Acceptance suite for p60.19: Enter sets a session-scoped model override,
 //! `s` keeps the 60.17 deployment-default write.
 

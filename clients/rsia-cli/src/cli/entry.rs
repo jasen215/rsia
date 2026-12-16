@@ -32,6 +32,9 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Usa
             "unknown command: approvals; use permissions",
         ));
     }
+    if let Some(hint) = removed_workspace_hint(&args) {
+        return Err(UsageError::new(hint));
+    }
     if let Some(index) = permissions_position(&args)
         && !permissions_help_requested(&args[index + 1..])
     {
@@ -65,10 +68,12 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Usa
     Ok(command)
 }
 
-/// The five appended subtrees whose converter stays outside this step.
+/// The seven appended subtrees whose converter stays outside this step.
 #[derive(Debug, Clone, Copy)]
 enum Deferred {
     Workspace,
+    Trust,
+    WriteAuth,
     Agent,
     Channel,
     Cron,
@@ -79,6 +84,8 @@ impl Deferred {
     fn from_name(name: &str) -> Option<Self> {
         match name {
             "workspace" => Some(Self::Workspace),
+            "trust" => Some(Self::Trust),
+            "write-auth" => Some(Self::WriteAuth),
             "agent" => Some(Self::Agent),
             "channel" => Some(Self::Channel),
             "cron" => Some(Self::Cron),
@@ -88,7 +95,7 @@ impl Deferred {
     }
 }
 
-/// Resolve one of the five subtrees whose converter stays outside this step.
+/// Resolve one of the seven subtrees whose converter stays outside this step.
 fn resolve_deferred(
     deferred: Deferred,
     mut sub: clap::ArgMatches,
@@ -102,6 +109,16 @@ fn resolve_deferred(
             let args = tree::WorkspaceArgs::from_arg_matches_mut(&mut sub)
                 .unwrap_or_else(|error| error.exit());
             super::workspace::resolve(args, connection).map(Command::Workspace)
+        }
+        Deferred::Trust => {
+            let args = tree::TrustArgs::from_arg_matches_mut(&mut sub)
+                .unwrap_or_else(|error| error.exit());
+            super::trust::resolve(args, connection).map(Command::Trust)
+        }
+        Deferred::WriteAuth => {
+            let args = tree::WriteAuthArgs::from_arg_matches_mut(&mut sub)
+                .unwrap_or_else(|error| error.exit());
+            super::write_auth::resolve(args, connection).map(Command::WriteAuth)
         }
         Deferred::Agent => {
             let args = tree::AgentArgs::from_arg_matches_mut(&mut sub)
@@ -307,6 +324,66 @@ pub(crate) fn reject_ndjson(connection: &GlobalArgs) -> Result<(), UsageError> {
 
 pub(crate) fn unknown_argument(word: &str) -> UsageError {
     UsageError::new(format!("unknown argument: {word}"))
+}
+
+/// Return a replacement hint (exit 2) for removed `workspace` verbs and flags.
+fn removed_workspace_hint(args: &[String]) -> Option<&'static str> {
+    if args.iter().any(|arg| is_help_flag(arg)) {
+        return None;
+    }
+    let mut index = 0;
+    while index < args.len() {
+        let word = args[index].as_str();
+        if !is_global_flag(word) {
+            break;
+        }
+        index += if global_takes_value(word) { 2 } else { 1 };
+    }
+    if args.get(index).map(String::as_str) != Some("workspace") {
+        return None;
+    }
+    let verb = args.get(index + 1).map(String::as_str)?;
+    match verb {
+        "update" => Some(
+            "workspace update was removed; use `rsia workspace rename <handle> <new-name>` to rename, \
+             `rsia trust trusted|untrusted [<path|id>]` for trust, or edit config.toml for agent bindings",
+        ),
+        "authorize" => Some(
+            "workspace authorize was removed; use `rsia write-auth grant [<path|id>] --for <session|workspace>`",
+        ),
+        "write-authorization" => Some(
+            "workspace write-authorization was removed; use `rsia write-auth status [<path|id>]`",
+        ),
+        "revoke-write" => {
+            Some("workspace revoke-write was removed; use `rsia write-auth revoke [<path|id>]`")
+        }
+        "add" => {
+            for token in &args[index + 2..] {
+                if token == "--to" || token.starts_with("--to=") {
+                    return Some(
+                        "workspace add --to was removed; use `--add-dir <path>` on ask or session commands",
+                    );
+                }
+                if token == "--id" || token.starts_with("--id=") {
+                    return Some(
+                        "workspace add --id was removed; workspace IDs are derived from the path, use `--name <display-name>` for display",
+                    );
+                }
+                if token == "--mode" || token.starts_with("--mode=") {
+                    return Some(
+                        "workspace add --mode was removed; use `--add-dir <path>` for read-only access",
+                    );
+                }
+                if token == "--trust" || token.starts_with("--trust=") {
+                    return Some(
+                        "workspace add --trust was removed; use `rsia trust trusted|untrusted <path>`",
+                    );
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

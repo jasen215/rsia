@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_provider::secret::run_bounded;
 use std::time::Duration;
 

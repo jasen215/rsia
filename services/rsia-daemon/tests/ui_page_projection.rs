@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The pure `session.ui_page` projection and paging contract (spec 60.0 §5).
 
 use std::collections::BTreeSet;

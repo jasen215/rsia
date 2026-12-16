@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Terminal restore guard: idempotent, drop-driven, panic-safe.
 
 use rsia_tui::RestoreGuard;

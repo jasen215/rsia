@@ -518,11 +518,7 @@ mod tests {
             let workspace = registry
                 .register_workspace(RegisterWorkspace {
                     path: root.clone(),
-                    to: None,
-                    id: None,
                     name: None,
-                    mode: Some(RootMode::Rw),
-                    trust: Some(WorkspaceTrust::Untrusted),
                 })
                 .expect("the workspace registers");
             let session = registry

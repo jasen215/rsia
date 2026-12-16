@@ -14,9 +14,7 @@ use rsia_protocol::{
     AgentId, Event, EventId, MessageId, PresetId, SessionEvent, SessionHeader, SessionId,
     Timestamp, TurnEndReason, TurnId, WorkspaceId,
 };
-use rsia_storage::registry::{
-    Clock, RegisterWorkspace, Registry, RegistryService, UpdateWorkspace,
-};
+use rsia_storage::registry::{Clock, RegisterWorkspace, Registry, RegistryService};
 use rsia_storage::{JsonlEventStore, SqliteIndex};
 
 const BASE: i64 = 1_793_232_000_000;
@@ -75,11 +73,7 @@ fn base() -> Base {
     let workspace = service
         .register_workspace(RegisterWorkspace {
             path: project.path().to_path_buf(),
-            to: None,
-            id: None,
             name: None,
-            mode: None,
-            trust: None,
         })
         .expect("workspace");
     let resolved = service
@@ -385,7 +379,7 @@ pub fn delete_workspace_generation(f: &Fixture, generation: u64) {
 }
 
 /// Advance the live workspace generation so reconcile no longer rewrites the
-/// generation a fixture session pinned.
+/// Bump the workspace generation directly via `ensure_generation_for`.
 pub fn bump_workspace_generation(f: &Fixture) {
     use rsia_protocol::RootMode;
     let current = f
@@ -402,15 +396,8 @@ pub fn bump_workspace_generation(f: &Fixture) {
             };
             root
         })
-        .collect();
+        .collect::<Vec<_>>();
     f.service
-        .update_workspace(UpdateWorkspace {
-            id: f.workspace.clone(),
-            expected_generation: Some(current.generation),
-            name: None,
-            roots: Some(roots),
-            default_agent_id: None,
-            trust: None,
-        })
+        .ensure_generation_for(f.workspace.clone(), &roots, f.service.now())
         .expect("bump workspace generation");
 }

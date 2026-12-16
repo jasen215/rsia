@@ -40,15 +40,17 @@ pub mod skills;
 pub mod status;
 pub mod stream;
 pub mod tool_step;
+pub mod trust;
 pub mod tui;
 mod user_input;
 pub mod workspace;
+pub mod write_auth;
 
 pub use agent_drafts::soul_draft;
 pub use client::{connect_one_shot, connect_options};
 pub use envelope::{CliError, Ndjson, failure_envelope, success_envelope, write_json};
 pub use lock::{LockView, read_lock};
-pub use output::{WorkspaceRow, render_list, render_view, row_of, status_of, update_params};
+pub use output::{WorkspaceRow, render_list, render_view, row_of, status_of};
 pub use status::StatusData;
 pub use workspace::run;
 

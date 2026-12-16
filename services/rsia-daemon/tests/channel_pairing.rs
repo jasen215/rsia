@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Pairing issuance, approval, lockout, and pending cap (spec 110 §4.3).
 //!
 //! Every test drives the real `PairingService` over an in-memory index with an
@@ -7,6 +8,7 @@
 
 #![cfg(unix)]
 
+use rsia_protocol::RootMode;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -23,8 +25,8 @@ use rsia_daemon::channel::shared_dir::validate_shared_dir;
 use rsia_daemon::channel::shared_dir::{WorkspaceRoots, WorkspaceRootsProvider};
 use rsia_protocol::{
     AgentId, BindingStatus, BotId, ChannelId, ConversationKey, DomainError, ErrorCode,
-    GroupToolProfile, MemberRole, MemberState, MemoryInjection, PairingId, PeerId, RootMode,
-    TargetKind, Timestamp, WorkspaceId,
+    GroupToolProfile, MemberRole, MemberState, MemoryInjection, PairingId, PeerId, TargetKind,
+    Timestamp, WorkspaceId,
 };
 use rsia_storage::SqliteIndex;
 use rsia_storage::channel::{

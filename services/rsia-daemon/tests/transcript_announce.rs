@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Live stream continuity and replay completeness (spec 60.8 AC-1, §3.1-§3.6).
 
 use std::sync::Arc;

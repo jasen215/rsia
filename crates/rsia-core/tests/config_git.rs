@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Operator SSH git remotes: loading, cross-validation, and digest (spec 258).
 
 use std::collections::BTreeMap;

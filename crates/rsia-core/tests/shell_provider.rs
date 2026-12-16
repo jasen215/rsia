@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `shell.exec` provider tests (spec 52 §3-4).
 
 mod support;

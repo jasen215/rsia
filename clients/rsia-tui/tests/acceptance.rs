@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Headless acceptance for the p60.0 TUI contract.
 //!
 //! Every frame goes through `render_buffer`, directly or through

@@ -549,13 +549,12 @@ fn create_target(
         .registry
         .register_workspace(RegisterWorkspace {
             path: root.path().to_path_buf(),
-            to: None,
-            id: None,
             name: None,
-            mode: Some(rsia_protocol::RootMode::Rw),
-            trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
         })
         .expect("the fixture workspace");
+    base.registry
+        .set_workspace_trust(&workspace.id, rsia_protocol::WorkspaceTrust::Trusted)
+        .expect("trust");
     ((agent, workspace.id), root)
 }
 
@@ -569,13 +568,12 @@ fn create_workspace(base: &Fixture) -> (WorkspaceId, tempfile::TempDir) {
         .registry
         .register_workspace(RegisterWorkspace {
             path: root.path().to_path_buf(),
-            to: None,
-            id: None,
             name: None,
-            mode: Some(rsia_protocol::RootMode::Rw),
-            trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
         })
         .expect("the second workspace");
+    base.registry
+        .set_workspace_trust(&workspace.id, rsia_protocol::WorkspaceTrust::Trusted)
+        .expect("trust");
     (workspace.id, root)
 }
 

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Startup recovery, misfire classification, and bounded catch-up.
 
 use std::time::Duration;

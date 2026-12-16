@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `provider.test` semantics (spec 32 rule 25; AC-7, AC-21).
 
 use std::sync::Arc;

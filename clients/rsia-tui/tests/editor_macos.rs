@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Composer macOS editing chords and click-to-caret (spec 60.14).
 
 mod support;

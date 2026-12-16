@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `turn.start` at the method layer (spec 38 §4 rule 1, AC-2, AC-9, AC-17).
 //!
 //! The fixture lives in `support::method_fixture` and builds the same real data

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! First-page prefetch and Alt+P history paging (spec 60.8 §3.8).
 
 mod support;

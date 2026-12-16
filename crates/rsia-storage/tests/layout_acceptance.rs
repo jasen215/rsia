@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The acceptance suite for feature 19: one test per acceptance criterion.
 //!
 //! Each test restates a line of spec 19 §7 rather than a unit of the

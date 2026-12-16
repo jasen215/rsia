@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Transcript node rendering: semantic nodes become ratatui lines.
 
 mod support;

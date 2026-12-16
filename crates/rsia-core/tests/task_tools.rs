@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! 87.2 tool surface, role visibility, and policy hash (spec 87.2 §3.4, §3.9).
 
 use std::collections::BTreeSet;

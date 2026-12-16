@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_protocol::methods::{LogRecordParams, validate_params};
 use rsia_protocol::{ErrorCode, Level, LogId, LogRecordInput, LogSource, TraceId};
 

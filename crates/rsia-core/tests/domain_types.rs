@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The registry domain types serialize with the frozen wire spellings
 //! (spec 26 §3, plan Task 1).
 

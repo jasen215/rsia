@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Manager commands, status, stop, and uninstall under injected seams.
 
 #![cfg(unix)]

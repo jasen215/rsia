@@ -1,9 +1,11 @@
+#![allow(dead_code, unused_imports)]
 //! Per-turn tooling construction (spec 44.1 §3.2).
 //!
 //! Every test builds the real `TurnBuild` the fixture produces and constructs a
 //! `TurnTooling` over a real in-memory index, approval hub, and sandbox
 //! service, so the assertions cover the frozen set the model actually sees.
 
+use rsia_protocol::RootMode;
 pub mod support;
 
 use std::sync::Arc;
@@ -33,7 +35,7 @@ use rsia_daemon::{McpHost, MemoryStore, TodoWriteStore, WorkspaceLeases};
 use rsia_extension::{Capability, ModuleId, ToolCall, ToolError, ToolId, ToolSource, ToolSpec};
 use rsia_protocol::{
     ApprovalDecidedPayload, ApprovalPolicy, ApprovalRequestedPayload, BotId, ChannelId,
-    ConversationKey, ErrorCode, PeerId, RootMode, SessionEvent, TargetKind, Timestamp, ToolCallId,
+    ConversationKey, ErrorCode, PeerId, SessionEvent, TargetKind, Timestamp, ToolCallId,
 };
 use serde_json::{Value, json};
 use support::turn_fixture::{TurnFixture, default_input, empty_deployment};

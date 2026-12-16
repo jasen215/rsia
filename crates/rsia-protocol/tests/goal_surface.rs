@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_protocol::{
     CUSTOM_KIND_WHITELIST, GOAL_UPDATED_KIND, Goal, GoalId, GoalStatus, Method, MethodKind,
 };

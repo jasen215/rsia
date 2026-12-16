@@ -271,6 +271,8 @@ pub(crate) fn validate(command: &Command) -> Result<(), UsageError> {
         // Each deferred subtree and `permissions` resolved (or pre-scanned) its
         // own refusals before this point.
         Command::Workspace(_)
+        | Command::Trust(_)
+        | Command::WriteAuth(_)
         | Command::Agent(_)
         | Command::Channel { .. }
         | Command::Cron { .. }

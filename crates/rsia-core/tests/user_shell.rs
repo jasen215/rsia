@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Spec 147 execution kernel: a user shell command shares the `shell.exec`
 //! path but produces an outcome, not a tool result.
 

@@ -1,12 +1,15 @@
-//! Parsing for `rsia workspace ...` (spec 40 §4).
+#![allow(dead_code, unused_imports)]
+//! Parsing for `rsia workspace`, `rsia trust`, and `rsia write-auth` (spec 40 §4, spec 280).
+
+use rsia_protocol::RootMode;
 
 use std::path::{Path, PathBuf};
 
 use rsia_cli::cli::{
     AuthorizationLifetimeArg, Command, GlobalArgs, OutputFlags, OutputMode, ProviderCommand,
-    WorkspaceCommand, parse_args, parse_mode,
+    TrustCommand, WorkspaceCommand, WriteAuthCommand, parse_args, parse_mode,
 };
-use rsia_protocol::{RootMode, WorkspaceTrust};
+use rsia_protocol::WorkspaceTrust;
 
 fn parse(line: &str) -> Result<Command, rsia_cli::cli::UsageError> {
     parse_args(line.split_whitespace().map(str::to_string))
@@ -40,42 +43,163 @@ fn parses_every_workspace_subcommand() {
         parse("workspace add /w/proj"),
         Ok(Command::Workspace(WorkspaceCommand::Add {
             path,
-            mode: None,
+            name: None,
             ..
         })) if path == Path::new("/w/proj")
     ));
     assert!(matches!(
-        parse("workspace update proj --mode ro --default-agent agent-a"),
-        Ok(Command::Workspace(WorkspaceCommand::Update {
-            mode: Some(RootMode::Ro),
+        parse("workspace add /w/proj --name my-project"),
+        Ok(Command::Workspace(WorkspaceCommand::Add {
+            path,
+            name: Some(name),
             ..
-        }))
+        })) if path == Path::new("/w/proj") && name == "my-project"
     ));
     assert!(matches!(
         parse("workspace remove proj"),
-        Ok(Command::Workspace(WorkspaceCommand::Remove { .. }))
+        Ok(Command::Workspace(WorkspaceCommand::Remove { handle, .. })) if handle == "proj"
     ));
     assert!(matches!(
         parse("workspace reorder proj other"),
         Ok(Command::Workspace(WorkspaceCommand::Reorder { handles, .. })) if handles == ["proj", "other"]
     ));
     assert!(matches!(
-        parse("workspace name proj renamed"),
-        Ok(Command::Workspace(WorkspaceCommand::Name { .. }))
+        parse("workspace rename proj renamed"),
+        Ok(Command::Workspace(WorkspaceCommand::Rename { handle, new_name, .. }))
+            if handle == "proj" && new_name == "renamed"
     ));
 }
 
 #[test]
-fn parses_workspace_add_id_and_rejects_it_with_to() {
+fn removed_workspace_subcommands_and_add_flags_exit_2_with_replacement_hints() {
+    let cases = [
+        ("workspace update proj --mode ro", "workspace rename"),
+        ("workspace authorize proj --for session", "write-auth grant"),
+        ("workspace write-authorization proj", "write-auth status"),
+        ("workspace revoke-write proj", "write-auth revoke"),
+        ("workspace add /w/proj --to other", "--add-dir"),
+        ("workspace add /w/proj --id my-project", "--name"),
+        ("workspace add /w/proj --mode ro", "--add-dir"),
+        ("workspace add /w/proj --trust trusted", "rsia trust"),
+    ];
+    for (line, expected_hint) in cases {
+        let error = parse(line).unwrap_err();
+        assert_eq!(error.exit_code(), 2, "{line}");
+        assert!(
+            error.to_string().contains(expected_hint),
+            "{line} -> {error}"
+        );
+    }
+}
+
+#[test]
+fn workspace_help_lists_only_five_subcommands() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rsia"))
+        .args(["workspace", "--help"])
+        .output()
+        .expect("spawn rsia");
+    assert_eq!(output.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&output.stdout);
+    for expected in ["list", "add", "remove", "reorder", "rename"] {
+        assert!(text.contains(expected), "missing {expected} in:\n{text}");
+    }
+    for removed in ["update", "authorize", "write-authorization", "revoke-write"] {
+        assert!(!text.contains(removed), "unexpected {removed} in:\n{text}");
+    }
+}
+
+#[test]
+fn parses_trust_commands_and_default_status() {
     assert!(matches!(
-        parse("workspace add /w/proj --id my-project"),
-        Ok(Command::Workspace(WorkspaceCommand::Add {
-            id: Some(id),
-            ..
-        })) if id == "my-project"
+        parse("trust"),
+        Ok(Command::Trust(TrustCommand::Status { handle: None, .. }))
     ));
-    let error = parse("workspace add /w/proj --id my-project --to other").expect_err("exclusive");
-    assert!(error.to_string().contains("mutually exclusive"));
+    assert!(matches!(
+        parse("trust /w/proj"),
+        Ok(Command::Trust(TrustCommand::Status { handle: Some(h), .. })) if h == "/w/proj"
+    ));
+    assert!(matches!(
+        parse("trust status proj --json"),
+        Ok(Command::Trust(TrustCommand::Status {
+            handle: Some(h),
+            json: true,
+            ..
+        })) if h == "proj"
+    ));
+    assert!(matches!(
+        parse("trust trusted /w/proj"),
+        Ok(Command::Trust(TrustCommand::Set {
+            trust: WorkspaceTrust::Trusted,
+            handle: Some(h),
+            ..
+        })) if h == "/w/proj"
+    ));
+    assert!(matches!(
+        parse("trust untrusted proj"),
+        Ok(Command::Trust(TrustCommand::Set {
+            trust: WorkspaceTrust::Untrusted,
+            handle: Some(h),
+            ..
+        })) if h == "proj"
+    ));
+    assert_eq!(parse("trust status a b").unwrap_err().exit_code(), 2);
+}
+
+#[test]
+fn parses_write_auth_commands_and_preserves_lifetime_rules() {
+    assert!(matches!(
+        parse("write-auth grant proj --for session"),
+        Ok(Command::WriteAuth(WriteAuthCommand::Grant {
+            handle: Some(h),
+            lifetime: AuthorizationLifetimeArg::Session,
+            expires_in_seconds: None,
+            session: None,
+            ..
+        })) if h == "proj"
+    ));
+    assert!(matches!(
+        parse("write-auth grant proj --for workspace"),
+        Ok(Command::WriteAuth(WriteAuthCommand::Grant {
+            lifetime: AuthorizationLifetimeArg::Workspace,
+            expires_in_seconds: Some(604_800),
+            ..
+        }))
+    ));
+    assert!(matches!(
+        parse("write-auth grant proj --for workspace --expires-in 30d"),
+        Ok(Command::WriteAuth(WriteAuthCommand::Grant {
+            expires_in_seconds: Some(2_592_000),
+            ..
+        }))
+    ));
+    assert!(matches!(
+        parse("write-auth status proj --session 01JCE7Y8Z6QK4M2N8V3T5B9X1B"),
+        Ok(Command::WriteAuth(WriteAuthCommand::Status {
+            handle: Some(h),
+            session: Some(s),
+            ..
+        })) if h == "proj" && s == "01JCE7Y8Z6QK4M2N8V3T5B9X1B"
+    ));
+    assert!(matches!(
+        parse("write-auth revoke proj"),
+        Ok(Command::WriteAuth(WriteAuthCommand::Revoke {
+            handle: Some(h),
+            session: None,
+            ..
+        })) if h == "proj"
+    ));
+    let conflict =
+        parse("write-auth grant proj --for workspace --session 01JCE7Y8Z6QK4M2N8V3T5B9X1B")
+            .unwrap_err();
+    assert_eq!(conflict.exit_code(), 2);
+    assert!(
+        conflict
+            .to_string()
+            .contains("--session is only valid with --for session")
+    );
+    assert!(parse("write-auth grant proj --for workspace --expires-in 0").is_err());
+    assert!(parse("write-auth grant proj --for workspace --expires-in 31d").is_err());
+    assert!(parse("write-auth grant proj --for session --expires-in 1d").is_err());
 }
 
 #[test]
@@ -92,8 +216,8 @@ fn rejects_socket_and_root_together() {
 }
 
 #[test]
-fn requires_both_name_arguments() {
-    assert_eq!(parse("workspace name proj").unwrap_err().exit_code(), 2);
+fn requires_both_rename_arguments() {
+    assert_eq!(parse("workspace rename proj").unwrap_err().exit_code(), 2);
 }
 
 #[test]
@@ -129,13 +253,7 @@ fn root_selects_the_socket_under_it() {
 }
 
 #[test]
-fn update_and_delete_reject_repeated_flags() {
-    assert_eq!(
-        parse("workspace update proj --mode ro --mode rw")
-            .unwrap_err()
-            .exit_code(),
-        2
-    );
+fn rejects_repeated_flags_and_empty_reorder() {
     assert_eq!(
         parse("workspace list --current --current")
             .unwrap_err()
@@ -143,231 +261,4 @@ fn update_and_delete_reject_repeated_flags() {
         2
     );
     assert_eq!(parse("workspace reorder").unwrap_err().exit_code(), 2);
-}
-
-#[test]
-fn update_separates_the_workspace_root_from_the_data_root() {
-    assert!(matches!(
-        parse("workspace update proj --workspace-root /w/proj"),
-        Ok(Command::Workspace(WorkspaceCommand::Update {
-            workspace_root: Some(path),
-            connection: GlobalArgs { root: None, .. },
-            ..
-        })) if path == Path::new("/w/proj")
-    ));
-    assert!(matches!(
-        parse("workspace update proj --root /srv/rsia"),
-        Ok(Command::Workspace(WorkspaceCommand::Update {
-            workspace_root: None,
-            connection: GlobalArgs { root: Some(root), .. },
-            ..
-        })) if root == Path::new("/srv/rsia")
-    ));
-}
-
-#[test]
-fn update_accepts_both_roots_in_one_line() {
-    assert!(matches!(
-        parse("workspace update proj --workspace-root /w/proj --root /srv/rsia"),
-        Ok(Command::Workspace(WorkspaceCommand::Update {
-            workspace_root: Some(workspace_root),
-            connection: GlobalArgs { root: Some(data_root), .. },
-            ..
-        })) if workspace_root == Path::new("/w/proj")
-            && data_root == Path::new("/srv/rsia")
-    ));
-}
-
-#[test]
-fn a_repeated_workspace_root_is_a_usage_error() {
-    assert_eq!(
-        parse("workspace update proj --workspace-root /a --workspace-root /b")
-            .unwrap_err()
-            .exit_code(),
-        2
-    );
-}
-
-#[test]
-fn parses_workspace_trust_and_rejects_a_bad_value() {
-    assert!(matches!(
-        parse("workspace add /w/proj --trust trusted"),
-        Ok(Command::Workspace(WorkspaceCommand::Add {
-            trust: Some(WorkspaceTrust::Trusted),
-            ..
-        }))
-    ));
-    assert!(matches!(
-        parse("workspace update proj --trust untrusted"),
-        Ok(Command::Workspace(WorkspaceCommand::Update {
-            trust: Some(WorkspaceTrust::Untrusted),
-            ..
-        }))
-    ));
-    assert_eq!(
-        parse("workspace update proj --trust maybe")
-            .expect_err("bad trust")
-            .exit_code(),
-        2
-    );
-    assert!(parse("workspace update proj --trust trusted --trust untrusted").is_err());
-}
-
-#[test]
-fn authorize_parses_session_and_workspace_lifetimes() {
-    assert!(matches!(
-        parse("workspace authorize proj --for session"),
-        Ok(Command::Workspace(WorkspaceCommand::Authorize {
-            handle,
-            lifetime: AuthorizationLifetimeArg::Session,
-            expires_in_seconds: None,
-            session: None,
-            ..
-        })) if handle == "proj"
-    ));
-    assert!(matches!(
-        parse("workspace authorize proj --for workspace --expires-in 1d"),
-        Ok(Command::Workspace(WorkspaceCommand::Authorize {
-            lifetime: AuthorizationLifetimeArg::Workspace,
-            expires_in_seconds: Some(86_400),
-            ..
-        }))
-    ));
-    assert!(matches!(
-        parse("workspace authorize proj --for workspace --expires-in 12h"),
-        Ok(Command::Workspace(WorkspaceCommand::Authorize {
-            expires_in_seconds: Some(43_200),
-            ..
-        }))
-    ));
-    assert!(matches!(
-        parse("workspace authorize proj --for workspace --expires-in 30m"),
-        Ok(Command::Workspace(WorkspaceCommand::Authorize {
-            expires_in_seconds: Some(1_800),
-            ..
-        }))
-    ));
-    assert!(matches!(
-        parse("workspace authorize proj --for workspace --expires-in 90"),
-        Ok(Command::Workspace(WorkspaceCommand::Authorize {
-            expires_in_seconds: Some(90),
-            ..
-        }))
-    ));
-    assert!(matches!(
-        parse("workspace authorize proj --for workspace --expires-in 30d"),
-        Ok(Command::Workspace(WorkspaceCommand::Authorize {
-            expires_in_seconds: Some(2_592_000),
-            ..
-        }))
-    ));
-    // A workspace grant without --expires-in defaults to seven days.
-    assert!(matches!(
-        parse("workspace authorize proj --for workspace"),
-        Ok(Command::Workspace(WorkspaceCommand::Authorize {
-            expires_in_seconds: Some(604_800),
-            ..
-        }))
-    ));
-    assert!(matches!(
-        parse("workspace authorize proj --for session --session 01JCE7Y8Z6QK4M2N8V3T5B9X1B"),
-        Ok(Command::Workspace(WorkspaceCommand::Authorize {
-            lifetime: AuthorizationLifetimeArg::Session,
-            session: Some(session),
-            ..
-        })) if session == "01JCE7Y8Z6QK4M2N8V3T5B9X1B"
-    ));
-}
-
-#[test]
-fn authorize_requires_a_known_for_value() {
-    // `--for` is a clap `value_enum`: a missing or unknown value, and a
-    // differently-cased one, fail in clap before the converter runs.
-    for args in [
-        &["workspace", "authorize", "proj"][..],
-        &["workspace", "authorize", "proj", "--for", "sometimes"][..],
-        &["workspace", "authorize", "proj", "--for", "SESSION"][..],
-    ] {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rsia"))
-            .args(args)
-            .output()
-            .expect("spawn rsia");
-        assert_eq!(output.status.code(), Some(2), "{args:?}");
-        assert!(output.stdout.is_empty(), "{args:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).starts_with("error: "),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    // The declared values are listed by `--help`.
-    let help = std::process::Command::new(env!("CARGO_BIN_EXE_rsia"))
-        .args(["workspace", "authorize", "--help"])
-        .output()
-        .expect("spawn rsia");
-    assert_eq!(help.status.code(), Some(0));
-    let text = String::from_utf8_lossy(&help.stdout);
-    assert!(text.contains("Possible values:"), "{text}");
-    assert!(text.contains("session"), "{text}");
-    assert!(text.contains("workspace"), "{text}");
-}
-
-#[test]
-fn authorize_rejects_session_with_a_workspace_grant() {
-    let error =
-        parse("workspace authorize proj --for workspace --session 01JCE7Y8Z6QK4M2N8V3T5B9X1B")
-            .expect_err("--session does not apply to a workspace grant");
-    assert_eq!(error.exit_code(), 2);
-    assert!(
-        error
-            .to_string()
-            .contains("--session is only valid with --for session"),
-        "{error}"
-    );
-}
-
-#[test]
-fn authorize_rejects_an_unbounded_expiry() {
-    // Zero and anything over thirty days are refused.
-    assert!(parse("workspace authorize proj --for workspace --expires-in 0").is_err());
-    assert!(parse("workspace authorize proj --for workspace --expires-in 31d").is_err());
-    assert!(parse("workspace authorize proj --for workspace --expires-in -1").is_err());
-    assert!(parse("workspace authorize proj --for workspace --expires-in soon").is_err());
-    // A session grant never carries an expiry.
-    assert!(parse("workspace authorize proj --for session --expires-in 1d").is_err());
-    // The handle is required.
-    assert!(parse("workspace authorize --for workspace").is_err());
-}
-
-#[test]
-fn write_authorization_and_revoke_write_parse_their_session_flag() {
-    assert!(matches!(
-        parse("workspace write-authorization proj"),
-        Ok(Command::Workspace(WorkspaceCommand::WriteAuthorization {
-            handle,
-            session: None,
-            ..
-        })) if handle == "proj"
-    ));
-    assert!(matches!(
-        parse("workspace write-authorization proj --session 01JCE7Y8Z6QK4M2N8V3T5B9X1B"),
-        Ok(Command::Workspace(WorkspaceCommand::WriteAuthorization {
-            session: Some(session),
-            ..
-        })) if session == "01JCE7Y8Z6QK4M2N8V3T5B9X1B"
-    ));
-    assert!(matches!(
-        parse("workspace revoke-write proj"),
-        Ok(Command::Workspace(WorkspaceCommand::RevokeWrite {
-            handle,
-            session: None,
-            ..
-        })) if handle == "proj"
-    ));
-    assert_eq!(
-        parse("workspace revoke-write proj --session not-a-session")
-            .unwrap_err()
-            .exit_code(),
-        2
-    );
 }

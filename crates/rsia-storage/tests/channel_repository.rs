@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The channel repository: migration 0008 and the seven-table read/write seam.
 
 use rsia_protocol::{

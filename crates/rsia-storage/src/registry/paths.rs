@@ -39,6 +39,7 @@ pub(crate) fn normalize_root(path: &Path) -> Result<PathBuf, RegistryError> {
 /// Whether one root contains the other, compared by path components (never by
 /// string prefix). Case is folded on the platform families spec 26 §3.2 rule 3
 /// calls case-insensitive (Windows, macOS); Linux stays case-sensitive.
+#[allow(dead_code)]
 pub(crate) fn roots_overlap(a: &Path, b: &Path) -> bool {
     component_prefix(a, b) || component_prefix(b, a)
 }

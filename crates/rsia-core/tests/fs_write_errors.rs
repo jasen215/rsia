@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Wire shapes of write/edit outcomes and normalized write failures (spec 50 §5).
 
 use rsia_core::tools::fs::{FsError, WriteOperation, WriteOutcome};

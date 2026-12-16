@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia daemon run|start|restart|stop|gc` (spec 42, spec 185, spec 194).
 
 #![cfg(unix)]

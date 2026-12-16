@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_protocol::{
     AgentId, DEFAULT_PAGE_LIMIT, DEFAULT_SCROLL_WINDOW, ErrorCode, HitSurface, MAX_PAGE_LIMIT,
     MAX_READ_HEAD_TAIL, MAX_SCROLL_WINDOW, MessageId, MessageRole, SearchHit, SearchMode,

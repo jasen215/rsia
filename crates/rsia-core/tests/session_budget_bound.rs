@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p59.1 AC-10: one call may overshoot, but the overshoot is bounded.
 //!
 //! The Session budget is checked at the four turn checkpoints, never mid-stream

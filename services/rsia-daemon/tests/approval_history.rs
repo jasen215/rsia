@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! End-to-end approval history acceptance (spec 45.8 §7).
 
 #![cfg(unix)]

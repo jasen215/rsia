@@ -20,9 +20,11 @@ mod entry;
 mod global;
 mod goal;
 mod tree;
+mod trust;
 mod validate;
 mod value;
 mod workspace;
+mod write_auth;
 
 use std::fmt;
 
@@ -43,7 +45,9 @@ pub use cron::{CronAddOptions, CronCommand, CronEditOptions};
 pub use entry::parse_args;
 pub use global::{ApprovalPolicy, GlobalArgs, OutputFlags, OutputMode, default_for_tty};
 pub use goal::GoalCommand;
-pub use workspace::{AuthorizationLifetimeArg, WorkspaceCommand};
+pub use trust::TrustCommand;
+pub use workspace::WorkspaceCommand;
+pub use write_auth::{AuthorizationLifetimeArg, WriteAuthCommand};
 
 /// A command line the CLI cannot parse.
 #[derive(Debug, Clone, PartialEq, Eq)]

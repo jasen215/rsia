@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Wrapper-profile options: a profile basename whose install path does not
 //! verify (spec 142 §3.3).
 

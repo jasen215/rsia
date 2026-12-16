@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! A startup failure must reach the caller as an error, so the terminal can be
 //! restored before the CLI prints the reason (spec 60, spec 185 regression).
 

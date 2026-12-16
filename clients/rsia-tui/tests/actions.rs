@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The TUI keymap boundary: crossterm events to chords to actions, and the
 //! view-only actions they drive.
 

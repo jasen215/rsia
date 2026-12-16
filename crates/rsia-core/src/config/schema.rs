@@ -828,6 +828,9 @@ pub struct AgentConfig {
     pub workspace_mode: WorkspaceMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_workspace_id: Option<WorkspaceId>,
+    /// Direct directory binding; mutually exclusive with the legacy id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_workspace: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_preset_id: Option<PresetId>,
     #[serde(default)]

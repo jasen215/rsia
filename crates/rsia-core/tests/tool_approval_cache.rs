@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p45 acceptance for the approval key and the session-scoped cache
 //! (spec 45 §4).
 

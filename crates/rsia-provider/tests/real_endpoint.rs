@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! One real endpoint probe, run outside the network sandbox (spec 32 AC-2).
 
 use std::sync::Arc;

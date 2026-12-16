@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p45 acceptance for the execution deadline, partial output, cancellation,
 //! and late-result handling (spec 45 §5): an extension that ignores cancel
 //! still times out at the deadline, cancellation during execution is not an

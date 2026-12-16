@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_storage::blob::BlobStore;
 use rsia_storage::paths::{DataPaths, Overrides, Platform, PlatformEnv, resolve_with};
 

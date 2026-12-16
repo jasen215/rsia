@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Streaming hash and whole-file read for `fs.write` / `fs.edit` (spec 50 §3.3).
 
 use std::sync::atomic::{AtomicUsize, Ordering};

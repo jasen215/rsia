@@ -158,6 +158,7 @@ impl RegistryService {
     }
 
     /// Whether an agent row exists.
+    #[allow(dead_code)]
     pub(crate) fn agent_exists(&self, id: AgentId) -> Result<bool, RegistryError> {
         self.row_exists("agents", &id.to_string())
     }

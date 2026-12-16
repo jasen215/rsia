@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The read-only pending approval projection `session.ui_page` uses (spec 60.0).
 
 mod support;

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Types, errors, and the `shell.exec` spec (spec 52 §3, §5).
 
 mod support;

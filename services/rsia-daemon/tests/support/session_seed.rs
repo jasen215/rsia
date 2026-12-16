@@ -21,13 +21,12 @@ pub fn seed_bound_session_without_row(paths: &DataPaths) -> SessionId {
     let workspace = service
         .register_workspace(RegisterWorkspace {
             path: project.path().to_path_buf(),
-            to: None,
-            id: None,
             name: None,
-            mode: None,
-            trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
         })
         .expect("workspace");
+    service
+        .set_workspace_trust(&workspace.id, rsia_protocol::WorkspaceTrust::Trusted)
+        .expect("trust");
     let created = service
         .create_session(CreateSession {
             agent_id: agent,

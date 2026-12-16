@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The bounded local queue and cooperative batching (spec 60).
 
 use rsia_protocol::{EventId, SessionId, Timestamp};

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Workspace write authorization at the resolution boundary (spec 250 §4.3).
 //!
 //! The daemon gate produces a `workspace_write_authorization` approval context.

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p37 acceptance sweep for the frozen payload and blob verification
 //! (spec 37 §3 rules 1 and 4).
 //!

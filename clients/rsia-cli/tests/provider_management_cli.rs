@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia provider list` (spec 143 §4.1) and `rsia provider default` (spec 143
 //! §4.2).
 //!

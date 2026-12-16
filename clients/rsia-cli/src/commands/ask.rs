@@ -3,7 +3,6 @@
 use std::collections::BTreeSet;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
 use rsia_client::attachment::{PreparedAttachment, prepare_path};
 use rsia_protocol::attachment::MAX_TURN_ATTACHMENT_BYTES;
@@ -15,9 +14,7 @@ use rsia_protocol::{
 use serde_json::{Value, json};
 
 use crate::cli::{ApprovalPolicy, GlobalArgs, OutputMode, environment_workspace};
-use crate::workspace::{
-    Catalog, Profile, ResolutionError, ResolutionInput, RootWarnings, WorkspaceResolution, resolve,
-};
+use crate::workspace::{Catalog, Profile, ResolutionError, ResolutionInput, resolve};
 
 use super::approval::ApprovalGate;
 use super::client::connect_one_shot;
@@ -25,8 +22,6 @@ use super::diagnostics::Diagnostics;
 use super::stream::{Interrupts, TurnOutcome, exit_code_for_turn, open_stream, wait_turn};
 use super::tool_step::ToolSteps;
 use super::{CliError, Ndjson, failure_envelope, success_envelope, write_json};
-
-static ROOT_WARNINGS: LazyLock<RootWarnings> = LazyLock::new(RootWarnings::default);
 
 /// Build the `session.create` params both `ask` and `chat` send.
 pub(crate) fn session_create_params(
@@ -330,7 +325,7 @@ pub(crate) fn resolve_context(
         .data_root()
         .map_err(|error| CliError::Io(error.to_string()))?;
 
-    let catalog = Catalog::load(&root).map_err(|error| CliError::Io(error.to_string()))?;
+    let catalog = Catalog::load(&root).unwrap_or_default();
     let profile = Profile::load(&root, None).map_err(CliError::from)?;
     let cwd = std::env::current_dir().map_err(|error| CliError::Io(error.to_string()))?;
     let cwd = std::fs::canonicalize(&cwd).map_err(|error| {
@@ -382,31 +377,12 @@ pub(crate) fn resolve_context(
     })
 }
 
-/// Resolve the current Workspace, mapping each outcome to its documented exit
-/// behaviour (spec 40 §5).
+/// Resolve the current Workspace, mapping resolution failures to [`CliError`].
 fn resolve_workspace(
     input: &ResolutionInput<'_>,
     catalog: &Catalog,
 ) -> Result<Option<WorkspaceId>, CliError> {
     match resolve(input, catalog) {
-        Ok(WorkspaceResolution::RootMissing { id, path }) => {
-            if ROOT_WARNINGS.warn_once(&id) {
-                eprintln!(
-                    "workspace root {} is missing; run `rsia workspace add {}`",
-                    path.display(),
-                    path.display()
-                );
-            }
-            Ok(Some(id))
-        }
-        Ok(WorkspaceResolution::Ephemeral(ephemeral)) => {
-            eprintln!(
-                "workspace not listed; using ephemeral workspace at {} (run `rsia workspace add {}` to list it)",
-                ephemeral.primary_root.display(),
-                ephemeral.primary_root.display()
-            );
-            Ok(None)
-        }
         Ok(resolution) => resolution
             .id()
             .map(Some)

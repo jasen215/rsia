@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Terminal lifecycle: restore once on drop, panic, and process exit.
 //!
 //! Restore hooks are process-global, so the two hook tests serialise on a

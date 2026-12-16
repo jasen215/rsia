@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `credential.put|delete|status` over the daemon (spec 33.6).
 //!
 //! Every case runs against the scriptable fake daemon. No test touches a real

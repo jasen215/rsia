@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `fs.write` execution and post-write bookkeeping (spec 50 §4).
 //!
 //! The tests drive the executor end to end against a temporary workspace: path

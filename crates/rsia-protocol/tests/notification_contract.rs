@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_protocol::{
     Accept, AgentId, EventId, NotificationEnvelope, NotificationInbox, NotificationScope,
     SessionId, Timestamp,

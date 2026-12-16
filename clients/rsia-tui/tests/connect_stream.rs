@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Connect-stream regressions: the fallback attach, connection and replay
 //! notes, manual reconnect, and the submit path.
 //!

@@ -355,6 +355,7 @@ pub struct DeploymentAgentView {
     pub workspace_mode: AgentWorkspaceMode,
     /// `default_workspace_id`, if any.
     pub default_workspace_id: Option<WorkspaceId>,
+    pub default_workspace: Option<std::path::PathBuf>,
     /// `default_preset_id`, if any.
     pub default_preset_id: Option<PresetId>,
     /// `allowed_preset_ids`, in file order.
@@ -601,6 +602,7 @@ struct RawAgent {
     name: Option<String>,
     workspace_mode: Option<AgentWorkspaceMode>,
     default_workspace_id: Option<WorkspaceId>,
+    default_workspace: Option<std::path::PathBuf>,
     default_preset_id: Option<PresetId>,
     allowed_preset_ids: Vec<PresetId>,
     security_profile: Option<String>,
@@ -617,6 +619,7 @@ impl RawAgent {
             name,
             workspace_mode: self.workspace_mode.unwrap_or_default(),
             default_workspace_id: self.default_workspace_id,
+            default_workspace: self.default_workspace,
             default_preset_id: self.default_preset_id,
             allowed_preset_ids: self.allowed_preset_ids,
             security_profile: self.security_profile,

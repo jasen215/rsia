@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Bottom bar, the activity strip, the todos panel, and the approval modal.
 
 mod support;

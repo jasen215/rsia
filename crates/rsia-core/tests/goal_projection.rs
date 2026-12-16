@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::goal::{
     Admission, AdmissionSkip, GOAL_ROUND_MESSAGE, GOAL_ROUND_PRODUCER, GoalUpdate, commit_round,
     decide_admission, decode_goal_update, goal_cleared_payload, goal_updated_payload,

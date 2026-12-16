@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::config::{
     SecretSource, channel_account, channel_entry_id, is_valid_env_name, is_valid_provider_id,
 };

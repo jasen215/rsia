@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! 87.2 parent delegation: `task.delegate` dispatch, concurrency, limits, and
 //! the three lease/write cases (spec 87.2 §3.1, §3.3, §3.6, §3.7; AC-10,
 //! AC-11, AC-15, AC-20, AC-21, AC-22).

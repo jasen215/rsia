@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p59 §3/§5: the daemon Session meter, its idempotent fold, and its rebuild.
 
 use std::sync::Arc;

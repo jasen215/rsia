@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Discovered-remote push execution against a local sshd (spec 264 §5-§8).
 //!
 //! The fixture starts a real `sshd`; the discovered SSH command is a small

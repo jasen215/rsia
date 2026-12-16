@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The pinned-hash read used by the startup import (spec 27.2 §3.1 rule 5):
 //! a session's preset generation stays readable after it is no longer active.
 

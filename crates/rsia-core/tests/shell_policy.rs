@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Policy evaluation tests (spec 52 rules 1-5, 9-10, 13-15).
 
 mod support;

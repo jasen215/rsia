@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Acceptance for MCP OAuth: AC-1 through AC-10.
 //!
 //! Every scenario drives the public `McpHost` against the fake authorization

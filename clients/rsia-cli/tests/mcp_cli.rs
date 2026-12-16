@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia mcp login`: parse the command and drive one manual login against a
 //! scripted daemon.
 

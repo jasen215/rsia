@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! 87.2 one child turn (spec 87.2 §3.1, §3.5; AC-3, AC-8, AC-9, AC-12, AC-18).
 //!
 //! Every test drives the real `run_job` over a real data root: the parent and

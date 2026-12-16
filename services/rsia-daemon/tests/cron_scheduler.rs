@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The scheduler tick: claim, lanes, settlement, backoff, and force-run.
 
 pub mod support;

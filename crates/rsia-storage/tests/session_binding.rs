@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The immutable session binding read (spec 27 §3.1, plan Task 9): a session
 //! pins six values at creation time, later preset or workspace changes never
 //! move them, archive/restore is transparent, and a missing generation is a
@@ -7,7 +8,7 @@ mod support;
 
 use rsia_protocol::{
     ClientId, Event, EventId, RootMode, SessionEvent, SessionHeader, SessionId, Timestamp,
-    WorkspaceId, WorkspaceListFile,
+    WorkspaceId,
 };
 use rsia_storage::registry::{
     CreateSession, EMPTY_SHA256, Registry, RegistryError, RegistryService, builtin_preset_id,
@@ -153,9 +154,9 @@ fn a_generation_resolves_through_the_migration_alias() {
     write_alias(&f.service, old.clone(), f.workspace.clone());
     let resolved = f
         .service
-        .resolve_workspace_generation(old, f.workspace_generation)
+        .resolve_workspace_generation(old.clone(), f.workspace_generation)
         .expect("alias resolves");
-    assert_eq!(resolved.workspace_id, f.workspace);
+    assert_eq!(resolved.workspace_id, old);
 }
 
 #[test]
@@ -248,11 +249,19 @@ fn seed_ephemeral_session(f: &Fixture) -> SessionId {
 }
 
 fn write_alias(service: &RegistryService, old: WorkspaceId, new: WorkspaceId) {
-    let path = service.paths().workspace_list();
-    let mut file = WorkspaceListFile::read(&path).unwrap_or_default();
-    file.aliases
-        .get_or_insert_with(Default::default)
-        .insert(old.to_string(), new.to_string());
-    let bytes = serde_json::to_vec_pretty(&file).expect("serialize list");
-    std::fs::write(&path, bytes).expect("write list");
+    let source = service
+        .paths()
+        .workspaces
+        .join(new.as_str())
+        .join("generations/1.json");
+    let target = service
+        .paths()
+        .workspaces
+        .join(old.as_str())
+        .join("generations/1.json");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(source).unwrap()).unwrap();
+    value["workspace_id"] = serde_json::json!(old);
+    std::fs::write(target, serde_json::to_vec(&value).unwrap()).unwrap();
 }

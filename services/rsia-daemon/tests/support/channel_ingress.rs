@@ -359,13 +359,12 @@ impl IngressHarness {
         let work_workspace = registry
             .register_workspace(RegisterWorkspace {
                 path: work_root.path().to_path_buf(),
-                to: None,
-                id: None,
                 name: None,
-                mode: Some(rsia_protocol::RootMode::Rw),
-                trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
             })
             .expect("the second workspace");
+        registry
+            .set_workspace_trust(&work_workspace.id, rsia_protocol::WorkspaceTrust::Trusted)
+            .expect("trust");
 
         let adapter = Arc::new(FakeAdapter::new());
         let lookup = Arc::new(TestLookup::default());

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Rule-file persistence, revision, locking, and scope isolation (spec 45.2 §3.2).
 
 use std::fs;

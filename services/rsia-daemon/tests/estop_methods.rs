@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `security.estop` and `security.resume` at the method layer (spec 58, AC-1
 //! through AC-7).
 //!

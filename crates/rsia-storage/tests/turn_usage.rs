@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p59 §3.1: the `turns.usage_json` row, the rebuild fold, and the startup backfill.
 
 use rsia_core::turn::{SessionUsage, TURN_USAGE_SCHEMA_V1, TurnUsageEnvelope};

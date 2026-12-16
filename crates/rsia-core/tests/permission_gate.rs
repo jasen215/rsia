@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The gate's rule layer and workspace defaults (spec 45.2 §3.3, §3.4).
 
 mod support;

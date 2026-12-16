@@ -1,7 +1,9 @@
+#![allow(dead_code, unused_imports)]
+#![cfg(unix)]
 //! `memory_write` registration, role gating, dispatch, and approval behavior
 //! (spec 128 §3.5, AC-5, AC-11, AC-18, AC-19, AC-20).
 
-#![cfg(unix)]
+use rsia_protocol::RootMode;
 
 pub mod support;
 
@@ -31,7 +33,7 @@ use rsia_extension::{
 };
 use rsia_protocol::{
     ApprovalDecidedPayload, ApprovalDecision, ApprovalPolicy, ApprovalRequestedPayload, ErrorCode,
-    PromptRole, RootMode, Timestamp, ToolCallId,
+    PromptRole, Timestamp, ToolCallId,
 };
 use serde_json::{Value, json};
 use support::turn_fixture::{TurnFixture, default_input, empty_deployment};

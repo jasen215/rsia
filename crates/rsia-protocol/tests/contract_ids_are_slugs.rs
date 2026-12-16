@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Every contract fixture that names an agent or workspace id must use the
 //! slug form (spec p24.1 §7 AC-1, AC-8).
 

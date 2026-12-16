@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The async delta sink coalesces provider pushes into frames and wakes the
 //! turn loop (spec 38 rule 4).
 //!

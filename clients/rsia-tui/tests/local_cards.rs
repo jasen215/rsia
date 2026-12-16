@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 mod support;
 
 use rsia_tui::{LocalCard, render_buffer, transcript_lines};

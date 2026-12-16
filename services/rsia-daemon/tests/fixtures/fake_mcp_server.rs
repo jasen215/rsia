@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! A scriptable stdio MCP server for the process-level acceptance tests.
 //!
 //! One scenario is selected with `FAKE_MCP_MODE`. Every mode answers the

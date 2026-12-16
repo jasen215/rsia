@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Acquire behavior for the SQLite workspace write lease (spec 51).
 //!
 //! Every test drives a real temp-file index so the atomicity guarantee is the

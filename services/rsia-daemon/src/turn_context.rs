@@ -51,7 +51,7 @@ use rsia_extension::{BacklogEntry, CredentialHandle, GroupPathDisplay, ToolId, T
 use rsia_protocol::{
     AgentId, ApprovalPolicy, BlobRef, Budget, ErrorCode, ErrorObject, PeerId, PresetRef,
     PromptMode, PromptRole, RootMode, RoutePlan, SandboxMode, SessionId, SessionPostureView,
-    Timestamp, TurnContextId, TurnId, WorkspaceId, WorkspaceTrust,
+    Timestamp, TurnContextId, TurnId, WorkspaceTrust,
 };
 use rsia_provider::config::resolve_credential;
 use rsia_provider::oauth::OAuthTokenManager;
@@ -651,18 +651,6 @@ impl TurnContextService {
     /// reads the same fact through this method so the two paths cannot drift. A
     /// bound `skills.list` reads it through this method as well, so the
     /// session's catalog and its next turn cannot disagree about the listing.
-    pub(crate) fn listed_workspace(
-        &self,
-        workspace: &WorkspaceId,
-    ) -> Result<bool, TurnContextError> {
-        if workspace.is_ephemeral() {
-            return Ok(false);
-        }
-        self.registry
-            .is_workspace_listed(workspace.clone())
-            .map_err(TurnContextError::from)
-    }
-
     /// Read configuration from the process's published pair instead of disk.
     ///
     /// With a service installed, the turn's resolved configuration and its
@@ -793,13 +781,14 @@ impl TurnContextService {
         // read failure reads as untrusted (spec 240.3 §3.5).
         let workspace_trust =
             crate::workspace_trust::read(self.registry.as_ref(), &binding.workspace_id);
-        // One listing read serves both gates below: memory keys off it, and the
-        // skill roots key off it (spec 37.2, spec 34.3 §3.1 rule 4).
-        let listed = self.listed_workspace(&binding.workspace_id)?;
+        let listed = self
+            .registry
+            .is_workspace_listed(binding.workspace_id.clone())
+            .unwrap_or(false);
         // An untrusted workspace contributes no memory either: trust is a
         // separate gate from being listed (spec 240.3 §3.4).
-        let memory_scope = (workspace_trust == WorkspaceTrust::Trusted && listed)
-            .then(|| binding.workspace_id.clone());
+        let memory_scope =
+            (workspace_trust == WorkspaceTrust::Trusted).then(|| binding.workspace_id.clone());
         let generation = self.registry.resolve_workspace_generation(
             binding.workspace_id.clone(),
             binding.workspace_generation,

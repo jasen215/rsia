@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The editor surface (spec 60.3, 60.23): a line above and below the draft, no
 //! surface background, and a visible terminal caret at the draft position. The
 //! block cursor is gone: selection is the only reversed span.

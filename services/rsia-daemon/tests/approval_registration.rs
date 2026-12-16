@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Approver registration lifecycle (spec 45.1).
 //!
 //! Registration tests use the real client order: `client.capabilities` first,

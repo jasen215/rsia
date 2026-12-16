@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The process-exit restore path, exercised in a real child process.
 //!
 //! The test harness cannot observe `std::process::exit`, so the parent spawns

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The registry projects the deployment `AgentConfig` without a second
 //! parser (spec 28.2 §3.3).
 

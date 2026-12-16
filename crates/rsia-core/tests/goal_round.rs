@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::context::goal_round::render_goal_round;
 use rsia_core::context::{MESSAGE_OVERHEAD, SNAPSHOT_INTRO, estimate_tokens};
 use rsia_protocol::{Goal, GoalId, GoalStatus};

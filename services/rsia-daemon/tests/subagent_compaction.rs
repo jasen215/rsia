@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The subagent compaction pin (spec 87.2 §3.2; 87.1 §3.4 rule 13, AC-19).
 //!
 //! A child's first user message is its TaskEnvelope. Folding it into a summary

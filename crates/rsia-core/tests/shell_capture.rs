@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Bounded capture tests (spec 52 rules 16-17).
 
 mod support;

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The `sessions` row read seams (spec 27.2 §3.2 steps 1 and 7).
 
 use rsia_protocol::SessionId;

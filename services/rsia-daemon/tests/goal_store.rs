@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The daemon goal store's pure IO and boundaries (spec 144 §3.1-§3.4).
 //!
 //! The store is an append-only projection over `goal.updated` events, so these

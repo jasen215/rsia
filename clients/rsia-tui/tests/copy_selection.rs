@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Table-driven copy selection suite (spec 60.13 AC-1, AC-3, AC-4, AC-5, AC-8).
 //!
 //! Every case goes through the public API only: `transcript_frame` for the

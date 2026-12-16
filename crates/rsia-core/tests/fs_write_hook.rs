@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `force_write` approval need and approver summary (spec 50 §4).
 //!
 //! The hook only declares what the gate must ask; it never touches the

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Every registry error maps onto a frozen wire code, and a cursor binds to
 //! the list that issued it (spec 26 §5, plan Task 4).
 

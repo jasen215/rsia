@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Shared global connection, output, and approval flags (spec 41 §3).
 
 use std::path::PathBuf;

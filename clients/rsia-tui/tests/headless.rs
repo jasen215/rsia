@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The headless driver reads the one shared buffer the terminal draws.
 //!
 //! Both paths call `render_buffer`: the driver returns that buffer directly,

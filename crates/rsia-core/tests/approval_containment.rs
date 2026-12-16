@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The bounded-containment matrix (spec 45.9 §3.5, AC-5, AC-6, AC-7).
 
 mod support;

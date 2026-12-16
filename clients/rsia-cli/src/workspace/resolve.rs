@@ -10,7 +10,7 @@ use rsia_protocol::WorkspaceId;
 use super::catalog::{Catalog, CatalogEntry};
 use super::error::ResolutionError;
 use super::git::git_root;
-use super::handle::resolve_handle;
+use super::handle::resolve_handle_in;
 use super::profile::{Profile, WorkspaceMode};
 
 /// Everything resolution may consult besides the catalog.
@@ -35,11 +35,32 @@ pub struct EphemeralResolution {
 pub enum WorkspaceResolution {
     Explicit(WorkspaceId),
     FromEnv(WorkspaceId),
-    FromRegistryRoot { id: WorkspaceId, matched: PathBuf },
-    FromGitRoot { id: WorkspaceId, root: PathBuf },
+    FromPath {
+        id: WorkspaceId,
+        root: PathBuf,
+    },
     FromProfileDefault(WorkspaceId),
+    /// Kept for compatibility with callers not yet migrated; never produced by [`resolve`].
+    #[doc(hidden)]
+    FromRegistryRoot {
+        id: WorkspaceId,
+        matched: PathBuf,
+    },
+    /// Kept for compatibility with callers not yet migrated; never produced by [`resolve`].
+    #[doc(hidden)]
+    FromGitRoot {
+        id: WorkspaceId,
+        root: PathBuf,
+    },
+    /// Kept for compatibility with callers not yet migrated; never produced by [`resolve`].
+    #[doc(hidden)]
     Ephemeral(EphemeralResolution),
-    RootMissing { id: WorkspaceId, path: PathBuf },
+    /// Kept for compatibility with callers not yet migrated; never produced by [`resolve`].
+    #[doc(hidden)]
+    RootMissing {
+        id: WorkspaceId,
+        path: PathBuf,
+    },
 }
 
 impl WorkspaceResolution {
@@ -50,6 +71,7 @@ impl WorkspaceResolution {
             Self::Explicit(id)
             | Self::FromEnv(id)
             | Self::FromProfileDefault(id)
+            | Self::FromPath { id, .. }
             | Self::FromRegistryRoot { id, .. }
             | Self::FromGitRoot { id, .. }
             | Self::RootMissing { id, .. } => Some(id.clone()),
@@ -63,6 +85,7 @@ impl WorkspaceResolution {
         match self {
             Self::Explicit(_) => "explicit",
             Self::FromEnv(_) => "environment",
+            Self::FromPath { .. } => "path",
             Self::FromRegistryRoot { .. } => "registry-root",
             Self::FromGitRoot { .. } => "git-root",
             Self::FromProfileDefault(_) => "profile-default",
@@ -106,58 +129,75 @@ pub fn resolve(
         },
     })?;
 
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+
     if let Some(handle) = non_empty(input.explicit) {
-        let id = resolve_handle(catalog, handle)?;
-        return finish(catalog, input.profile, id.clone(), || {
+        let id = resolve_handle_in(catalog, handle, Some(&cwd), home.as_deref())?;
+        return finish(input.profile, id.clone(), || {
             WorkspaceResolution::Explicit(id)
         });
     }
     if let Some(handle) = non_empty(input.env) {
-        let id = resolve_handle(catalog, handle)?;
-        return finish(catalog, input.profile, id.clone(), || {
+        let id = resolve_handle_in(catalog, handle, Some(&cwd), home.as_deref())?;
+        return finish(input.profile, id.clone(), || {
             WorkspaceResolution::FromEnv(id)
         });
     }
 
-    if let Some((entry, matched)) = catalog.longest_root_match(&cwd) {
-        let id = entry.id.clone();
-        return finish(catalog, input.profile, id.clone(), || {
-            WorkspaceResolution::FromRegistryRoot { id, matched }
-        });
+    if let Some(default_path) = &input.profile.default_workspace {
+        let canonical_default = canonicalize_dir(default_path)?;
+        let default_id = WorkspaceId::ephemeral(&canonical_default.to_string_lossy());
+        let cwd_root = git_root(&cwd).unwrap_or_else(|| cwd.clone());
+        if cwd_root == canonical_default {
+            return Ok(WorkspaceResolution::FromPath {
+                id: default_id,
+                root: canonical_default,
+            });
+        }
+        if input.profile.workspace_mode == WorkspaceMode::Fixed {
+            return Err(ResolutionError::Forbidden {
+                reason: "workspace_fixed",
+                detail: format!(
+                    "the agent is fixed to workspace {}",
+                    canonical_default.display()
+                ),
+            });
+        }
+        return Ok(WorkspaceResolution::FromProfileDefault(default_id));
     }
 
-    if let Some(root) = git_root(&cwd)
-        && root != cwd
-        && let Some((entry, matched)) = catalog.longest_canonical_root_match(&root)
-    {
-        let id = entry.id.clone();
-        return finish(catalog, input.profile, id.clone(), || {
-            WorkspaceResolution::FromGitRoot { id, root: matched }
-        });
-    }
-
-    if let Some(id) = input.profile.default_workspace_id.clone()
-        && catalog.get(id.clone()).is_some()
-    {
-        return finish(catalog, input.profile, id.clone(), || {
+    if let Some(id) = input.profile.default_workspace_id.clone() {
+        return finish(input.profile, id.clone(), || {
             WorkspaceResolution::FromProfileDefault(id)
         });
     }
 
-    Ok(WorkspaceResolution::Ephemeral(ephemeral(&cwd)))
+    let primary_root = git_root(&cwd).unwrap_or_else(|| cwd.clone());
+    let id = WorkspaceId::ephemeral(&primary_root.to_string_lossy());
+    finish(input.profile, id.clone(), || {
+        WorkspaceResolution::FromPath {
+            id,
+            root: primary_root,
+        }
+    })
 }
 
-/// The in-memory identity of an unlisted directory.
-///
-/// The identity comes from the git root when there is one, and the working
-/// directory itself otherwise. Nothing is written.
-fn ephemeral(cwd: &Path) -> EphemeralResolution {
-    let primary_root = git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
-    EphemeralResolution {
-        id: WorkspaceId::ephemeral(&primary_root.to_string_lossy()),
-        cwd: cwd.to_path_buf(),
-        primary_root,
+fn canonicalize_dir(path: &Path) -> Result<PathBuf, ResolutionError> {
+    let canonical = std::fs::canonicalize(path).map_err(|error| ResolutionError::InvalidPath {
+        path: path.to_path_buf(),
+        reason: if error.kind() == std::io::ErrorKind::NotFound {
+            "not_found"
+        } else {
+            "unreadable"
+        },
+    })?;
+    if !canonical.is_dir() {
+        return Err(ResolutionError::InvalidPath {
+            path: canonical,
+            reason: "not_dir",
+        });
     }
+    Ok(canonical)
 }
 
 fn non_empty(value: Option<&str>) -> Option<&str> {
@@ -165,21 +205,12 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 }
 
 fn finish(
-    catalog: &Catalog,
     profile: &Profile,
     id: WorkspaceId,
     make: impl FnOnce() -> WorkspaceResolution,
 ) -> Result<WorkspaceResolution, ResolutionError> {
-    let entry = catalog
-        .get(id.clone())
-        .ok_or_else(|| ResolutionError::UnknownHandle {
-            handle: id.to_string(),
-        })?;
-    if let Some(error) = Gate::from(profile).check(id.clone()) {
+    if let Some(error) = Gate::from(profile).check(id) {
         return Err(error);
-    }
-    if let Some(path) = missing_root(entry) {
-        return Ok(WorkspaceResolution::RootMissing { id, path });
     }
     Ok(make())
 }
@@ -200,6 +231,7 @@ pub fn cwd_outside_hint(entry: &CatalogEntry, cwd: &Path) -> Option<String> {
 struct Gate {
     fixed: bool,
     default: Option<WorkspaceId>,
+    default_path: Option<PathBuf>,
 }
 
 impl Gate {
@@ -207,6 +239,7 @@ impl Gate {
         Self {
             fixed: profile.workspace_mode == WorkspaceMode::Fixed,
             default: profile.default_workspace_id.clone(),
+            default_path: profile.default_workspace.clone(),
         }
     }
 
@@ -214,7 +247,11 @@ impl Gate {
         if !self.fixed {
             return None;
         }
-        match &self.default {
+        let path_default = self
+            .default_path
+            .as_ref()
+            .map(|p| WorkspaceId::ephemeral(&p.to_string_lossy()));
+        match self.default.as_ref().or(path_default.as_ref()) {
             Some(default) if default == &id => None,
             Some(default) => Some(ResolutionError::Forbidden {
                 reason: "workspace_fixed",
@@ -228,6 +265,7 @@ impl Gate {
     }
 }
 
+#[allow(dead_code)]
 fn missing_root(entry: &CatalogEntry) -> Option<PathBuf> {
     let primary = entry.roots.iter().filter(|root| root.primary);
     let others = entry.roots.iter().filter(|root| !root.primary);

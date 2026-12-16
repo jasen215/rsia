@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! One exclusive modal at a time: approval clears the layers below it
 //! (spec 60.15 §3.6, AC-9/AC-10).
 

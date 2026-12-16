@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Acceptance for spec 62: the strip, the panel, Reset, and layout edges.
 
 mod support;

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The pure loop kernel (spec 38 §3, §6.1): cap math, end-reason mapping,
 //! snapshot planning, delta buffering, and metering, all free of a runtime.
 

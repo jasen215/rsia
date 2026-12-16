@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::tools::{SchemaViolation, validate_tool_schema, validate_wire_name};
 use rsia_extension::{ToolId, ToolSource, ToolSpec};
 

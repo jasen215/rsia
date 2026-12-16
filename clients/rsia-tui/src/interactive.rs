@@ -1367,7 +1367,11 @@ impl Running {
             // Only an untrusted workspace asks; a trusted or unknown one
             // never interrupts startup.
             pending_trust_prompt: workspace_trust
-                .filter(|trust| *trust == WorkspaceTrust::Untrusted),
+                .filter(|view| {
+                    view.source == rsia_protocol::WorkspaceTrustSource::InteractiveDefault
+                        && view.has_project_resources
+                })
+                .map(|view| view.trust),
             step_started_at: None,
             step_seq: None,
             reload_in_flight: false,

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p45 acceptance for policy types, limit narrowing, and failure mapping
 //! (spec 45 rules 3, 15, 17).
 

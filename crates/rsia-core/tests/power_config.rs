@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The `[power]` table: default, folding, and its cold-path surface (spec 168 §4.1).
 
 use std::collections::BTreeMap;

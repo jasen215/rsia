@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! AC-168-5: the real caffeinate assertion appears and disappears.
 //!
 //! Requires a real macOS host and is ignored in CI. It spawns the production

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Agent route configuration and the pure plan (spec 124 §3, §4).
 
 use std::collections::BTreeMap;

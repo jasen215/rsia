@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! AC-1 and AC-8: the live stream is contiguous and replay rebuilds the page.
 
 use std::sync::Arc;

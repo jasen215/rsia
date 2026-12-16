@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_daemon::attachment::{
     AttachmentError, AttachmentInput, AttachmentService, BlobAttachmentService,
 };

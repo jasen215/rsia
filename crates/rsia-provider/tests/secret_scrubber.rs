@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Exact-value scrubbing precedes the ruleset (spec 33 §4).
 
 use rsia_extension::SecretValue;

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Migration 0013 rebuilds `message_fts` with identity columns unindexed and
 //! backfills the text of every already-indexed message, exactly once.
 
@@ -7,7 +8,7 @@ use rusqlite::Connection;
 
 #[test]
 fn migration_0013_backfills_message_fts_and_unindexes_identity_columns() {
-    assert_eq!(SCHEMA_VERSION, 15);
+    assert_eq!(SCHEMA_VERSION, 16);
     let conn = Connection::open_in_memory().unwrap();
     Migrator::with_migrations(&conn, &MIGRATIONS[..12])
         .run()

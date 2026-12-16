@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p45 acceptance for the approval flow, cache use, refusal text, and single
 //! execution (spec 45 §5): remember, denial, read-only skip, late allow,
 //! force-write and shell refusal, and no-approver.

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Acceptance suite for p60.22: startup resolution, config theme, and /theme.
 
 mod support;

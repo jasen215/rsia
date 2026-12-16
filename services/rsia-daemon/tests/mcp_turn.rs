@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Turn-level acceptance for MCP stdio tools.
 //!
 //! Every scenario builds the real `TurnTooling` the turn loop consumes over a
@@ -9,6 +10,7 @@
 
 #![cfg(unix)]
 
+use rsia_protocol::RootMode;
 pub mod support;
 
 #[path = "support/mcp_host.rs"]
@@ -39,8 +41,8 @@ use rsia_extension::{
 };
 use rsia_protocol::{
     ApprovalDecidedPayload, ApprovalPolicy, ApprovalRequestedPayload, ErrorCode, MessageRole,
-    PermissionEffect, PermissionMatcherView, PermissionScope, RootMode, RulesAddParams,
-    SessionEvent, Timestamp, ToolCallId,
+    PermissionEffect, PermissionMatcherView, PermissionScope, RulesAddParams, SessionEvent,
+    Timestamp, ToolCallId,
 };
 use serde_json::{Value, json};
 use support::turn_fixture::{TurnFixture, default_input, empty_deployment};

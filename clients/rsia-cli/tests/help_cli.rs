@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia --help`, `<command> --help`, and `rsia help`: clap's declaration,
 //! stdout, exit 0.
 //!
@@ -140,7 +141,7 @@ fn every_command_help_names_itself() {
 fn a_subcommand_help_names_that_command() {
     let text = help(&["workspace", "add", "--help"]);
     assert!(text.contains("Usage: rsia workspace add"), "{text}");
-    assert!(text.contains("--mode"), "{text}");
+    assert!(text.contains("--name"), "{text}");
     assert!(!text.contains("--marker"), "{text}");
 }
 
@@ -238,8 +239,9 @@ fn init_help_names_the_workspace_root_flag() {
 
 #[test]
 fn workspace_help_names_the_workspace_root_flag() {
-    let text = help(&["workspace", "update", "--help"]);
-    assert!(text.contains("--workspace-root <path>"), "{text}");
+    let text = help(&["workspace", "rename", "--help"]);
+    assert!(text.contains("Usage: rsia workspace rename"), "{text}");
+    assert!(text.contains("new-name"), "{text}");
     assert!(!text.contains("--data-root"), "{text}");
 }
 
@@ -402,7 +404,9 @@ fn root_help_lists_commands_in_the_declared_order() {
             "session",
             "workspace",
             "agent",
+            "trust",
             "provider",
+            "write-auth",
             "config",
             "skills",
             "channel",

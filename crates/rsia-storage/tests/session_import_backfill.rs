@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Backfilling `NULL` binding columns and reporting conflicts (spec 27.2
 //! §3.2 steps 7 to 9).
 

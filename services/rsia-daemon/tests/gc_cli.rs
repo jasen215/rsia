@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia-daemon gc`: argument parsing and the offline sweep.
 
 use rsia_daemon::config::{Invocation, parse_args};

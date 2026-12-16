@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Host process recovery after a restart or an estop (spec 268 §9).
 
 use std::process::{Command, Stdio};

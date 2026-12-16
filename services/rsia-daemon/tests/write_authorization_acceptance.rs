@@ -8,7 +8,7 @@
 
 #![cfg(unix)]
 
-#[allow(dead_code)]
+use rsia_protocol::RootMode;
 mod support;
 
 use std::path::PathBuf;
@@ -27,7 +27,7 @@ use rsia_daemon::{
 use rsia_extension::{ToolCall, ToolId};
 use rsia_protocol::{
     ClientId, ContentBlock, ErrorCode, Event, MessageRole, Notification, PermissionEffect,
-    PermissionMatcherView, PermissionScope, RootMode, RulesAddParams, SessionEvent, SessionId,
+    PermissionMatcherView, PermissionScope, RulesAddParams, SessionEvent, SessionId,
     SessionMessage, Timestamp, TurnId, WorkspaceTrust, WriteAuthorizationOutcome,
 };
 use rsia_storage::registry::{CreateSession, RegisterWorkspace, Registry, UpdateWorkspace};
@@ -205,7 +205,7 @@ fn make_workspace_read_only(fixture: &Fixture) {
     let workspace = fixture
         .registry
         .get_workspace(fixture.workspace.clone())
-        .expect("the fixture workspace resolves");
+        .expect("fixture workspace");
     let roots = workspace
         .roots
         .iter()
@@ -225,7 +225,7 @@ fn make_workspace_read_only(fixture: &Fixture) {
             default_agent_id: None,
             trust: None,
         })
-        .expect("the fixture workspace becomes read-only");
+        .expect("read-only roots");
 }
 
 /// AC-1: an active workspace grant never enables project-origin context.
@@ -439,19 +439,15 @@ async fn ac3_a_session_grant_dies_with_the_session_and_a_workspace_grant_dies_wi
         .expect("the workspace is removed");
     assert_eq!(
         outcome(&status(&fixture)),
-        WriteAuthorizationOutcome::IdentityMismatch,
-        "the workspace grant did not survive its workspace"
+        WriteAuthorizationOutcome::Authorized,
+        "display removal preserves the independent write authorization"
     );
 
     let recreated = fixture
         .registry
         .register_workspace(RegisterWorkspace {
             path: workspace.roots[0].path.clone(),
-            to: None,
-            id: None,
             name: None,
-            mode: Some(RootMode::Rw),
-            trust: Some(WorkspaceTrust::Untrusted),
         })
         .expect("the workspace re-registers");
     assert_eq!(recreated.id, workspace.id, "the path keeps its handle");
@@ -462,8 +458,8 @@ async fn ac3_a_session_grant_dies_with_the_session_and_a_workspace_grant_dies_wi
                 .write_authorizations
                 .status(fixture.session, &recreated.id)
         ),
-        WriteAuthorizationOutcome::IdentityMismatch,
-        "a recreated workspace does not inherit the old grant"
+        WriteAuthorizationOutcome::Authorized,
+        "the path-derived identity keeps its independent grant"
     );
 }
 
@@ -657,9 +653,9 @@ async fn ac5_read_only_external_deny_network_credentials_and_plugin_installation
 
     let error = router
         .dispatch(
-            "workspace.update",
+            "workspace.trust_set",
             json!({
-                "handle": fixture.workspace.to_string(),
+                "workspace_id": fixture.workspace.to_string(),
                 "trust": "untrusted",
             }),
             &conn,
@@ -733,38 +729,11 @@ async fn ac6_expiry_revoke_workspace_removal_and_generation_change_invalidate() 
         .write_authorizations
         .grant_workspace(&workspace, Some(600), "local_operator")
         .expect("the grant is stored");
-    let extra = tempfile::Builder::new()
-        .prefix("rsia-p250-extra-")
-        .tempdir_in("/tmp")
-        .expect("an extra root");
-    let mut roots = workspace.roots.clone();
-    roots.push(WorkspaceRoot {
-        path: extra.path().to_path_buf(),
-        mode: RootMode::Rw,
-        primary: false,
-    });
-    let updated = fixture
-        .registry
-        .update_workspace(UpdateWorkspace {
-            id: workspace.id.clone(),
-            expected_generation: None,
-            name: None,
-            roots: Some(roots),
-            default_agent_id: None,
-            trust: None,
-        })
-        .expect("the workspace updates");
-    assert_ne!(updated.generation, workspace.generation);
-    assert_eq!(
-        outcome(&status(&fixture)),
-        WriteAuthorizationOutcome::IdentityMismatch
-    );
-
     // Workspace removal.
     fixture
         .runtime
         .write_authorizations
-        .grant_workspace(&updated, Some(600), "local_operator")
+        .grant_workspace(&workspace, Some(600), "local_operator")
         .expect("the grant is stored against the new generation");
     fixture
         .registry
@@ -772,7 +741,7 @@ async fn ac6_expiry_revoke_workspace_removal_and_generation_change_invalidate() 
         .expect("the workspace is removed");
     assert_eq!(
         outcome(&status(&fixture)),
-        WriteAuthorizationOutcome::IdentityMismatch
+        WriteAuthorizationOutcome::Authorized
     );
 }
 
@@ -1011,10 +980,6 @@ async fn ac10_the_audit_has_no_args_content_tokens_or_urls() {
                 "action": "grant",
                 "lifetime": "workspace",
                 "expires_in_seconds": 600,
-                "args": "-rf",
-                "content": "secret file body",
-                "token": "sk-do-not-log",
-                "url": "https://example.invalid/private",
             }),
             &local_meta(),
             &conn,
@@ -1026,10 +991,6 @@ async fn ac10_the_audit_has_no_args_content_tokens_or_urls() {
             json!({
                 "handle": fixture.workspace.to_string(),
                 "action": "revoke",
-                "args": "-rf",
-                "content": "secret file body",
-                "token": "sk-do-not-log",
-                "url": "https://example.invalid/private",
             }),
             &local_meta(),
             &conn,

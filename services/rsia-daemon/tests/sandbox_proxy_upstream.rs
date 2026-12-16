@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The session proxy reaches the target through the daemon environment's
 //! upstream proxy, and fails closed when it cannot (spec 139.3).
 

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The submit decision is pure: it decides from the live resume status and the
 //! draft whether a submission may be sent, without touching the actor.
 //!

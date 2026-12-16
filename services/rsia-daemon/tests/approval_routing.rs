@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Approval notice routing across connections (spec 45 rule 14).
 //!
 //! The daemon's sender carries one session envelope per approver, anchored at

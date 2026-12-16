@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! A pending host becomes exactly one approval request (spec 45.5 §3.2).
 
 use std::sync::mpsc::{Receiver, Sender, channel};

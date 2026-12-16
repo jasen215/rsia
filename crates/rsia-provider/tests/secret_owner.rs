@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use std::path::Path;
 
 use rsia_provider::secret::foreign_root_owner;

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use std::path::{Path, PathBuf};
 
 use rsia_core::{RedactionMode, RedactionPolicy, SourceKind};

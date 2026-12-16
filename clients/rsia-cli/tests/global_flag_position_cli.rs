@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Global flags before a subcommand (spec 41.9).
 //!
 //! Every case exits before touching the daemon: parse errors or the

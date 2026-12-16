@@ -23,9 +23,8 @@ use rsia_protocol::{
     DEFAULT_WORKSPACE_AUTHORIZATION_SECONDS, Disposition, ErrorCode, IdempotencyKey,
     McpServerState, MessageId, ModelCatalogView, SecurityStatusView, SessionId, SessionIdParams,
     SessionMessage, ShellUserExecView, SkillsList, Timestamp, TurnInput, TurnReceipt,
-    UserShellRunId, WorkspaceId, WorkspaceTrust, WorkspaceUpdateParams, WorkspaceView,
-    WorkspaceWriteAuthorizationParams, WorkspaceWriteAuthorizationView, WriteAuthorizationAction,
-    WriteAuthorizationLifetime,
+    UserShellRunId, WorkspaceId, WorkspaceTrust, WorkspaceWriteAuthorizationParams,
+    WorkspaceWriteAuthorizationView, WriteAuthorizationAction, WriteAuthorizationLifetime,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -1005,20 +1004,17 @@ async fn update_trust_notice(
 ) -> SessionNotice {
     let result = async {
         let key = fresh_key()?;
-        let params = serde_json::to_value(WorkspaceUpdateParams {
-            handle: workspace.to_string(),
-            name: None,
-            roots: None,
-            default_agent: None,
-            expected_generation: None,
-            trust: Some(trust.as_str().to_string()),
+        let params = serde_json::to_value(rsia_protocol::WorkspaceTrustSetParams {
+            workspace_id: Some(workspace.clone()),
+            path: None,
+            trust,
         })
         .map_err(|error| error.to_string())?;
         let value = client
-            .request("workspace.update", params, Some(key))
+            .request("workspace.trust_set", params, Some(key))
             .await
             .map_err(|error| error.to_string())?;
-        serde_json::from_value::<WorkspaceView>(value)
+        serde_json::from_value::<rsia_protocol::WorkspaceTrustSetView>(value)
             .map_err(|error| format!("invalid result: {error}"))
     }
     .await;

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Projection, watermark, and replay detection (spec 60).
 
 mod support;

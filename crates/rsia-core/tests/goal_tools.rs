@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::config::GoalConfig;
 use rsia_core::tools::goal::{
     GoalCreateArgs, GoalCreateError, GoalRejected, GoalRejectedReason, GoalToolFacts,

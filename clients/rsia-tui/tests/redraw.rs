@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The redraw gate, the spinner phase, and status-only frames (spec 60.0 §8).
 //!
 //! The gate batches every delta that lands inside one frame window into a

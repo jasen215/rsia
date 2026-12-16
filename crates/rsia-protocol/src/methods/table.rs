@@ -29,9 +29,9 @@ use super::params::{
     SecurityResumeParams, SecurityStatusParams, SessionAttachParams, SessionCreateParams,
     SessionDetachParams, SessionEffortParams, SessionIdParams, SessionListParams,
     SessionModelParams, SessionRewindParams, SessionUiPageParams, StreamCloseParams,
-    TurnCancelParams, TurnInput, WorkspaceAddParams, WorkspaceGetParams, WorkspaceListParams,
-    WorkspaceRemoveParams, WorkspaceReorderParams, WorkspaceUpdateParams,
-    WorkspaceWriteAuthorizationParams, canonical_params, canonical_result,
+    TurnCancelParams, TurnInput, WorkspaceAddParams, WorkspaceListParams, WorkspaceRemoveParams,
+    WorkspaceRenameParams, WorkspaceReorderParams, WorkspaceTrustGetParams,
+    WorkspaceTrustSetParams, WorkspaceWriteAuthorizationParams, canonical_params, canonical_result,
 };
 use super::permissions::{
     PermissionRuleView, RulesAddParams, RulesListParams, RulesListResult, RulesRevokeParams,
@@ -45,8 +45,8 @@ use super::views::{
     ConfigApplyView, ConfigGetView, ConfigStatusView, DaemonCapabilitiesView, DaemonHealthView,
     McpLoginView, ModelCatalogView, PresetSummary, PresetView, ProviderTestView,
     ResolvedPresetView, SecurityStatusView, SessionEffortView, SessionHandle, SessionModelView,
-    SessionSummary, TurnReceipt, WorkspaceListValue, WorkspaceRemovedView, WorkspaceView,
-    WorkspaceWriteAuthorizationView,
+    SessionSummary, TurnReceipt, WorkspaceListValue, WorkspaceRemovedView, WorkspaceSummary,
+    WorkspaceTrustSetView, WorkspaceTrustView, WorkspaceWriteAuthorizationView,
 };
 
 /// One method: its frozen name, its kind, and the two types it binds.
@@ -125,28 +125,36 @@ impl Method {
             "WorkspaceListValue"
         ),
         method!(
-            "workspace.get",
+            "workspace.trust_get",
             Query,
-            WorkspaceGetParams,
-            "WorkspaceGetParams",
-            WorkspaceView,
-            "WorkspaceView"
+            WorkspaceTrustGetParams,
+            "WorkspaceTrustGetParams",
+            WorkspaceTrustView,
+            "WorkspaceTrustView"
+        ),
+        method!(
+            "workspace.trust_set",
+            Command,
+            WorkspaceTrustSetParams,
+            "WorkspaceTrustSetParams",
+            WorkspaceTrustSetView,
+            "WorkspaceTrustSetView"
+        ),
+        method!(
+            "workspace.rename",
+            Command,
+            WorkspaceRenameParams,
+            "WorkspaceRenameParams",
+            WorkspaceSummary,
+            "WorkspaceSummary"
         ),
         method!(
             "workspace.add",
             Command,
             WorkspaceAddParams,
             "WorkspaceAddParams",
-            WorkspaceView,
-            "WorkspaceView"
-        ),
-        method!(
-            "workspace.update",
-            Command,
-            WorkspaceUpdateParams,
-            "WorkspaceUpdateParams",
-            WorkspaceView,
-            "WorkspaceView"
+            WorkspaceSummary,
+            "WorkspaceSummary"
         ),
         method!(
             "workspace.remove",

@@ -64,14 +64,15 @@ pub(super) async fn create(
     // 3. Build the candidate in memory. This is pure, so a malformed document
     //    (`agents` or `channels` not a table) aborts before anything is
     //    registered or written. Existing bytes are preserved.
-    let candidate = build_candidate(&options, &inputs, &planned, &bot_id)?;
+    let internal = internal_root(&inputs.root, &planned);
+    let workspace_path = internal.to_string_lossy().into_owned();
+    let candidate = build_candidate(&options, &inputs, &planned, &workspace_path, &bot_id)?;
 
     // 4. Register the internal Workspace. The registry creates the directory
     //    with mode 0700.
-    let internal = internal_root(&inputs.root, &planned);
-    let key = mint_idempotency_key()?;
+    let _key = mint_idempotency_key()?;
     let client = connect_one_shot(&options.connection).await?;
-    if let Err(error) = register(&client, &inputs.root, id.as_str(), &internal, &key).await {
+    if let Err(error) = register(&client, &inputs.root, id.as_str(), &internal, &_key).await {
         let _ = client.close().await;
         return Err(error);
     }
@@ -144,13 +145,15 @@ fn build_candidate(
     options: &AgentCreateOptions,
     inputs: &CreateInputs,
     workspace_id: &WorkspaceId,
+    workspace_path: &str,
     bot_id: &str,
 ) -> Result<String, CliError> {
     let table = AgentTable {
         agent_id: &options.id,
         name: options.name.as_deref(),
         workspace_mode: "fixed",
-        default_workspace_id: Some(workspace_id),
+        default_workspace: Some(workspace_path),
+        default_workspace_id: None,
         preset_id: &inputs.preset,
         model: inputs
             .model
@@ -168,15 +171,14 @@ async fn register(
     root: &Path,
     id: &str,
     path: &Path,
-    key: &rsia_protocol::IdempotencyKey,
+    _key: &rsia_protocol::IdempotencyKey,
 ) -> Result<(), CliError> {
     let registered = client
         .request(
             "workspace.add",
             json!({
                 "path": path.display().to_string(),
-                "id": id,
-                "idempotency_key": key.as_str(),
+                "name": id,
             }),
         )
         .await

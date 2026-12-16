@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! One processed view: the result text and its structured accounting (p46).
 
 use rsia_core::tools::output::{default_policy, process};

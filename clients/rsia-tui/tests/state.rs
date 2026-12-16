@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `TuiState` owns the render input, and the connection field is the client's
 //! own resume status rather than a TUI mirror of it.
 

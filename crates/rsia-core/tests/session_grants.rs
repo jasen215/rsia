@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Session grants resolve after preset asks and before persistent rules
 //! (spec 142 §3.5).
 //!

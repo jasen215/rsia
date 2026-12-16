@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Compaction service: single flight, rule commit, idempotency, and audit
 //! (spec 65 §§4-7).
 //!

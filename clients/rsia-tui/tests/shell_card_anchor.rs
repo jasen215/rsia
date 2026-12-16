@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! A local card takes its place at the transcript watermark when it was added
 //! (spec 147 §4.6). Later nodes render below the card, so the card travels up
 //! with the history instead of sitting against the composer, and it keeps that

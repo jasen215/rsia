@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Session-level usage aggregation and the warning threshold (spec 59 §3).
 
 use rsia_core::turn::{

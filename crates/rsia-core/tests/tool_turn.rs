@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Task 8: frozen turn tool set, search, describe, activation, and validation.
 
 mod support;

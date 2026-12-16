@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p35 acceptance sweep: the small-window golden fixture plus one integration
 //! test per remaining acceptance criterion not already pinned by the unit
 //! suites in `src/context/budget/*.rs`.

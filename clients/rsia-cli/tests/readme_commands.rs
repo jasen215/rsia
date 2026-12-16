@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Every `rsia` command the README quick start teaches must still parse
 //! (spec 74 §8: a doc command that does not match the binary is a bug).
 

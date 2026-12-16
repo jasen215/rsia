@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p45.2 acceptance for the permission rule wire surface (spec 45.2 §4).
 
 use rsia_protocol::methods::{

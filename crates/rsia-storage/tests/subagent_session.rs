@@ -1,3 +1,4 @@
+#![allow(unused_imports)]
 //! 87.2 child-session creation (spec 87.2 §3.3, §6).
 
 mod support;
@@ -47,11 +48,7 @@ fn fixture() -> Fixture {
     let workspace = registry
         .register_workspace(RegisterWorkspace {
             path: project,
-            to: None,
-            id: None,
             name: None,
-            mode: Some(RootMode::Rw),
-            trust: None,
         })
         .expect("workspace");
     let parent = registry

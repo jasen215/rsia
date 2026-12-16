@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The Escape ladder effects: cancel, clear, archive, and overlay close.
 
 mod support;

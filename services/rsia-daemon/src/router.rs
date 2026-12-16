@@ -564,30 +564,26 @@ impl Router {
             )),
         );
         methods.insert(
-            "workspace.get",
-            Arc::new(crate::workspace::WorkspaceGetHandler::new(registry.clone())),
+            "workspace.trust_get",
+            Arc::new(crate::workspace_trust::WorkspaceTrustGetHandler::new(
+                registry.clone(),
+            )),
+        );
+        methods.insert(
+            "workspace.trust_set",
+            Arc::new(crate::workspace_trust::WorkspaceTrustSetHandler::new(
+                registry.clone(),
+            )),
+        );
+        methods.insert(
+            "workspace.rename",
+            Arc::new(crate::workspace::WorkspaceRenameHandler::new(
+                registry.clone(),
+            )),
         );
         methods.insert(
             "workspace.add",
-            Arc::new(
-                crate::workspace::WorkspaceAddHandler::new(registry.clone()).with_trust_audit(
-                    crate::workspace::WorkspaceTrustAudit::new(
-                        Arc::clone(&shared.connections),
-                        Arc::clone(&shared.log),
-                    ),
-                ),
-            ),
-        );
-        methods.insert(
-            "workspace.update",
-            Arc::new(
-                crate::workspace::WorkspaceUpdateHandler::new(registry.clone()).with_trust_audit(
-                    crate::workspace::WorkspaceTrustAudit::new(
-                        Arc::clone(&shared.connections),
-                        Arc::clone(&shared.log),
-                    ),
-                ),
-            ),
+            Arc::new(crate::workspace::WorkspaceAddHandler::new(registry.clone())),
         );
         methods.insert(
             "workspace.remove",
@@ -1072,7 +1068,7 @@ mod tests {
         let conn = context();
         assert_eq!(
             router
-                .dispatch("workspace.rename", json!({}), &conn)
+                .dispatch("workspace.nonexistent", json!({}), &conn)
                 .await
                 .unwrap_err()
                 .code,
@@ -1121,10 +1117,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_rejects_workspace_and_agent_rename() {
+    async fn dispatch_rejects_removed_workspace_and_agent_rename() {
         let router = Router::from_catalog(shared());
         let conn = context();
-        for method in ["workspace.rename", "agent.rename"] {
+        for method in ["workspace.get", "workspace.update", "agent.rename"] {
             let error = router
                 .dispatch(method, json!({}), &conn)
                 .await
@@ -1154,9 +1150,10 @@ mod tests {
         let conn = context();
         for method in [
             "workspace.list",
-            "workspace.get",
+            "workspace.trust_get",
+            "workspace.trust_set",
+            "workspace.rename",
             "workspace.add",
-            "workspace.update",
             "workspace.remove",
             "workspace.reorder",
         ] {

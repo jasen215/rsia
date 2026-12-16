@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Truncation, line snapping, marker, and accounting acceptance tests (spec 46, Task 4).
 
 use rsia_core::tools::output::{default_policy, process};

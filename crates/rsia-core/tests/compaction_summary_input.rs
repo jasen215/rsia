@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Bounded compaction summary input tests (spec 65 §4 rule 4a-4b).
 
 use rsia_core::context::compaction::{

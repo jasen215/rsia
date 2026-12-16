@@ -83,19 +83,31 @@ pub fn split_reserved(params: &Value) -> (ReservedParams, Value) {
 /// then run the semantic check.
 pub fn validate_params<P: Params>(params: &Value) -> Result<P, DomainError> {
     let Some(object) = params.as_object() else {
-        return Err(invalid_path("params"));
+        return Err(invalid_field(
+            "params",
+            "invalid_type",
+            "expected a parameter object",
+        ));
     };
     for key in object.keys() {
         if RESERVED_PARAMS.contains(&key.as_str()) {
             continue;
         }
         if !P::FIELDS.iter().any(|field| field.name == key) {
-            return Err(invalid_path(format!("params.{key}")));
+            return Err(invalid_field(
+                key,
+                "unknown_field",
+                format!("unknown parameter {key}"),
+            ));
         }
     }
     for field in P::FIELDS.iter().filter(|field| field.required) {
         if !object.contains_key(field.name) {
-            return Err(invalid_path(format!("params.{}", field.name)));
+            return Err(invalid_field(
+                field.name,
+                "missing_field",
+                format!("missing required parameter {}", field.name),
+            ));
         }
     }
     let (_, body) = split_reserved(params);
@@ -132,13 +144,27 @@ pub fn canonical_result<R: DeserializeOwned + Serialize>(
 }
 
 pub(crate) fn invalid_path(path: impl Into<String>) -> DomainError {
-    DomainError::new(ErrorCode::InvalidParams, "invalid params")
-        .with_details(json!({ "path": path.into() }))
+    let path = path.into();
+    let field = path.strip_prefix("params.").unwrap_or(&path);
+    invalid_field(
+        field,
+        "invalid_value",
+        format!("invalid parameter {}", path),
+    )
 }
 
 fn invalid_with_reason(error: serde_json::Error) -> DomainError {
+    invalid_field("params", "invalid_type", error.to_string())
+}
+
+fn invalid_field(
+    field: impl Into<String>,
+    reason: &'static str,
+    detail: impl Into<String>,
+) -> DomainError {
+    let field = field.into();
     DomainError::new(ErrorCode::InvalidParams, "invalid params")
-        .with_details(json!({ "path": "params", "reason": error.to_string() }))
+        .with_details(json!({ "path": format!("params.{}", field), "field": field, "reason": reason, "detail": detail.into() }))
 }
 
 #[cfg(test)]
@@ -163,11 +189,12 @@ mod tests {
         check::<AgentListParams>();
         check::<AgentGetParams>();
         check::<WorkspaceListParams>();
-        check::<WorkspaceGetParams>();
         check::<WorkspaceAddParams>();
-        check::<WorkspaceUpdateParams>();
+        check::<WorkspaceRenameParams>();
         check::<WorkspaceRemoveParams>();
         check::<WorkspaceReorderParams>();
+        check::<WorkspaceTrustGetParams>();
+        check::<WorkspaceTrustSetParams>();
         check::<WorkspaceWriteAuthorizationParams>();
         check::<PresetListParams>();
         check::<PresetGetParams>();

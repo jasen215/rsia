@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The frozen group tool scope (spec 110.2 §3.3).
 //!
 //! These tests pin the constructors: they only narrow, they remove exactly the

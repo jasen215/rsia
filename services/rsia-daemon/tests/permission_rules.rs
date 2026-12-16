@@ -1,3 +1,5 @@
+#![allow(dead_code, unused_imports)]
+#![cfg(unix)]
 //! Project rule persistence, `approval.respond` scopes, one-shot mounts, and
 //! the rule-management methods (spec 45.2 §3.6-§3.8).
 //!
@@ -8,7 +10,7 @@
 //! audit line, the one-shot mount reaching the fs tool, and a `Deny` rule
 //! suppressing `approval.requested` entirely.
 
-#![cfg(unix)]
+use rsia_protocol::RootMode;
 
 pub mod support;
 
@@ -33,7 +35,7 @@ use rsia_daemon::{
 use rsia_extension::{SeamFuture, ToolCall, ToolId};
 use rsia_protocol::{
     ApprovalAction, ApprovalDisplayView, ApprovalId, ApprovalKind, ApprovalPolicy, ErrorCode,
-    ErrorObject, Notification, PermissionEffect, PermissionMatcherView, RootMode, RulesAddParams,
+    ErrorObject, Notification, PermissionEffect, PermissionMatcherView, RulesAddParams,
     RulesListParams, SessionEvent, SessionId, Timestamp, ToolCallId, WorkspaceId,
 };
 use rsia_storage::registry::Registry as _;

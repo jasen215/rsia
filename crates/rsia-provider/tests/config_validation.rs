@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Semantic provider validation (spec 32 rules 2, 3; AC-7, AC-9, AC-17, AC-21).
 
 use std::collections::BTreeMap;
@@ -361,6 +362,7 @@ fn an_agent_binding_a_missing_provider_names_the_provider_field() {
             name: "Scout".into(),
             workspace_mode: WorkspaceMode::Follow,
             default_workspace_id: None,
+            default_workspace: None,
             default_preset_id: None,
             allowed_preset_ids: Vec::new(),
             model: Some(ModelBinding {
@@ -403,6 +405,7 @@ fn the_default_pair_is_checked_before_the_agents() {
             name: "Scout".into(),
             workspace_mode: WorkspaceMode::Follow,
             default_workspace_id: None,
+            default_workspace: None,
             default_preset_id: None,
             allowed_preset_ids: Vec::new(),
             model: Some(ModelBinding {
@@ -435,6 +438,7 @@ fn agents_are_validated_when_the_default_pair_is_absent() {
             name: "Scout".into(),
             workspace_mode: WorkspaceMode::Follow,
             default_workspace_id: None,
+            default_workspace: None,
             default_preset_id: None,
             allowed_preset_ids: Vec::new(),
             model: Some(ModelBinding {

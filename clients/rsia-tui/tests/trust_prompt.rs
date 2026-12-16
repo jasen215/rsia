@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The workspace trust picker's panel contract (spec 249).
 
 mod support;

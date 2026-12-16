@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use std::collections::BTreeMap;
 
 use rsia_core::config::publication::{PublicationSnapshot, byte_digest, cold_paths};
@@ -13,6 +14,7 @@ fn agent(name: &str) -> AgentConfig {
         name: name.into(),
         workspace_mode: WorkspaceMode::Follow,
         default_workspace_id: None,
+        default_workspace: None,
         default_preset_id: None,
         allowed_preset_ids: vec![],
         model: None,

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Migration 0006: the `turns` Session indexes (spec 59 §4 rule 4, §5 rule 3).
 
 use rsia_storage::{MIGRATIONS, SCHEMA_VERSION, SqliteIndex};

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Executor tests: capture, environment, timeout, and process groups (spec 52
 //! §4.5-4.6).
 

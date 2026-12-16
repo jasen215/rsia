@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Outbox enqueue, worker retries, recovery, and retention (spec 110 §4.2).
 //!
 //! Every test drives the real `OutboxService` over an in-memory index with a

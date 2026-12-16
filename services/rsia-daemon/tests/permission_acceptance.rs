@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! End-to-end acceptance for the 45.2 approval rules (spec §7).
 //!
 //! Most ACs already have a focused test in `rsia-core`, the daemon's

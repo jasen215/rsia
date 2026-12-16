@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Adapter behavior required by spec 44.2 §3.3 and the plan's Task 2.
 
 pub mod support;

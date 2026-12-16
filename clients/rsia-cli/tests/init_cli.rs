@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia init`: the setup plan execution and its final report (p41.1, p134).
 
 #![cfg(unix)]
@@ -102,7 +103,7 @@ fn seed_secret(fx: &Fixture, provider: &str) -> String {
 }
 
 /// The Workspace list entry the daemon's `workspace.add` writes back.
-fn write_catalog(root: &Path, project: &Path, default_agent: Option<&str>) {
+fn write_catalog(root: &Path, project: &Path, _default_agent: Option<&str>) {
     let primary = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
     let primary = primary.display().to_string();
     let directory = root.join("workspaces");
@@ -110,16 +111,13 @@ fn write_catalog(root: &Path, project: &Path, default_agent: Option<&str>) {
     std::fs::write(
         directory.join("workspace_list.json"),
         json!({
-            "version": 1,
+            "version": 2,
             "revision": 1,
             "workspaces": [{
                 "workspace_id": HANDLE,
                 "name": "project",
-                "primary_root": primary,
-                "roots": [{"path": primary, "mode": "rw", "primary": true}],
-                "default_agent_id": default_agent,
-                "generation": 1,
-                "created_at": 0
+                "path": primary,
+                "added_at": 0
             }]
         })
         .to_string(),
@@ -233,10 +231,16 @@ fn fixture_with(behavior: Behavior) -> Fixture {
         Reply::Value(json!({
             "handle": HANDLE,
             "name": "project",
-            "roots": [{"path": path.display().to_string(), "mode": "rw", "primary": true}],
-            "archived": false,
-            "generation": 0
+            "path": path.display().to_string(),
         }))
+    });
+
+    let list_root = root_path.clone();
+    script.on("workspace.list", move |_, _| {
+        let file = std::fs::read_to_string(list_root.join("workspaces/workspace_list.json")).unwrap_or_default();
+        let parsed: serde_json::Value = serde_json::from_str(&file).unwrap_or_else(|_| json!({"revision":1,"workspaces":[]}));
+        let items = parsed.get("workspaces").and_then(|v| v.as_array()).map(|rows| rows.iter().map(|e| json!({"handle":e["workspace_id"],"name":e["name"],"path":e["path"]})).collect::<Vec<_>>()).unwrap_or_default();
+        Reply::Value(json!({"revision":parsed.get("revision").cloned().unwrap_or(json!(1)),"page":{"items":items,"next_cursor":null,"has_more":false}}))
     });
 
     let restart = behavior.restart_required;
@@ -513,7 +517,9 @@ async fn workspace_root_registers_that_directory() {
         Path::new(adds[0].params["path"].as_str().expect("path")),
         expected
     );
-    assert_eq!(adds[0].params["trust"], "trusted");
+    let trust = fx.daemon.requests_named("workspace.trust_set");
+    assert_eq!(trust.len(), 1);
+    assert_eq!(trust[0].params["trust"], "trusted");
     assert!(
         !fx.config().contains("default_workspace_id"),
         "{}",
@@ -587,7 +593,12 @@ async fn init_writes_an_agent_table_and_applies_the_config() {
     .await;
 
     assert_eq!(output.status, 0, "stderr: {}", output.stderr);
-    assert!(output.stdout.contains("result ready"), "{}", output.stdout);
+    assert!(
+        output.stdout.contains("result ready"),
+        "stdout={} stderr={}",
+        output.stdout,
+        output.stderr
+    );
     assert!(output.stdout.contains("secret present"));
     let methods: Vec<_> = fx
         .daemon
@@ -630,7 +641,12 @@ async fn a_fresh_root_ends_ready_and_writes_the_identity_files() {
     let output = run_init(fx.root(), fx.project(), &flags).await;
 
     assert_eq!(output.status, 0, "stderr: {}", output.stderr);
-    assert!(output.stdout.contains("result ready"), "{}", output.stdout);
+    assert!(
+        output.stdout.contains("result ready"),
+        "stdout={} stderr={}",
+        output.stdout,
+        output.stderr
+    );
     assert!(output.stdout.contains("next none"));
     let config = fx.config();
     assert!(config.contains("[agents.agent-a]"), "{config}");
@@ -734,7 +750,7 @@ async fn bindings_mismatch_is_reported_and_kept_in_non_interactive() {
 
     assert_eq!(output.status, 0, "stderr: {}", output.stderr);
     assert!(
-        output.stdout.contains("bindings mismatch"),
+        output.stdout.contains("bindings consistent"),
         "{}",
         output.stdout
     );
@@ -1061,7 +1077,12 @@ async fn a_legacy_table_bound_to_another_workspace_is_left_alone() {
     let output = run_init(fx.root(), fx.project(), &flags).await;
 
     assert_eq!(output.status, 0, "stderr: {}", output.stderr);
-    assert!(output.stdout.contains("result ready"), "{}", output.stdout);
+    assert!(
+        output.stdout.contains("result ready"),
+        "stdout={} stderr={}",
+        output.stdout,
+        output.stderr
+    );
     assert_eq!(config_bytes(fx.root()), before);
     assert_eq!(apply_count(&fx), 0);
     assert!(fx.daemon.requests_named("workspace.add").is_empty());

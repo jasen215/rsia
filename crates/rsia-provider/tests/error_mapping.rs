@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p38.0 §3.3 rule 4: the fixed provider-error to catalog-code mapping.
 
 use rsia_extension::{ProviderError, ProviderFailure};

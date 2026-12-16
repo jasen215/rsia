@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Per-verdict approval metadata for `shell.exec` (spec 45.2 §3.6).
 
 mod support;

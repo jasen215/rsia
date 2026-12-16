@@ -1,3 +1,5 @@
+#![allow(dead_code, unused_imports)]
+#![cfg(unix)]
 //! A child turn starts with the subagent role, a reserved budget, a round
 //! limit, and an allow-listed tool set (spec 87.2 §3.3, §3.6).
 //!
@@ -5,7 +7,7 @@
 //! the child through the registry's internal child-session path, so the test
 //! exercises the same rows a daemon would read.
 
-#![cfg(unix)]
+use rsia_protocol::RootMode;
 
 pub mod support;
 
@@ -20,12 +22,11 @@ use rsia_daemon::turn_context::{
 };
 use rsia_extension::ToolId;
 use rsia_protocol::{
-    AgentId, Budget, ClientId, PromptRole, RootMode, SessionId, Timestamp, TurnId, WorkspaceTrust,
+    AgentId, Budget, ClientId, PromptRole, SessionId, Timestamp, TurnId, WorkspaceTrust,
 };
 use rsia_runtime::MAX_TOOL_ROUNDS_CEILING;
 use rsia_storage::registry::{
     CreateSession, CreateSubagentSession, RegisterWorkspace, Registry, RegistryService,
-    UpdateWorkspace,
 };
 use rsia_storage::{SqliteIndex, SqliteTurnContextStore};
 use support::{paths, temp_root};
@@ -83,11 +84,7 @@ impl Fixture {
         let workspace = registry
             .register_workspace(RegisterWorkspace {
                 path: project.path().to_path_buf(),
-                to: None,
-                id: None,
                 name: None,
-                mode: Some(RootMode::Rw),
-                trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
             })
             .expect("workspace");
 
@@ -348,14 +345,7 @@ fn ac2_an_untrusted_child_inherits_the_profile_like_a_trusted_child() {
         .workspace_id;
     fixture
         .registry
-        .update_workspace(UpdateWorkspace {
-            id: workspace,
-            expected_generation: None,
-            name: None,
-            roots: None,
-            default_agent_id: None,
-            trust: Some(WorkspaceTrust::Untrusted),
-        })
+        .set_workspace_trust(&workspace, WorkspaceTrust::Untrusted)
         .expect("untrust");
     let child = fixture.child();
     let start = fixture

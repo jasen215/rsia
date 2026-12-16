@@ -45,9 +45,7 @@ use rsia_provider::ProviderBuilder;
 use rsia_provider::diagnostics::NoDiagnostics;
 use rsia_provider::reqwest_transport::ReqwestTransport;
 use rsia_provider::secret::{InMemorySecretStore, SecretSource, SecretStore};
-use rsia_storage::registry::{
-    CreateSession, RegisterWorkspace, Registry, RegistryService, UpdateWorkspace,
-};
+use rsia_storage::registry::{CreateSession, RegisterWorkspace, Registry, RegistryService};
 use rsia_storage::{
     DataPaths, JsonlEventStore, SqliteIdempotencyStore, SqliteIndex, SqliteTurnContextStore,
 };
@@ -766,15 +764,11 @@ impl Fixture {
                     _ => project.path().to_path_buf(),
                 };
                 let workspace = registry
-                    .register_workspace(RegisterWorkspace {
-                        path,
-                        to: None,
-                        id: (selector == SessionWorkspace::Internal).then(|| "article".to_owned()),
-                        name: None,
-                        mode: Some(rsia_protocol::RootMode::Rw),
-                        trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
-                    })
+                    .register_workspace(RegisterWorkspace { path, name: None })
                     .expect("workspace");
+                registry
+                    .set_workspace_trust(&workspace.id, rsia_protocol::WorkspaceTrust::Trusted)
+                    .expect("trust");
                 (Some(workspace.id), None)
             }
         };
@@ -1402,14 +1396,7 @@ impl Fixture {
     /// Set the fixture workspace's persisted trust.
     pub fn set_workspace_trust(&self, trust: rsia_protocol::WorkspaceTrust) {
         self.registry
-            .update_workspace(UpdateWorkspace {
-                id: self.workspace.clone(),
-                expected_generation: None,
-                name: None,
-                roots: None,
-                default_agent_id: None,
-                trust: Some(trust),
-            })
+            .set_workspace_trust(&self.workspace, trust)
             .expect("workspace trust");
     }
 

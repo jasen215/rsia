@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The single home-credential source (spec 231, extended by spec 233).
 
 use std::fs;

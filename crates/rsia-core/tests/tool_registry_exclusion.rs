@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Tool-view exclusion (spec 110.2 §3.3).
 //!
 //! An excluded id leaves the visible set, the name index, and the resolvable

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Coverage for listing the sessions present under an event log's root.
 //!
 //! The daemon's startup path must not scan directories itself, so the store

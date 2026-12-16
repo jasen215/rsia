@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_protocol::{Level, LogRecordInput, LogSource, Timestamp};
 use rsia_storage::log_record::{LevelFilter, LogRecord};
 use serde_json::json;

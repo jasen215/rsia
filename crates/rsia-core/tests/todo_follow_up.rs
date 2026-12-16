@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::todo::{
     TODO_FOLLOW_UP_LIMIT, TodoFollowUp, TodoFollowUpState, TodoItem, TodoList, TodoStatus,
     active_fingerprint, decide_follow_up, todo_fingerprint,

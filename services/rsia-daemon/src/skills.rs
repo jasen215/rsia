@@ -68,9 +68,9 @@ impl Handler for SkillsListHandler {
                     let trust =
                         crate::workspace_trust::read(turn.registry.as_ref(), &binding.workspace_id);
                     let listed = turn
-                        .context
-                        .listed_workspace(&binding.workspace_id)
-                        .map_err(|error| error.to_error_object())?;
+                        .registry
+                        .is_workspace_listed(binding.workspace_id.clone())
+                        .unwrap_or(false);
                     let generation = turn
                         .registry
                         .resolve_workspace_generation(

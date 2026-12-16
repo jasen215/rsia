@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_protocol::{ErrorClass, ErrorCode, ErrorObject, Response};
 use serde_json::Value;
 

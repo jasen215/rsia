@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use ratatui::style::{Color, Modifier, Style};
 use rsia_protocol::{AgentId, Cursor, SessionId, SessionSummary, Timestamp, WorkspaceId};
 use rsia_tui::SessionPickerState;

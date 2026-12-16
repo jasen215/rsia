@@ -68,7 +68,7 @@ impl RegistryService {
     /// Reuse the highest generation when its roots equal `roots`; otherwise
     /// append `latest + 1`, starting at 1. A workspace row is not required, so
     /// an ephemeral identity can write its first definition.
-    pub(crate) fn ensure_generation_for(
+    pub fn ensure_generation_for(
         &self,
         id: WorkspaceId,
         roots: &[WorkspaceRoot],
@@ -111,20 +111,11 @@ impl RegistryService {
         workspace: WorkspaceId,
         generation: u64,
     ) -> Result<ResolvedWorkspace, RegistryError> {
-        if let Some(resolved) = self.direct_generation(workspace.clone(), generation)? {
-            return Ok(resolved);
-        }
-        let file = self.load_workspace_list_if_present()?.unwrap_or_default();
-        let mapped = file.resolve_alias(workspace.clone());
-        if mapped != workspace
-            && let Some(resolved) = self.direct_generation(mapped, generation)?
-        {
-            return Ok(resolved);
-        }
-        Err(RegistryError::NotFound {
-            what: "workspace_generation",
-            id: format!("{workspace}:{generation}"),
-        })
+        self.direct_generation(workspace.clone(), generation)?
+            .ok_or_else(|| RegistryError::NotFound {
+                what: "workspace_generation",
+                id: format!("{workspace}:{generation}"),
+            })
     }
 
     /// The highest generation's definition file; an unreadable or mismatched
@@ -140,7 +131,7 @@ impl RegistryService {
     }
 
     /// The file for exactly `workspace:generation`, with no alias resolution.
-    fn read_generation_file(
+    pub(crate) fn read_generation_file(
         &self,
         workspace: WorkspaceId,
         generation: u64,

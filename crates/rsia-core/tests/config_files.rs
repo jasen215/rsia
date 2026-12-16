@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! USER.md is prose (spec 28 §3.6, 28.2 §1.1).
 
 use rsia_core::config::*;

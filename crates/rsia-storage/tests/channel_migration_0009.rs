@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Migration 0009 rebuilds the four conversation-keyed channel tables, adds the
 //! `sessions.origin` projection, and backfills members and session scopes from
 //! a v8 (direct-message) database.

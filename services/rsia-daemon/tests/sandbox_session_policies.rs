@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Two sessions in one process keep the proxy policy each one started with,
 //! and every audit line stays attributed to the session that caused it
 //! (spec 139.1, AC-2/AC-5).

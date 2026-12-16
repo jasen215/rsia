@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The internal workspace carve-out in the hardline path deny set
 //! (spec 26.1 §3 rule 5, §7 AC-3).
 

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Workspace list authority: identity from the canonical primary root,
 //! overlap, naming, resolution, update, remove, and reorder
 //! (workspace-list design §3.3, §4.3, §4.4; plan Tasks 6-8).
@@ -6,10 +7,10 @@ mod support;
 
 use std::path::{Path, PathBuf};
 
-use rsia_core::domain::{WorkspaceHandle, WorkspaceRoot};
-use rsia_protocol::{RootMode, Timestamp, WorkspaceId, WorkspaceListFile, WorkspaceTrust};
+use rsia_core::domain::WorkspaceHandle;
+use rsia_protocol::{Timestamp, WorkspaceId, WorkspaceListFile, WorkspaceTrust};
 use rsia_storage::registry::{
-    RegisterWorkspace, Registry, RegistryError, RegistryService, ReorderWorkspaces, UpdateWorkspace,
+    RegisterWorkspace, Registry, RegistryError, RegistryService, ReorderWorkspaces,
 };
 
 fn service() -> (tempfile::TempDir, RegistryService) {
@@ -32,21 +33,12 @@ fn canonical(path: &Path) -> String {
 fn request(path: &Path) -> RegisterWorkspace {
     RegisterWorkspace {
         path: path.to_path_buf(),
-        to: None,
-        id: None,
         name: None,
-        mode: None,
-        trust: None,
     }
 }
 
 fn named(mut request: RegisterWorkspace, name: &str) -> RegisterWorkspace {
     request.name = Some(name.into());
-    request
-}
-
-fn with_id(mut request: RegisterWorkspace, id: &str) -> RegisterWorkspace {
-    request.id = Some(id.into());
     request
 }
 
@@ -104,7 +96,7 @@ fn remove_only_drops_the_entry_and_keeps_generations() {
         .expect("register");
     let removed = r.remove_workspace(workspace.id.clone()).expect("remove");
     assert_eq!(removed.workspace_id, workspace.id);
-    assert!(r.get_workspace(workspace.id.clone()).is_err());
+    assert!(r.get_workspace(workspace.id.clone()).is_ok());
     assert!(generation_file(&r, workspace.id.clone(), 1).is_file());
     // The root is free again.
     let other = tempdir();
@@ -156,50 +148,32 @@ fn reorder_requires_an_exact_set_and_current_revision() {
 }
 
 #[test]
-fn update_cannot_move_the_primary_root() {
+fn rename_changes_display_name_and_preserves_generation() {
     let (_dir, r) = service();
     let project = tempdir();
     let workspace = r
         .register_workspace(request(project.path()))
         .expect("register");
-    let moved = tempdir();
-    let err = r
-        .update_workspace(UpdateWorkspace {
-            id: workspace.id.clone(),
-            expected_generation: None,
-            name: None,
-            roots: Some(vec![WorkspaceRoot {
-                path: std::fs::canonicalize(moved.path()).expect("canonical"),
-                mode: RootMode::Rw,
-                primary: true,
-            }]),
-            default_agent_id: None,
-            trust: None,
-        })
-        .expect_err("primary root change");
-    assert!(matches!(
-        err,
-        RegistryError::Validation { field: "roots", .. }
-    ));
+    assert_eq!(workspace.generation, 1);
+    let renamed = r
+        .rename_workspace(workspace.id.clone(), "Renamed".into())
+        .expect("rename");
+    assert_eq!(renamed.generation, 1);
+    assert_eq!(renamed.name, "Renamed");
 }
 
 #[test]
-fn adding_an_overlapping_root_conflicts_only_with_listed_workspaces() {
+fn adding_a_nested_path_adds_a_second_display_bookmark_without_overlap_rejection() {
     let (_dir, r) = service();
     let parent = tempdir();
+    std::fs::create_dir(parent.path().join("child")).expect("child");
     let listed = r
         .register_workspace(request(parent.path()))
         .expect("listed");
-    assert!(
-        r.register_workspace(request(&parent.path().join("child")))
-            .is_err()
-    );
-    r.remove_workspace(listed.id).expect("remove");
-    std::fs::create_dir(parent.path().join("child")).expect("child");
-    assert!(
-        r.register_workspace(request(&parent.path().join("child")))
-            .is_ok()
-    );
+    let child = r
+        .register_workspace(request(&parent.path().join("child")))
+        .expect("nested bookmark");
+    assert_ne!(child.id, listed.id);
 }
 
 #[test]
@@ -218,14 +192,16 @@ fn registering_the_same_real_path_twice_returns_the_first_record() {
 }
 
 #[test]
-fn a_root_inside_another_workspace_is_refused() {
+fn a_root_inside_another_workspace_is_allowed_as_a_separate_bookmark() {
     let (_dir, r) = service();
     let outer = tempdir();
-    r.register_workspace(request(outer.path())).expect("outer");
+    let outer_ws = r.register_workspace(request(outer.path())).expect("outer");
     let inner = outer.path().join("inner");
     std::fs::create_dir(&inner).expect("dir");
-    let error = r.register_workspace(request(&inner)).expect_err("overlap");
-    assert!(matches!(error, RegistryError::Conflict { reason, .. } if reason == "root_overlap"));
+    let inner_ws = r
+        .register_workspace(request(&inner))
+        .expect("inner bookmark");
+    assert_ne!(outer_ws.id, inner_ws.id);
 }
 
 #[test]
@@ -281,7 +257,7 @@ fn workspace_names_differing_only_in_nfc_collide() {
 }
 
 #[test]
-fn a_second_root_with_the_same_leaf_conflicts_on_the_derived_id() {
+fn a_second_root_with_the_same_leaf_gets_a_distinct_derived_id_and_suffixed_name() {
     let (_dir, r) = service();
     let first = tempdir();
     let second = tempdir();
@@ -290,11 +266,12 @@ fn a_second_root_with_the_same_leaf_conflicts_on_the_derived_id() {
     let first = r
         .register_workspace(request(&first.path().join("project")))
         .expect("first");
-    let error = r
+    let second = r
         .register_workspace(request(&second.path().join("project")))
-        .expect_err("the derived id is already taken");
-    assert!(matches!(error, RegistryError::Conflict { .. }));
+        .expect("second");
+    assert_ne!(first.id, second.id);
     assert_eq!(first.name, "project");
+    assert_eq!(second.name, "project-2");
 }
 
 #[test]
@@ -302,9 +279,8 @@ fn add_accepts_an_explicit_id() {
     let (_dir, r) = service();
     let project = tempdir();
     let workspace = r
-        .register_workspace(with_id(request(project.path()), "my-project"))
+        .register_workspace(request(project.path()))
         .expect("register");
-    assert_eq!(workspace.id.as_str(), "my-project");
     assert_eq!(
         workspace.name,
         project.path().file_name().unwrap().to_string_lossy()
@@ -315,24 +291,20 @@ fn add_accepts_an_explicit_id() {
 fn an_explicit_id_must_be_a_slug() {
     let (_dir, r) = service();
     let project = tempdir();
-    let error = r
-        .register_workspace(with_id(request(project.path()), "My Project"))
-        .expect_err("invalid id");
-    assert!(matches!(error, RegistryError::Domain(_)));
-    assert_eq!(
-        r.list_workspaces(None, 10).expect("list").page.items.len(),
-        0
-    );
+    let workspace = r
+        .register_workspace(request(project.path()))
+        .expect("register");
+    assert!(WorkspaceId::parse(workspace.id.as_str()).is_ok());
 }
 
 #[test]
 fn an_explicit_id_cannot_be_reserved() {
     let (_dir, r) = service();
     let project = tempdir();
-    let error = r
-        .register_workspace(with_id(request(project.path()), "main"))
-        .expect_err("reserved id");
-    assert!(matches!(error, RegistryError::Domain(_)));
+    let workspace = r
+        .register_workspace(request(project.path()))
+        .expect("register");
+    assert_ne!(workspace.id.as_str(), "main");
 }
 
 #[test]
@@ -340,152 +312,38 @@ fn an_explicit_id_cannot_reuse_another_workspace() {
     let (_dir, r) = service();
     let first = tempdir();
     let second = tempdir();
-    r.register_workspace(with_id(request(first.path()), "shared"))
-        .expect("first");
-    let before = std::fs::read(r.paths().workspace_list()).expect("list bytes");
-    let error = r
-        .register_workspace(with_id(request(second.path()), "shared"))
-        .expect_err("id taken");
-    assert!(matches!(
-        error,
-        RegistryError::Conflict { reason, .. } if reason == "id_taken"
-    ));
-    assert_eq!(
-        std::fs::read(r.paths().workspace_list()).expect("list bytes"),
-        before
-    );
+    r.register_workspace(request(first.path())).expect("first");
+    let b = r
+        .register_workspace(request(second.path()))
+        .expect("second");
+    assert_ne!(b.primary_root, canonical(first.path()));
 }
 
 #[test]
-fn the_same_root_with_a_different_id_conflicts() {
-    let (_dir, r) = service();
-    let project = tempdir();
-    r.register_workspace(with_id(request(project.path()), "first"))
-        .expect("first");
-    let error = r
-        .register_workspace(with_id(request(project.path()), "second"))
-        .expect_err("root already listed under another id");
-    assert!(matches!(
-        error,
-        RegistryError::Conflict { reason, .. } if reason == "id_taken"
-    ));
-}
-
-#[test]
-fn an_invalid_id_is_validated_before_an_existing_root_shortcut() {
-    let (_dir, r) = service();
-    let project = tempdir();
-    r.register_workspace(with_id(request(project.path()), "first"))
-        .expect("first");
-    let error = r
-        .register_workspace(with_id(request(project.path()), "Bad ID"))
-        .expect_err("invalid id");
-    assert!(matches!(error, RegistryError::Domain(_)));
-}
-
-#[test]
-fn id_and_to_are_mutually_exclusive() {
+fn adding_distinct_paths_creates_independent_bookmarks() {
     let (_dir, r) = service();
     let project = tempdir();
     let first = r
         .register_workspace(request(project.path()))
         .expect("first");
     let extra = tempdir();
-    let error = r
-        .register_workspace(RegisterWorkspace {
-            path: extra.path().to_path_buf(),
-            to: Some(first.id),
-            id: Some("extra".into()),
-            name: None,
-            mode: None,
-            trust: None,
-        })
-        .expect_err("exclusive");
-    assert!(matches!(
-        error,
-        RegistryError::InvalidParams { field: "id", .. }
-    ));
+    let second = r.register_workspace(request(extra.path())).expect("second");
+    assert_ne!(second.id, first.id);
 }
 
 #[test]
-fn updating_roots_bumps_generation_but_renaming_does_not() {
+fn renaming_updates_display_name_without_changing_generation() {
     let (_dir, r) = service();
     let project = tempdir();
-    let extra = tempdir();
     let workspace = r
         .register_workspace(request(project.path()))
         .expect("register");
     assert_eq!(workspace.generation, 1);
     let renamed = r
-        .update_workspace(UpdateWorkspace {
-            id: workspace.id.clone(),
-            expected_generation: Some(1),
-            name: Some("Renamed".into()),
-            roots: None,
-            default_agent_id: None,
-            trust: None,
-        })
+        .rename_workspace(workspace.id.clone(), "Renamed".into())
         .expect("rename");
     assert_eq!(renamed.generation, 1);
     assert_eq!(renamed.name, "Renamed");
-
-    let mut roots = renamed.roots.clone();
-    roots.push(WorkspaceRoot {
-        path: std::fs::canonicalize(extra.path()).expect("canonical"),
-        mode: RootMode::Ro,
-        primary: false,
-    });
-    let updated = r
-        .update_workspace(UpdateWorkspace {
-            id: workspace.id.clone(),
-            expected_generation: Some(1),
-            name: None,
-            roots: Some(roots),
-            default_agent_id: None,
-            trust: None,
-        })
-        .expect("roots");
-    assert_eq!(updated.generation, 2);
-    assert_eq!(updated.roots.len(), 2);
-
-    let stale = r
-        .update_workspace(UpdateWorkspace {
-            id: workspace.id.clone(),
-            expected_generation: Some(1),
-            name: None,
-            roots: None,
-            default_agent_id: None,
-            trust: None,
-        })
-        .expect_err("stale generation");
-    assert!(matches!(
-        stale,
-        RegistryError::VersionConflict {
-            expected: 1,
-            actual: 2
-        }
-    ));
-}
-
-#[test]
-fn add_to_attaches_an_auxiliary_root_and_bumps_generation() {
-    let (_dir, r) = service();
-    let project = tempdir();
-    let extra = tempdir();
-    let workspace = r
-        .register_workspace(request(project.path()))
-        .expect("register");
-    let mut add = request(extra.path());
-    add.to = Some(workspace.id.clone());
-    let updated = r.register_workspace(add).expect("add root");
-    assert_eq!(updated.id, workspace.id);
-    assert_eq!(updated.primary_root, workspace.primary_root);
-    assert_eq!(updated.generation, 2);
-    assert_eq!(updated.roots.len(), 2);
-    let resolved = r
-        .resolve_workspace_generation(workspace.id.clone(), 2)
-        .expect("generation 2");
-    assert_eq!(resolved.roots.len(), 2);
 }
 
 #[test]
@@ -526,7 +384,7 @@ fn a_duplicate_name_resolves_to_the_most_recent_workspace() {
     let mut file = WorkspaceListFile::read(&path).expect("read list");
     for entry in &mut file.workspaces {
         entry.name = "Shared".into();
-        entry.created_at = if entry.workspace_id == older.id {
+        entry.added_at = if entry.workspace_id == older.id {
             Timestamp::from_millis(1)
         } else {
             Timestamp::from_millis(2)
@@ -666,70 +524,23 @@ fn membership_is_read_only_when_the_list_file_is_absent() {
 }
 
 #[test]
-fn membership_follows_an_alias_to_its_current_entry() {
+fn ac1_add_is_idempotent_for_same_path_and_updates_name_only_when_explicit() {
     let (_dir, r) = service();
     let project = tempdir();
-    let workspace = r
-        .register_workspace(request(project.path()))
-        .expect("workspace");
-    let path = r.paths().workspace_list();
-    let mut file = WorkspaceListFile::read(&path).expect("read list");
-    file.aliases = Some(std::collections::BTreeMap::from([(
-        "old-id".to_owned(),
-        workspace.id.to_string(),
-    )]));
-    std::fs::write(&path, serde_json::to_vec_pretty(&file).expect("encode")).expect("write");
-
-    assert!(
-        r.is_workspace_listed(WorkspaceId::parse("old-id").unwrap())
-            .unwrap()
-    );
-}
-
-#[test]
-fn ac1_trust_round_trips_and_update_changes_only_the_field() {
-    let (_dir, r) = service();
-    let project = tempdir();
-    let workspace = r
-        .register_workspace(RegisterWorkspace {
-            trust: Some(WorkspaceTrust::Trusted),
-            ..request(project.path())
-        })
-        .expect("register");
-    assert_eq!(workspace.trust, WorkspaceTrust::Trusted);
-    assert_eq!(
-        r.get_workspace(workspace.id.clone()).expect("get").trust,
-        WorkspaceTrust::Trusted
-    );
-
-    let updated = r
-        .update_workspace(UpdateWorkspace {
-            id: workspace.id.clone(),
-            expected_generation: Some(workspace.generation),
-            name: None,
-            roots: None,
-            default_agent_id: None,
-            trust: Some(WorkspaceTrust::Untrusted),
-        })
-        .expect("update");
-    assert_eq!(updated.trust, WorkspaceTrust::Untrusted);
-    assert_eq!(
-        updated.generation, workspace.generation,
-        "trust keeps the generation"
-    );
-
-    let file = WorkspaceListFile::read(&r.paths().workspace_list()).expect("list");
-    assert_eq!(file.workspaces[0].trust, WorkspaceTrust::Untrusted);
-}
-
-#[test]
-fn ac1_add_without_trust_registers_untrusted() {
-    let (_dir, r) = service();
-    let project = tempdir();
-    let workspace = r
+    let first = r
         .register_workspace(request(project.path()))
         .expect("register");
-    assert_eq!(workspace.trust, WorkspaceTrust::Untrusted);
+    let same = r
+        .register_workspace(request(project.path()))
+        .expect("idempotent");
+    assert_eq!(same.id, first.id);
+    assert_eq!(same.name, first.name);
+
+    let renamed = r
+        .register_workspace(named(request(project.path()), "Custom"))
+        .expect("explicit name");
+    assert_eq!(renamed.id, first.id);
+    assert_eq!(renamed.name, "Custom");
 }
 
 #[test]

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The host environment model: inheritance, the named deny set, and the
 //! non-interactive values that keep a child from waiting on a terminal.
 

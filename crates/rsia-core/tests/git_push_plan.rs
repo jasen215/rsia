@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Git push plan resolution and commit freeze (spec 258 §3.3, §3.6).
 
 mod support;

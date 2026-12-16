@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::todo::{TodoStatus, active_only, project_todos};
 use rsia_protocol::{Event, EventId, SessionEvent, SessionId, Timestamp};
 use serde_json::json;

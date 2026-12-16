@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_core::config::{
     ContextBudgetTable, DeploymentConfig, GoalConfig, PublicationSnapshot, load_deployment,
 };

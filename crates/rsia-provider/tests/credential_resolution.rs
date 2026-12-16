@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Credential resolution reads the store every time and fails closed (spec 33).
 
 use std::sync::Arc;

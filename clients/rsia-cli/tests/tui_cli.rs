@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia tui`: the interactive-terminal gate (spec 60).
 
 use std::process::{Command, Stdio};

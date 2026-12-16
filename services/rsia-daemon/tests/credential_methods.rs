@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `credential.status` at the method layer (spec 33.6 §3.1 rules 3, 4, 6).
 //!
 //! The status view lists every reference the published configuration declares,

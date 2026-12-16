@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `/help` is one scrolling unified panel: keys, then commands.
 
 mod support;

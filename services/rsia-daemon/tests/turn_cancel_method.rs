@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `turn.cancel` and `session.cancel` at the method layer (p39).
 //!
 //! The handlers reach an in-flight turn's abort cell through the active-turn

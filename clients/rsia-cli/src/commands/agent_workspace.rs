@@ -113,7 +113,7 @@ pub(crate) fn resolve_workspace(
     }
     let by_path: Vec<&WorkspaceSummary> = items
         .iter()
-        .filter(|item| item.roots.iter().any(|root| Path::new(&root.path) == path))
+        .filter(|item| Path::new(&item.path) == path)
         .collect();
     match by_path.as_slice() {
         [item] => id_of(item),
@@ -121,6 +121,30 @@ pub(crate) fn resolve_workspace(
     }
 }
 
+pub(crate) fn resolve_workspace_binding(
+    items: &[WorkspaceSummary],
+    raw: &str,
+) -> Result<(WorkspaceId, String), CliError> {
+    let path = Path::new(raw);
+    if path.is_absolute() || raw.starts_with("./") || raw.starts_with("../") {
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|e| CliError::Usage(format!("invalid workspace path {raw}: {e}")))?;
+        if !canonical.is_dir() {
+            return Err(CliError::Usage(format!(
+                "workspace path is not a directory: {raw}"
+            )));
+        }
+        let id = WorkspaceId::ephemeral(&canonical.to_string_lossy());
+        return Ok((id, canonical.to_string_lossy().into_owned()));
+    }
+    let id = resolve_workspace(items, raw)?;
+    let path = items
+        .iter()
+        .find(|item| item.handle == id.as_str())
+        .map(|item| item.path.clone())
+        .ok_or_else(|| CliError::Usage(format!("unknown workspace handle: {raw}")))?;
+    Ok((id, path))
+}
 fn id_of(item: &WorkspaceSummary) -> Result<WorkspaceId, CliError> {
     WorkspaceId::parse(&item.handle).map_err(|error| CliError::Io(error.to_string()))
 }
@@ -133,9 +157,7 @@ fn unknown_handle(raw: &str) -> CliError {
 
 #[cfg(test)]
 mod tests {
-    use rsia_protocol::{
-        Cursor, Page, RootMode, WorkspaceListValue, WorkspaceRootView, WorkspaceSummary,
-    };
+    use rsia_protocol::{Cursor, Page, WorkspaceListValue, WorkspaceSummary};
 
     use super::{next_page_cursor, resolve_workspace};
     use crate::commands::envelope::CliError;
@@ -155,16 +177,7 @@ mod tests {
         WorkspaceSummary {
             handle: handle.to_string(),
             name: name.to_string(),
-            trust: rsia_protocol::WorkspaceTrust::Untrusted,
-            roots: roots
-                .iter()
-                .enumerate()
-                .map(|(index, path)| WorkspaceRootView {
-                    path: (*path).to_string(),
-                    mode: RootMode::Rw,
-                    primary: index == 0,
-                })
-                .collect(),
+            path: roots[0].to_string(),
         }
     }
 
@@ -187,10 +200,9 @@ mod tests {
     }
 
     #[test]
-    fn an_absolute_path_matches_primary_or_auxiliary_root() {
-        let items = [workspace("ws", "Home", &["/a", "/b"])];
+    fn an_absolute_path_matches_the_primary_root() {
+        let items = [workspace("ws", "Home", &["/a"])];
         assert_eq!(resolve_workspace(&items, "/a").unwrap().as_str(), "ws");
-        assert_eq!(resolve_workspace(&items, "/b").unwrap().as_str(), "ws");
     }
 
     #[test]

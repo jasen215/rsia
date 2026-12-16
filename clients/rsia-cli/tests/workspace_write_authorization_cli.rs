@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia workspace authorize|write-authorization|revoke-write` (spec p250).
 //!
 //! The fake daemon pins the wire contract: the CLI must send exactly the
@@ -100,8 +101,8 @@ async fn authorize_sends_grant_with_the_selected_lifetime() {
     let out = run_at(
         &daemon.root(),
         &[
-            "workspace",
-            "authorize",
+            "write-auth",
+            "grant",
             "workspace-a",
             "--for",
             "workspace",
@@ -135,13 +136,7 @@ async fn authorize_sends_grant_with_the_selected_lifetime() {
     );
     let out = run_at(
         &daemon.root(),
-        &[
-            "workspace",
-            "authorize",
-            "workspace-a",
-            "--for",
-            "workspace",
-        ],
+        &["write-auth", "grant", "workspace-a", "--for", "workspace"],
     )
     .await;
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
@@ -164,8 +159,8 @@ async fn authorize_sends_grant_with_the_selected_lifetime() {
     let out = run_at(
         &daemon.root(),
         &[
-            "workspace",
-            "authorize",
+            "write-auth",
+            "grant",
             "workspace-a",
             "--for",
             "session",
@@ -198,7 +193,7 @@ async fn authorize_sends_grant_with_the_selected_lifetime() {
     );
     let out = run_at(
         &daemon.root(),
-        &["workspace", "authorize", "workspace-a", "--for", "session"],
+        &["write-auth", "grant", "workspace-a", "--for", "session"],
     )
     .await;
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
@@ -215,11 +210,7 @@ async fn status_renders_authorized_and_expiry() {
         authorized_workspace(),
         revoked_workspace(),
     );
-    let out = run_at(
-        &daemon.root(),
-        &["workspace", "write-authorization", "workspace-a"],
-    )
-    .await;
+    let out = run_at(&daemon.root(), &["write-auth", "status", "workspace-a"]).await;
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert_eq!(
         stdout(&out),
@@ -240,8 +231,8 @@ async fn status_renders_authorized_and_expiry() {
         &daemon.root(),
         &[
             "--json",
-            "workspace",
-            "write-authorization",
+            "write-auth",
+            "status",
             "workspace-a",
             "--session",
             SESSION_ID,
@@ -265,11 +256,7 @@ async fn revoke_sends_revoke_and_renders_revoked() {
         authorized_workspace(),
         revoked_workspace(),
     );
-    let out = run_at(
-        &daemon.root(),
-        &["workspace", "revoke-write", "workspace-a"],
-    )
-    .await;
+    let out = run_at(&daemon.root(), &["write-auth", "revoke", "workspace-a"]).await;
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert_eq!(
         stdout(&out),
@@ -289,8 +276,8 @@ async fn revoke_sends_revoke_and_renders_revoked() {
     let out = run_at(
         &daemon.root(),
         &[
-            "workspace",
-            "revoke-write",
+            "write-auth",
+            "revoke",
             "workspace-a",
             "--session",
             SESSION_ID,
@@ -318,13 +305,7 @@ async fn a_daemon_forbidden_is_rendered_without_a_success_line() {
 
     let out = run_at(
         &daemon.root(),
-        &[
-            "workspace",
-            "authorize",
-            "workspace-a",
-            "--for",
-            "workspace",
-        ],
+        &["write-auth", "grant", "workspace-a", "--for", "workspace"],
     )
     .await;
     assert_eq!(out.status.code(), Some(4), "stderr: {}", stderr(&out));
@@ -347,8 +328,8 @@ async fn a_workspace_grant_refuses_a_session_flag_before_connecting() {
     let out = run_at(
         dir.path(),
         &[
-            "workspace",
-            "authorize",
+            "write-auth",
+            "grant",
             "workspace-a",
             "--for",
             "workspace",

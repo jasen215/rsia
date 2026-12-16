@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The SQLite index acceptance suite: one test per acceptance criterion.
 //!
 //! These tests read as the spec's acceptance criteria: migrations are

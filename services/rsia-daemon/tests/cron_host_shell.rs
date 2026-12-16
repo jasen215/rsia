@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Cron shell backend selection (spec 268 §7).
 //!
 //! A cron shell job defaults to the host executor and requires an explicit

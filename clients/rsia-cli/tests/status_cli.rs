@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia status`: the frozen field set, the lock reader, and exit codes.
 
 #![cfg(unix)]

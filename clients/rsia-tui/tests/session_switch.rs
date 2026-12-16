@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Session switching: `/new`, the two-connection window, and draft rules.
 
 mod support;

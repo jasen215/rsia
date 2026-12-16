@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! External root selection and mounting (spec 45.2 §3.5).
 //!
 //! Every logical test path is mapped into one canonical temporary directory so

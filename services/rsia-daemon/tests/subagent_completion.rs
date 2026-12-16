@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! 87.2 child completion (spec 87.2 §3.5; AC-8, AC-13).
 
 use rsia_core::delegation::{

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Startup: fetch the first page over a one-shot client, then attach.
 
 mod support;

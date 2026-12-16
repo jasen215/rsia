@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Pure renders for the unified todos panel.
 
 mod support;

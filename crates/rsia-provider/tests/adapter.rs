@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The adapter end to end over a scripted transport (spec 32 §4.4; AC-1,
 //! AC-8, AC-10, AC-11, AC-13, AC-15, AC-18).
 

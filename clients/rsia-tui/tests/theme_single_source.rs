@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Raw colours live only in `rsia_tui::theme` (spec 60.22 §3). Every view and
 //! composer production module must paint from theme tokens instead.
 

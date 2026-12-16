@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p45 acceptance for the policy hook, capability conjunction, and approval
 //! summary sanitization (spec 45 rules 3, 6, 10).
 

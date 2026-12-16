@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_protocol::{FinishReasonView, ProviderTestView, SecretStateView};
 
 fn view(secret_state: Option<SecretStateView>, secret_ref: Option<&str>) -> ProviderTestView {

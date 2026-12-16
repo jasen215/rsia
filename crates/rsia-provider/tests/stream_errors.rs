@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Stream parse limits, split JSON, and stream errors (spec 32 rules 13-15;
 //! AC-11, AC-20).
 

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Layer locations, `config.toml` tables, and path containment (spec 28
 //! §3.4; 28.2 §3.2).
 

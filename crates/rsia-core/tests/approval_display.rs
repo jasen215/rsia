@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p45.4 acceptance for the approval display derivation (spec 45.4 §3):
 //! the action/target mapping, the single redaction pass, control-character
 //! folding, and the 512-byte UTF-8 cap.

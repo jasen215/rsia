@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Every painted surface resolves its colours from the active theme tokens
 //! (spec 60.22 §3). The tests install a thread-local theme so parallel render
 //! tests never observe each other's palettes.

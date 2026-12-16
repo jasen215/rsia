@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Group tool scope resolution and end-to-end group tool visibility
 //! (spec 110.2 §3.3).
 //!
@@ -8,6 +9,7 @@
 
 #![cfg(unix)]
 
+use rsia_protocol::RootMode;
 pub mod support;
 
 use std::fs;
@@ -23,7 +25,7 @@ use rsia_daemon::turn_context::TurnStartOptions;
 use rsia_extension::{Capability, ToolId};
 use rsia_protocol::{
     BindingId, BindingStatus, BotId, ChannelId, ClientId, GroupToolProfile, MemoryInjection,
-    PeerId, PromptRole, RootMode, SessionId, TargetKind, ThreadId, Timestamp, TurnId,
+    PeerId, PromptRole, SessionId, TargetKind, ThreadId, Timestamp, TurnId,
 };
 use rsia_storage::SqliteIndex;
 use rsia_storage::channel::{ChannelBindingRow, ChannelSessionScopeRow};

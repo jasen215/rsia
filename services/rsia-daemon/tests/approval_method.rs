@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `client.capabilities` and `approval.respond` at the method layer (spec 45).
 //!
 //! The fixture lives in `support::method_fixture` and builds the same real data

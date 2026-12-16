@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Derived allow entries from operator configuration (spec 167).
 
 use std::net::IpAddr;

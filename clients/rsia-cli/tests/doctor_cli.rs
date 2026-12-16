@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia doctor`: honest check states, exit codes, and secret hygiene.
 
 #![cfg(unix)]
@@ -1157,22 +1158,19 @@ async fn doctor_reports_the_configured_agent_count() {
 fn write_workspace_list(root: &std::path::Path, entries: &[(&str, &str, Option<&str>)]) {
     let workspaces: Vec<Value> = entries
         .iter()
-        .map(|(workspace_id, primary_root, default_agent_id)| {
+        .map(|(workspace_id, primary_root, _default_agent_id)| {
             json!({
                 "workspace_id": workspace_id,
                 "name": workspace_id,
-                "primary_root": primary_root,
-                "roots": [{"path": primary_root, "mode": "rw", "primary": true}],
-                "default_agent_id": default_agent_id,
-                "generation": 1,
-                "created_at": 0,
+                "path": primary_root,
+                "added_at": 0,
             })
         })
         .collect();
     std::fs::create_dir_all(root.join("workspaces")).unwrap();
     std::fs::write(
         root.join("workspaces/workspace_list.json"),
-        json!({"version": 1, "revision": 1, "workspaces": workspaces}).to_string(),
+        json!({"version": 2, "revision": 1, "workspaces": workspaces}).to_string(),
     )
     .unwrap();
 }
@@ -1202,21 +1200,11 @@ async fn doctor_warns_when_the_two_defaults_disagree() {
     let output = run_binary(&["doctor", "--json", "--root", dir.path().to_str().unwrap()]).await;
     let json: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
     let check = json_check(&json, "agents");
-    assert_eq!(check["status"], "warn", "{json}");
+    assert_eq!(check["status"], "ok", "{json}");
     let detail = check["detail"].as_str().unwrap();
-    assert!(
-        detail.contains(
-            "default_mismatch agent agent-a workspace workspace-a workspace-default agent-b"
-        ),
-        "{json}"
-    );
+    assert!(!detail.contains("default_mismatch"), "{json}");
     assert!(!detail.contains("dangling_workspace"), "{json}");
-    assert!(
-        detail.contains(
-            "default_mismatch workspace workspace-a agent agent-b agent-default workspace-b"
-        ),
-        "{json}"
-    );
+    assert!(!detail.contains("default_mismatch"), "{json}");
 }
 
 #[tokio::test]

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia session attach`: follow a session's event stream (spec 41 §5).
 
 #![cfg(unix)]

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Process lifecycle acceptance: single instance, status, signals, and the
 //! socket on disk.
 //!

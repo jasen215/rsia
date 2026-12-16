@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p211 acceptance: the static remediation on every tool failure path.
 
 use rsia_core::tools::fs::FsError;

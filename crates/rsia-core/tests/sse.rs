@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! SSE frame decoding (spec 158; frame grammar in spec 32 §4.2).
 
 use rsia_core::sse::{MAX_EVENT_BYTES, SseDecoder, SseError, SseEvent};

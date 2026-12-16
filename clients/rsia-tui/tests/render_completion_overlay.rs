@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The slash-command completion overlay at the frame level (spec 61.5).
 
 mod support;

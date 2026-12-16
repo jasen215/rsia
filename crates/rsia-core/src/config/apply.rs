@@ -69,12 +69,19 @@ pub fn validate_agents(
         validate_git_author(id, agent)?;
         if agent.workspace_mode == crate::domain::WorkspaceMode::Fixed
             && agent.default_workspace_id.is_none()
+            && agent.default_workspace.is_none()
         {
             return Err(ConfigError::invalid(
                 format!("agents.{id}.default_workspace_id"),
                 format!(
                     "agent {id} uses workspace_mode = \"fixed\" but has no default_workspace_id"
                 ),
+            ));
+        }
+        if agent.default_workspace_id.is_some() && agent.default_workspace.is_some() {
+            return Err(ConfigError::invalid(
+                format!("agents.{id}.default_workspace"),
+                format!("agent {id} must set only one workspace binding"),
             ));
         }
         if let Some(rounds) = agent.max_tool_rounds

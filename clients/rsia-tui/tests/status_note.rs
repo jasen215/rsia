@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `TuiState.note`: one typed transient note with one deadline (spec 61.8).
 
 mod support;

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use rsia_protocol::{MINIMAL_PRESET_ID, PresetId, STANDARD_PRESET_ID};
 
 #[test]

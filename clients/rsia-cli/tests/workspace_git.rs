@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Git-root discovery (spec 40 §3 step 4).
 
 use std::path::PathBuf;

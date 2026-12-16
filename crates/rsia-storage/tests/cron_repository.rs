@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The cron repository: rule/delivery round-trips, the claim authority, CAS
 //! writes, settlement accounting, retention, recovery, and status counters.
 

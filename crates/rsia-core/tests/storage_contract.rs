@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The C3 contract is object-safe, thread-safe, and reports a gap verbatim.
 
 use rsia_core::{EventStore, StorageError};

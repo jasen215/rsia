@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! p37 acceptance sweep for the three frozen hashes (spec 37 rules 13, 15, 16).
 //!
 //! The tests pin three properties: only catalog-visible skill fields enter the

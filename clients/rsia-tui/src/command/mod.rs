@@ -281,11 +281,13 @@ async fn execute_trust(
         ));
     }
     let current = crate::session::read_workspace_trust(&workspace, |params| {
-        query(sender, "workspace.get", params)
+        query(sender, "workspace.trust_get", params)
     })
     .await
     .map_err(|error| CommandError::Unavailable(format!("trust read failed: {error}")))?;
-    Ok(CommandEffect::OpenTrustPrompt { current })
+    Ok(CommandEffect::OpenTrustPrompt {
+        current: current.trust,
+    })
 }
 
 /// `/write-auth`: read the workspace write authorization, then ask the loop to

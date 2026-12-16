@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 #![cfg(unix)]
 
 //! Shared process execution tests: process groups, deadlines, cancellation,

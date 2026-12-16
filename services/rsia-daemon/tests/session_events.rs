@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The process-wide session event writer serializes one session's appends while
 //! leaving different sessions independent (spec 38 §3, p44).
 //!

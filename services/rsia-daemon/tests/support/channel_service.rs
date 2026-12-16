@@ -766,26 +766,24 @@ impl LifecycleHarness {
         let work_workspace = registry
             .register_workspace(RegisterWorkspace {
                 path: work_root.path().to_path_buf(),
-                to: None,
-                id: None,
                 name: None,
-                mode: Some(rsia_protocol::RootMode::Rw),
-                trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
             })
             .expect("the second workspace")
             .id;
+        registry
+            .set_workspace_trust(&work_workspace, rsia_protocol::WorkspaceTrust::Trusted)
+            .expect("trust");
         let other_root = workspace_root("rsia-channel-other-");
         let other_workspace = registry
             .register_workspace(RegisterWorkspace {
                 path: other_root.path().to_path_buf(),
-                to: None,
-                id: None,
                 name: None,
-                mode: Some(rsia_protocol::RootMode::Rw),
-                trust: Some(rsia_protocol::WorkspaceTrust::Trusted),
             })
             .expect("the third workspace")
             .id;
+        registry
+            .set_workspace_trust(&other_workspace, rsia_protocol::WorkspaceTrust::Trusted)
+            .expect("trust");
 
         let config = Arc::new(build_config(&fixture));
         config.reconcile_startup().expect("the fixture config");

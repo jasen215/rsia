@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Operator SSH profile loading and publication digest (spec 259 §5.2).
 
 use std::fs;

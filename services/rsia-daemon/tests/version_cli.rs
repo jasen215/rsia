@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! `rsia-daemon --version`: one line on stdout, exit 0, no side effects.
 
 #![cfg(unix)]

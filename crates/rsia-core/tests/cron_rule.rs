@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The cron rule engine and entry sugar (p130 §3.1, §4.5).
 //!
 //! Every expectation is a UTC millisecond value: `at` builds the instant from

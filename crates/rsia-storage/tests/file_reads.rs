@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use std::sync::Arc;
 
 use rsia_core::tools::fs::{ReadCoverage, ReadRecord, ReadRecordStore, ReadStoreError};

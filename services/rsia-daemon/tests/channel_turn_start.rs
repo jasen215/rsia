@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Channel turn entry, bot settings, and adapter lookup (spec 110).
 //!
 //! A channel inbound event reaches the kernel through

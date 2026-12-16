@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Fixtures shared by the daemon integration tests.
 //!
 //! Every fixture builds a real data root under `/tmp` rather than the process

@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! Repository and clone-target validation for `git.fetch` (spec 260 §3).
 
 mod support;

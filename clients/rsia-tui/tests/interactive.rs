@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The interactive loop: input priority, burst coalescing, slow reconnect, and
 //! bounded shutdown.
 

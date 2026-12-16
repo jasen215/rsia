@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 //! The user shell methods end to end (spec 147 §4.3, AC-2..AC-9, AC-13..AC-15).
 
 pub mod support;

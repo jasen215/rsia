@@ -38,6 +38,7 @@ pub(crate) struct AgentTable<'a> {
     pub(crate) name: Option<&'a str>,
     pub(crate) workspace_mode: &'a str,
     pub(crate) default_workspace_id: Option<&'a WorkspaceId>,
+    pub(crate) default_workspace: Option<&'a str>,
     pub(crate) preset_id: &'a PresetId,
     pub(crate) model: Option<(&'a str, &'a str)>,
 }
@@ -154,7 +155,9 @@ pub(crate) fn with_agent_table(config: &str, table: &AgentTable<'_>) -> Result<S
         agent.insert("name", toml_edit::value(name));
     }
     agent.insert("workspace_mode", toml_edit::value(table.workspace_mode));
-    if let Some(workspace_id) = table.default_workspace_id {
+    if let Some(path) = table.default_workspace {
+        agent.insert("default_workspace", toml_edit::value(path));
+    } else if let Some(workspace_id) = table.default_workspace_id {
         agent.insert(
             "default_workspace_id",
             toml_edit::value(workspace_id.as_str()),
@@ -342,6 +345,7 @@ mod tests {
             name: None,
             workspace_mode: "follow",
             default_workspace_id: None,
+            default_workspace: None,
             preset_id: &preset,
             model: None,
         };
@@ -367,6 +371,7 @@ mod tests {
             name: Some("Scout"),
             workspace_mode: "follow",
             default_workspace_id: Some(&workspace()),
+            default_workspace: None,
             preset_id: &preset,
             model: Some(("moonshot", "kimi")),
         };
@@ -391,6 +396,7 @@ mod tests {
             name: None,
             workspace_mode: "follow",
             default_workspace_id: None,
+            default_workspace: None,
             preset_id: &preset,
             model: None,
         };
@@ -453,6 +459,7 @@ mod tests {
             name: None,
             workspace_mode: "follow",
             default_workspace_id: None,
+            default_workspace: None,
             preset_id: &preset,
             model: None,
         };
@@ -533,6 +540,7 @@ mod tests {
             name: None,
             workspace_mode: "follow",
             default_workspace_id: None,
+            default_workspace: None,
             preset_id: &preset,
             model: None,
         };
