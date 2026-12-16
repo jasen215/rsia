@@ -444,15 +444,18 @@ impl SandboxService {
         protected: Option<HandleProtected>,
     ) -> Result<SandboxSession, ProbeError> {
         // Warn-only crash sweep of orphaned synthetic placeholders from dead sessions.
-        let exec_base = super::writable::exec_base(&self.paths.data_root);
-        let swept = SyntheticGuard::sweep_orphans(&exec_base);
-        if swept > 0 {
-            tracing::warn!(
-                stage = "lifecycle",
-                swept,
-                exec_base = %exec_base.display(),
-                "swept orphaned synthetic placeholders from dead sessions"
-            );
+        // Only relevant when protected writes are active (Bubblewrap with a carrier).
+        if protected.is_some() {
+            let exec_base = super::writable::exec_base(&self.paths.data_root);
+            let swept = SyntheticGuard::sweep_orphans(&exec_base);
+            if swept > 0 {
+                tracing::warn!(
+                    stage = "lifecycle",
+                    swept,
+                    exec_base = %exec_base.display(),
+                    "swept orphaned synthetic placeholders from dead sessions"
+                );
+            }
         }
         if self.config.network_egress == super::NetworkEgress::Proxy
             && proxy.is_none()

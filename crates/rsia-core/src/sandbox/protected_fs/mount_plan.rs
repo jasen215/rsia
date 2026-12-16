@@ -11,8 +11,8 @@
 //!    and before `--chdir`, ahead of `bwrap::insert_exec_bind` so the per-call
 //!    private temp directory always wins.
 
-use std::collections::HashSet;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, DirBuilder};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -140,6 +140,7 @@ pub fn build(
     let mut existing: Vec<PathBuf> = Vec::new();
     let mut planned_placeholders: Vec<(PathBuf, PlaceholderKind)> = Vec::new();
     let mut seen_placeholders: HashSet<PathBuf> = HashSet::new();
+    let mut canonical_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
 
     for entry in &plan.entries {
         let path = PathBuf::from(&entry.path);
@@ -152,10 +153,17 @@ pub fn build(
         let Some(parent) = first_missing.parent() else {
             return Err(MountPlanError::NotUnderWritableRoot(first_missing));
         };
-        let canonical_parent = fs::canonicalize(parent).map_err(|source| MountPlanError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
+        let canonical_parent = match canonical_cache.get(parent) {
+            Some(cached) => cached.clone(),
+            None => {
+                let canonical = fs::canonicalize(parent).map_err(|source| MountPlanError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+                canonical_cache.insert(parent.to_path_buf(), canonical.clone());
+                canonical
+            }
+        };
         if !canonical_roots
             .iter()
             .any(|root| canonical_parent.starts_with(root))
@@ -201,28 +209,13 @@ pub fn build(
     // rather than shadowed by a duplicate self-bind.
     let mut args = Vec::new();
 
-    // Build the approved set for O(1) lookup. An approved path that is
-    // itself masked (an approval shape that did not match its entry) stays
-    // masked: fail closed.
-    let approved_set: HashSet<PathBuf> = plan
-        .approved
-        .iter()
-        .filter_map(|approval| {
-            let path = PathBuf::from(&approval.path);
-            if path.exists() && !existing.contains(&path) {
-                Some(path)
-            } else {
-                None
-            }
-        })
-        .collect();
-
     // Approved paths that are not under any existing entry get a direct
-    // `--bind <path> <path>` after all masks.
+    // `--bind <path> <path>` after all masks. Existing directories that have
+    // approved children are expanded to their direct children so the approved
+    // child is left unmasked.
     let mut direct_reopens: Vec<PathBuf> = Vec::new();
-    // Existing directories that have approved children are expanded to
-    // their direct children so the approved child is left unmasked.
     let mut expanded_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut approved_set: HashSet<PathBuf> = HashSet::new();
 
     for approval in &plan.approved {
         let path = PathBuf::from(&approval.path);
@@ -233,6 +226,7 @@ pub fn build(
             // An approved path that is itself masked stays masked: fail closed.
             continue;
         }
+        approved_set.insert(path.clone());
         let ancestor = existing
             .iter()
             .filter(|entry| path.starts_with(entry))
@@ -240,8 +234,6 @@ pub fn build(
             .cloned();
         match ancestor {
             Some(ancestor) => {
-                // Mark the ancestor for expansion: its non-approved children
-                // will be ro-bound individually.
                 expanded_dirs.insert(ancestor);
             }
             None => direct_reopens.push(path),
@@ -332,6 +324,7 @@ impl SyntheticGuard {
             for placeholder in placeholders {
                 let _ = remove_if_still_empty(placeholder);
             }
+            let _ = fs::remove_dir(exec_dir);
             error
         };
         fs::create_dir_all(exec_dir).map_err(|error| fail(&placeholders, error))?;
@@ -428,14 +421,7 @@ fn create_placeholder(path: &Path, kind: PlaceholderKind) -> Result<(), MountPla
     };
     match kind {
         PlaceholderKind::EmptyFile => {
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            options.open(path).map_err(map_io)?;
+            super::super::backend::open_private_file(path, true).map_err(map_io)?;
         }
         PlaceholderKind::EmptyDir => {
             let mut builder = DirBuilder::new();
