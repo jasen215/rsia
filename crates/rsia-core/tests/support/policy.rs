@@ -106,6 +106,7 @@ fn input() -> TurnContextInput {
                 scope: SkillScope::Global,
                 source: SkillSource::Global,
                 body: "skill body".into(),
+                canonical_dir: None,
             }],
             skipped: vec![],
             include_global: true,

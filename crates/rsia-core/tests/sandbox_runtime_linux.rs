@@ -1351,3 +1351,280 @@ fn approved_reopen_argv_is_accepted_by_real_bwrap() {
         "the approved rm must not remove .git/HEAD"
     );
 }
+
+fn assert_linux_permission_denied(output: &rsia_extension::SandboxOutput, action: &str) {
+    assert_ne!(
+        output.status, 0,
+        "{action} must be denied inside Bubblewrap"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("PermissionError")
+            || stderr.contains("Permission denied")
+            || stderr.contains("Read-only file system"),
+        "{action} must fail with an OS permission denial, got stderr: {stderr}"
+    );
+}
+
+fn assert_linux_read_denied(
+    output: &rsia_extension::SandboxOutput,
+    action: &str,
+    target_path: &str,
+) {
+    assert_ne!(
+        output.status, 0,
+        "{action} must be denied inside Bubblewrap"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("PermissionError")
+            || stderr.contains("Permission denied")
+            || stderr.contains("Read-only file system")
+            || (stderr.contains("FileNotFoundError") && stderr.contains(target_path)),
+        "{action} must fail with an OS permission denial or masked-path FileNotFoundError for {target_path}, got stderr: {stderr}"
+    );
+}
+
+fn write_linux_skill_runtime_tree(data: &std::path::Path) -> std::path::PathBuf {
+    let skill = data.join("skills/demo");
+    std::fs::create_dir_all(skill.join("scripts")).unwrap();
+    std::fs::create_dir_all(skill.join("references")).unwrap();
+    std::fs::create_dir_all(data.join("skills/unselected")).unwrap();
+    std::fs::create_dir_all(data.join("secrets")).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "original skill body\n").unwrap();
+    std::fs::write(
+        skill.join("references/resource.txt"),
+        "SKILL-RESOURCE-PAYLOAD\n",
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("skills/unselected/SKILL.md"),
+        "UNSELECTED-SKILL-SECRET\n",
+    )
+    .unwrap();
+    std::fs::write(data.join("secrets/token"), "TOP-SECRET-TOKEN\n").unwrap();
+    std::fs::canonicalize(&skill).unwrap()
+}
+
+#[tokio::test]
+async fn skill_resource_read_and_script_write_boundary_linux() {
+    require_bwrap();
+    use rsia_core::permissions::ExternalRoot;
+    use rsia_protocol::{PermissionRuleId, RootMode};
+
+    let fixture = fixture(Platform::Linux);
+    let skill_dir = write_linux_skill_runtime_tree(&fixture.data);
+    let ws_str = fixture.workspace.display().to_string();
+    std::fs::write(
+        skill_dir.join("scripts/run.py"),
+        format!(
+            "from pathlib import Path\n\
+             data = Path('../references/resource.txt').read_text()\n\
+             Path({ws_str:?}, 'skill-out.txt').write_text(data)\n"
+        ),
+    )
+    .unwrap();
+
+    let base = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let external = [ExternalRoot {
+        path: skill_dir.clone(),
+        mode: RootMode::Ro,
+        rule_id: PermissionRuleId::new(),
+    }];
+    let bound = fixture
+        .service
+        .rebind(
+            &base,
+            &roots(&fixture),
+            &external,
+            SandboxMode::WorkspaceWrite,
+        )
+        .expect("rebind selected skill mount");
+    assert_eq!(bound.report.selected, SandboxBackend::Bubblewrap);
+
+    let python = program("python3");
+    let scripts_dir = skill_dir.join("scripts");
+    let read_out = run(&bound, &[&python, "run.py"], &scripts_dir).await;
+    assert_eq!(
+        read_out.status,
+        0,
+        "skill script must read ../references/resource.txt and write workspace: {}",
+        String::from_utf8_lossy(&read_out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("skill-out.txt")).unwrap(),
+        "SKILL-RESOURCE-PAYLOAD\n"
+    );
+
+    let new_file = skill_dir.join("new-file.txt");
+    let new_file_str = new_file.display().to_string();
+    let create_out = run(
+        &bound,
+        &[
+            &python,
+            "-c",
+            &format!("open({new_file_str:?}, 'w').write('x')"),
+        ],
+        &fixture.workspace,
+    )
+    .await;
+    assert_linux_permission_denied(&create_out, "create new-file inside skill dir");
+    assert!(!new_file.exists());
+
+    let skill_md = skill_dir.join("SKILL.md");
+    let skill_md_str = skill_md.display().to_string();
+    let modify_out = run(
+        &bound,
+        &[
+            &python,
+            "-c",
+            &format!("open({skill_md_str:?}, 'w').write('hacked')"),
+        ],
+        &fixture.workspace,
+    )
+    .await;
+    assert_linux_permission_denied(&modify_out, "modify SKILL.md inside skill dir");
+    assert_eq!(
+        std::fs::read_to_string(&skill_md).unwrap(),
+        "original skill body\n"
+    );
+
+    let unselected_md = fixture
+        .data
+        .join("skills/unselected/SKILL.md")
+        .display()
+        .to_string();
+    let unselected_out = run(
+        &bound,
+        &[
+            &python,
+            "-c",
+            &format!("print(open({unselected_md:?}).read())"),
+        ],
+        &fixture.workspace,
+    )
+    .await;
+    assert_linux_read_denied(
+        &unselected_out,
+        "read unselected sibling skill",
+        &unselected_md,
+    );
+    assert!(!String::from_utf8_lossy(&unselected_out.stdout).contains("UNSELECTED-SKILL-SECRET"));
+
+    let token = fixture.data.join("secrets/token").display().to_string();
+    let token_out = run(
+        &bound,
+        &[&python, "-c", &format!("print(open({token:?}).read())")],
+        &fixture.workspace,
+    )
+    .await;
+    assert_linux_read_denied(&token_out, "read sibling secrets/token", &token);
+    assert!(!String::from_utf8_lossy(&token_out.stdout).contains("TOP-SECRET-TOKEN"));
+}
+
+#[tokio::test]
+async fn skill_dir_can_be_cwd_with_read_only_write_protection_linux() {
+    require_bwrap();
+    use rsia_core::permissions::ExternalRoot;
+    use rsia_core::tools::shell::{CommandPolicy, PathChecker};
+    use rsia_protocol::{PermissionRuleId, RootMode};
+
+    let fixture = fixture(Platform::Linux);
+    let skill_dir = write_linux_skill_runtime_tree(&fixture.data);
+    let ws_str = fixture.workspace.display().to_string();
+    std::fs::write(
+        skill_dir.join("run_cwd.py"),
+        format!(
+            "from pathlib import Path\n\
+             data = Path('references/resource.txt').read_text()\n\
+             Path({ws_str:?}, 'cwd-out.txt').write_text(data)\n"
+        ),
+    )
+    .unwrap();
+
+    let base = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let external = [ExternalRoot {
+        path: skill_dir.clone(),
+        mode: RootMode::Ro,
+        rule_id: PermissionRuleId::new(),
+    }];
+    let bound = fixture
+        .service
+        .rebind(
+            &base,
+            &roots(&fixture),
+            &external,
+            SandboxMode::WorkspaceWrite,
+        )
+        .expect("rebind selected skill mount");
+
+    let python = program("python3");
+    let read_out = run(&bound, &[&python, "run_cwd.py"], &skill_dir).await;
+    assert_eq!(
+        read_out.status,
+        0,
+        "running script with cwd=skill_dir must succeed: {}",
+        String::from_utf8_lossy(&read_out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("cwd-out.txt")).unwrap(),
+        "SKILL-RESOURCE-PAYLOAD\n"
+    );
+
+    let rel_write_out = run(
+        &bound,
+        &[&python, "-c", "open('SKILL.md', 'w').write('hacked')"],
+        &skill_dir,
+    )
+    .await;
+    assert_linux_permission_denied(
+        &rel_write_out,
+        "relative write to ./SKILL.md from skill cwd",
+    );
+    assert_eq!(
+        std::fs::read_to_string(skill_dir.join("SKILL.md")).unwrap(),
+        "original skill body\n"
+    );
+
+    let rel_new_out = run(
+        &bound,
+        &[&python, "-c", "open('new-file.txt', 'w').write('x')"],
+        &skill_dir,
+    )
+    .await;
+    assert_linux_permission_denied(
+        &rel_new_out,
+        "relative create ./new-file.txt from skill cwd",
+    );
+    assert!(!skill_dir.join("new-file.txt").exists());
+
+    let canonical_ws = std::fs::canonicalize(&fixture.workspace).unwrap();
+    let policy = CommandPolicy::new(
+        vec![canonical_ws.clone(), skill_dir.clone()],
+        vec![canonical_ws.clone()],
+        vec![skill_dir.clone()],
+    );
+    let checker = PathChecker::new(&policy);
+    assert_eq!(
+        checker
+            .check_cwd(&skill_dir)
+            .expect("skill dir is valid cwd"),
+        skill_dir
+    );
+    for rel_target in ["SKILL.md", "new-file.txt"] {
+        let err = checker
+            .check_write(rel_target, &skill_dir)
+            .expect_err("relative write inside RO skill dir must be refused at gate");
+        assert_eq!(err.rule_id, "shell.path.read_only_write");
+    }
+    let ro_only = CommandPolicy::new(
+        vec![canonical_ws.clone()],
+        vec![canonical_ws],
+        vec![skill_dir.clone()],
+    );
+    let ro_checker = PathChecker::new(&ro_only);
+    let cwd_err = ro_checker
+        .check_cwd(&skill_dir)
+        .expect_err("skill dir outside read_roots must be refused as cwd");
+    assert_eq!(cwd_err.rule_id, "shell.path.cwd_outside_roots");
+}

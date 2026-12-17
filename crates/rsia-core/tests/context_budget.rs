@@ -203,6 +203,7 @@ fn build_request(fixture: &Fixture) -> ContextRequest {
             scope: SkillScope::Global,
             source: SkillSource::Global,
             body: String::new(),
+            canonical_dir: None,
         }],
         skipped: Vec::new(),
         include_global: true,

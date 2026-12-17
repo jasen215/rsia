@@ -77,6 +77,7 @@ fn entry(name: &str, description: &str, scope: SkillScope, body: &str) -> SkillE
             SkillScope::Workspace => SkillSource::Central,
         },
         body: body.to_string(),
+        canonical_dir: None,
     }
 }
 

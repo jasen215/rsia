@@ -431,6 +431,11 @@ fn scan_root(
                 scope,
                 source,
                 body: body.to_string(),
+                // Compute provenance only after the entry has passed validation.
+                canonical_dir: match source {
+                    SkillSource::Global | SkillSource::Central => fs::canonicalize(&dir_path).ok(),
+                    SkillSource::ProjectRoot => None,
+                },
             },
             path,
         });
@@ -484,6 +489,102 @@ pub(crate) fn fold_description(description: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trusted_sources_record_canonical_skill_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        for (name, source) in [
+            ("global", SkillSource::Global),
+            ("central", SkillSource::Central),
+        ] {
+            write_skill(&root.path().join(name), name, "d", "body");
+            let scope = if source == SkillSource::Global {
+                SkillScope::Global
+            } else {
+                SkillScope::Workspace
+            };
+            let snap = scan_skill_root(root.path(), scope, source, &SkillLimits::default());
+            assert_eq!(
+                snap.entries[0].canonical_dir,
+                Some(fs::canonicalize(root.path().join(name)).unwrap())
+            );
+            write_skill(&shared.path().join(name), name, "d", "body");
+            #[cfg(unix)]
+            {
+                fs::remove_dir_all(root.path().join(name)).unwrap();
+                std::os::unix::fs::symlink(shared.path().join(name), root.path().join(name))
+                    .unwrap();
+                let snap = scan_skill_root(root.path(), scope, source, &SkillLimits::default());
+                assert_eq!(
+                    snap.entries[0].canonical_dir,
+                    Some(fs::canonicalize(shared.path().join(name)).unwrap())
+                );
+            }
+        }
+        write_skill(&root.path().join("project"), "project", "d", "body");
+        #[cfg(unix)]
+        {
+            write_skill(&root.path().join("shared/linked"), "linked", "d", "body");
+            std::os::unix::fs::symlink(
+                root.path().join("shared/linked"),
+                root.path().join("linked"),
+            )
+            .unwrap();
+        }
+        let snap = scan_skill_root(
+            root.path(),
+            SkillScope::Workspace,
+            SkillSource::ProjectRoot,
+            &SkillLimits::default(),
+        );
+        assert!(
+            snap.entries
+                .iter()
+                .all(|entry| entry.canonical_dir.is_none())
+        );
+        #[cfg(unix)]
+        assert!(
+            snap.entries.iter().any(|entry| entry.name == "linked"),
+            "project discovery snapshot: {snap:?}"
+        );
+    }
+
+    #[test]
+    fn provenance_preserves_skips_order_and_body_budget() {
+        let root = tempfile::tempdir().unwrap();
+        write_skill(&root.path().join("mismatch"), "other", "d", "body");
+        write_skill(&root.path().join("yaml"), "yaml", "d", "body");
+        fs::write(root.path().join("yaml/SKILL.md"), "not yaml").unwrap();
+        fs::create_dir(root.path().join("bad.name")).unwrap();
+        fs::write(
+            root.path().join("bad.name/SKILL.md"),
+            "---\nname: bad.name\ndescription: d\n---\nbody",
+        )
+        .unwrap();
+        write_skill(&root.path().join("large"), "large", "d", &"x".repeat(128));
+        let limits = SkillLimits {
+            max_file_bytes: 80,
+            ..SkillLimits::default()
+        };
+        let snap = scan_skill_root(
+            root.path(),
+            SkillScope::Global,
+            SkillSource::Global,
+            &limits,
+        );
+        assert!(snap.entries.is_empty());
+        let reasons: Vec<_> = snap.skipped.iter().map(|skip| skip.reason).collect();
+        assert_eq!(
+            reasons,
+            [
+                SkillSkipReason::InvalidName,
+                SkillSkipReason::TooLarge,
+                SkillSkipReason::NameMismatch,
+                SkillSkipReason::InvalidYaml
+            ]
+        );
+    }
 
     fn write_skill(dir: &Path, name: &str, description: &str, body: &str) {
         fs::create_dir_all(dir).unwrap();

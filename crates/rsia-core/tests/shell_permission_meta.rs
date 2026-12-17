@@ -455,3 +455,25 @@ fn a_copy_publishes_one_read_source_and_one_write_destination() {
             .any(|check| check.access == rsia_core::tools::policy::Access::Write)
     );
 }
+
+#[test]
+fn runner_suggestions_require_named_payloads_and_never_blanket_run_or_eval() {
+    assert_eq!(
+        suggested_argv(&meta_for(json!({"argv": ["bun", "run", "test"]}))),
+        vec!["bun", "run", "test"]
+    );
+    assert_eq!(
+        suggested_argv(&meta_for(json!({"argv": ["pytest", "scripts/x.py"]}))),
+        vec!["pytest", "scripts/x.py"]
+    );
+    for argv in [
+        json!({"argv": ["deno", "eval", "console.log(1)"]}),
+        json!({"argv": ["deno", "eval"]}),
+        json!({"argv": ["deno", "run"]}),
+        json!({"argv": ["uv", "run", "--with", "pkg", "python", "scripts/x.py"]}),
+        json!({"argv": ["bun", "test"]}),
+    ] {
+        let meta = meta_for(argv.clone());
+        assert!(meta.suggestions.is_empty(), "{argv}");
+    }
+}

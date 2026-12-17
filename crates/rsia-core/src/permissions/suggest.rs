@@ -26,14 +26,15 @@ const MAX_PREFIX_TOKENS: usize = 8;
 /// The longest single token a suggested prefix may carry.
 const MAX_TOKEN_BYTES: usize = 64;
 
-/// Package managers whose `run` subcommand executes an arbitrary payload.
+/// Package managers whose payload subcommands execute an arbitrary payload.
 const RUNNER_PAIRS: &[(&str, &[&str])] = &[
     ("npm", &["run"]),
     ("pnpm", &["run"]),
     ("yarn", &["run"]),
-    ("bun", &["run"]),
+    ("bun", &["run", "test"]),
     ("cargo", &["run"]),
     ("uv", &["run"]),
+    ("deno", &["run", "test", "eval"]),
     ("go", &["run"]),
     ("docker", &["run", "exec"]),
 ];
@@ -349,4 +350,44 @@ fn is_uuid(token: &str) -> bool {
         8 | 13 | 18 | 23 => *byte == b'-',
         _ => byte.is_ascii_hexdigit(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{payload_takes_argument, prefix_ends_with_payload_runner, suggest_command_prefix};
+    use std::path::Path;
+
+    #[test]
+    fn runner_pairs_require_named_payloads() {
+        assert!(prefix_ends_with_payload_runner(&[
+            "bun".into(),
+            "test".into()
+        ]));
+        assert!(prefix_ends_with_payload_runner(&[
+            "deno".into(),
+            "eval".into()
+        ]));
+        assert!(prefix_ends_with_payload_runner(&[
+            "uv".into(),
+            "run".into()
+        ]));
+        assert!(payload_takes_argument(
+            "uv",
+            &["run".into(), "--with".into(), "pkg".into(), "python".into()]
+        ));
+        assert_eq!(
+            suggest_command_prefix(
+                &[
+                    "uv".into(),
+                    "run".into(),
+                    "--with".into(),
+                    "pkg".into(),
+                    "python".into(),
+                ],
+                &[],
+                Path::new("/"),
+            ),
+            None
+        );
+    }
 }

@@ -235,6 +235,7 @@ mod tests {
                     scope: SkillScope::Global,
                     source: SkillSource::Global,
                     body: "ignored".to_string(),
+                    canonical_dir: None,
                 },
                 SkillEntry {
                     name: "a".to_string(),
@@ -242,6 +243,7 @@ mod tests {
                     scope: SkillScope::Workspace,
                     source: SkillSource::ProjectRoot,
                     body: "ignored".to_string(),
+                    canonical_dir: None,
                 },
             ],
             ..SkillSnapshot::default()

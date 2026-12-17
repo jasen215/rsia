@@ -124,6 +124,7 @@ fn skill_snapshot() -> SkillSnapshot {
             scope: SkillScope::Workspace,
             source: SkillSource::Central,
             body: "workspace body".into(),
+            canonical_dir: None,
         }],
         skipped: Vec::new(),
         include_global: true,

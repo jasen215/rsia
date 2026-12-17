@@ -10,6 +10,30 @@ use rsia_extension::snapshot::{
 };
 use rsia_protocol::{PresetId, PromptMode, PromptRole, SessionId, TurnId, WorkspaceId};
 
+#[cfg(test)]
+mod provenance_tests {
+    use super::{SkillEntry, SkillScope, SkillSource};
+
+    #[test]
+    fn canonical_dir_is_runtime_only() {
+        let entry = SkillEntry {
+            name: "example".into(),
+            description: "d".into(),
+            scope: SkillScope::Global,
+            source: SkillSource::Global,
+            body: "body".into(),
+            canonical_dir: Some(std::path::PathBuf::from("/trusted/example")),
+        };
+        let mut value = serde_json::to_value(&entry).unwrap();
+        assert!(value.get("canonical_dir").is_none());
+        value.as_object_mut().unwrap().remove("canonical_dir");
+        let decoded: SkillEntry = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(decoded.canonical_dir, None);
+        value["canonical_dir"] = serde_json::json!("/untrusted/example");
+        assert!(serde_json::from_value::<SkillEntry>(value).is_err());
+    }
+}
+
 #[test]
 fn request_defaults_and_overrides_are_explicit() {
     let mut req = ContextRequest::new(
@@ -77,6 +101,7 @@ fn with_snapshots_replaces_the_frozen_snapshots() {
             scope: SkillScope::Global,
             source: SkillSource::Global,
             body: "# search".into(),
+            canonical_dir: None,
         }],
         skipped: vec![SkillSkip {
             path: "skills/bad/SKILL.md".into(),
@@ -169,6 +194,7 @@ fn snapshot_round_trips_through_serde() {
             scope: SkillScope::Workspace,
             source: SkillSource::Central,
             body: "body".into(),
+            canonical_dir: None,
         }],
         skipped: vec![SkillSkip {
             path: "x".into(),

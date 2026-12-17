@@ -91,6 +91,12 @@ pub struct JobOutcome {
     pub child_session_id: SessionId,
 }
 
+// Child skill mounts are selected from its own frozen snapshot during tooling
+// construction, not inherited from the parent's external add-dir grants.
+fn subagent_external_add_dirs() -> &'static [rsia_core::permissions::OneShotRoot] {
+    &[]
+}
+
 /// Runs one child session end to end.
 ///
 /// The order is: start the frozen context, append the user `TaskEnvelope`
@@ -283,7 +289,7 @@ pub async fn run_job(runtime: Arc<TurnRuntime>, plan: JobPlan) -> JobOutcome {
                     mcp: &runtime.mcp,
                     cron: runtime.cron.get().and_then(std::sync::Weak::upgrade),
                     mcp_specs: &parts.mcp_specs,
-                    add_dirs: &[],
+                    add_dirs: subagent_external_add_dirs(),
                     permissions: &runtime.permissions,
                     approval_denied: runtime.approval_denied.get().cloned(),
                     approval_timeout_ms: runtime.context.approval_timeout_ms(plan.root_session),
@@ -741,5 +747,15 @@ impl TurnNoticeSink for NullNoticeSink {
         _finish_reason: Option<FinishReasonView>,
         _error_code: Option<ErrorCode>,
     ) {
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::subagent_external_add_dirs;
+
+    #[test]
+    fn child_turn_external_add_dirs_are_empty() {
+        assert!(subagent_external_add_dirs().is_empty());
     }
 }

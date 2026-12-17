@@ -23,25 +23,7 @@ use super::env::EnvView;
 use super::roots;
 use super::writable;
 use crate::domain::WorkspaceRoot;
-use crate::permissions::{CREDENTIAL_PATHS, ExternalRoot};
-
-/// Data-root subdirectories denied in every mode. `run` is always listed, so
-/// the daemon socket directory is masked even when it is empty.
-const DATA_DENY_DIRS: &[&str] = &[
-    "secrets",
-    "sessions",
-    "logs",
-    "state",
-    "blobs",
-    "snapshots",
-    "backups",
-    "quarantine",
-    "lab",
-    "run",
-];
-
-/// Data-root files denied in every mode.
-const DATA_DENY_FILES: &[&str] = &["db", "lock"];
+use crate::permissions::{CREDENTIAL_PATHS, DATA_DENY_DIRS, DATA_DENY_FILES, ExternalRoot};
 
 /// The sandbox-owned locations the ruleset needs.
 #[derive(Debug, Clone, PartialEq, Eq)]

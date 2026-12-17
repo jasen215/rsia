@@ -173,3 +173,62 @@ fn the_gate_takes_one_snapshot_before_the_hook() {
     assert_eq!(deps.snapshot_reads(), 1);
     assert_eq!(deps.hook_fact_calls(), 1);
 }
+
+#[test]
+fn skill_read_exemption_classifies_read_and_write_through_roots_guard() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let data = std::fs::canonicalize(dir.path()).expect("canonical temp dir");
+    let skill_a = data.join("skills").join("a");
+    let skill_b = data.join("skills").join("b");
+    std::fs::create_dir_all(&skill_a).expect("skill a");
+    std::fs::create_dir_all(&skill_b).expect("skill b");
+    let skill_a_md = skill_a.join("SKILL.md");
+    let skill_b_md = skill_b.join("SKILL.md");
+    std::fs::write(&skill_a_md, b"# a\n").expect("a md");
+    std::fs::write(&skill_b_md, b"# b\n").expect("b md");
+
+    let deps = fake_deps().with_deny_set(
+        rsia_core::tools::policy::PathDenySet::from_environment(&data, None)
+            .with_allowed_data_read_dirs(&[skill_a]),
+    );
+
+    assert!(matches!(
+        deps.invoke(
+            invocation_with_caps(
+                "fs.read",
+                vec![Capability::FsRead],
+                vec![Capability::FsRead],
+                ApprovalPolicy::Never,
+                json!({"path": skill_a_md.display().to_string()}),
+            ),
+            &AbortCell::new(),
+        ),
+        ToolGateOutcome::Executed(_)
+    ));
+    assert!(matches!(
+        deps.invoke(
+            invocation_with_caps(
+                "fs.read",
+                vec![Capability::FsRead],
+                vec![Capability::FsRead],
+                ApprovalPolicy::Never,
+                json!({"path": skill_b_md.display().to_string()}),
+            ),
+            &AbortCell::new(),
+        ),
+        ToolGateOutcome::Failed(_)
+    ));
+    assert!(matches!(
+        deps.invoke(
+            invocation_with_caps(
+                "fs.write",
+                vec![Capability::FsWrite],
+                vec![Capability::FsRead, Capability::FsWrite],
+                ApprovalPolicy::Never,
+                json!({"path": skill_a_md.display().to_string(), "content": "x"}),
+            ),
+            &AbortCell::new(),
+        ),
+        ToolGateOutcome::Failed(_)
+    ));
+}

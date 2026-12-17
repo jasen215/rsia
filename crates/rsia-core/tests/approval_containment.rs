@@ -386,3 +386,123 @@ fn write_approval_all_still_asks_under_proxy() {
     );
     assert_eq!(plan.verdict.level, RiskLevel::Confirm);
 }
+
+#[test]
+fn runner_containment_reuses_274_file_boundary() {
+    let fixture = support::shell::fixture();
+
+    let local_runners: &[&[&str]] = &[
+        &["pytest", "tests/test_a.py"],
+        &["uv", "run", "python", "script.py"],
+        &["uv", "run", "pytest"],
+        &["bun", "run", "./script.ts"],
+        &["bun", "run", "./scripts/run.ts"],
+        &["bun", "run", "../shared/run.ts"],
+        &["bun", "test"],
+        &["deno", "run", "scripts/run.ts"],
+        &["deno", "test"],
+        &["deno", "eval", "console.log(1)"],
+    ];
+    for argv in local_runners {
+        for caps in [
+            SandboxCapabilities::enforced(),
+            SandboxCapabilities::files_only_proxy(),
+            SandboxCapabilities::files_only_allow(),
+        ] {
+            let contained = evaluate(&request(argv), &fixture.policy, &fixture.rw, None)
+                .expect("local runner evaluates");
+            assert_eq!(
+                contained.verdict.level,
+                RiskLevel::Contained,
+                "{argv:?} {caps:?}"
+            );
+            let mut all_policy = fixture.policy.clone();
+            all_policy.capabilities = caps;
+            all_policy.write_approval = WriteApproval::All;
+            let all = evaluate(&request(argv), &all_policy, &fixture.rw, None)
+                .expect("local runner evaluates");
+            assert_eq!(
+                all.verdict.level,
+                RiskLevel::Confirm,
+                "{argv:?} {caps:?} WriteApproval::All"
+            );
+        }
+        for caps in [
+            SandboxCapabilities::unavailable(),
+            SandboxCapabilities::host(),
+        ] {
+            let mut host_policy = fixture.policy.clone();
+            host_policy.capabilities = caps;
+            let host = evaluate(&request(argv), &host_policy, &fixture.rw, None)
+                .expect("local runner evaluates");
+            assert_eq!(host.verdict.level, RiskLevel::Confirm, "{argv:?} {caps:?}");
+        }
+    }
+
+    for argv in [
+        &["uv", "sync"][..],
+        &["uv", "run", "--with", "pkg", "python", "script.py"][..],
+        &[
+            "uv",
+            "run",
+            "--with-requirements",
+            "reqs.txt",
+            "python",
+            "script.py",
+        ][..],
+        &[
+            "uv",
+            "run",
+            "--with-requirements=reqs.txt",
+            "python",
+            "script.py",
+        ][..],
+        &["uv", "run", "--with-editable", ".", "python", "script.py"][..],
+        &["uv", "run", "--with-editable=.", "python", "script.py"][..],
+        &[
+            "uv",
+            "run",
+            "env",
+            "UV_INDEX_URL=https://example.test",
+            "python",
+            "script.py",
+        ][..],
+        &[
+            "uv",
+            "run",
+            "--",
+            "env",
+            "UV_INDEX_URL=https://example.test",
+            "python",
+            "script.py",
+        ][..],
+        &["uv", "run", "-w", "pkg", "python", "script.py"][..],
+        &["uv", "run", "-wpkg", "python", "script.py"][..],
+        &["bun", "install"][..],
+        &["bun", "run", "@scope/pkg"][..],
+        &["bun", "run", "--", "@scope/pkg"][..],
+        &["bun", "run", "pkg/subpath"][..],
+        &["bun", "run", "nested/path/script.ts"][..],
+        &["bun", "run", "fs"][..],
+        &["bun", "run", "undici"][..],
+        &["bun", "run", "test"][..],
+        &["bun", "run", "script.ts"][..],
+        &["bun", "run", "https://example.test/a.ts"][..],
+        &["deno", "run", "npm:pkg"][..],
+        &["deno", "run", "jsr:@scope/pkg"][..],
+        &["deno", "run", "--allow-read", "scripts/run.ts"][..],
+        &["deno", "run", "--allow-write", "scripts/run.ts"][..],
+        &["deno", "run", "--allow-net", "scripts/run.ts"][..],
+        &["deno", "run", "--deny-write", "scripts/run.ts"][..],
+        &["deno", "run", "--unstable-kv", "scripts/run.ts"][..],
+        &["deno", "run", "--no-remote", "scripts/run.ts"][..],
+        &["deno", "install"][..],
+    ] {
+        let plan = plan_for(
+            argv,
+            SandboxCapabilities::files_only_allow(),
+            WriteApproval::Bounded,
+        );
+        assert_eq!(plan.verdict.level, RiskLevel::Confirm, "{argv:?}");
+    }
+}

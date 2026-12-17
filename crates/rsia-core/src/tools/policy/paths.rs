@@ -8,9 +8,8 @@ use rsia_protocol::RootMode;
 
 use crate::context::turn_context::TurnContext;
 use crate::domain::WorkspaceRoot;
-use crate::permissions::CREDENTIAL_PATHS;
-use crate::permissions::is_internal_workspace_root;
-use crate::permissions::{ClassifiedPath, PathClass};
+use crate::permissions::{CREDENTIAL_PATHS, internal_workspace_id, is_internal_workspace_root};
+use crate::permissions::{ClassifiedPath, PathClass, is_protected_data_path};
 
 use super::error::PolicyError;
 use super::hook::{Access, PathCheck};
@@ -66,6 +65,12 @@ pub struct PathDenySet {
     /// The turn's frozen internal roots. Only a target inside one of these is
     /// allowed below the data root.
     internal_roots: Vec<PathBuf>,
+    /// Canonical skill directories below `data_root` that are exempted for
+    /// read-only access (`Access::Read`).
+    allowed_data_read_dirs: Vec<PathBuf>,
+    /// Whether `with_bound_workspace_roots` has already explicitly bound this
+    /// set to a turn's frozen workspace roots.
+    bound: bool,
 }
 
 impl PathDenySet {
@@ -107,6 +112,8 @@ impl PathDenySet {
             system,
             data_root,
             internal_roots: Vec::new(),
+            allowed_data_read_dirs: Vec::new(),
+            bound: false,
         }
     }
 
@@ -115,6 +122,7 @@ impl PathDenySet {
     /// root or an external root never opens a data-root path.
     #[must_use]
     pub fn with_bound_workspace_roots(mut self, roots: &[WorkspaceRoot]) -> Self {
+        self.bound = true;
         let Some(data_root) = self.data_root.as_deref() else {
             return self;
         };
@@ -123,6 +131,70 @@ impl PathDenySet {
             .filter(|root| is_internal_workspace_root(&root.path, data_root))
             .filter_map(|root| fs::canonicalize(&root.path).ok())
             .collect();
+        let bound = self.internal_roots.clone();
+        self.allowed_data_read_dirs.retain(|dir| {
+            let Ok(relative) = dir.strip_prefix(data_root) else {
+                return false;
+            };
+            let mut components = relative.components();
+            match (components.next(), components.next(), components.next()) {
+                (
+                    Some(Component::Normal(first)),
+                    Some(Component::Normal(ws_id)),
+                    Some(Component::Normal(_)),
+                ) if first == "workspaces" => {
+                    let ws_root = data_root.join("workspaces").join(ws_id);
+                    bound.iter().any(|root| root == &ws_root)
+                }
+                _ => true,
+            }
+        });
+        self
+    }
+
+    /// Allow read-only access (`Access::Read`) inside validated, canonical
+    /// internal skill directories under `data_root`.
+    ///
+    /// Entries that are missing, relative, symlinked, not directories, under
+    /// system/credential/protected paths, or outside the exact skill directory
+    /// shape (`<data_root>/skills/<skill>` or
+    /// `<data_root>/workspaces/<valid user id>/skills/<skill>`) are ignored.
+    #[must_use]
+    pub fn with_allowed_data_read_dirs(mut self, canonical_dirs: &[PathBuf]) -> Self {
+        let Some(data_root) = self.data_root.as_deref() else {
+            return self;
+        };
+        for candidate in canonical_dirs {
+            if !candidate.is_absolute()
+                || candidate.parent().is_none()
+                || candidate
+                    .components()
+                    .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+            {
+                continue;
+            }
+            let Ok(metadata) = fs::symlink_metadata(candidate) else {
+                continue;
+            };
+            if !metadata.file_type().is_dir() {
+                continue;
+            }
+            let Ok(resolved) = fs::canonicalize(candidate) else {
+                continue;
+            };
+            if resolved != *candidate {
+                continue;
+            }
+            if self.in_system(&resolved)
+                || self.denied_by_credentials_only(&resolved)
+                || !is_allowed_skill_dir(&resolved, data_root)
+            {
+                continue;
+            }
+            if !self.allowed_data_read_dirs.contains(&resolved) {
+                self.allowed_data_read_dirs.push(resolved);
+            }
+        }
         self
     }
 
@@ -131,7 +203,39 @@ impl PathDenySet {
     /// The strict rule denies a system directory for both accesses.
     #[must_use]
     pub fn denies(&self, canonical: &Path) -> bool {
-        self.denied_by_credentials(canonical) || self.in_system(canonical)
+        self.denies_for(canonical, Access::Write)
+    }
+
+    /// Whether `canonical` is denied for the given `access` mode under the
+    /// strict rule (spec 45.2).
+    ///
+    /// Precedence is fixed: system, credential, and protected-data paths deny
+    /// every access. Only `Access::Read` inside `allowed_data_read_dirs` bypasses
+    /// the data-root fallback deny; internal-root carve-outs and `Write`/`Both`
+    /// never widen into the skill read exemption.
+    #[must_use]
+    pub fn denies_for(&self, canonical: &Path, access: Access) -> bool {
+        if self.in_system(canonical) || self.denied_by_credentials_only(canonical) {
+            return true;
+        }
+        let Some(data_root) = self.data_root.as_deref() else {
+            return false;
+        };
+        if !canonical.starts_with(data_root) {
+            return false;
+        }
+        if is_protected_data_path(canonical, data_root) {
+            return true;
+        }
+        if access == Access::Read
+            && self
+                .allowed_data_read_dirs
+                .iter()
+                .any(|dir| canonical.starts_with(dir))
+        {
+            return false;
+        }
+        !self.allows_inside_internal_root(canonical)
     }
 
     /// Whether `canonical` is denied for a model-declared escalation root.
@@ -150,6 +254,14 @@ impl PathDenySet {
         self.system.iter().any(|root| canonical.starts_with(root))
     }
 
+    /// Whether `canonical` is under a home credential path or the keychain store.
+    fn denied_by_credentials_only(&self, canonical: &Path) -> bool {
+        self.paths.iter().any(|denied| {
+            self.data_root.as_ref().is_none_or(|root| denied != root)
+                && canonical.starts_with(denied)
+        })
+    }
+
     /// The data root, credential paths, and the keychain store.
     fn denied_by_credentials(&self, canonical: &Path) -> bool {
         if self
@@ -160,10 +272,7 @@ impl PathDenySet {
         {
             return true;
         }
-        self.paths.iter().any(|denied| {
-            self.data_root.as_ref().is_none_or(|root| denied != root)
-                && canonical.starts_with(denied)
-        })
+        self.denied_by_credentials_only(canonical)
     }
 
     /// Whether `canonical` is a content path inside a bound internal root.
@@ -226,7 +335,11 @@ impl RootsGuard {
     /// A guard over the given roots that also refuses `deny`.
     #[must_use]
     pub fn with_deny_set(roots: WorkspaceRoots, deny: PathDenySet) -> Self {
-        let deny = deny.with_bound_workspace_roots(roots.as_slice());
+        let deny = if deny.bound {
+            deny
+        } else {
+            deny.with_bound_workspace_roots(roots.as_slice())
+        };
         Self { roots, deny }
     }
 
@@ -281,7 +394,7 @@ impl PathGuard for RootsGuard {
             let denied = if check.escalated {
                 self.deny.denies_escalation(&canonical, check.access)
             } else {
-                self.deny.denies(&canonical)
+                self.deny.denies_for(&canonical, check.access)
             };
             if denied {
                 return Err(PolicyError::PathEscaped {
@@ -350,4 +463,579 @@ fn normalize_lexical(path: &Path) -> PathBuf {
         }
     }
     normalized
+}
+
+/// Whether `canonical` is an exact, non-protected internal skill directory
+/// below `data_root`:
+/// - `<data_root>/skills/<skill>`
+/// - `<data_root>/workspaces/<valid user id>/skills/<skill>`
+fn is_allowed_skill_dir(canonical: &Path, data_root: &Path) -> bool {
+    if is_protected_data_path(canonical, data_root) {
+        return false;
+    }
+    let Ok(relative) = canonical.strip_prefix(data_root) else {
+        return false;
+    };
+    let mut components = relative.components();
+    match (
+        components.next(),
+        components.next(),
+        components.next(),
+        components.next(),
+        components.next(),
+    ) {
+        (Some(Component::Normal(first)), Some(Component::Normal(_skill)), None, None, None) => {
+            first == "skills"
+        }
+        (
+            Some(Component::Normal(first)),
+            Some(Component::Normal(ws_id)),
+            Some(Component::Normal(third)),
+            Some(Component::Normal(_skill)),
+            None,
+        ) if first == "workspaces" && third == "skills" => {
+            let ws_root = data_root.join("workspaces").join(ws_id);
+            internal_workspace_id(&ws_root, data_root).is_some()
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use crate::config::{EffectiveCapabilities, PromptUpdate, ReasoningFormat};
+    use crate::context::budget::ContextBudget;
+    use crate::context::model_limits::{
+        CatalogStatus, ModelCalibration, ModelCalibrationCell, ModelLimits,
+    };
+    use crate::context::prefix::PrefixTracker;
+    use crate::context::turn_context::{
+        ProviderConfigDigest, RuntimeFacts, TurnContext, TurnContextInput, build_turn_context,
+    };
+    use crate::domain::SessionBinding;
+    use rsia_extension::{InstructionSnapshot, MemorySnapshot, SkillSnapshot};
+    use rsia_protocol::{
+        AgentId, ApprovalPolicy, BlobRef, Budget, PresetId, PromptMode, PromptRole, RootMode,
+        SandboxMode, SessionId, Timestamp, TurnContextId, TurnId, WorkspaceId, WorkspaceTrust,
+    };
+
+    const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    fn test_ctx() -> Arc<TurnContext> {
+        let agent_id = AgentId::parse("agent-a").expect("agent id");
+        let workspace_id = WorkspaceId::parse("workspace-a").expect("workspace id");
+        let preset_id = PresetId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAX").expect("preset id");
+        let hash = BlobRef::parse(EMPTY_SHA256).expect("blob");
+        build_turn_context(TurnContextInput {
+            id: TurnContextId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAY").expect("ctx id"),
+            session_id: SessionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAZ").expect("session id"),
+            turn_id: TurnId::parse("01ARZ3NDEKTSV4RRFFQ69G5FB0").expect("turn id"),
+            session: SessionBinding {
+                agent_id,
+                workspace_id,
+                workspace_generation: 1,
+                preset_id,
+                preset_generation: 1,
+                preset_prompt_hash: hash.clone(),
+                security_profile: None,
+            },
+            cwd: "/work".to_string(),
+            provider: "openai".to_string(),
+            model: "gpt-test".to_string(),
+            reasoning_effort: None,
+            model_limits: ModelLimits::from_config(128_000, 4_096),
+            effective_capabilities: EffectiveCapabilities::default(),
+            model_calibration: Arc::new(
+                ModelCalibrationCell::detached(ModelCalibration::default()),
+            ),
+            catalog_status: CatalogStatus::NotConfigured,
+            prefix_tracker: Arc::new(PrefixTracker::detached()),
+            prefix_route: "test|model".into(),
+            wire_format: ReasoningFormat::OpenRouter,
+            sandbox_mode: SandboxMode::WorkspaceWrite,
+            workspace_trust: WorkspaceTrust::Trusted,
+            local_operator: true,
+            sandbox_facts: None,
+            approval_policy: ApprovalPolicy::Ask,
+            permission_preset: "standard".to_string(),
+            config_generation: 1,
+            prompt_update: PromptUpdate::InPlace,
+            prompt_mode: PromptMode::Composed,
+            prompt_role: PromptRole::Parent,
+            tools: Vec::new(),
+            provider_config_digest: ProviderConfigDigest {
+                compat: hash.clone(),
+                reasoning: hash.clone(),
+                timeouts: hash.clone(),
+                retry: hash,
+            },
+            instructions: Arc::new(InstructionSnapshot {
+                files: vec![],
+                skipped: vec![],
+            }),
+            skills: Arc::new(SkillSnapshot {
+                entries: vec![],
+                skipped: vec![],
+                include_global: true,
+            }),
+            memory: Arc::new(MemorySnapshot::default()),
+            user: None,
+            memory_scope: None,
+            group_backlog: Vec::new(),
+            group_paths: None,
+            group_scope: None,
+            runtime: RuntimeFacts {
+                date: "2026-12-17".into(),
+                timezone: "UTC".into(),
+                platform: "macos/aarch64".into(),
+                version: "0.1.0".into(),
+                roots: vec![],
+            },
+            context_budget: ContextBudget::default(),
+            budget_limits: Budget::default(),
+            plan_mode: false,
+            route: None,
+            created_at: Timestamp::from_millis(0),
+        })
+        .expect("turn context")
+        .context
+    }
+
+    fn canonical_tempdir() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let canonical = fs::canonicalize(dir.path()).expect("canonical temp dir");
+        (dir, canonical)
+    }
+
+    fn read_check(path: &Path) -> PathCheck {
+        PathCheck {
+            path: path.display().to_string(),
+            access: Access::Read,
+            escalated: false,
+        }
+    }
+
+    fn access_check(path: &Path, access: Access) -> PathCheck {
+        PathCheck {
+            path: path.display().to_string(),
+            access,
+            escalated: false,
+        }
+    }
+
+    #[test]
+    fn a_selected_skill_dir_is_readable_but_not_writable() {
+        let (_dir, base) = canonical_tempdir();
+        let data_root = base.join("data");
+        let skill_a = data_root.join("skills").join("a");
+        let skill_b = data_root.join("skills").join("b");
+        let skill_ab = data_root.join("skills").join("ab");
+        fs::create_dir_all(skill_a.join("scripts")).expect("skill a");
+        fs::create_dir_all(skill_a.join("state")).expect("skill state");
+        fs::create_dir_all(&skill_b).expect("skill b");
+        fs::create_dir_all(&skill_ab).expect("skill ab");
+        let skill_md = skill_a.join("SKILL.md");
+        let script_py = skill_a.join("scripts").join("run.py");
+        let other_md = skill_b.join("SKILL.md");
+        let neighbor_md = skill_ab.join("SKILL.md");
+        fs::write(&skill_md, b"# a\n").expect("skill md");
+        fs::write(&script_py, b"print('a')\n").expect("script py");
+        fs::write(skill_a.join("scripts/db.py"), b"print('db')\n").expect("db script");
+        fs::write(skill_a.join("lock"), b"#!/bin/sh\n").expect("lock script");
+        fs::write(skill_a.join("state/value"), b"state\n").expect("state");
+        fs::write(&other_md, b"# b\n").expect("other md");
+        fs::write(&neighbor_md, b"# ab\n").expect("neighbor md");
+
+        let deny = PathDenySet::from_environment(&data_root, None)
+            .with_allowed_data_read_dirs(std::slice::from_ref(&skill_a));
+        let guard = RootsGuard::with_deny_set(WorkspaceRoots::default(), deny);
+        let ctx = test_ctx();
+
+        assert!(guard.classify(&[read_check(&skill_md)], &ctx).is_ok());
+        assert!(guard.classify(&[read_check(&script_py)], &ctx).is_ok());
+        for allowed in [
+            skill_a.join("scripts/db.py"),
+            skill_a.join("lock"),
+            skill_a.join("state/value"),
+        ] {
+            assert!(
+                guard.classify(&[read_check(&allowed)], &ctx).is_ok(),
+                "{}",
+                allowed.display()
+            );
+            assert!(matches!(
+                guard.classify(&[access_check(&allowed, Access::Write)], &ctx),
+                Err(PolicyError::PathEscaped { .. })
+            ));
+        }
+        assert!(matches!(
+            guard.classify(&[access_check(&skill_md, Access::Write)], &ctx),
+            Err(PolicyError::PathEscaped { .. })
+        ));
+        assert!(matches!(
+            guard.classify(&[access_check(&script_py, Access::Write)], &ctx),
+            Err(PolicyError::PathEscaped { .. })
+        ));
+        assert!(matches!(
+            guard.classify(
+                &[
+                    access_check(&script_py, Access::Read),
+                    access_check(&script_py, Access::Write)
+                ],
+                &ctx
+            ),
+            Err(PolicyError::PathEscaped { .. })
+        ));
+        for denied in [&other_md, &neighbor_md, &data_root] {
+            assert!(matches!(
+                guard.classify(&[read_check(denied)], &ctx),
+                Err(PolicyError::PathEscaped { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn skill_read_exemption_does_not_open_protected_descendants() {
+        let (_dir, base) = canonical_tempdir();
+        let data_root = base.join("data");
+        let home = base.join("home");
+        let ssh = home.join(".ssh");
+        let ws_a = data_root.join("workspaces").join("alice");
+        let ws_b = data_root.join("workspaces").join("bob");
+        let skill_a = ws_a.join("skills").join("a");
+        let skill_b = ws_b.join("skills").join("b");
+        for name in crate::permissions::DATA_DENY_DIRS {
+            fs::create_dir_all(data_root.join(name)).expect("root sensitive directory");
+            fs::write(data_root.join(name).join("value"), b"protected\n")
+                .expect("root sensitive value");
+        }
+        for name in crate::permissions::DATA_DENY_FILES {
+            fs::write(data_root.join(name), b"protected\n").expect("root sensitive file");
+        }
+        fs::write(data_root.join("config.toml"), b"").expect("root config");
+        fs::write(data_root.join("permissions.toml"), b"").expect("root permissions");
+        fs::create_dir_all(&skill_a).expect("skill a");
+        fs::create_dir_all(&skill_b).expect("skill b");
+        fs::create_dir_all(ws_a.join("generations")).expect("ws a generations");
+        fs::create_dir_all(&ssh).expect("ssh");
+        fs::write(ssh.join("id_rsa"), b"key\n").expect("id_rsa");
+        fs::write(ws_a.join("PERMISSIONS.toml"), b"").expect("ws perms");
+        fs::write(ws_a.join("generations").join("1.json"), b"{}").expect("gen");
+        fs::write(skill_b.join("SKILL.md"), b"# b\n").expect("b md");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(data_root.join("secrets/value"), skill_a.join("root-secret"))
+            .expect("secret link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(ssh.join("id_rsa"), skill_a.join("credential"))
+            .expect("credential link");
+
+        let canonical_home = fs::canonicalize(&home).expect("canonical home");
+        let deny = PathDenySet::from_environment(&data_root, Some(&canonical_home))
+            .with_allowed_data_read_dirs(&[skill_a.clone(), skill_b.clone()]);
+        let bound = WorkspaceRoot {
+            path: ws_a.clone(),
+            mode: RootMode::Rw,
+            primary: true,
+        };
+        assert!(deny.denies_escalation(&skill_a, Access::Read));
+        assert!(deny.denies_escalation(&ssh.join("id_rsa"), Access::Read));
+        assert!(deny.denies_escalation(&ssh.join("id_rsa"), Access::Write));
+        let mut system_precedence = deny.clone();
+        system_precedence.system.push(skill_a.clone());
+        assert!(system_precedence.denies_for(&skill_a, Access::Read));
+        assert!(system_precedence.denies(&skill_a));
+        let guard = RootsGuard::with_deny_set(WorkspaceRoots::new(vec![bound]), deny);
+        let ctx = test_ctx();
+
+        for denied in [
+            #[cfg(unix)]
+            skill_a.join("root-secret"),
+            #[cfg(unix)]
+            skill_a.join("credential"),
+            ssh.join("id_rsa"),
+            ws_a.join("PERMISSIONS.toml"),
+            ws_a.join("generations").join("1.json"),
+            skill_b.join("SKILL.md"),
+        ] {
+            assert!(matches!(
+                guard.classify(&[read_check(&denied)], &ctx),
+                Err(PolicyError::PathEscaped { .. })
+            ));
+        }
+        for name in crate::permissions::DATA_DENY_DIRS {
+            let protected = data_root.join(name).join("value");
+            for access in [Access::Read, Access::Write] {
+                assert!(matches!(
+                    guard.classify(&[access_check(&protected, access)], &ctx),
+                    Err(PolicyError::PathEscaped { .. })
+                ));
+            }
+            assert!(
+                guard
+                    .classify(
+                        &[
+                            access_check(&protected, Access::Read),
+                            access_check(&protected, Access::Write)
+                        ],
+                        &ctx
+                    )
+                    .is_err()
+            );
+        }
+        for name in ["db", "lock", "config.toml", "permissions.toml"] {
+            let protected = data_root.join(name);
+            for access in [Access::Read, Access::Write] {
+                assert!(matches!(
+                    guard.classify(&[access_check(&protected, access)], &ctx),
+                    Err(PolicyError::PathEscaped { .. })
+                ));
+            }
+            assert!(
+                guard
+                    .classify(
+                        &[
+                            access_check(&protected, Access::Read),
+                            access_check(&protected, Access::Write)
+                        ],
+                        &ctx
+                    )
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn empty_workspace_binding_prunes_workspace_skills_but_keeps_global() {
+        let (_dir, base) = canonical_tempdir();
+        let data_root = base.join("data");
+        let workspace_skill = data_root.join("workspaces/alice/skills/a");
+        let global_skill = data_root.join("skills/global");
+        fs::create_dir_all(&workspace_skill).expect("workspace skill");
+        fs::create_dir_all(&global_skill).expect("global skill");
+        fs::write(workspace_skill.join("SKILL.md"), b"workspace").expect("workspace resource");
+        fs::write(global_skill.join("SKILL.md"), b"global").expect("global resource");
+        let deny = PathDenySet::from_environment(&data_root, None)
+            .with_allowed_data_read_dirs(&[workspace_skill.clone(), global_skill.clone()])
+            .with_bound_workspace_roots(&[]);
+        assert!(deny.denies_for(&workspace_skill.join("SKILL.md"), Access::Read));
+        assert!(!deny.denies_for(&global_skill.join("SKILL.md"), Access::Read));
+        assert!(deny.denies(&global_skill.join("SKILL.md")));
+    }
+
+    #[test]
+    fn external_only_workspace_binding_prunes_workspace_skills_and_keeps_global_and_protected() {
+        let (_dir, base) = canonical_tempdir();
+        let data_root = base.join("data");
+        let external_ws = base.join("external_ws");
+        let ws_root = data_root.join("workspaces").join("e_0123456789abcdef");
+        let workspace_skill = ws_root.join("skills").join("central-a");
+        let global_skill = data_root.join("skills").join("global-a");
+        fs::create_dir_all(&external_ws).expect("external ws");
+        fs::create_dir_all(&workspace_skill).expect("workspace skill");
+        fs::create_dir_all(&global_skill).expect("global skill");
+        fs::write(workspace_skill.join("SKILL.md"), b"workspace").expect("workspace skill md");
+        fs::write(global_skill.join("SKILL.md"), b"global").expect("global skill md");
+
+        let external_root = WorkspaceRoot {
+            path: external_ws,
+            mode: RootMode::Rw,
+            primary: true,
+        };
+        let deny = PathDenySet::from_environment(&data_root, None)
+            .with_allowed_data_read_dirs(&[workspace_skill.clone(), global_skill.clone()])
+            .with_bound_workspace_roots(&[external_root]);
+        let guard = RootsGuard::with_deny_set(WorkspaceRoots::default(), deny);
+        let ctx = test_ctx();
+
+        assert!(matches!(
+            guard.classify(&[read_check(&workspace_skill.join("SKILL.md"))], &ctx),
+            Err(PolicyError::PathEscaped { .. })
+        ));
+        assert!(
+            guard
+                .classify(&[read_check(&global_skill.join("SKILL.md"))], &ctx)
+                .is_ok()
+        );
+        assert!(matches!(
+            guard.classify(
+                &[access_check(&global_skill.join("SKILL.md"), Access::Write)],
+                &ctx
+            ),
+            Err(PolicyError::PathEscaped { .. })
+        ));
+        assert!(matches!(
+            guard.classify(&[read_check(&ws_root.join("PERMISSIONS.toml"))], &ctx),
+            Err(PolicyError::PathEscaped { .. })
+        ));
+    }
+
+    #[test]
+    fn internal_workspace_write_exception_still_denies_protected_content() {
+        let (_dir, base) = canonical_tempdir();
+        let data_root = base.join("data");
+        let ws = data_root.join("workspaces").join("alice");
+        let skill = data_root.join("skills").join("a");
+        fs::create_dir_all(ws.join("generations")).expect("generations");
+        fs::create_dir_all(&skill).expect("skill");
+        fs::write(ws.join("PERMISSIONS.toml"), b"").expect("perms");
+        fs::write(ws.join("generations").join("2.json"), b"{}").expect("gen");
+
+        let deny =
+            PathDenySet::from_environment(&data_root, None).with_allowed_data_read_dirs(&[skill]);
+        let bound = WorkspaceRoot {
+            path: ws.clone(),
+            mode: RootMode::Rw,
+            primary: true,
+        };
+        let guard = RootsGuard::with_deny_set(WorkspaceRoots::new(vec![bound]), deny);
+        let ctx = test_ctx();
+
+        assert!(
+            guard
+                .classify(&[access_check(&ws.join("MEMORY.md"), Access::Write)], &ctx)
+                .is_ok()
+        );
+        for protected in [
+            ws.join("PERMISSIONS.toml"),
+            ws.join("generations").join("2.json"),
+        ] {
+            for access in [Access::Read, Access::Write] {
+                assert!(matches!(
+                    guard.classify(&[access_check(&protected, access)], &ctx),
+                    Err(PolicyError::PathEscaped { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn skill_exemption_cannot_widen_by_path_prefix_or_symlink() {
+        let (_dir, base) = canonical_tempdir();
+        let data_root = base.join("data");
+        let home = base.join("home");
+        let secrets = data_root.join("secrets");
+        let skill_a = data_root.join("skills").join("a");
+        let skill_b = data_root.join("skills").join("b");
+        let real_target = base.join("outside_dir");
+        fs::create_dir_all(&secrets).expect("secrets");
+        fs::create_dir_all(&skill_a).expect("skill a");
+        fs::create_dir_all(&skill_b).expect("skill b");
+        fs::create_dir_all(&real_target).expect("real target");
+        fs::create_dir_all(&home).expect("home");
+        fs::write(secrets.join("key"), b"secret\n").expect("secret key");
+        fs::write(skill_b.join("SKILL.md"), b"# b\n").expect("skill b md");
+        fs::write(real_target.join("file.txt"), b"outside\n").expect("outside file");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secrets, skill_a.join("link_secrets"))
+                .expect("symlink to secrets");
+            std::os::unix::fs::symlink(&skill_b, skill_a.join("link_b"))
+                .expect("symlink to sibling skill");
+            std::os::unix::fs::symlink(&skill_b, data_root.join("skills").join("linked"))
+                .expect("symlinked skill dir");
+        }
+
+        let deny = PathDenySet::from_environment(&data_root, Some(&home))
+            .with_allowed_data_read_dirs(&[
+                data_root.join("skills").join("a"),
+                data_root.join("skills").join("a").join(".."),
+                data_root.join("skills").join("linked"),
+                real_target.clone(),
+            ]);
+        let guard = RootsGuard::with_deny_set(WorkspaceRoots::default(), deny);
+        let ctx = test_ctx();
+
+        #[cfg(unix)]
+        {
+            assert!(matches!(
+                guard.classify(
+                    &[read_check(&skill_a.join("link_secrets").join("key"))],
+                    &ctx
+                ),
+                Err(PolicyError::PathEscaped { .. })
+            ));
+            assert!(matches!(
+                guard.classify(
+                    &[read_check(&skill_a.join("link_b").join("SKILL.md"))],
+                    &ctx
+                ),
+                Err(PolicyError::PathEscaped { .. })
+            ));
+            assert!(matches!(
+                guard.classify(
+                    &[read_check(
+                        &data_root.join("skills").join("linked").join("SKILL.md")
+                    )],
+                    &ctx
+                ),
+                Err(PolicyError::PathEscaped { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn empty_skill_read_allow_set_keeps_legacy_deny_semantics() {
+        let (_dir, base) = canonical_tempdir();
+        let data_root = base.join("data");
+        let skill_a = data_root.join("skills").join("a");
+        fs::create_dir_all(&skill_a).expect("skill a");
+        fs::write(skill_a.join("SKILL.md"), b"# a\n").expect("skill md");
+
+        let deny = PathDenySet::from_environment(&data_root, None).with_allowed_data_read_dirs(&[]);
+        let guard = RootsGuard::with_deny_set(WorkspaceRoots::default(), deny);
+        let ctx = test_ctx();
+
+        for access in [Access::Read, Access::Write] {
+            assert!(matches!(
+                guard.classify(&[access_check(&skill_a.join("SKILL.md"), access)], &ctx),
+                Err(PolicyError::PathEscaped { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn constructor_rejects_invalid_and_deduplicates_dirs() {
+        let (_dir, base) = canonical_tempdir();
+        let data_root = base.join("data");
+        let skill_a = data_root.join("skills").join("a");
+        let file_entry = data_root.join("skills").join("not_a_dir");
+        let invalid_ws_skill = data_root
+            .join("workspaces")
+            .join("e_0123456789abcdef")
+            .join("skills")
+            .join("a");
+        fs::create_dir_all(&skill_a).expect("skill a");
+        fs::create_dir_all(&invalid_ws_skill).expect("invalid ws skill");
+        fs::write(&file_entry, b"file\n").expect("file entry");
+
+        let deny = PathDenySet::from_environment(&data_root, None).with_allowed_data_read_dirs(&[
+            PathBuf::from("relative/path"),
+            data_root.join("skills").join("missing"),
+            file_entry.clone(),
+            data_root.join("skills"),
+            skill_a.join("nested"),
+            invalid_ws_skill.clone(),
+            data_root.clone(),
+            skill_a.clone(),
+            skill_a.clone(),
+        ]);
+
+        // Valid skill_a is deduplicated and allowed for Read only.
+        assert!(!deny.denies_for(&skill_a.join("SKILL.md"), Access::Read));
+        assert!(deny.denies_for(&skill_a.join("SKILL.md"), Access::Write));
+        assert!(deny.denies(&skill_a.join("SKILL.md")));
+
+        // Invalid entries fail closed.
+        for rejected in [
+            file_entry,
+            invalid_ws_skill.join("SKILL.md"),
+            data_root.join("skills").join("missing").join("SKILL.md"),
+        ] {
+            assert!(deny.denies_for(&rejected, Access::Read));
+        }
+    }
 }

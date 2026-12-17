@@ -462,7 +462,8 @@ async fn a_continuation_compacts_before_the_second_call() {
     // as the kept recent message.
     let mut base = TurnFixture::new(vec![], "hello");
     base.append_message(MessageRole::User, "earlier question");
-    base.append_message(MessageRole::Assistant, &"y".repeat(4_000));
+    // Leave headroom for the current tool descriptions before the first call.
+    base.append_message(MessageRole::Assistant, &"y".repeat(3_900));
     let _ = base.advance(vec![], "");
     let base = base
         .with_turn_budget(0)
@@ -534,7 +535,8 @@ async fn a_continuation_compacts_before_the_second_call() {
 async fn a_compaction_failure_closes_failed_without_a_second_call() {
     let mut base = TurnFixture::new(vec![], "hello");
     base.append_message(MessageRole::User, "earlier question");
-    base.append_message(MessageRole::Assistant, &"y".repeat(4_000));
+    // Leave headroom for the current tool descriptions before the first call.
+    base.append_message(MessageRole::Assistant, &"y".repeat(3_900));
     let _ = base.advance(vec![], "");
     let base = base
         .with_turn_budget(0)
@@ -546,6 +548,10 @@ async fn a_compaction_failure_closes_failed_without_a_second_call() {
         .policy()
         .trigger_threshold(effective_total, effective_total)
         .expect("the compaction policy has a threshold");
+    assert!(
+        tokens_before < threshold,
+        "the failure fixture must reach the first model call: {tokens_before} >= {threshold}"
+    );
     let body = "x".repeat(((threshold - tokens_before) as usize) * 4 + 64);
     let failing = base.failing(FailOn::Compaction);
     let base = base.with_store(failing);

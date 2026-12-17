@@ -550,6 +550,7 @@ mod tests {
                     scope,
                     source,
                     body: "b".repeat(9 * 1024 * 1024),
+                    canonical_dir: None,
                 }],
                 skipped: Vec::new(),
                 include_global: false,

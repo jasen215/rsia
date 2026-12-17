@@ -332,6 +332,7 @@ impl FrozenPrompt {
                 scope: skill.scope,
                 source: skill.source,
                 body: utf8(bytes, "skill blob is not UTF-8")?,
+                canonical_dir: None,
             });
         }
 

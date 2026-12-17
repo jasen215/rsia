@@ -5,6 +5,8 @@
 //! every request in a turn. These are payload types, not contributors: the
 //! pipeline reads them directly rather than dispatching to a contributor.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 /// The frozen instruction files and the paths that could not be read.
@@ -79,6 +81,7 @@ impl Default for SkillSnapshot {
 
 /// One skill entry: name, description, scope, source, and the `SKILL.md` body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SkillEntry {
     pub name: String,
     pub description: String,
@@ -87,6 +90,10 @@ pub struct SkillEntry {
     pub source: SkillSource,
     /// The `SKILL.md` body, with front matter removed.
     pub body: String,
+    /// Canonical skill directory for trusted sources, runtime only.
+    /// Omitted from serialization and defaults to absent after deserialization.
+    #[serde(skip)]
+    pub canonical_dir: Option<PathBuf>,
 }
 
 /// Which directory a skill came from.
