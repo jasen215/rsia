@@ -17,8 +17,8 @@ use super::credential::{
 };
 use super::cron_views::{CronRunView, CronStatusView, CronSummary, CronUpdateResult, CronView};
 use super::params::{
-    AgentGetParams, AgentListParams, ApprovalRespondParams, AuditFilter, BlobGetParams,
-    BlobPutParams, ChannelBindingSetMemoryParams, ChannelBindingSetToolsParams,
+    AgentCreateParams, AgentGetParams, AgentListParams, ApprovalRespondParams, AuditFilter,
+    BlobGetParams, BlobPutParams, ChannelBindingSetMemoryParams, ChannelBindingSetToolsParams,
     ChannelBindingsParams, ChannelMemberAddParams, ChannelMemberListParams,
     ChannelMemberRemoveParams, ChannelMemberSetRoleParams, ChannelPairApproveParams,
     ChannelPairDenyParams, ChannelPairPendingParams, ChannelUnbindParams, ClientCapabilitiesParams,
@@ -41,9 +41,9 @@ use super::shell::{
     ShellUserCancelParams, ShellUserCancelView, ShellUserExecParams, ShellUserExecView,
 };
 use super::views::{
-    AgentSummary, AgentView, AttachmentHandle, AuditRecord, BlobGetView, BlobPutView,
-    ConfigApplyView, ConfigGetView, ConfigStatusView, DaemonCapabilitiesView, DaemonHealthView,
-    McpLoginView, ModelCatalogView, PresetSummary, PresetView, ProviderTestView,
+    AgentCreateView, AgentSummary, AgentView, AttachmentHandle, AuditRecord, BlobGetView,
+    BlobPutView, ConfigApplyView, ConfigGetView, ConfigStatusView, DaemonCapabilitiesView,
+    DaemonHealthView, McpLoginView, ModelCatalogView, PresetSummary, PresetView, ProviderTestView,
     ResolvedPresetView, SecurityStatusView, SessionEffortView, SessionHandle, SessionModelView,
     SessionSummary, TurnReceipt, WorkspaceListValue, WorkspaceRemovedView, WorkspaceSummary,
     WorkspaceTrustSetView, WorkspaceTrustView, WorkspaceWriteAuthorizationView,
@@ -115,6 +115,14 @@ impl Method {
             "AgentGetParams",
             AgentView,
             "AgentView"
+        ),
+        method!(
+            "agent.create",
+            Command,
+            AgentCreateParams,
+            "AgentCreateParams",
+            AgentCreateView,
+            "AgentCreateView"
         ),
         method!(
             "workspace.list",

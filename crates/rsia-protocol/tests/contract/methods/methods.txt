@@ -3,6 +3,7 @@ daemon.capabilities	query	DaemonCapabilitiesParams	DaemonCapabilitiesView
 client.capabilities	command	ClientCapabilitiesParams	Ack
 agent.list	query	AgentListParams	Page<AgentSummary>
 agent.get	query	AgentGetParams	AgentView
+agent.create	command	AgentCreateParams	AgentCreateView
 workspace.list	query	WorkspaceListParams	WorkspaceListValue
 workspace.trust_get	query	WorkspaceTrustGetParams	WorkspaceTrustView
 workspace.trust_set	command	WorkspaceTrustSetParams	WorkspaceTrustSetView

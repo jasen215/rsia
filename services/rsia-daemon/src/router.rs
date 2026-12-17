@@ -474,6 +474,12 @@ impl Router {
             methods.insert(method.name, Arc::clone(&sentinel));
         }
         methods.insert(
+            "agent.create",
+            Arc::new(crate::agent_create::AgentCreateHandler::new(Arc::clone(
+                &shared,
+            ))),
+        );
+        methods.insert(
             "daemon.health",
             Arc::new(HealthHandler::new(Arc::clone(&shared))),
         );

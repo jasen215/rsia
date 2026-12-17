@@ -95,22 +95,25 @@ pub struct AgentView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCreateView {
+    pub agent_id: AgentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    pub enabled: bool,
+    pub generation: String,
+    pub config_path: String,
+    pub master_disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soul_written: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSummary {
     pub handle: String,
     pub name: String,
     pub path: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceView {
-    pub handle: String,
-    pub name: String,
-    pub roots: Vec<WorkspaceRootView>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_agent_id: Option<AgentId>,
-    pub generation: u64,
-    #[serde(default)]
-    pub trust: crate::WorkspaceTrust,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

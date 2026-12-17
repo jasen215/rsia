@@ -7,6 +7,7 @@
 #![allow(dead_code, unused_imports)]
 #![cfg(unix)]
 
+pub mod agent_create;
 pub mod fake_daemon;
 pub mod http_server;
 pub mod service;

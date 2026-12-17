@@ -165,3 +165,37 @@ fn get_preset_returns_the_prompt_hash() {
     assert_eq!(view.prompt_hash.as_str(), EMPTY_SHA256);
     assert_eq!(view.generation, 1);
 }
+
+#[test]
+fn named_active_preset_helper_rejects_inactive_rows() {
+    let (_dir, r) = service();
+    let id = PresetId::new();
+    insert_preset(&r, id, EMPTY_SHA256);
+    assert_eq!(
+        rsia_storage::registry::active_preset_generation(r.index(), id).unwrap(),
+        Some(1)
+    );
+    r.with_connection(|conn| {
+        conn.execute("UPDATE preset_generations SET status = 'inactive'", [])
+            .unwrap()
+    });
+    assert_eq!(
+        rsia_storage::registry::active_preset_generation(r.index(), id).unwrap(),
+        None
+    );
+    r.with_connection(|conn| {
+        conn.execute("UPDATE preset_generations SET status = 'active'", [])
+            .unwrap()
+    });
+    r.with_connection(|conn| {
+        conn.execute(
+            "UPDATE agent_presets SET status = 'inactive' WHERE id = ?1",
+            [id.to_string()],
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        rsia_storage::registry::active_preset_generation(r.index(), id).unwrap(),
+        None
+    );
+}

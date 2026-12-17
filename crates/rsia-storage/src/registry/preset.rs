@@ -43,6 +43,28 @@ pub fn builtin_preset_ids() -> [PresetId; 2] {
     [builtin_preset_id(), minimal_preset_id()]
 }
 
+/// Read an explicitly named preset's active generation before an agent exists.
+/// Does not read agent rows or consult agent-bound permissions.
+///
+/// # Errors
+///
+/// Returns a storage error when the active generation lookup fails.
+pub fn active_preset_generation(
+    index: &crate::SqliteIndex,
+    id: PresetId,
+) -> Result<Option<u64>, RegistryError> {
+    index.with_connection(|conn| {
+        match conn.query_row(
+            "SELECT g.generation FROM agent_presets p JOIN preset_generations g ON g.preset_id = p.id AND g.generation = p.current_generation WHERE p.id = ?1 AND p.status = 'active' AND g.status = 'active'",
+            [id.to_string()], |row| row.get::<_, i64>(0),
+        ) {
+            Ok(generation) => u64::try_from(generation).map(Some).map_err(|_| RegistryError::Storage(StorageError::Database { detail: "negative preset generation".into() })),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(db(error)),
+        }
+    })
+}
+
 impl RegistryService {
     /// Read one preset at one generation.
     pub(crate) fn preset_get(&self, want: PresetRef) -> Result<PresetView, RegistryError> {

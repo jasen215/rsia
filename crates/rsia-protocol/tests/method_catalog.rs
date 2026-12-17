@@ -1,10 +1,10 @@
-#![allow(dead_code, unused_imports)]
+#![allow(dead_code)]
 use std::collections::BTreeSet;
 
 use rsia_protocol::methods::*;
 use rsia_protocol::{
-    BlobRef, Disposition, ErrorCode, ErrorObject, MessageId, MessageRole, PresetId, Request,
-    SessionId, SessionMessage, SkillName, SkillsList, TurnId, WorkspaceId,
+    AgentId, BlobRef, Disposition, ErrorCode, ErrorObject, MessageId, MessageRole, PresetId,
+    Request, SessionId, SessionMessage, SkillName, SkillsList, TurnId, WorkspaceId,
 };
 use serde_json::{Value, json};
 
@@ -220,6 +220,7 @@ fn method_names_match_the_spec_table_in_order() {
         "client.capabilities",
         "agent.list",
         "agent.get",
+        "agent.create",
         "workspace.list",
         "workspace.trust_get",
         "workspace.trust_set",
@@ -741,4 +742,146 @@ fn workspace_add_rejects_removed_trust_field() {
     .expect_err("trust removed from workspace.add");
     assert_eq!(err.code, ErrorCode::InvalidParams);
     assert_eq!(err.details.unwrap()["reason"], "unknown_field");
+}
+
+#[test]
+fn agent_create_contract_is_validated_and_round_trips() {
+    let method = Method::find("agent.create").expect("agent.create must be catalogued");
+    assert_eq!(method.kind, MethodKind::Command);
+    assert_eq!(method.params_type, "AgentCreateParams");
+    assert_eq!(method.result_type, "AgentCreateView");
+
+    let minimal: AgentCreateParams =
+        validate_params(&json!({"agent_id": "agent-a"})).expect("minimal params are valid");
+    assert_eq!(minimal.agent_id.as_str(), "agent-a");
+    assert_eq!(minimal.name, None);
+    assert_eq!(minimal.workspace, None);
+    assert!(!minimal.personal);
+    assert_eq!(minimal.provider, None);
+    assert_eq!(minimal.model, None);
+    assert_eq!(minimal.preset, None);
+    let defaults: AgentCreateParams =
+        validate_params(&json!({"agent_id": "rsia-pa", "personal": true}))
+            .expect("personal defaults are valid");
+    assert!(defaults.personal);
+    assert_eq!(defaults.workspace, None);
+    assert_eq!(defaults.provider, None);
+    assert_eq!(defaults.model, None);
+    assert_eq!(defaults.preset, None);
+    validate_params::<AgentCreateParams>(&json!({
+        "agent_id": "agent-a", "workspace": "./project"
+    }))
+    .expect("ordinary workspace binding is valid");
+    assert!(validate_params::<AgentCreateParams>(&json!({"personal": true})).is_err());
+    for payload in [
+        json!({"agent_id": "Agent-a"}),
+        json!({"agent_id": "Agent-a", "personal": true}),
+        json!({"agent_id": "agent-a", "personal": "true"}),
+        json!({"agent_id": "agent-a", "unknown": true}),
+    ] {
+        assert!(
+            validate_params::<AgentCreateParams>(&payload).is_err(),
+            "{payload}"
+        );
+    }
+    assert_eq!(
+        canonical_params::<AgentCreateParams>(&json!({"agent_id": "agent-a"})).unwrap(),
+        json!({"agent_id": "agent-a", "personal": false})
+    );
+
+    let personal: AgentCreateParams = validate_params(&json!({
+        "agent_id": "rsia-pa",
+        "name": "Personal Assistant",
+        "personal": true,
+        "provider": "openai",
+        "model": "gpt-5",
+        "preset": "01JCE7Y8Z6QK4M2N8V3T5B9X1P"
+    }))
+    .expect("personal agent create params are valid");
+    assert!(personal.personal);
+    assert_eq!(personal.workspace, None);
+    assert_eq!(personal.provider.as_deref(), Some("openai"));
+    assert_eq!(personal.model.as_deref(), Some("gpt-5"));
+    assert_eq!(
+        personal.preset,
+        Some(PresetId::parse("01JCE7Y8Z6QK4M2N8V3T5B9X1P").unwrap())
+    );
+
+    let invalid_cases = [
+        (
+            json!({"agent_id": "rsia-pa", "personal": true, "workspace": "/tmp/ws"}),
+            "workspace",
+        ),
+        (
+            json!({"agent_id": "agent-a", "provider": "openai"}),
+            "model",
+        ),
+        (json!({"agent_id": "agent-a", "model": "gpt-5"}), "model"),
+        (
+            json!({"agent_id": "agent-a", "provider": "", "model": "gpt-5"}),
+            "provider",
+        ),
+        (
+            json!({"agent_id": "agent-a", "provider": "openai", "model": ""}),
+            "model",
+        ),
+        (json!({"agent_id": "agent-a", "workspace": ""}), "workspace"),
+        (json!({"agent_id": "agent-a", "name": ""}), "name"),
+        (json!({"agent_id": "agent-a", "name": " lead"}), "name"),
+        (json!({"agent_id": "agent-a", "name": "trail "}), "name"),
+        (json!({"agent_id": "agent-a", "name": "a\nb"}), "name"),
+        (json!({"agent_id": "agent-a", "name": "a\0b"}), "name"),
+    ];
+    for (payload, expected_field) in invalid_cases {
+        let error = validate_params::<AgentCreateParams>(&payload)
+            .expect_err("invalid agent.create params must be rejected");
+        assert_eq!(error.code, ErrorCode::InvalidParams, "{payload}");
+        let details = error.details.expect("invalid_params carries details");
+        assert_eq!(details["field"], expected_field, "{payload}");
+        assert_eq!(
+            details["path"],
+            format!("params.{expected_field}"),
+            "{payload}"
+        );
+    }
+
+    let view = AgentCreateView {
+        agent_id: AgentId::parse("rsia-pa").unwrap(),
+        workspace_id: Some(WorkspaceId::parse("rsia-pa").unwrap()),
+        bot_id: Some("rsia-pa".into()),
+        enabled: false,
+        generation: "1".into(),
+        config_path: "/tmp/config.toml".into(),
+        master_disabled: false,
+        soul_written: Some(false),
+    };
+    let view_json = serde_json::to_value(&view).unwrap();
+    assert_eq!(view_json["generation"], "1");
+    assert_eq!(view_json["soul_written"], false);
+    assert!(view_json.get("workspace_path").is_none());
+    assert_eq!(
+        serde_json::from_value::<AgentCreateView>(view_json).unwrap(),
+        view
+    );
+
+    let minimal_view = AgentCreateView {
+        agent_id: AgentId::parse("article").unwrap(),
+        workspace_id: None,
+        bot_id: None,
+        enabled: false,
+        generation: "2".into(),
+        config_path: "/tmp/config.toml".into(),
+        master_disabled: false,
+        soul_written: None,
+    };
+    let minimal_json = serde_json::to_value(&minimal_view).unwrap();
+    let obj = minimal_json.as_object().unwrap();
+    assert!(!obj.contains_key("workspace_id"));
+    assert!(!obj.contains_key("bot_id"));
+    assert!(!obj.contains_key("soul_written"));
+    assert!(!obj.contains_key("workspace_path"));
+    assert_eq!(
+        serde_json::from_value::<AgentCreateView>(minimal_json).unwrap(),
+        minimal_view
+    );
 }

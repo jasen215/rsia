@@ -8,7 +8,7 @@
 //! conflict (exit 6) rather than being resolved against the catalog. Keep this
 //! behavior; the difference is spec-mandated.
 //!
-//! [`crate::commands::agent`] calls these functions from `agent create`.
+//! [`crate::commands::agent`] calls this resolver only from `agent list`.
 
 use std::path::{Component, Path};
 
@@ -121,30 +121,6 @@ pub(crate) fn resolve_workspace(
     }
 }
 
-pub(crate) fn resolve_workspace_binding(
-    items: &[WorkspaceSummary],
-    raw: &str,
-) -> Result<(WorkspaceId, String), CliError> {
-    let path = Path::new(raw);
-    if path.is_absolute() || raw.starts_with("./") || raw.starts_with("../") {
-        let canonical = std::fs::canonicalize(path)
-            .map_err(|e| CliError::Usage(format!("invalid workspace path {raw}: {e}")))?;
-        if !canonical.is_dir() {
-            return Err(CliError::Usage(format!(
-                "workspace path is not a directory: {raw}"
-            )));
-        }
-        let id = WorkspaceId::ephemeral(&canonical.to_string_lossy());
-        return Ok((id, canonical.to_string_lossy().into_owned()));
-    }
-    let id = resolve_workspace(items, raw)?;
-    let path = items
-        .iter()
-        .find(|item| item.handle == id.as_str())
-        .map(|item| item.path.clone())
-        .ok_or_else(|| CliError::Usage(format!("unknown workspace handle: {raw}")))?;
-    Ok((id, path))
-}
 fn id_of(item: &WorkspaceSummary) -> Result<WorkspaceId, CliError> {
     WorkspaceId::parse(&item.handle).map_err(|error| CliError::Io(error.to_string()))
 }

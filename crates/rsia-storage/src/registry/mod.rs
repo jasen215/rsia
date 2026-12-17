@@ -54,6 +54,8 @@ use rsia_protocol::{
 use crate::{DataPaths, JsonlEventStore, SqliteIdempotencyStore, SqliteIndex};
 
 pub use error::RegistryError;
+pub use generation::direct_workspace_definition_matches;
+pub use generation::ensure_direct_workspace_generation;
 
 /// Flatten a `rusqlite` failure so `RegistryError` stays `Clone + PartialEq`.
 pub(crate) fn db(error: rusqlite::Error) -> RegistryError {
@@ -66,8 +68,8 @@ pub(crate) use keys::has_active_turn;
 pub use page::{MAX_LIMIT, decode_cursor, encode_cursor, page_bounds};
 pub use paths::path_within;
 pub use preset::{
-    BUILTIN_MINIMAL_ID, BUILTIN_STANDARD_ID, EMPTY_SHA256, builtin_preset_id, builtin_preset_ids,
-    minimal_preset_id,
+    BUILTIN_MINIMAL_ID, BUILTIN_STANDARD_ID, EMPTY_SHA256, active_preset_generation,
+    builtin_preset_id, builtin_preset_ids, minimal_preset_id,
 };
 pub use rsia_core::config::name_key;
 pub use sandbox::{PresetFileSandboxSource, SandboxSnapshotSource};
