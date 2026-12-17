@@ -187,7 +187,6 @@ fn git_global_options_do_not_change_the_subcommand() {
     for argv in [
         vec!["-C", "/tmp/w", "status"],
         vec!["--no-pager", "log", "-1"],
-        vec!["-c", "k=v", "diff"],
         vec!["-C", "/tmp/w", "branch"],
         vec!["--git-dir=/tmp/g", "status"],
         vec!["--work-tree", "/tmp/w", "status"],
@@ -585,6 +584,145 @@ fn assert_not_interpreter(argv: &[&str], expected_kind: RiskKind) {
 }
 
 #[test]
+fn read_only_commands_refuse_execution_and_output_side_effects() {
+    let cases: &[(&str, &[&str], RiskKind, &str)] = &[
+        (
+            "rg",
+            &["--pre", "helper", "pattern", "src"],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "rg",
+            &["--pre=helper", "pattern", "src"],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "rg",
+            &["--pre"],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "sort",
+            &["--compress-program", "helper", "input"],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "sort",
+            &["--compress-program=helper", "input"],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "sort",
+            &["--compress-program"],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "find",
+            &[".", "-execdir", "rm", "{}", ";"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "find",
+            &[".", "-ok", "rm", "{}", ";"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "find",
+            &[".", "-okdir", "rm", "{}", ";"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "tree",
+            &["-o", "out.txt", "src"],
+            RiskKind::Other,
+            "shell.risk.read_only",
+        ),
+        (
+            "tree",
+            &["-oout.txt", "src"],
+            RiskKind::Other,
+            "shell.risk.read_only",
+        ),
+        (
+            "tree",
+            &["--output", "out.txt", "src"],
+            RiskKind::Other,
+            "shell.risk.read_only",
+        ),
+        (
+            "tree",
+            &["--output=out.txt", "src"],
+            RiskKind::Other,
+            "shell.risk.read_only",
+        ),
+        (
+            "git",
+            &["-c", "core.pager=helper", "status"],
+            RiskKind::Unknown,
+            "shell.risk.unknown",
+        ),
+        (
+            "git",
+            &["--no-pager", "-c", "diff.external=helper", "diff"],
+            RiskKind::Unknown,
+            "shell.risk.unknown",
+        ),
+        (
+            "git",
+            &["-c", "diff.external=helper", "log"],
+            RiskKind::Unknown,
+            "shell.risk.unknown",
+        ),
+    ];
+
+    for (program, args, expected_kind, expected_rule_id) in cases {
+        let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        let (level, findings) = classify_program(program, &args);
+        assert_eq!(level, RiskLevel::Confirm, "{program} {args:?}");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.kind == *expected_kind && f.rule_id == *expected_rule_id),
+            "{program} {args:?}: expected ({expected_kind:?}, {expected_rule_id}), got {findings:?}"
+        );
+    }
+
+    for (program, args) in [
+        ("tree", vec!["src"]),
+        ("find", vec!["."]),
+        ("rg", vec!["pattern", "src"]),
+        ("sort", vec!["input"]),
+        ("git", vec!["status"]),
+    ] {
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        let (level, findings) = classify_program(program, &args);
+        assert_eq!(level, RiskLevel::Safe, "{program} {args:?}");
+        assert!(
+            findings.iter().any(|f| f.rule_id == "shell.risk.read_only"),
+            "{program} {args:?}"
+        );
+    }
+
+    assert_eq!(
+        classify_program(
+            "git",
+            &["branch".into(), "-c".into(), "old".into(), "new".into()]
+        )
+        .0,
+        RiskLevel::Low
+    );
+}
+
+#[test]
 fn local_runner_forms_use_interpreter_findings() {
     assert_eq!(class_of("pytest"), CommandClass::Interpreter);
     assert_eq!(class_of("uv"), CommandClass::Package);
@@ -852,4 +990,32 @@ fn bun_run_requires_explicit_local_path_syntax() {
     check(&["bun", "run", "pkg/subpath"], false);
     check(&["bun", "run", "missing.ts"], false);
     check(&["bun", "run", "missing-script"], false);
+}
+
+fn tree_output_paths_are_writes() {
+    for args in [
+        vec!["-o", "out.txt", "src"],
+        vec!["-oout.txt", "src"],
+        vec!["--output", "out.txt", "src"],
+        vec!["--output=out.txt", "src"],
+    ] {
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        let paths = path_args("tree", &args);
+        assert!(
+            paths.contains(&PathArg {
+                value: "out.txt".into(),
+                access: Access::Write,
+                escalated: false,
+            }),
+            "{args:?}: {paths:?}"
+        );
+        assert!(
+            paths.contains(&PathArg {
+                value: "src".into(),
+                access: Access::Read,
+                escalated: false,
+            }),
+            "{args:?}: {paths:?}"
+        );
+    }
 }

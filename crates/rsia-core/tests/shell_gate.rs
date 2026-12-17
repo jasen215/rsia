@@ -4,7 +4,7 @@
 
 mod support;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
@@ -845,21 +845,49 @@ struct EscalationRun {
     dispatch: support::gate_fixtures::FakeDispatch,
 }
 
-/// The same wiring as [`run_gate_with_rule_layer`], with `Enforced`, a real
-/// deny set, and an optional one-shot grant queued for the prompt.
-fn run_gate_with_escalation(
+enum RunnerMode {
+    EnforcedProcess,
+    Host,
+}
+
+fn apply_backend(policy: &mut rsia_core::tools::shell::CommandPolicy, mode: RunnerMode) {
+    let (capabilities, execution) = match mode {
+        RunnerMode::EnforcedProcess => (
+            SandboxCapabilities::enforced(),
+            rsia_core::tools::shell::ExecutionBackend::Process,
+        ),
+        RunnerMode::Host => (
+            SandboxCapabilities::host(),
+            rsia_core::tools::shell::ExecutionBackend::Host,
+        ),
+    };
+    policy.capabilities = capabilities;
+    policy.execution = execution;
+    policy.origin = rsia_core::tools::shell::ShellOrigin::Agent;
+}
+
+/// Shared runner for [`run_gate_with_escalation`] and [`run_host_gate`].
+fn run_escalation_gate(
     make_args: impl FnOnce(&Path) -> serde_json::Value,
     approve: Option<ApprovalGrant>,
     home: Option<&Path>,
+    mode: RunnerMode,
 ) -> EscalationRun {
     use rsia_core::domain::WorkspaceRoot;
+    use rsia_core::tools::shell::ExecutionBackend;
     use support::gate_fixtures::FakeDispatch;
 
     let fixture = fixture();
-    let args = make_args(&fixture.rw);
+    let workspace = std::fs::canonicalize(&fixture.rw).expect("a canonical workspace");
+    std::fs::write(workspace.join("file"), "line1\nline2\n").expect("a workspace fixture file");
+    let args = make_args(&workspace);
+    let use_fixed_clock = match mode {
+        RunnerMode::EnforcedProcess => false,
+        RunnerMode::Host => true,
+    };
     let mut config = ShellToolConfig {
         policy: fixture.policy,
-        cwd: fixture.rw.clone(),
+        cwd: workspace.clone(),
         executor: Arc::new(RecordingExecutor::new(b"", b"")),
         audit: Arc::new(RecordingAudit::default()),
         redaction: redaction(),
@@ -871,11 +899,12 @@ fn run_gate_with_escalation(
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
     };
-    config.policy.capabilities = SandboxCapabilities::enforced();
+    apply_backend(&mut config.policy, mode);
+    let execution = config.policy.execution;
     let hook = ShellPolicyHook::from_config(&config);
     let precondition = ShellPreExecution::from_config(&config);
     let workspace_roots = vec![WorkspaceRoot {
-        path: fixture.rw.clone(),
+        path: workspace.clone(),
         mode: RootMode::Rw,
         primary: true,
     }];
@@ -887,7 +916,8 @@ fn run_gate_with_escalation(
         PathDenySet::from_environment(data.path(), home),
     );
     let dispatch = FakeDispatch::default();
-    let clock = ManualClock::new();
+    let manual_clock = ManualClock::new();
+    let fixed_clock = FixedClock;
     let observer = NoopObserver;
     let sender = Arc::new(RecordingSender::new());
     let router = Arc::new(ApprovalRouter::new());
@@ -915,18 +945,6 @@ fn run_gate_with_escalation(
         broker,
         Arc::new(DenialBreaker::new()),
     );
-    let deps = GateDeps {
-        hook: &hook,
-        paths: &paths,
-        preconditions: &precondition,
-        dispatch: &dispatch,
-        clock: &clock,
-        observer: &observer,
-        dispatch_budget: None,
-        permissions: Some(&permissions),
-        workspace_roots: &workspace_roots,
-        add_dirs: &[],
-    };
     let spec = spec();
     let tool_policy = rsia_core::tools::policy::ToolPolicy::new(
         rsia_protocol::PresetId::new(),
@@ -940,7 +958,7 @@ fn run_gate_with_escalation(
         None,
         ctx.tool_policy_hash().clone(),
         None,
-        rsia_core::tools::shell::ExecutionBackend::Process,
+        execution,
     );
     let inv = ToolInvocation {
         call: call(args),
@@ -956,19 +974,74 @@ fn run_gate_with_escalation(
         },
     };
     let abort = AbortCell::new();
-    let mut future = gate.invoke(&inv, &deps, &abort);
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
-    let outcome = match future.as_mut().poll(&mut cx) {
-        Poll::Ready(outcome) => outcome,
-        Poll::Pending => panic!("gate did not resolve synchronously"),
+    let outcome = if use_fixed_clock {
+        let deps = GateDeps {
+            hook: &hook,
+            paths: &paths,
+            preconditions: &precondition,
+            dispatch: &dispatch,
+            clock: &fixed_clock,
+            observer: &observer,
+            dispatch_budget: None,
+            permissions: Some(&permissions),
+            workspace_roots: &workspace_roots,
+            add_dirs: &[],
+        };
+        let mut future = gate.invoke(&inv, &deps, &abort);
+        let outcome = match future.as_mut().poll(&mut cx) {
+            Poll::Ready(outcome) => outcome,
+            Poll::Pending => panic!("gate did not resolve synchronously"),
+        };
+        drop(future);
+        outcome
+    } else {
+        let deps = GateDeps {
+            hook: &hook,
+            paths: &paths,
+            preconditions: &precondition,
+            dispatch: &dispatch,
+            clock: &manual_clock,
+            observer: &observer,
+            dispatch_budget: None,
+            permissions: Some(&permissions),
+            workspace_roots: &workspace_roots,
+            add_dirs: &[],
+        };
+        let mut future = gate.invoke(&inv, &deps, &abort);
+        let outcome = match future.as_mut().poll(&mut cx) {
+            Poll::Ready(outcome) => outcome,
+            Poll::Pending => panic!("gate did not resolve synchronously"),
+        };
+        drop(future);
+        outcome
     };
-    drop(future);
     EscalationRun {
         outcome,
         sender,
         dispatch,
     }
+}
+
+/// The same wiring as [`run_gate_with_rule_layer`], with `Enforced`, a real
+/// deny set, and an optional one-shot grant queued for the prompt.
+fn run_gate_with_escalation(
+    make_args: impl FnOnce(&Path) -> serde_json::Value,
+    approve: Option<ApprovalGrant>,
+    home: Option<&Path>,
+) -> EscalationRun {
+    run_escalation_gate(make_args, approve, home, RunnerMode::EnforcedProcess)
+}
+
+/// Host-backend gate runner sharing the escalation gate wiring with `Host`
+/// capabilities/backend and [`FixedClock`].
+fn run_host_gate(
+    args: serde_json::Value,
+    home: Option<&Path>,
+    approve: Option<ApprovalGrant>,
+) -> EscalationRun {
+    run_escalation_gate(|_| args, approve, home, RunnerMode::Host)
 }
 
 fn escalated_args(root: &str, access: &str) -> serde_json::Value {
@@ -1081,6 +1154,146 @@ fn an_escalation_that_hits_the_deny_set_is_refused_before_the_prompt() {
     assert_eq!(failure.code, ErrorCode::PathEscaped);
     assert!(run.sender.requests.lock().unwrap().is_empty());
     assert_eq!(run.dispatch.calls(), 0);
+}
+
+#[test]
+fn posix_shell_workspace_read_dispatches_without_host_approval() {
+    let shell_run = run_host_gate(json!({"argv": ["sh", "-c", "wc file"]}), None, None);
+    assert!(matches!(shell_run.outcome, ToolGateOutcome::Executed(_)));
+    assert_eq!(shell_run.dispatch.calls(), 1);
+    assert!(shell_run.sender.requests.lock().unwrap().is_empty());
+
+    let direct_run = run_host_gate(json!({"argv": ["wc", "file"]}), None, None);
+    assert!(matches!(direct_run.outcome, ToolGateOutcome::Executed(_)));
+    assert_eq!(direct_run.dispatch.calls(), 1);
+    assert!(direct_run.sender.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn posix_shell_credential_and_system_reads_are_denied_by_path_guard() {
+    let home_temp = tempfile::tempdir().expect("a temporary home");
+    let home = std::fs::canonicalize(home_temp.path()).expect("a canonical home");
+    std::fs::create_dir_all(home.join(".ssh")).expect("a credential directory");
+    let fake_key = home.join(".ssh/id_rsa");
+    std::fs::write(&fake_key, "fake-credential-for-test\n").expect("a fake credential file");
+
+    let cred_run = run_host_gate(
+        json!({"argv": ["sh", "-c", format!("cat {}", fake_key.display())]}),
+        Some(&home),
+        None,
+    );
+    let ToolGateOutcome::Failed(cred_failure) = &cred_run.outcome else {
+        panic!(
+            "credential read must be refused by PathGuard: {:?}",
+            cred_run.outcome
+        )
+    };
+    assert_eq!(cred_failure.code, ErrorCode::PathEscaped);
+    assert_eq!(cred_run.dispatch.calls(), 0);
+    assert!(cred_run.sender.requests.lock().unwrap().is_empty());
+
+    let system_run = run_host_gate(json!({"argv": ["sh", "-c", "wc /etc/hosts"]}), None, None);
+    let ToolGateOutcome::Failed(system_failure) = &system_run.outcome else {
+        panic!(
+            "system root read must be refused by PathGuard: {:?}",
+            system_run.outcome
+        )
+    };
+    assert_eq!(system_failure.code, ErrorCode::PathEscaped);
+    assert_eq!(system_run.dispatch.calls(), 0);
+    assert!(system_run.sender.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn posix_shell_external_read_requires_one_shot_path_approval() {
+    use rsia_core::permissions::OneShotRoot;
+
+    let outside_temp = tempfile::tempdir().expect("an external directory");
+    let outside =
+        std::fs::canonicalize(outside_temp.path()).expect("a canonical external directory");
+    let outside_file = outside.join("note.txt");
+    std::fs::write(&outside_file, "outside\n").expect("an external file");
+
+    // Confirm the inner payload stays shell.risk.read_only in the shell plan.
+    let fixture = fixture();
+    let mut host_policy = fixture.policy.clone();
+    apply_backend(&mut host_policy, RunnerMode::Host);
+    let plan = rsia_core::tools::shell::evaluate(
+        &ShellRequest {
+            argv: Some(vec![
+                "sh".into(),
+                "-c".into(),
+                format!("wc {}", outside_file.display()),
+            ]),
+            command: None,
+            cwd: None,
+            timeout_ms: None,
+            escalate: None,
+        },
+        &host_policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("external read evaluates");
+    assert_eq!(plan.verdict.level, RiskLevel::Safe);
+    assert!(
+        plan.verdict
+            .rule_ids()
+            .contains(&"shell.risk.read_only".to_owned())
+    );
+
+    let approved = run_host_gate(
+        json!({"argv": ["sh", "-c", format!("wc {}", outside_file.display())]}),
+        None,
+        Some(ApprovalGrant {
+            remember: false,
+            session: false,
+            one_shot: vec![OneShotRoot {
+                path: outside_file.clone(),
+                mode: RootMode::Ro,
+            }],
+        }),
+    );
+    {
+        let requests = approved.sender.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "exactly one prompt");
+        let display = requests[0]
+            .1
+            .display
+            .clone()
+            .expect("the path approval card is populated");
+        assert_eq!(display.action, ApprovalAction::RunCommand);
+        assert_eq!(
+            display.target,
+            format!("sh -c 'wc {}'", outside_file.display())
+        );
+    }
+    assert!(
+        matches!(approved.outcome, ToolGateOutcome::Executed(_)),
+        "{:?}",
+        approved.outcome
+    );
+    assert_eq!(approved.dispatch.calls(), 1);
+    let roots = approved.dispatch.roots();
+    assert_eq!(roots.len(), 1);
+    assert!(
+        roots[0]
+            .one_shot
+            .iter()
+            .any(|root| root.path == outside_file && root.mode == RootMode::Ro),
+        "the one-shot read mount reaches the dispatch: {roots:?}"
+    );
+
+    let no_approver = run_host_gate(
+        json!({"argv": ["sh", "-c", format!("wc {}", outside_file.display())]}),
+        None,
+        None,
+    );
+    assert_eq!(
+        denial_reason(&no_approver.outcome),
+        Some(ApprovalDenyReason::NoApprover)
+    );
+    assert_eq!(no_approver.dispatch.calls(), 0);
 }
 
 #[test]

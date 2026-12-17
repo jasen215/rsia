@@ -5,9 +5,11 @@ mod support;
 
 use std::path::{Path, PathBuf};
 
+use rsia_core::permissions::RiskKind;
+use rsia_core::tools::shell::containment::{containable, containable_interpreter, leading_kind};
 use rsia_core::tools::shell::{
-    Access, CommandPolicy, Launch, RiskLevel, RiskVerdict, ShellError, ShellRequest, WriteApproval,
-    build_env, evaluate,
+    Access, CommandPolicy, Launch, Plan, RiskLevel, RiskVerdict, ShellError, ShellRequest,
+    WriteApproval, build_env, evaluate,
 };
 use rsia_protocol::{ErrorCode, SandboxMode};
 use support::shell::fixture;
@@ -848,24 +850,207 @@ fn write_approval_all_upgrades_contained() {
     assert_eq!(verdict.level, RiskLevel::Confirm);
 }
 
+fn shell_argv_for(argv: &[&str], policy: &CommandPolicy, cwd: &Path) -> Result<Plan, ShellError> {
+    evaluate(&request_argv(argv), policy, cwd, None)
+}
+
+fn shell_command_for(
+    command: &str,
+    policy: &CommandPolicy,
+    cwd: &Path,
+) -> Result<Plan, ShellError> {
+    evaluate(&request_command(command), policy, cwd, None)
+}
+
+fn verdict_from_result(result: Result<Plan, ShellError>) -> RiskVerdict {
+    result
+        .map(|plan| plan.verdict)
+        .unwrap_or_else(|error| match error {
+            ShellError::Blocked { verdict } => verdict,
+            other => panic!("unexpected {other:?}"),
+        })
+}
+
+fn verdict_for_argv(argv: &[&str], policy: &CommandPolicy, cwd: &Path) -> RiskVerdict {
+    verdict_from_result(shell_argv_for(argv, policy, cwd))
+}
+
 fn verdict_for_with(policy: &CommandPolicy, cwd: &Path, line: &str) -> RiskVerdict {
-    evaluate(
-        &ShellRequest {
-            argv: None,
-            command: Some(line.to_owned()),
-            cwd: None,
-            timeout_ms: None,
-            escalate: None,
-        },
-        policy,
-        cwd,
-        None,
-    )
-    .map(|plan| plan.verdict)
-    .unwrap_or_else(|error| match error {
-        ShellError::Blocked { verdict } => verdict,
-        other => panic!("unexpected {other:?}"),
-    })
+    verdict_from_result(shell_command_for(line, policy, cwd))
+}
+
+#[test]
+fn posix_shell_fallbacks_are_identical_before_payload_evaluation() {
+    let (_temp, cwd, _ro, mut policy) = setup();
+    policy.capabilities = SandboxCapabilities::host();
+    policy.allow_shell_operators = true;
+
+    for args in [
+        &["sh", "-c", "rm -rf x"][..],
+        &["sh", "-c", "touch x"][..],
+        &["sh", "-c", "curl https://example.com"][..],
+        &["sh", "-c", "python3 -c print(1)"][..],
+        &["sh", "-c", "git ls-files | wc -l"][..],
+        &["sh", "-c", "echo $(id)"][..],
+        &["sh", "-c"][..],
+        &["sh", "-c", "wc x", "arg0"][..],
+        &["sh", "--noprofile", "-c", "wc x"][..],
+        &["fish", "-c", "wc x"][..],
+        &["python3", "-c", "wc x"][..],
+    ] {
+        let expected = RiskVerdict::new(RiskLevel::Confirm).with_kind(
+            RiskLevel::Confirm,
+            RiskKind::Interpreter,
+            "shell.risk.interpreter",
+            "interpreter or script",
+        );
+        assert_eq!(verdict_for_argv(args, &policy, &cwd), expected, "{args:?}");
+        let plan = shell_argv_for(args, &policy, &cwd).expect("a non-Deny baseline");
+        assert_eq!(
+            plan.launch,
+            Launch::Argv(args.iter().map(|s| (*s).to_owned()).collect()),
+            "{args:?}"
+        );
+        assert_eq!(plan.verdict, expected, "{args:?}");
+        assert_eq!(
+            plan.unwrapped.as_ref().map(|u| (
+                u.kind,
+                u.chain.iter().map(String::as_str).collect::<Vec<_>>(),
+                u.forced,
+                u.findings.is_empty(),
+                u.program.as_str(),
+                u.args.iter().map(String::as_str).collect::<Vec<_>>(),
+            )),
+            Some((
+                UnwrappedKind::Unknown,
+                Vec::<&str>::new(),
+                None,
+                true,
+                args[0],
+                args[1..].to_vec(),
+            )),
+            "{args:?}"
+        );
+        assert_eq!(leading_kind(&expected), RiskKind::Interpreter, "{args:?}");
+        assert!(!containable(&expected, &policy.capabilities), "{args:?}");
+        assert_eq!(
+            containable_interpreter(&expected, &policy.capabilities),
+            policy.capabilities.files,
+            "{args:?}"
+        );
+    }
+
+    // Command-string fallbacks: pin existing RiskLevel / rule_ids, outer Unwrapped, and containment.
+    let redirect_plan =
+        shell_command_for("sh -c 'cat a > b'", &policy, &cwd).expect("redirect fallback evaluates");
+    assert_eq!(redirect_plan.verdict.level, RiskLevel::Confirm);
+    assert_eq!(
+        redirect_plan.verdict.rule_ids(),
+        vec!["shell.risk.interpreter".to_owned()]
+    );
+    assert_eq!(
+        redirect_plan.unwrapped.as_ref().map(|u| (
+            u.kind,
+            u.chain.iter().map(String::as_str).collect::<Vec<_>>(),
+            u.forced,
+            u.findings.is_empty(),
+            u.program.as_str(),
+            u.args.iter().map(String::as_str).collect::<Vec<_>>(),
+        )),
+        Some((
+            UnwrappedKind::Unknown,
+            Vec::<&str>::new(),
+            None,
+            true,
+            "sh",
+            vec!["-c", "cat a > b"],
+        ))
+    );
+    assert_eq!(leading_kind(&redirect_plan.verdict), RiskKind::Interpreter);
+    assert!(!containable(&redirect_plan.verdict, &policy.capabilities));
+    assert!(!containable_interpreter(
+        &redirect_plan.verdict,
+        &policy.capabilities
+    ));
+
+    let control_plan = shell_command_for("sh -c 'if true; then wc x; fi'", &policy, &cwd)
+        .expect("control structure fallback evaluates");
+    assert_eq!(control_plan.verdict.level, RiskLevel::Confirm);
+    assert_eq!(
+        control_plan.verdict.rule_ids(),
+        vec!["shell.risk.interpreter".to_owned()]
+    );
+    assert_eq!(
+        control_plan.unwrapped.as_ref().map(|u| (
+            u.kind,
+            u.chain.iter().map(String::as_str).collect::<Vec<_>>(),
+            u.forced,
+            u.findings.is_empty(),
+            u.program.as_str(),
+            u.args.iter().map(String::as_str).collect::<Vec<_>>(),
+        )),
+        Some((
+            UnwrappedKind::Unknown,
+            Vec::<&str>::new(),
+            None,
+            true,
+            "sh",
+            vec!["-c", "if true; then wc x; fi"],
+        ))
+    );
+    assert_eq!(leading_kind(&control_plan.verdict), RiskKind::Interpreter);
+    assert!(!containable(&control_plan.verdict, &policy.capabilities));
+    assert!(!containable_interpreter(
+        &control_plan.verdict,
+        &policy.capabilities
+    ));
+
+    let unmatched_error = shell_command_for("sh -c 'unterminated", &policy, &cwd)
+        .expect_err("unmatched quote is blocked at parse time");
+    let ShellError::Blocked {
+        verdict: unmatched_verdict,
+    } = unmatched_error
+    else {
+        panic!("expected blocked parse failure, got {unmatched_error:?}");
+    };
+    assert_eq!(unmatched_verdict.level, RiskLevel::Deny);
+    assert_eq!(
+        unmatched_verdict.rule_ids(),
+        vec!["shell.parse.failed".to_owned()]
+    );
+    assert_eq!(leading_kind(&unmatched_verdict), RiskKind::Other);
+    assert!(!containable(&unmatched_verdict, &policy.capabilities));
+    assert!(!containable_interpreter(
+        &unmatched_verdict,
+        &policy.capabilities
+    ));
+
+    // files_only_allow / files_only_proxy retain Interpreter leading_kind and existing containment.
+    for (caps, expect_containable) in [
+        (SandboxCapabilities::files_only_allow(), false),
+        (SandboxCapabilities::files_only_proxy(), true),
+    ] {
+        policy.capabilities = caps;
+        for payload in ["git ls-files | wc -l", "rm -rf x", "python3 -c print(1)"] {
+            let args = ["sh", "-c", payload];
+            let plan = shell_argv_for(&args, &policy, &cwd).expect("bounded fallback evaluates");
+            assert_eq!(
+                leading_kind(&plan.verdict),
+                RiskKind::Interpreter,
+                "{payload}"
+            );
+            assert_eq!(
+                containable(&plan.verdict, &policy.capabilities),
+                expect_containable,
+                "{payload}"
+            );
+            assert!(
+                containable_interpreter(&plan.verdict, &policy.capabilities),
+                "{payload}"
+            );
+            assert_eq!(plan.verdict.level, RiskLevel::Contained, "{payload}");
+        }
+    }
 }
 
 #[test]
@@ -1566,5 +1751,570 @@ fn an_approval_without_named_targets_never_reopens_a_protected_path() {
             .entries
             .iter()
             .any(|entry| entry.path == canonical_git.to_string_lossy())
+    );
+}
+
+#[test]
+fn posix_shell_payload_matches_equivalent_argv() {
+    let (_temp, cwd, _ro, mut policy) = setup();
+    policy.capabilities = SandboxCapabilities::host();
+    std::fs::write(cwd.join("file"), "line1\nline2\n").expect("in-workspace file");
+
+    let direct = shell_argv_for(&["wc", "file"], &policy, &cwd).expect("direct wc evaluates");
+    assert_eq!(direct.verdict.level, RiskLevel::Safe);
+    assert!(
+        !direct
+            .verdict
+            .rule_ids()
+            .iter()
+            .any(|id| id == "shell.risk.interpreter")
+    );
+
+    for argv in [
+        &["sh", "-c", "wc file"][..],
+        &["sh", "-lc", "wc file"][..],
+        &["bash", "-c", "wc file"][..],
+        &["/bin/sh", "-c", "wc file"][..],
+        &["zsh", "-c", "wc file"][..],
+        &["dash", "-c", "wc file"][..],
+        &["ksh", "-c", "wc file"][..],
+    ] {
+        let plan = shell_argv_for(argv, &policy, &cwd).expect("shell argv evaluates");
+        assert_eq!(plan.verdict, direct.verdict, "{argv:?}");
+        assert_eq!(plan.paths, direct.paths, "{argv:?}");
+        assert_eq!(
+            plan.destructive_targets, direct.destructive_targets,
+            "{argv:?}"
+        );
+        assert_eq!(plan.policy_writes, direct.policy_writes, "{argv:?}");
+        assert_eq!(
+            plan.launch,
+            Launch::Argv(argv.iter().map(|arg| (*arg).to_owned()).collect()),
+            "{argv:?}"
+        );
+        assert_eq!(
+            plan.expanded_argv,
+            Some(argv.iter().map(|arg| (*arg).to_owned()).collect()),
+            "{argv:?}"
+        );
+        assert!(
+            !plan
+                .verdict
+                .rule_ids()
+                .iter()
+                .any(|id| id == "shell.risk.interpreter"),
+            "{argv:?}"
+        );
+    }
+
+    let cmd_plan =
+        shell_command_for("sh -c 'wc file'", &policy, &cwd).expect("command form evaluates");
+    assert_eq!(cmd_plan.verdict, direct.verdict);
+    assert_eq!(cmd_plan.paths, direct.paths);
+    assert_eq!(cmd_plan.destructive_targets, direct.destructive_targets);
+    assert_eq!(cmd_plan.policy_writes, direct.policy_writes);
+    assert_eq!(
+        cmd_plan.launch,
+        Launch::Argv(vec!["sh".into(), "-c".into(), "wc file".into()])
+    );
+    assert_eq!(
+        cmd_plan.expanded_argv,
+        Some(vec!["sh".into(), "-c".into(), "wc file".into()])
+    );
+    assert!(
+        !cmd_plan
+            .verdict
+            .rule_ids()
+            .iter()
+            .any(|id| id == "shell.risk.interpreter")
+    );
+
+    for payload in ["echo ok", "grep -E '[0-9]+' file"] {
+        let direct_case = verdict_for_with(&policy, &cwd, payload);
+        let wrapped_case = shell_argv_for(&["sh", "-c", payload], &policy, &cwd)
+            .expect("wrapped safe payload evaluates");
+        assert_eq!(wrapped_case.verdict, direct_case, "{payload}");
+        assert_eq!(wrapped_case.verdict.level, RiskLevel::Safe, "{payload}");
+        assert!(
+            !wrapped_case
+                .verdict
+                .rule_ids()
+                .iter()
+                .any(|id| id == "shell.risk.interpreter"),
+            "{payload}"
+        );
+    }
+
+    let double_quoted_grep =
+        verdict_for_argv(&["sh", "-c", r#"grep -E "[0-9]+" file"#], &policy, &cwd);
+    assert_eq!(double_quoted_grep.level, RiskLevel::Confirm);
+    assert_eq!(
+        double_quoted_grep.rule_ids(),
+        vec!["shell.risk.interpreter".to_owned()]
+    );
+}
+
+fn classify_unwrapped_for_test(
+    unwrapped: &Unwrapped,
+    policy: &CommandPolicy,
+    cwd: &Path,
+    depth: usize,
+) -> RiskVerdict {
+    let segment = Segment {
+        words: unwrapped.grant.clone(),
+        redirects: Vec::new(),
+    };
+    let checker = PathChecker::new(policy);
+    let env = ProcessUnwrapEnv::new(cwd, true);
+    let mut verdict = RiskVerdict::new(RiskLevel::Safe);
+    classify_unwrapped(
+        unwrapped,
+        &segment,
+        ClassifyContext {
+            policy,
+            checker: &checker,
+            cwd,
+            env: &env.borrow(),
+        },
+        &mut verdict,
+        depth,
+    );
+    verdict.finish()
+}
+
+#[test]
+fn dynamic_or_non_single_shell_payload_falls_back() {
+    let (_temp, cwd, _ro, mut policy) = setup();
+    policy.capabilities = SandboxCapabilities::host();
+    policy.allow_shell_operators = true;
+    std::fs::write(cwd.join("file"), "line1\n").expect("in-workspace file");
+
+    let fallback_payloads = [
+        "wc ~/.ssh/id_*",
+        r#"wc "a'b" /etc/h*"#,
+        r#"wc "a'b" ~/.ssh/id_*"#,
+        "cat {a,b}",
+        "wc a\\\nb",
+        "wc \"$FILE\"",
+        "echo $(id)",
+        "echo `id`",
+        "git ls-files | wc -l",
+        "cat a > b",
+        "wc a; echo b",
+        "if true; then wc a; fi",
+        "wc file\n",
+        "wc\nfile",
+        "",
+        "echo 'unterminated",
+        "echo \"unterminated",
+        "wc [unclosed",
+        "rg --pre=sh foo .",
+        "rg --pre sh foo .",
+        "sort --compress-program=sh file",
+        "find . -execdir echo {} +",
+        "find . -ok echo {} +",
+        "find . -okdir echo {} +",
+        "tree -o out.txt",
+        "git -c core.pager=cat status",
+        "echo '$HOME'",
+        "echo '`id`'",
+    ];
+
+    for payload in fallback_payloads {
+        let verdict = verdict_for_argv(&["sh", "-c", payload], &policy, &cwd);
+        assert_ne!(verdict.level, RiskLevel::Safe, "{payload:?}");
+        assert_eq!(verdict.level, RiskLevel::Confirm, "{payload:?}");
+        assert_eq!(
+            verdict.rule_ids(),
+            vec!["shell.risk.interpreter".to_owned()],
+            "{payload:?}"
+        );
+    }
+
+    for argv in [
+        &["sh", "-c", "wc file", "arg0"][..],
+        &["sh", "--noprofile", "-c", "wc file"][..],
+        &["fish", "-c", "wc file"][..],
+    ] {
+        let verdict = verdict_for_argv(argv, &policy, &cwd);
+        assert_ne!(verdict.level, RiskLevel::Safe, "{argv:?}");
+        assert_eq!(verdict.level, RiskLevel::Confirm, "{argv:?}");
+        assert_eq!(
+            verdict.rule_ids(),
+            vec!["shell.risk.interpreter".to_owned()],
+            "{argv:?}"
+        );
+    }
+
+    // NUL inside the payload is rejected by request.validate_shape() on normal
+    // argv/command requests, so exercise classify_unwrapped directly to verify
+    // parse_command(ParseError::Nul) returns None and falls back to outer Confirm.
+    let nul_unwrapped = Unwrapped {
+        chain: Vec::new(),
+        program: "sh".to_owned(),
+        raw_program: "sh".to_owned(),
+        args: vec!["-c".to_owned(), "wc file\0".to_owned()],
+        grant: vec!["sh".to_owned(), "-c".to_owned(), "wc file\0".to_owned()],
+        kind: UnwrappedKind::Unknown,
+        forced: None,
+        findings: Vec::new(),
+    };
+    let nul_verdict = classify_unwrapped_for_test(&nul_unwrapped, &policy, &cwd, 0);
+    assert_eq!(nul_verdict.level, RiskLevel::Confirm);
+    assert_eq!(
+        nul_verdict.rule_ids(),
+        vec!["shell.risk.interpreter".to_owned()]
+    );
+
+    let positive_payloads = [
+        "echo 'a*b'",
+        r#"echo 'a"b*c'"#,
+        "grep -E '[0-9]+' file",
+        "echo '中文*a?b[c{d\\e'",
+        "echo 'a\nb'",
+    ];
+    for payload in positive_payloads {
+        let verdict = verdict_for_argv(&["sh", "-c", payload], &policy, &cwd);
+        assert_eq!(verdict.level, RiskLevel::Safe, "{payload:?}");
+        assert!(
+            !verdict
+                .rule_ids()
+                .iter()
+                .any(|id| id == "shell.risk.interpreter"),
+            "{payload:?}"
+        );
+    }
+}
+
+#[test]
+fn network_and_nested_interpreters_are_not_transparent() {
+    let classify_sh_direct = |policy: &CommandPolicy, cwd: &Path, payload: &str, depth: usize| {
+        let unwrapped = Unwrapped {
+            chain: Vec::new(),
+            program: "sh".to_owned(),
+            raw_program: "sh".to_owned(),
+            args: vec!["-c".to_owned(), payload.to_owned()],
+            grant: vec!["sh".to_owned(), "-c".to_owned(), payload.to_owned()],
+            kind: UnwrappedKind::Unknown,
+            forced: None,
+            findings: Vec::new(),
+        };
+        classify_unwrapped_for_test(&unwrapped, policy, cwd, depth)
+    };
+
+    let (_temp, cwd, _ro, mut policy) = setup();
+    policy.allow_shell_operators = true;
+    std::fs::write(cwd.join("file"), "line1\n").expect("in-workspace file");
+
+    for caps in [
+        SandboxCapabilities::host(),
+        SandboxCapabilities::files_only_proxy(),
+        SandboxCapabilities::files_only_allow(),
+    ] {
+        policy.capabilities = caps;
+        for payload in ["curl https://example.com", "wget https://example.com"] {
+            let verdict = verdict_for_argv(&["sh", "-c", payload], &policy, &cwd);
+            assert_ne!(verdict.level, RiskLevel::Safe, "{caps:?} {payload:?}");
+            assert_eq!(
+                leading_kind(&verdict),
+                RiskKind::Interpreter,
+                "{caps:?} {payload:?}"
+            );
+        }
+    }
+
+    policy.capabilities = SandboxCapabilities::host();
+    let direct_wc = shell_argv_for(&["wc", "file"], &policy, &cwd).expect("direct wc evaluates");
+    for nested_argv in [
+        &["sh", "-c", "sh -c 'wc file'"][..],
+        &["sh", "-c", "bash -lc 'wc file'"][..],
+    ] {
+        let nested =
+            shell_argv_for(nested_argv, &policy, &cwd).expect("nested safe shell evaluates");
+        assert_eq!(nested.verdict, direct_wc.verdict, "{nested_argv:?}");
+        assert_eq!(nested.paths, direct_wc.paths, "{nested_argv:?}");
+        assert_eq!(
+            nested.launch,
+            Launch::Argv(nested_argv.iter().map(|arg| (*arg).to_owned()).collect()),
+            "{nested_argv:?}"
+        );
+    }
+
+    let nested_hardline = shell_argv_for(&["sh", "-c", "sh -c 'rm -rf /'"], &policy, &cwd)
+        .expect_err("nested hardline payload must be denied");
+    assert_eq!(verdict_of(&nested_hardline).level, RiskLevel::Deny);
+
+    let positive_depth = classify_sh_direct(&policy, &cwd, "wc file", 1);
+    assert_eq!(positive_depth, direct_wc.verdict);
+
+    let depth_exhausted = classify_sh_direct(
+        &policy,
+        &cwd,
+        "wc file",
+        rsia_core::tools::shell::MAX_PAYLOAD_DEPTH,
+    );
+    assert_eq!(depth_exhausted.level, RiskLevel::Confirm);
+    assert_eq!(
+        depth_exhausted.rule_ids(),
+        vec!["shell.risk.interpreter".to_owned()]
+    );
+}
+
+#[test]
+fn transparent_shell_verdict_keeps_v2_golden_shape() {
+    let (_temp, cwd, _ro, mut policy) = setup();
+    policy.capabilities = SandboxCapabilities::host();
+    std::fs::write(cwd.join("file"), "line1\n").expect("in-workspace file");
+
+    let plan = shell_argv_for(&["sh", "-c", "wc file"], &policy, &cwd).expect("evaluates");
+    assert_eq!(plan.verdict.level, RiskLevel::Safe);
+    assert!(plan.verdict.protected_targets.is_empty());
+    let actual = serde_json::to_value(&plan.verdict).expect("verdict serializes");
+    let expected = serde_json::json!({
+        "level": "safe",
+        "findings": [{
+            "rule_id": "shell.risk.read_only",
+            "reason": "read-only command",
+            "kind": "other"
+        }],
+        "ruleset": "rsia.shell.risk.v2"
+    });
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn posix_shell_payload_denial_cannot_fall_back() {
+    let (_temp, cwd, _ro, mut policy) = setup();
+    policy.capabilities = SandboxCapabilities::host();
+    std::fs::write(cwd.join("file"), "line1\nline2\n").expect("in-workspace file");
+
+    for argv in [
+        &["sh", "-c", "rm -rf /"][..],
+        &["sh", "-c", "sudo true"][..],
+        &["sh", "-c", "sh -c 'rm -rf /'"][..],
+        &["sh", "-c", "NAME=value rm -rf /"][..],
+    ] {
+        let error = shell_argv_for(argv, &policy, &cwd)
+            .expect_err("denied payload inside shell -c must not fall back to Confirm");
+        assert_eq!(verdict_of(&error).level, RiskLevel::Deny, "{argv:?}");
+    }
+
+    let rel_err = shell_argv_for(&["sh", "-c", "./script.sh"], &policy, &cwd)
+        .expect_err("relative executable inside shell -c must be denied");
+    assert_eq!(verdict_of(&rel_err).level, RiskLevel::Deny);
+    assert!(
+        verdict_of(&rel_err)
+            .rule_ids()
+            .contains(&"shell.path.relative_executable".to_owned())
+    );
+
+    let rel_shell_err = shell_argv_for(&["./sh", "-c", "wc file"], &policy, &cwd)
+        .expect_err("relative ./sh must be denied");
+    assert_eq!(verdict_of(&rel_shell_err).level, RiskLevel::Deny);
+    assert!(
+        verdict_of(&rel_shell_err)
+            .rule_ids()
+            .contains(&"shell.path.relative_executable".to_owned())
+    );
+    assert!(
+        !verdict_of(&rel_shell_err)
+            .rule_ids()
+            .iter()
+            .any(|id| id == "shell.risk.read_only"),
+        "outer Deny must not commit inner read-only finding: {:?}",
+        verdict_of(&rel_shell_err)
+    );
+
+    let mut forbidden_policy = policy.clone();
+    forbidden_policy.allowed_commands = vec!["wc".into()];
+    forbidden_policy.forbidden_commands = vec!["wc".into()];
+    let forbidden_err = shell_argv_for(&["sh", "-c", "wc file"], &forbidden_policy, &cwd)
+        .expect_err("forbidden command inside shell -c must be denied even when allowlisted");
+    assert_eq!(verdict_of(&forbidden_err).level, RiskLevel::Deny);
+
+    // Assignment prefix and absolute executable in the payload do not mutate the
+    // shell launch invocation or expanded argv.
+    for payload in ["NAME=value wc file", "/usr/bin/wc file"] {
+        let argv = ["sh", "-c", payload];
+        let plan = shell_argv_for(&argv, &policy, &cwd).expect("safe payload evaluates");
+        assert_eq!(plan.verdict.level, RiskLevel::Safe, "{payload}");
+        assert_eq!(
+            plan.launch,
+            Launch::Argv(argv.iter().map(|arg| (*arg).to_owned()).collect()),
+            "{payload}"
+        );
+        assert_eq!(
+            plan.expanded_argv,
+            Some(argv.iter().map(|arg| (*arg).to_owned()).collect()),
+            "{payload}"
+        );
+    }
+
+    // Outer guard: forced level or wrapper finding on a manually constructed shell
+    // Unwrapped keeps the outer interpreter Confirm even for a Safe payload.
+    let classify_manual_shell = |unwrapped: Unwrapped| -> RiskVerdict {
+        classify_unwrapped_for_test(&unwrapped, &policy, &cwd, 0)
+    };
+
+    let forced_verdict = classify_manual_shell(Unwrapped {
+        chain: Vec::new(),
+        program: "sh".to_owned(),
+        raw_program: "sh".to_owned(),
+        args: vec!["-c".to_owned(), "wc file".to_owned()],
+        grant: vec!["sh".to_owned(), "-c".to_owned(), "wc file".to_owned()],
+        kind: UnwrappedKind::Unknown,
+        forced: Some(RiskLevel::Confirm),
+        findings: Vec::new(),
+    });
+    assert_eq!(forced_verdict.level, RiskLevel::Confirm);
+    assert_eq!(
+        forced_verdict.rule_ids(),
+        vec![
+            "shell.risk.interpreter".to_owned(),
+            "shell.risk.wrapper".to_owned(),
+        ]
+    );
+
+    let mut wrapper_findings = RiskVerdict::new(RiskLevel::Safe);
+    wrapper_findings.add(RiskLevel::Confirm, "shell.wrapper.test", "wrapper finding");
+    let finding_verdict = classify_manual_shell(Unwrapped {
+        chain: Vec::new(),
+        program: "sh".to_owned(),
+        raw_program: "sh".to_owned(),
+        args: vec!["-c".to_owned(), "wc file".to_owned()],
+        grant: vec!["sh".to_owned(), "-c".to_owned(), "wc file".to_owned()],
+        kind: UnwrappedKind::Unknown,
+        forced: None,
+        findings: wrapper_findings.finish().findings,
+    });
+    assert_eq!(finding_verdict.level, RiskLevel::Confirm);
+    assert_eq!(
+        finding_verdict.rule_ids(),
+        vec![
+            "shell.risk.interpreter".to_owned(),
+            "shell.wrapper.test".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn inner_paths_and_policy_targets_are_preserved() {
+    let (_temp, cwd, ro, mut policy) = setup();
+    policy.capabilities = SandboxCapabilities::host();
+    let canonical_cwd = std::fs::canonicalize(&cwd).expect("canonical cwd");
+    let canonical_ro = std::fs::canonicalize(&ro).expect("canonical ro");
+    std::fs::write(cwd.join("file"), "line1\nline2\n").expect("in-workspace file");
+
+    let canonical_file = canonical_cwd.join("file").display().to_string();
+    let canonical_ro_file = canonical_ro.join("blocked.txt").display().to_string();
+
+    let canonical_hosts = std::fs::canonicalize("/etc/hosts")
+        .unwrap_or_else(|_| PathBuf::from("/etc/hosts"))
+        .display()
+        .to_string();
+    let canonical_tmp = std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
+    let canonical_outside_tmp = canonical_tmp.join("outside.txt").display().to_string();
+
+    for (payload, expected_path) in [
+        ("wc /etc/hosts", canonical_hosts.as_str()),
+        ("wc /tmp/outside.txt", canonical_outside_tmp.as_str()),
+    ] {
+        let plan = shell_argv_for(&["sh", "-c", payload], &policy, &cwd)
+            .expect("safe read payload evaluates");
+        assert_eq!(plan.verdict.level, RiskLevel::Safe, "{payload}");
+        assert!(
+            plan.paths
+                .iter()
+                .any(|arg| arg.value == expected_path && arg.access == Access::Read),
+            "{payload} must publish canonical read path {expected_path}: {:?}",
+            plan.paths
+        );
+    }
+
+    // Relative workspace read publishes the canonical workspace path once, including
+    // under nested shell evaluation (not once per evaluation).
+    for nested_argv in [
+        &["sh", "-c", "wc file"][..],
+        &["sh", "-c", "sh -c 'wc file'"][..],
+    ] {
+        let plan =
+            shell_argv_for(nested_argv, &policy, &cwd).expect("safe workspace read evaluates");
+        assert_eq!(plan.verdict.level, RiskLevel::Safe, "{nested_argv:?}");
+        let matching_reads: Vec<_> = plan
+            .paths
+            .iter()
+            .filter(|arg| arg.value == canonical_file && arg.access == Access::Read)
+            .collect();
+        assert_eq!(
+            matching_reads.len(),
+            1,
+            "{nested_argv:?} must publish canonical workspace read path once: {:?}",
+            plan.paths
+        );
+    }
+
+    let ro_write = shell_argv_for(
+        &["sh", "-c", &format!("touch {canonical_ro_file}")],
+        &policy,
+        &cwd,
+    )
+    .expect_err("read-only root write inside shell -c must be denied");
+    assert_eq!(verdict_of(&ro_write).level, RiskLevel::Deny);
+
+    // Protected target write/delete on the unwrapped form must not downgrade to Safe.
+    let data_root = canonical_cwd.parent().expect("parent").join("data");
+    let home = canonical_cwd.parent().expect("parent").join("home");
+    std::fs::create_dir_all(canonical_cwd.join(".git")).expect("create .git");
+    std::fs::create_dir_all(&data_root).expect("create data_root");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::write(canonical_cwd.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    std::fs::write(canonical_cwd.join("AGENTS.md"), "# rules\n").expect("AGENTS.md");
+
+    let mut protected_policy = bounded_policy(&fixture(), &data_root, &home);
+    // Use the existing temp dirs with host capabilities.
+    protected_policy.read_roots = vec![canonical_ro.clone(), canonical_cwd.clone()];
+    protected_policy.write_roots = vec![canonical_cwd.clone()];
+    protected_policy.capabilities = SandboxCapabilities::host();
+
+    for payload in ["rm .git/HEAD", "touch AGENTS.md"] {
+        let plan = shell_argv_for(&["sh", "-c", payload], &protected_policy, &canonical_cwd)
+            .expect("protected write evaluates");
+        assert_eq!(
+            plan.verdict.level,
+            RiskLevel::Confirm,
+            "{payload} must stay Confirm and not downgrade to Safe"
+        );
+    }
+
+    // Existing PolicyPathSet protection keeps policy-path writes at Confirm.
+    let mut policy_path_policy = protected_policy.clone();
+    policy_path_policy.policy_paths =
+        rsia_core::tools::shell::PolicyPathSet::from_environment(&data_root, &home);
+    let policy_file = data_root.join("permissions.toml").display().to_string();
+    let direct_policy_write = shell_argv_for(
+        &["touch", &policy_file],
+        &policy_path_policy,
+        &canonical_cwd,
+    )
+    .expect("policy path write evaluates");
+    assert_eq!(direct_policy_write.verdict.level, RiskLevel::Confirm);
+    assert!(
+        direct_policy_write
+            .verdict
+            .rule_ids()
+            .contains(&"shell.policy_path.write".to_owned())
+    );
+    assert_eq!(direct_policy_write.policy_writes, vec![policy_file.clone()]);
+
+    let wrapped_policy_write = shell_argv_for(
+        &["sh", "-c", &format!("touch {policy_file}")],
+        &policy_path_policy,
+        &canonical_cwd,
+    )
+    .expect("wrapped policy path write evaluates");
+    assert_eq!(
+        wrapped_policy_write.verdict.level,
+        RiskLevel::Confirm,
+        "wrapped policy path write must stay Confirm and not downgrade to Safe"
     );
 }

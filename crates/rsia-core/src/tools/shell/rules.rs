@@ -98,12 +98,40 @@ pub fn classify_program_at(
             if program == "git" {
                 return classify_git(args, cwd);
             }
-            if program == "find" && has_flag(args, &["-delete", "-exec"]) {
+            if program == "rg" && has_prefix(args, &["--pre"]) {
+                findings.push(finding_kind(
+                    RiskKind::ExecVehicle,
+                    "shell.risk.exec_vehicle",
+                    "rg preprocessor execution",
+                ));
+                level = RiskLevel::Confirm;
+                return (level, findings);
+            }
+            if program == "sort" && has_prefix(args, &["--compress-program"]) {
+                findings.push(finding_kind(
+                    RiskKind::ExecVehicle,
+                    "shell.risk.exec_vehicle",
+                    "sort compress-program execution",
+                ));
+                level = RiskLevel::Confirm;
+                return (level, findings);
+            }
+            if program == "find"
+                && has_flag(args, &["-delete", "-exec", "-execdir", "-ok", "-okdir"])
+            {
                 findings.push(finding_kind(
                     RiskKind::Destructive,
                     "shell.risk.destructive",
-                    "find deleting files",
+                    "find deleting files or executing commands",
                 ));
+                level = RiskLevel::Confirm;
+                return (level, findings);
+            }
+            if program == "tree"
+                && (has_prefix(args, &["-o", "--output"])
+                    || attached_value(args, &["-o"]).is_some())
+            {
+                findings.push(finding("shell.risk.read_only", "tree output file write"));
                 level = RiskLevel::Confirm;
                 return (level, findings);
             }
@@ -289,11 +317,24 @@ pub fn path_args(program: &str, args: &[String]) -> Vec<PathArg> {
             .into_iter()
             .map(|value| path_arg(value, Access::Write))
             .collect(),
-        "cat" | "head" | "tail" | "wc" | "stat" | "file" | "du" | "df" | "tree" | "diff"
-        | "cmp" | "ls" => values(args)
-            .into_iter()
-            .map(|value| path_arg(value, Access::Read))
-            .collect(),
+        "tree" => {
+            let mut paths: Vec<PathArg> = values(args)
+                .into_iter()
+                .map(|value| path_arg(value, Access::Read))
+                .collect();
+            paths.extend(
+                values_after(args, &["-o", "--output"])
+                    .into_iter()
+                    .map(|value| path_arg(value, Access::Write)),
+            );
+            paths
+        }
+        "cat" | "head" | "tail" | "wc" | "stat" | "file" | "du" | "df" | "diff" | "cmp" | "ls" => {
+            values(args)
+                .into_iter()
+                .map(|value| path_arg(value, Access::Read))
+                .collect()
+        }
         "grep" | "rg" => {
             let mut values = values(args);
             if !values.is_empty() {
@@ -636,6 +677,17 @@ fn git_after_globals(args: &[String]) -> &[String] {
 
 fn classify_git(args: &[String], cwd: Option<&Path>) -> (RiskLevel, Vec<RiskFinding>) {
     let rest = git_after_globals(args);
+    let global_len = args.len() - rest.len();
+    if has_flag(&args[..global_len], &["-c"]) {
+        return (
+            RiskLevel::Confirm,
+            vec![finding_kind(
+                RiskKind::Unknown,
+                "shell.risk.unknown",
+                "git global -c configuration override",
+            )],
+        );
+    }
     let subcommand = rest.first().map(String::as_str).unwrap_or("");
     let destructive_flag = rest.iter().any(|arg| {
         matches!(
