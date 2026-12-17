@@ -33,10 +33,10 @@ use rsia_daemon::{DAEMON_PROTOCOL_VERSION, DaemonLog};
 use rsia_protocol::{
     AgentId, ApprovalAction, ApprovalDecidedBy, ApprovalDecidedPayload, ApprovalDecision,
     ApprovalDisplayView, ApprovalId, ApprovalKind, ApprovalRequestedPayload, ApprovalStatus,
-    BindingId, BindingStatus, BotId, ChannelDomain, ContentBlock, ConversationKey,
+    BindingId, BindingStatus, BotId, ChannelDomain, ContentBlock, ContextForm, ConversationKey,
     GroupToolProfile, MemberRole, MemberState, MemoryInjection, PartId, PeerId as ProtoPeerId,
-    PermissionMatcherView, SessionEvent, SessionId, TargetKind, Timestamp, ToolCallId, TurnId,
-    WorkspaceId,
+    PermissionMatcherView, SessionEvent, SessionId, SessionMessage, TargetKind, Timestamp,
+    ToolCallId, TurnId, WorkspaceId,
 };
 use rsia_storage::SqliteIndex;
 use rsia_storage::channel::{
@@ -1924,19 +1924,66 @@ async fn approval_text_never_enters_the_session() {
         .expect("read the session log")
     {
         if let SessionEvent::Message(message) = event.event {
-            for block in message.content {
-                if let ContentBlock::Text { text } = block {
-                    assert!(
-                        !text.contains("Your approval is required")
-                            && !text.contains("Owner approval required"),
-                        "approval text entered: {text}"
-                    );
-                    assert!(!text.contains("Allowed"), "decision text entered: {text}");
-                    assert!(!text.contains(&token), "a token entered: {text}");
-                }
+            assert_approval_text_absent(&message, &token);
+        }
+    }
+}
+
+fn assert_approval_text_absent(message: &SessionMessage, token: &str) {
+    for block in &message.content {
+        if let ContentBlock::Text { text } = block {
+            assert!(
+                !text.contains("Your approval is required")
+                    && !text.contains("Owner approval required"),
+                "approval text entered: {text}"
+            );
+            assert!(!text.contains("Allowed"), "decision text entered: {text}");
+            // Kernel snapshots carry arbitrary runtime values, not user input.
+            // A short token can occur in a path without an approval being logged.
+            if message.source.form != Some(ContextForm::Snapshot) {
+                assert!(!text.contains(token), "a token entered: {text}");
             }
         }
     }
+}
+
+#[test]
+fn runtime_context_is_not_an_approval_answer() {
+    assert_approval_text_absent(&runtime_snapshot_with("cdec"), "cdec");
+}
+
+#[test]
+#[should_panic(expected = "a token entered")]
+fn an_approval_answer_in_history_is_detected() {
+    let mut message = runtime_snapshot_with("/approve cdec");
+    message.source.form = None;
+
+    assert_approval_text_absent(&message, "cdec");
+}
+
+#[test]
+#[should_panic(expected = "approval text entered")]
+fn approval_prompt_text_in_a_snapshot_is_detected() {
+    assert_approval_text_absent(&runtime_snapshot_with("Your approval is required"), "cdec");
+}
+
+fn runtime_snapshot_with(value: &str) -> SessionMessage {
+    let text = format!(
+        "Current runtime context. This snapshot replaces all previous snapshots of the same kind.\n\n# Runtime context\n\n- current date: 2026-12-17 (UTC)\n- cwd: /private/tmp/rsia-start-project-{value}\n- platform: macos/aarch64"
+    );
+    SessionMessage::new(
+        rsia_protocol::MessageId::new(),
+        rsia_protocol::MessageRole::User,
+        vec![ContentBlock::Text { text }],
+        rsia_protocol::MessageSource {
+            producer: "kernel:snapshot".to_string(),
+            form: Some(ContextForm::Snapshot),
+        },
+        None,
+        false,
+        Timestamp::from_millis(START),
+    )
+    .expect("a valid runtime snapshot")
 }
 
 #[tokio::test]
