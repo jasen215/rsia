@@ -345,3 +345,50 @@ impl ToolProvider for FsToolProvider {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use rsia_protocol::RootMode;
+
+    use crate::domain::WorkspaceRoot;
+    use crate::permissions::{EffectiveRoots, OneShotRoot};
+    use crate::tools::fs::FsRoots;
+
+    #[test]
+    fn fs_provider_one_shot_ro_roots_allow_read_without_writable_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = fs::canonicalize(dir.path()).expect("canonical base");
+        let ws = base.join("workspace");
+        let skill = base.join("data/skills/demo");
+        fs::create_dir_all(&ws).expect("workspace");
+        fs::create_dir_all(skill.join("scripts")).expect("skill dir");
+        let script = skill.join("scripts/run.sh");
+        fs::write(&script, b"#!/bin/sh\necho ok\n").expect("script");
+
+        let effective = EffectiveRoots {
+            workspace: vec![WorkspaceRoot {
+                path: ws.clone(),
+                mode: RootMode::Rw,
+                primary: true,
+            }],
+            external: Vec::new(),
+            one_shot: Vec::new(),
+        }
+        .with_one_shot(&[OneShotRoot {
+            path: skill.clone(),
+            mode: RootMode::Ro,
+        }]);
+
+        let roots = FsRoots::new_with_external(effective.workspace.clone(), &effective.mounts());
+        let resolved = roots
+            .resolve(&ws, &script.to_string_lossy())
+            .expect("RO one-shot skill root is readable");
+        assert_eq!(resolved.canonical, fs::canonicalize(&script).unwrap());
+        assert!(
+            roots.resolve_write(&ws, &skill.to_string_lossy()).is_err(),
+            "RO one-shot skill root must not become writable"
+        );
+    }
+}

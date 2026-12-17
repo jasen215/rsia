@@ -107,6 +107,7 @@ fn input() -> TurnContextInput {
                 scope: SkillScope::Global,
                 source: SkillSource::Global,
                 body: "skill body".into(),
+                canonical_dir: None,
             }],
             skipped: vec![],
             include_global: true,
@@ -451,6 +452,7 @@ fn the_frozen_skill_catalog_ignores_later_catalog_edits() {
             scope: SkillScope::Workspace,
             source: SkillSource::Central,
             body: "different".into(),
+            canonical_dir: None,
         }],
         skipped: vec![],
         include_global: false,
@@ -497,6 +499,7 @@ fn shadowed_skips_do_not_change_the_skill_hash() {
             scope: SkillScope::Global,
             source: SkillSource::Global,
             body: "skill body".into(),
+            canonical_dir: None,
         }],
         skipped: vec![SkillSkip {
             path: "lint/SKILL.md".into(),

@@ -185,3 +185,163 @@ impl ToolProvider for ShellToolProvider {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use rsia_extension::ToolError;
+    use rsia_protocol::RootMode;
+
+    use crate::domain::WorkspaceRoot;
+    use crate::permissions::{EffectiveRoots, ExternalRoot, OneShotRoot};
+    use crate::tools::shell::{
+        CommandExecutor, CommandPolicy, ExecutionBackend, HostExecutor, NoopAudit, PathChecker,
+        PolicyPathSet, SIGTERM_GRACE_MS, SandboxRebinder, ShellError, ShellOrigin, ShellToolConfig,
+        ShellToolProvider,
+    };
+
+    struct RebindStub {
+        outcome: RebindOutcome,
+    }
+
+    enum RebindOutcome {
+        None,
+        Error,
+    }
+
+    impl SandboxRebinder for RebindStub {
+        fn rebind<'a>(
+            &'a self,
+            _roots: &'a [WorkspaceRoot],
+            _mounts: &'a [ExternalRoot],
+        ) -> rsia_extension::SeamFuture<'a, Result<Option<Arc<dyn CommandExecutor>>, ShellError>>
+        {
+            let outcome = match self.outcome {
+                RebindOutcome::None => Ok(None),
+                RebindOutcome::Error => Err(ShellError::SandboxUnavailable {
+                    diagnosis: crate::sandbox::SandboxUnavailableDiagnosis {
+                        class: crate::sandbox::DiagnosisClass::ProbeFailed,
+                        reasons: vec!["rebind_failed".to_owned()],
+                        missing: Vec::new(),
+                    },
+                }),
+            };
+            Box::pin(async move { outcome })
+        }
+    }
+
+    #[test]
+    fn shell_policy_for_invocation_mounts_one_shot_ro_root_without_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = fs::canonicalize(dir.path()).expect("canonical base");
+        let ws = base.join("workspace");
+        let skill = base.join("external-skills/demo");
+        fs::create_dir_all(&ws).expect("workspace");
+        fs::create_dir_all(skill.join("scripts")).expect("skill dir");
+        let script = skill.join("scripts/run.sh");
+        fs::write(&script, b"#!/bin/sh\necho ok\n").expect("script");
+
+        let base_policy = CommandPolicy::new(vec![ws.clone()], vec![ws.clone()], Vec::new());
+        let effective = EffectiveRoots {
+            workspace: vec![WorkspaceRoot {
+                path: ws.clone(),
+                mode: RootMode::Rw,
+                primary: true,
+            }],
+            external: Vec::new(),
+            one_shot: Vec::new(),
+        }
+        .with_one_shot(&[OneShotRoot {
+            path: skill.clone(),
+            mode: RootMode::Ro,
+        }]);
+
+        let rebuilt = base_policy.for_invocation(&effective);
+        assert!(
+            rebuilt.read_only_roots.contains(&skill),
+            "for_invocation must mount RO one-shot skill root in read_only_roots"
+        );
+        assert!(
+            !rebuilt.write_roots.contains(&skill),
+            "for_invocation must not add RO one-shot skill root to write_roots"
+        );
+        assert_eq!(
+            rebuilt.writable, base_policy.writable,
+            "for_invocation must not append writable roots for an RO one-shot mount"
+        );
+        let after = PathChecker::new(&rebuilt);
+        assert!(
+            after
+                .check_read(&script.to_string_lossy(), Path::new(&ws))
+                .is_ok()
+        );
+        assert!(
+            after
+                .check_write(&skill.to_string_lossy(), Path::new(&ws))
+                .is_err()
+        );
+        assert!(
+            after
+                .check_write(&script.to_string_lossy(), Path::new(&ws))
+                .is_err()
+        );
+        let _ = PolicyPathSet::from_environment(&base.join("data"), &base.join("home"));
+    }
+
+    #[tokio::test]
+    async fn shell_provider_fails_closed_when_rebind_returns_none_or_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = fs::canonicalize(dir.path()).expect("canonical base");
+        let ws = base.join("workspace");
+        let skill = base.join("external-skills/demo");
+        fs::create_dir_all(&ws).expect("workspace");
+        fs::create_dir_all(&skill).expect("skill dir");
+
+        let effective = EffectiveRoots {
+            workspace: vec![WorkspaceRoot {
+                path: ws.clone(),
+                mode: RootMode::Rw,
+                primary: true,
+            }],
+            external: Vec::new(),
+            one_shot: Vec::new(),
+        }
+        .with_one_shot(&[OneShotRoot {
+            path: skill,
+            mode: RootMode::Ro,
+        }]);
+
+        for outcome in [RebindOutcome::None, RebindOutcome::Error] {
+            let policy = CommandPolicy::new(vec![ws.clone()], vec![ws.clone()], Vec::new());
+            let provider = ShellToolProvider::new(ShellToolConfig {
+                policy,
+                cwd: ws.clone(),
+                executor: Arc::new(HostExecutor::new(SIGTERM_GRACE_MS, None)),
+                audit: Arc::new(NoopAudit),
+                redaction: crate::tools::output::default_policy(
+                    rsia_extension::tool::output::SourceKind::Terminal,
+                    rsia_extension::tool::output::RedactionMode::Sentinel,
+                ),
+                roots: vec![WorkspaceRoot {
+                    path: ws.clone(),
+                    mode: RootMode::Rw,
+                    primary: true,
+                }],
+                rebind: Arc::new(RebindStub { outcome }),
+                git_author: None,
+                client_env: None,
+                origin: ShellOrigin::Agent,
+                execution: ExecutionBackend::Process,
+                policy_integrity: None,
+            });
+            match provider.config_for(&effective).await {
+                Err(ToolError::SandboxUnavailable) => {}
+                Err(other) => panic!("expected SandboxUnavailable, got {other:?}"),
+                Ok(_) => panic!("rebind failure must fail closed"),
+            }
+        }
+    }
+}

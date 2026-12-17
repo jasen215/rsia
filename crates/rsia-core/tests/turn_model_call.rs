@@ -121,6 +121,7 @@ fn input_with_limits_and_schema(
                 scope: SkillScope::Global,
                 source: SkillSource::Global,
                 body: "skill body".into(),
+                canonical_dir: None,
             }],
             skipped: vec![],
             include_global: true,

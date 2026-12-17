@@ -24,6 +24,7 @@ pub(super) struct FsSetup<'a> {
     pub(super) roots: &'a [WorkspaceRoot],
     pub(super) cwd: &'a Path,
     pub(super) role: PromptRole,
+    pub(super) one_shot: &'a [rsia_core::permissions::OneShotRoot],
 }
 
 /// The fs pieces one turn keeps alive.
@@ -41,9 +42,15 @@ pub(super) fn build(setup: FsSetup<'_>) -> BuiltFs {
         roots,
         cwd,
         role,
+        one_shot,
     } = setup;
+    let effective = rsia_core::permissions::EffectiveRoots {
+        workspace: roots.to_vec(),
+        ..Default::default()
+    }
+    .with_one_shot(one_shot);
     let config = FsToolConfig {
-        roots: FsRoots::new(roots.to_vec()),
+        roots: FsRoots::new_with_external(effective.workspace.clone(), &effective.mounts()),
         cwd: cwd.to_path_buf(),
         session_id: context.session_id(),
         workspace_id: context.workspace_id(),

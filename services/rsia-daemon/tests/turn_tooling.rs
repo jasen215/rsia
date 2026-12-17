@@ -83,6 +83,7 @@ struct Harness {
     memory: Arc<MemoryStore>,
     mcp: Arc<McpHost>,
     mcp_specs: Vec<ToolSpec>,
+    add_dirs: Vec<rsia_core::permissions::OneShotRoot>,
     cron_origin: bool,
     approval_key: Option<ConversationKey>,
     deployment: rsia_core::config::DeploymentConfig,
@@ -195,6 +196,7 @@ impl Harness {
             memory,
             mcp,
             mcp_specs: Vec::new(),
+            add_dirs: Vec::new(),
             cron_origin: false,
             approval_key: None,
             deployment: empty_deployment(),
@@ -227,6 +229,20 @@ impl Harness {
     /// A harness whose turn snapshots `specs` as the ready MCP tool set.
     fn with_mcp_specs(mut self, specs: Vec<ToolSpec>) -> Self {
         self.mcp_specs = specs;
+        self
+    }
+
+    /// A harness whose turn starts with `add_dirs`.
+    fn with_add_dirs(mut self, add_dirs: Vec<rsia_core::permissions::OneShotRoot>) -> Self {
+        self.add_dirs = add_dirs;
+        self
+    }
+
+    /// A harness whose frozen skill snapshot is `skills`.
+    fn with_skills(mut self, skills: rsia_extension::SkillSnapshot) -> Self {
+        let mut frozen = (*self.fixture.build.frozen).clone();
+        frozen.skills = skills;
+        self.fixture.build.frozen = std::sync::Arc::new(frozen);
         self
     }
 
@@ -301,6 +317,104 @@ impl Harness {
             }),
             ..SandboxConfig::default()
         })
+    }
+
+    /// Replace the sandbox service with the real platform backend (Seatbelt / Bubblewrap)
+    /// and establish the initial workspace-only probe before turn tooling builds.
+    async fn with_real_sandbox(mut self) -> Self {
+        let data_root = self.fixture.temp.root().join("sandbox");
+        std::fs::create_dir_all(data_root.join("run")).expect("sandbox run dir");
+        let platform = if cfg!(target_os = "macos") {
+            Platform::MacOs
+        } else {
+            Platform::Linux
+        };
+        let config = SandboxConfig {
+            probe_timeout_ms: 30_000,
+            ..SandboxConfig::default()
+        };
+        let service = Arc::new(SandboxService::new(
+            config,
+            SandboxPaths {
+                data_root: data_root.clone(),
+                socket: data_root.join("run/rsia.sock"),
+            },
+            PlatformInfo {
+                platform,
+                kernel: None,
+                os: std::env::consts::OS.to_owned(),
+                container: None,
+            },
+            Arc::new(rsia_core::sandbox::NoopAudit),
+            rsia_core::sandbox::HostTools::default(),
+        ));
+        let initial_session = service
+            .prepare(
+                &self.generation.roots,
+                rsia_protocol::SandboxMode::WorkspaceWrite,
+            )
+            .await
+            .expect("prepare initial real sandbox session");
+        assert!(
+            initial_session.sandbox.is_some(),
+            "real sandbox probe must select an OS backend; attempts: {:?}",
+            initial_session.report.attempts
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            initial_session.report.selected,
+            rsia_core::sandbox::SandboxBackend::Seatbelt
+        );
+        self.sandbox = service;
+        self
+    }
+
+    /// Configure `[permissions] workspace_write = "auto"` (WriteApproval::Bounded).
+    fn with_auto_workspace_write(mut self, data_root: std::path::PathBuf) -> Self {
+        let paths = rsia_storage::resolve_with(
+            &rsia_storage::Overrides {
+                root: Some(data_root.clone()),
+                socket: None,
+            },
+            &rsia_storage::PlatformEnv::default(),
+        )
+        .expect("data paths");
+        std::fs::create_dir_all(&paths.root).expect("data root");
+        std::fs::write(
+            paths.root.join("config.toml"),
+            "[permissions]\nworkspace_write = \"auto\"\n\n\
+             [agents.agent-a]\nname = \"Pa\"\nworkspace_mode = \"follow\"\n",
+        )
+        .expect("write config.toml");
+        let builder: Arc<dyn rsia_daemon::ProviderFactory> =
+            Arc::new(rsia_provider::ProviderBuilder {
+                transport: Arc::new(
+                    rsia_provider::reqwest_transport::ReqwestTransport::new()
+                        .expect("reqwest transport"),
+                ),
+                diagnostics: Arc::new(rsia_provider::diagnostics::NoDiagnostics),
+                limits_observer: None,
+            });
+        let config = Arc::new(rsia_daemon::ConfigService::open(
+            rsia_daemon::ConfigServiceDeps {
+                paths,
+                store: Arc::clone(&self.fixture.index) as Arc<dyn rsia_daemon::PublicationStore>,
+                registry: None,
+                builder,
+                clock: Arc::new(rsia_core::turn::SystemClock),
+                log: Arc::clone(&self.fixture.log),
+                env: Arc::new(std::collections::BTreeMap::new()),
+                writer: Arc::new(rsia_storage::paths::PlatformFs),
+            },
+        ));
+        config.reconcile_startup().expect("reconcile config");
+        self.permissions = Arc::new(rsia_daemon::PermissionService::new_with_home(
+            data_root.clone(),
+            data_root.join("workspaces"),
+            config,
+            data_root.join("home"),
+        ));
+        self
     }
 
     /// Replace the sandbox service, as the daemon does when it derives one
@@ -405,7 +519,7 @@ impl Harness {
                 mcp: &self.mcp,
                 cron: None,
                 mcp_specs: &self.mcp_specs,
-                add_dirs: &[],
+                add_dirs: &self.add_dirs,
                 permissions: &self.permissions,
                 approval_denied: None,
                 approval_timeout_ms: 60_000,
@@ -1878,4 +1992,1060 @@ async fn the_user_shell_never_carries_the_posture() {
         "{executed}"
     );
     assert!(!executed.contains("approval=contained"), "{executed}");
+}
+
+fn write_skill_fixture(dir: &std::path::Path, name: &str) {
+    std::fs::create_dir_all(dir.join("scripts")).expect("skill scripts dir");
+    std::fs::create_dir_all(dir.join("references")).expect("skill references dir");
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: test skill {name}\n---\nbody\n"),
+    )
+    .expect("SKILL.md");
+    std::fs::write(
+        dir.join("scripts/run.sh"),
+        format!("#!/bin/sh\necho {name}\n"),
+    )
+    .expect("script");
+    std::fs::write(dir.join("references/notes.md"), b"reference notes\n").expect("reference");
+}
+
+#[tokio::test]
+async fn turn_selected_skill_read_needs_no_prior_skill_manage_call() {
+    use rsia_core::context::skills::{SkillRoots, scan_skills};
+
+    let harness = Harness::from_default_input(ApprovalPolicy::Ask, false);
+    let data_root = harness.permissions.data_root().to_path_buf();
+    let ws_id = harness.fixture.build.context.workspace_id();
+    let central_skills = data_root
+        .join("workspaces")
+        .join(ws_id.as_str())
+        .join("skills");
+    let global_skills = data_root.join("skills");
+    let home_safe_skills = harness.fixture.temp.root().join("safe-home/.agents/skills");
+
+    write_skill_fixture(&central_skills.join("central-demo"), "central-demo");
+    write_skill_fixture(&global_skills.join("global-demo"), "global-demo");
+    write_skill_fixture(&home_safe_skills.join("external-demo"), "external-demo");
+    std::os::unix::fs::symlink(
+        home_safe_skills.join("external-demo"),
+        global_skills.join("external-demo"),
+    )
+    .expect("symlink external skill");
+
+    let snapshot = scan_skills(&SkillRoots {
+        workspace: Some(central_skills),
+        global: Some(global_skills),
+        project_root: None,
+        include_global: true,
+    });
+    assert_eq!(snapshot.entries.len(), 3, "entries: {:?}", snapshot.entries);
+    let harness = harness.with_skills(snapshot);
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+
+    // Check mounts via fs_read on global-demo and external-demo first
+    for skill_dir in [
+        home_safe_skills.join("external-demo"),
+        data_root.join("skills/global-demo"),
+        data_root
+            .join("workspaces")
+            .join(ws_id.as_str())
+            .join("skills/central-demo"),
+    ] {
+        let read_skill = invocation(
+            &tooling,
+            ctx,
+            "fs_read",
+            json!({ "path": skill_dir.join("SKILL.md").to_string_lossy() }),
+        );
+        let read_skill_outcome = tooling.invoke(&read_skill, &abort).await;
+        assert!(
+            matches!(read_skill_outcome, ToolGateOutcome::Executed(_)),
+            "fs_read on {}/SKILL.md must succeed, got {read_skill_outcome:?}",
+            skill_dir.display()
+        );
+
+        let list_inv = invocation(
+            &tooling,
+            ctx,
+            "fs_list",
+            json!({ "path": skill_dir.to_string_lossy() }),
+        );
+        let list_outcome = tooling.invoke(&list_inv, &abort).await;
+        assert!(
+            matches!(list_outcome, ToolGateOutcome::Executed(_)),
+            "fs_list on {} must succeed, got {list_outcome:?}",
+            skill_dir.display()
+        );
+
+        for rel in ["SKILL.md", "scripts/run.sh", "references/notes.md"] {
+            let file = skill_dir.join(rel);
+            let read_inv = invocation(
+                &tooling,
+                ctx,
+                "fs_read",
+                json!({ "path": file.to_string_lossy() }),
+            );
+            let read_outcome = tooling.invoke(&read_inv, &abort).await;
+            assert!(
+                matches!(read_outcome, ToolGateOutcome::Executed(_)),
+                "fs_read on {} must succeed, got {read_outcome:?}",
+                file.display()
+            );
+        }
+    }
+
+    assert_eq!(
+        harness.approval_requests.load(Ordering::SeqCst),
+        0,
+        "reading selected skills must not trigger approval.requested under ApprovalPolicy::Ask"
+    );
+}
+
+#[tokio::test]
+async fn turn_skill_write_and_other_data_reads_still_refuse() {
+    use rsia_core::context::skills::{SkillRoots, scan_skills};
+
+    let harness = Harness::from_default_input(ApprovalPolicy::Ask, false);
+    let data_root = harness.permissions.data_root().to_path_buf();
+    let ws_id = harness.fixture.build.context.workspace_id();
+    let global_skills = data_root.join("skills");
+    let project_skills = harness
+        .fixture
+        .temp
+        .root()
+        .join("other-project/.agents/skills");
+    let ssh_dir = harness.fixture.temp.root().join("home/.ssh");
+    let secrets_dir = data_root.join("secrets");
+    let other_ws_skills = data_root.join("workspaces/other-ws/skills");
+
+    let allowed_skill = global_skills.join("allowed-skill");
+    let project_skill = project_skills.join("project-skill");
+    let other_skill = other_ws_skills.join("other-skill");
+    let secret_skill = secrets_dir.join("secret-skill");
+    let ssh_skill = ssh_dir.join("ssh-skill");
+
+    write_skill_fixture(&allowed_skill, "allowed-skill");
+    write_skill_fixture(&project_skill, "project-skill");
+    write_skill_fixture(&other_skill, "other-skill");
+    write_skill_fixture(&secret_skill, "secret-skill");
+    write_skill_fixture(&ssh_skill, "ssh-skill");
+
+    std::os::unix::fs::symlink(&secret_skill, global_skills.join("linked-secret"))
+        .expect("symlink to secrets");
+    std::os::unix::fs::symlink(&ssh_skill, global_skills.join("linked-ssh"))
+        .expect("symlink to ssh");
+
+    let snapshot = scan_skills(&SkillRoots {
+        workspace: None,
+        global: Some(global_skills),
+        project_root: Some(project_skills),
+        include_global: true,
+    });
+    let harness = harness.with_skills(snapshot);
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+
+    let write_inv = invocation(
+        &tooling,
+        ctx,
+        "fs_write",
+        json!({
+            "path": allowed_skill.join("SKILL.md").to_string_lossy(),
+            "content": "mutated"
+        }),
+    );
+    let write_outcome = tooling.invoke(&write_inv, &abort).await;
+    assert!(
+        matches!(write_outcome, ToolGateOutcome::Failed(_)),
+        "fs_write to RO skill must be refused, got {write_outcome:?}"
+    );
+
+    let edit_inv = invocation(
+        &tooling,
+        ctx,
+        "fs_edit",
+        json!({
+            "path": allowed_skill.join("SKILL.md").to_string_lossy(),
+            "old": "body",
+            "new": "mutated"
+        }),
+    );
+    let edit_outcome = tooling.invoke(&edit_inv, &abort).await;
+    assert!(
+        matches!(edit_outcome, ToolGateOutcome::Failed(_)),
+        "fs_edit to RO skill must be refused, got {edit_outcome:?}"
+    );
+
+    let shell_inv = invocation(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({
+            "command": format!("touch {}", allowed_skill.join("pwned").to_string_lossy())
+        }),
+    );
+    let shell_outcome = tooling.invoke(&shell_inv, &abort).await;
+    assert!(
+        matches!(shell_outcome, ToolGateOutcome::Failed(_)),
+        "shell_exec writing to RO skill must be refused, got {shell_outcome:?}"
+    );
+
+    let central_other = data_root
+        .join("workspaces")
+        .join(ws_id.as_str())
+        .join("other-data.txt");
+    std::fs::create_dir_all(central_other.parent().unwrap()).unwrap();
+    std::fs::write(&central_other, b"secret").unwrap();
+
+    for forbidden in [
+        secret_skill.join("SKILL.md"),
+        other_skill.join("SKILL.md"),
+        project_skill.join("SKILL.md"),
+        ssh_skill.join("SKILL.md"),
+        central_other,
+    ] {
+        let read_inv = invocation(
+            &tooling,
+            ctx,
+            "fs_read",
+            json!({ "path": forbidden.to_string_lossy() }),
+        );
+        let outcome = tooling.invoke(&read_inv, &abort).await;
+        assert!(
+            matches!(outcome, ToolGateOutcome::Failed(_)),
+            "fs_read on {} must be refused, got {outcome:?}",
+            forbidden.display()
+        );
+    }
+}
+
+#[tokio::test]
+async fn turn_skill_read_roots_are_deduplicated_and_frozen() {
+    use rsia_core::context::skills::{SkillRoots, scan_skills};
+    use rsia_core::permissions::OneShotRoot;
+
+    let first = Harness::from_default_input(ApprovalPolicy::Ask, false);
+    let first_data = first.permissions.data_root().to_path_buf();
+    let covered_skill = first
+        .fixture
+        .temp
+        .root()
+        .join("ext-skills/covered-by-add-dir");
+    let fresh_skill = first_data.join("skills/fresh-skill");
+    write_skill_fixture(&covered_skill, "covered-by-add-dir");
+    write_skill_fixture(&fresh_skill, "fresh-skill");
+
+    let snapshot = scan_skills(&SkillRoots {
+        workspace: None,
+        global: Some(first_data.join("skills")),
+        project_root: None,
+        include_global: true,
+    });
+    let mut snapshot = snapshot;
+    let ext_snapshot = scan_skills(&SkillRoots {
+        workspace: Some(first.fixture.temp.root().join("ext-skills")),
+        global: None,
+        project_root: None,
+        include_global: false,
+    });
+    snapshot.entries.extend(ext_snapshot.entries);
+    let first = first.with_skills(snapshot).with_add_dirs(vec![OneShotRoot {
+        path: covered_skill.clone(),
+        mode: RootMode::Rw,
+    }]);
+    let first_tooling = first.build().await.expect("first tooling builds");
+    let ctx = first.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+
+    for (name, skill_dir) in [
+        ("covered_skill", &covered_skill),
+        ("fresh_skill", &fresh_skill),
+    ] {
+        let read_inv = invocation(
+            &first_tooling,
+            ctx,
+            "fs_read",
+            json!({ "path": skill_dir.join("SKILL.md").to_string_lossy() }),
+        );
+        let outcome = first_tooling.invoke(&read_inv, &abort).await;
+        assert!(
+            matches!(outcome, ToolGateOutcome::Executed(_)),
+            "{name} fs_read for {} failed: {outcome:?}",
+            skill_dir.join("SKILL.md").display()
+        );
+    }
+    let write_covered = invocation(
+        &first_tooling,
+        ctx,
+        "fs_write",
+        json!({
+            "path": covered_skill.join("SKILL.md").to_string_lossy(),
+            "content": "updated"
+        }),
+    );
+    assert!(matches!(
+        first_tooling.invoke(&write_covered, &abort).await,
+        ToolGateOutcome::Executed(_)
+    ));
+
+    let write_fresh = invocation(
+        &first_tooling,
+        ctx,
+        "fs_write",
+        json!({
+            "path": fresh_skill.join("SKILL.md").to_string_lossy(),
+            "content": "blocked"
+        }),
+    );
+    assert!(matches!(
+        first_tooling.invoke(&write_fresh, &abort).await,
+        ToolGateOutcome::Failed(_)
+    ));
+
+    let second = Harness::from_default_input(ApprovalPolicy::Ask, false);
+    let second_tooling = second.build().await.expect("second tooling builds");
+    let second_ctx = second.fixture.build.context.as_ref();
+    let cross_inv = invocation(
+        &second_tooling,
+        second_ctx,
+        "fs_read",
+        json!({ "path": fresh_skill.join("SKILL.md").to_string_lossy() }),
+    );
+    let cross_outcome = second_tooling.invoke(&cross_inv, &abort).await;
+    assert!(
+        matches!(cross_outcome, ToolGateOutcome::Failed(_)),
+        "second turn must not inherit first turn skill mounts, got {cross_outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn turn_one_shot_root_keeps_its_canonical_target_after_alias_swap() {
+    use rsia_core::permissions::OneShotRoot;
+
+    let harness = Harness::from_default_input(ApprovalPolicy::Ask, false);
+    let base = std::fs::canonicalize(harness.fixture.temp.root()).expect("canonical fixture base");
+    let allowed = base.join("one-shot-a");
+    let other = base.join("one-shot-b");
+    std::fs::create_dir(&allowed).expect("first root");
+    std::fs::create_dir(&other).expect("second root");
+    std::fs::write(allowed.join("note.txt"), "ONE-SHOT-A\n").expect("first root marker");
+    std::fs::write(other.join("note.txt"), "ONE-SHOT-B\n").expect("second root marker");
+    let alias = base.join("one-shot-alias");
+    std::os::unix::fs::symlink(&allowed, &alias).expect("initial root alias");
+
+    let harness = harness.with_add_dirs(vec![OneShotRoot {
+        path: alias.clone(),
+        mode: RootMode::Rw,
+    }]);
+    let tooling = harness.build().await.expect("turn tooling builds");
+    std::fs::remove_file(&alias).expect("replace test alias");
+    std::os::unix::fs::symlink(&other, &alias).expect("retarget test alias");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+
+    let authorized = invocation(
+        &tooling,
+        ctx,
+        "fs_read",
+        json!({ "path": allowed.join("note.txt").to_string_lossy() }),
+    );
+    let outcome = tooling.invoke(&authorized, &abort).await;
+    assert!(
+        matches!(&outcome, ToolGateOutcome::Executed(result) if !result.is_error
+            && result.output.contains("ONE-SHOT-A")),
+        "the originally authorized canonical root must survive alias changes: {outcome:?}"
+    );
+
+    let redirected = invocation(
+        &tooling,
+        ctx,
+        "fs_read",
+        json!({ "path": other.join("note.txt").to_string_lossy() }),
+    );
+    let outcome = tooling.invoke(&redirected, &abort).await;
+    assert!(
+        matches!(outcome, ToolGateOutcome::Failed(_)),
+        "retargeting the input alias must not authorize a new root: {outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn rehydrated_snapshot_has_no_disclosed_or_mounted_dir() {
+    use rsia_core::context::skills::{SkillRoots, scan_skills};
+
+    let harness = Harness::from_default_input(ApprovalPolicy::Ask, false);
+    let data_root = harness.permissions.data_root().to_path_buf();
+    let skill_dir = data_root.join("skills/rehydrated-skill");
+    write_skill_fixture(&skill_dir, "rehydrated-skill");
+
+    let scanned = scan_skills(&SkillRoots {
+        workspace: None,
+        global: Some(data_root.join("skills")),
+        project_root: None,
+        include_global: true,
+    });
+    assert!(scanned.entries[0].canonical_dir.is_some());
+
+    let encoded = serde_json::to_string(&scanned).expect("serialize snapshot");
+    let rehydrated: rsia_extension::SkillSnapshot =
+        serde_json::from_str(&encoded).expect("deserialize snapshot");
+    assert!(rehydrated.entries[0].canonical_dir.is_none());
+
+    let harness = harness.with_skills(rehydrated);
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+
+    let skill_read_inv = invocation(
+        &tooling,
+        ctx,
+        "skill_manage",
+        json!({ "action": "read", "name": "rehydrated-skill" }),
+    );
+    match tooling.invoke(&skill_read_inv, &abort).await {
+        ToolGateOutcome::Executed(result) => {
+            let body: Value = serde_json::from_str(&result.output).expect("json body");
+            assert!(
+                body.get("dir").is_none_or(Value::is_null),
+                "rehydrated skill_read must not disclose dir: {body}"
+            );
+        }
+        other => panic!("expected Executed for skill_manage, got {other:?}"),
+    }
+
+    let fs_inv = invocation(
+        &tooling,
+        ctx,
+        "fs_read",
+        json!({ "path": skill_dir.join("SKILL.md").to_string_lossy() }),
+    );
+    let outcome = tooling.invoke(&fs_inv, &abort).await;
+    assert!(
+        matches!(outcome, ToolGateOutcome::Failed(_)),
+        "rehydrated snapshot must not mount skill dir, got {outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn skills_list_and_skill_tool_do_not_change_protocol_shape() {
+    use rsia_core::context::skills::{SkillRoots, scan_skills};
+
+    let harness = Harness::from_default_input(ApprovalPolicy::Ask, false);
+    let data_root = harness.permissions.data_root().to_path_buf();
+    let skill_dir = data_root.join("skills/proto-skill");
+    write_skill_fixture(&skill_dir, "proto-skill");
+
+    let snapshot = scan_skills(&SkillRoots {
+        workspace: None,
+        global: Some(data_root.join("skills")),
+        project_root: None,
+        include_global: true,
+    });
+    let harness = harness.with_skills(snapshot);
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+
+    let skill_read_inv = invocation(
+        &tooling,
+        ctx,
+        "skill_manage",
+        json!({ "action": "read", "name": "proto-skill" }),
+    );
+    match tooling.invoke(&skill_read_inv, &abort).await {
+        ToolGateOutcome::Executed(result) => {
+            let body: Value = serde_json::from_str(&result.output).expect("json body");
+            let expected_dir = std::fs::canonicalize(&skill_dir)
+                .expect("proto-skill fixture directory must canonicalize");
+            assert_eq!(
+                body.get("dir").and_then(Value::as_str),
+                Some(expected_dir.to_string_lossy().as_ref())
+            );
+        }
+        other => panic!("expected Executed for skill_manage read, got {other:?}"),
+    }
+
+    let skill_list_inv = invocation(&tooling, ctx, "skill_manage", json!({ "action": "list" }));
+    match tooling.invoke(&skill_list_inv, &abort).await {
+        ToolGateOutcome::Executed(result) => {
+            let body: Value = serde_json::from_str(&result.output).expect("list json body");
+            let entries = body
+                .get("skills")
+                .and_then(Value::as_array)
+                .expect("list response contains skills array");
+            let entry = entries
+                .iter()
+                .find(|item| item.get("name").and_then(Value::as_str) == Some("proto-skill"))
+                .expect("proto-skill present in list response");
+            assert!(
+                entry.get("dir").is_none(),
+                "skill_manage list must not disclose dir: {entry}"
+            );
+        }
+        other => panic!("expected Executed for skill_manage list, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn turn_selected_central_skill_with_external_workspace_roots_succeeds() {
+    use rsia_core::context::skills::{SkillRoots, scan_skills};
+
+    let harness = Harness::from_default_input(ApprovalPolicy::Ask, false);
+    let data_root = harness.permissions.data_root().to_path_buf();
+    let ws_id = harness.fixture.build.context.workspace_id();
+    let central_skill = data_root
+        .join("workspaces")
+        .join(ws_id.as_str())
+        .join("skills/central-ext");
+    let global_skill = data_root.join("skills/global-ext");
+    write_skill_fixture(&central_skill, "central-ext");
+    write_skill_fixture(&global_skill, "global-ext");
+
+    let snapshot = scan_skills(&SkillRoots {
+        workspace: Some(
+            data_root
+                .join("workspaces")
+                .join(ws_id.as_str())
+                .join("skills"),
+        ),
+        global: Some(data_root.join("skills")),
+        project_root: None,
+        include_global: true,
+    });
+    let harness = harness.with_skills(snapshot);
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+
+    for skill_dir in [&central_skill, &global_skill] {
+        let read_inv = invocation(
+            &tooling,
+            ctx,
+            "fs_read",
+            json!({ "path": skill_dir.join("SKILL.md").to_string_lossy() }),
+        );
+        assert!(
+            matches!(
+                tooling.invoke(&read_inv, &abort).await,
+                ToolGateOutcome::Executed(_)
+            ),
+            "fs_read on selected skill {} with external workspace root must succeed",
+            skill_dir.display()
+        );
+
+        let write_inv = invocation(
+            &tooling,
+            ctx,
+            "fs_write",
+            json!({
+                "path": skill_dir.join("SKILL.md").to_string_lossy(),
+                "content": "blocked"
+            }),
+        );
+        assert!(
+            matches!(
+                tooling.invoke(&write_inv, &abort).await,
+                ToolGateOutcome::Failed(_)
+            ),
+            "fs_write on RO skill {} must remain refused",
+            skill_dir.display()
+        );
+    }
+}
+
+#[tokio::test]
+async fn subagent_turn_build_does_not_inherit_parent_skill_mounts() {
+    use rsia_core::context::skills::{SkillRoots, scan_skills};
+    use rsia_core::domain::WorkspaceMode;
+    use rsia_daemon::turn_context::{TurnContextClock, TurnContextService, TurnStartOptions};
+    use rsia_protocol::{AgentId, ClientId, PromptRole, TurnId};
+    use rsia_storage::paths::{Overrides, resolve};
+    use rsia_storage::registry::{
+        CreateSession, CreateSubagentSession, RegisterWorkspace, Registry, RegistryService,
+    };
+    use rsia_storage::{SqliteIndex, SqliteTurnContextStore};
+
+    #[derive(Debug, Clone, Copy)]
+    struct SubagentClock;
+
+    impl TurnContextClock for SubagentClock {
+        fn now(&self) -> Timestamp {
+            Timestamp::from_millis(1_760_000_000_000)
+        }
+
+        fn runtime(
+            &self,
+        ) -> Result<
+            rsia_core::context::turn_context::RuntimeFacts,
+            rsia_core::context::turn_context::TurnContextError,
+        > {
+            Ok(rsia_core::context::turn_context::RuntimeFacts {
+                date: "2026-11-01".to_string(),
+                timezone: "UTC".to_string(),
+                platform: "macos/aarch64".to_string(),
+                version: "0.1.0".to_string(),
+                roots: Vec::new(),
+            })
+        }
+    }
+
+    let abort = AbortCell::new();
+
+    // 1. Build a REAL parent tooling from parent's valid own frozen skill snapshot
+    //    and prove parent-own skill read executes through the real gate.
+    let parent_harness = Harness::from_default_input(ApprovalPolicy::Ask, false);
+    let parent_data = parent_harness.permissions.data_root().to_path_buf();
+    let parent_skill = parent_data.join("skills/parent-only-skill");
+    write_skill_fixture(&parent_skill, "parent-only-skill");
+    let parent_snapshot = scan_skills(&SkillRoots {
+        workspace: None,
+        global: Some(parent_data.join("skills")),
+        project_root: None,
+        include_global: true,
+    });
+    let parent_harness = parent_harness.with_skills(parent_snapshot);
+    let parent_tooling = parent_harness.build().await.expect("parent tooling builds");
+    let parent_ctx = parent_harness.fixture.build.context.as_ref();
+    let parent_read_inv = invocation(
+        &parent_tooling,
+        parent_ctx,
+        "fs_read",
+        json!({ "path": parent_skill.join("SKILL.md").to_string_lossy() }),
+    );
+    assert!(
+        matches!(
+            parent_tooling.invoke(&parent_read_inv, &abort).await,
+            ToolGateOutcome::Executed(_)
+        ),
+        "parent turn must be able to read its own selected skill"
+    );
+
+    // 2. Construct the child through the ACTUAL subagent TurnBuild / request
+    //    construction seam (`TurnContextService::start_with_options` with
+    //    `PromptRole::Subagent`, matching `subagent::job::run_job`), then build
+    //    child tooling with empty inherited `add_dirs` (`&[]`).
+    let child_harness = Harness::from_default_input(ApprovalPolicy::Ask, false);
+    let child_data = child_harness.permissions.data_root().to_path_buf();
+    let child_skill = child_data.join("skills/child-own-skill");
+    write_skill_fixture(&child_skill, "child-own-skill");
+
+    let paths = resolve(&Overrides {
+        root: Some(child_data.clone()),
+        ..Overrides::default()
+    })
+    .expect("child paths");
+    std::fs::create_dir_all(&paths.root).expect("child data root");
+    std::fs::write(
+        paths.root.join("config.toml"),
+        r#"
+[model]
+default_provider = "test"
+default_model = "test-model"
+
+[context]
+agent_instructions = 4000
+
+[agents.agent-a]
+name = "Scout"
+workspace_mode = "follow"
+max_security_profile = "danger-full-access"
+
+[[providers]]
+provider_id = "test"
+kind = "openai_compatible"
+base_url = "https://example.test/v1"
+
+[[providers.models]]
+model = "test-model"
+context_window = 200000
+max_output_tokens = 8192
+"#,
+    )
+    .expect("child config.toml");
+    let index = Arc::new(SqliteIndex::open(&paths.db).expect("child index"));
+    let registry = Arc::new(RegistryService::open(paths.clone()).expect("child registry"));
+    let agent = AgentId::parse("agent-a").expect("agent id");
+    let mut config = rsia_testkit::agent_config(agent.clone(), "Scout");
+    config.workspace_mode = WorkspaceMode::Follow;
+    rsia_testkit::seed_agent(registry.as_ref(), agent.clone(), config).expect("seed agent");
+    let ws = registry
+        .register_workspace(RegisterWorkspace {
+            path: child_harness.workspace(),
+            name: None,
+        })
+        .expect("register workspace");
+    let parent_session = registry
+        .create_session(CreateSession {
+            agent_id: agent.clone(),
+            workspace_id: Some(ws.id),
+            cwd: None,
+            workspace_generation: None,
+            client_id: ClientId::new(),
+            preset_id: None,
+            preset_generation: None,
+            idempotency_key: None,
+            parent_session_id: None,
+            delegation_depth: 0,
+            origin: "registry".into(),
+            security_profile: None,
+        })
+        .expect("parent session");
+    let parent_row = registry
+        .get_session(parent_session.session_id)
+        .expect("parent row");
+    let child_session = registry
+        .create_subagent_session(CreateSubagentSession {
+            parent_session_id: parent_session.session_id,
+            agent_id: parent_row.agent_id,
+            workspace_id: parent_row.workspace_id,
+            workspace_generation: parent_row.workspace_generation,
+            cwd: None,
+            client_id: ClientId::new(),
+            preset_id: parent_row.preset_id,
+        })
+        .expect("child subagent session");
+
+    let store = Arc::new(SqliteTurnContextStore::new(
+        paths.clone(),
+        Arc::clone(&index),
+    ));
+    let service = TurnContextService::with_clock(
+        paths,
+        Arc::clone(&index),
+        registry,
+        store,
+        Arc::new(SubagentClock),
+    );
+    let parts = service
+        .start_with_options(
+            child_session.session_id,
+            TurnId::new(),
+            TurnStartOptions {
+                role: PromptRole::Subagent,
+                allowed_tool_ids: Some(vec![ToolId::new("fs.read").expect("fs.read tool id")]),
+                ..TurnStartOptions::default()
+            },
+        )
+        .expect("child subagent context");
+    assert_eq!(parts.build.prompt_role(), PromptRole::Subagent);
+
+    let fixture = &child_harness.fixture;
+    let meter: Arc<dyn Meter> = fixture.meter.clone();
+    let goal_store = Arc::new(rsia_daemon::GoalStore::new(
+        Arc::clone(&fixture.store) as Arc<dyn rsia_core::EventStore>,
+        Arc::clone(&fixture.writer),
+        Arc::clone(&fixture.clock),
+        None,
+    ));
+    let deployment = child_harness.deployment.clone();
+    let child_tooling = build_turn_tooling(
+        &parts.build,
+        &child_harness.binding,
+        &child_harness.generation,
+        ToolingDeps {
+            index: &fixture.index,
+            writer: &fixture.writer,
+            todo_store: &child_harness.todo,
+            goal_store: &goal_store,
+            goal_turn: rsia_core::tools::goal::GoalToolFacts::default(),
+            memory: &child_harness.memory,
+            sandbox: &child_harness.sandbox,
+            sandbox_proxy: &child_harness.sandbox_proxy,
+            deployment: &deployment,
+            leases: &child_harness.leases,
+            lease_holder: parts.build.context.session_id(),
+            approval_root: parent_session.session_id,
+            host_processes: None,
+            approval_anchor: None,
+            parent_tool_policy_hash: parts.build.context.tool_policy_hash().clone(),
+            write_locks: &child_harness.write_locks,
+            allowed_tool_ids: Some(vec![ToolId::new("fs.read").expect("fs.read tool id")]),
+            approvals: &child_harness.approvals,
+            meter,
+            clock: Arc::clone(&fixture.clock),
+            log: &fixture.log,
+            capabilities: &child_harness.capabilities,
+            task: None,
+            mcp: &child_harness.mcp,
+            cron: None,
+            mcp_specs: &child_harness.mcp_specs,
+            // The production job seam's empty external-root policy is tested
+            // in subagent::job::tests; this fixture proves own-skill selection.
+            add_dirs: &[],
+            permissions: &child_harness.permissions,
+            approval_denied: None,
+            approval_timeout_ms: 60_000,
+            group_scope: None,
+            group_audit: None,
+            approval_key: None,
+            client_env: None,
+            cron_origin: false,
+            excluded_tool_ids: &[],
+            excluded_tool_prefixes: &[],
+            write_authorizations: &fixture.write_authorizations,
+        },
+    )
+    .await
+    .expect("child subagent tooling builds");
+    let child_ctx = parts.build.context.as_ref();
+
+    let own_inv = invocation(
+        &child_tooling,
+        child_ctx,
+        "fs_read",
+        json!({ "path": child_skill.join("SKILL.md").to_string_lossy() }),
+    );
+    assert!(
+        matches!(
+            child_tooling.invoke(&own_inv, &abort).await,
+            ToolGateOutcome::Executed(_)
+        ),
+        "subagent must be able to read its own selected skill"
+    );
+
+    let parent_inv = invocation(
+        &child_tooling,
+        child_ctx,
+        "fs_read",
+        json!({ "path": parent_skill.join("SKILL.md").to_string_lossy() }),
+    );
+    let outcome = child_tooling.invoke(&parent_inv, &abort).await;
+    assert!(
+        matches!(outcome, ToolGateOutcome::Failed(_)),
+        "subagent must not inherit parent skill mounts, got {outcome:?}"
+    );
+}
+
+fn fixture_log_diagnostic(fixture: &TurnFixture) -> String {
+    let logs_dir = fixture.temp.root().join("logs");
+    let mut out = String::new();
+    for file in ["daemon.log", "errors.log"] {
+        if let Ok(text) = std::fs::read_to_string(logs_dir.join(file)) {
+            for line in text.lines().filter(|line| {
+                line.contains("PolicyChanged")
+                    || line.contains("policy_changed")
+                    || line.contains("shell.audit")
+            }) {
+                out.push('\n');
+                out.push_str(line);
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(fixture.log.records_dir()) {
+        let mut paths: Vec<_> = entries
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .collect();
+        paths.sort();
+        for path in paths {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                for line in text.lines().filter(|line| {
+                    line.contains("policy_changed") || line.contains("PolicyChanged")
+                }) {
+                    out.push('\n');
+                    out.push_str(line);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn assert_read_only_write_refusal(outcome: &ToolGateOutcome) {
+    let ToolGateOutcome::Failed(failure) = outcome else {
+        panic!("expected a gate refusal, got {outcome:?}");
+    };
+    assert_eq!(failure.code, rsia_protocol::ErrorCode::CommandBlocked);
+    assert!(
+        failure.details["rule_ids"].as_array().is_some_and(|ids| {
+            ids.iter()
+                .any(|id| id.as_str() == Some("shell.path.read_only_write"))
+        }),
+        "expected a read-only-root write refusal, got {failure:?}"
+    );
+}
+
+#[tokio::test]
+async fn turn_selected_skill_process_script_gate_enforces_read_only_without_approval() {
+    use rsia_core::context::skills::{SkillRoots, scan_skills};
+
+    let base = {
+        let mut input = default_input();
+        input.tools.sort_by(|left, right| left.id.cmp(&right.id));
+        input.approval_policy = ApprovalPolicy::Ask;
+        input.sandbox_mode = rsia_protocol::SandboxMode::WorkspaceWrite;
+        input.local_operator = false;
+        Harness::from_input_with(
+            vec![
+                Capability::FsRead,
+                Capability::FsWrite,
+                Capability::CodeExecute,
+            ],
+            input,
+            false,
+        )
+    };
+    let data_root = base.permissions.data_root().to_path_buf();
+    let harness = base
+        .with_real_sandbox()
+        .await
+        .with_auto_workspace_write(data_root.clone());
+    let ws_id = harness.fixture.build.context.workspace_id();
+    let workspace = harness.fixture.temp.root().join("workspace");
+    let global_skills = data_root.join("skills");
+    let selected_skill = global_skills.join("demo");
+    write_skill_fixture(&selected_skill, "demo");
+    let canonical_skill = std::fs::canonicalize(&selected_skill).expect("canonical skill dir");
+    std::fs::write(
+        canonical_skill.join("references/resource.txt"),
+        "SKILL-RESOURCE-PAYLOAD\n",
+    )
+    .expect("skill resource");
+    std::fs::write(
+        canonical_skill.join("scripts/run.py"),
+        "import pathlib, sys\n\
+         data = (pathlib.Path(__file__).resolve().parent.parent / 'references/resource.txt').read_text()\n\
+         pathlib.Path(sys.argv[1]).write_text(data)\n",
+    )
+    .expect("skill python script");
+    let secrets_dir = data_root.join("secrets");
+    std::fs::create_dir_all(&secrets_dir).expect("secrets dir");
+    std::fs::write(secrets_dir.join("token"), "TOP-SECRET-TOKEN\n").expect("sibling token");
+
+    let snapshot = scan_skills(&SkillRoots {
+        workspace: Some(
+            data_root
+                .join("workspaces")
+                .join(ws_id.as_str())
+                .join("skills"),
+        ),
+        global: Some(global_skills),
+        project_root: None,
+        include_global: true,
+    });
+    let harness = harness.with_skills(snapshot);
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+    let expected_backend = if cfg!(target_os = "macos") {
+        "seatbelt"
+    } else if cfg!(target_os = "linux") {
+        "bubblewrap"
+    } else {
+        panic!("real sandbox backend expectation is defined for macOS and Linux only");
+    };
+    assert_eq!(
+        harness.sandbox.selected_str(),
+        expected_backend,
+        "real sandbox must select the platform's native backend"
+    );
+
+    // 1. Python script (Interpreter) inside Process file boundary runs without approval.requested.
+    let real_python = std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("python3"))
+                .find(|p| {
+                    p.is_file()
+                        && !(cfg!(target_os = "macos")
+                            && p == std::path::Path::new("/usr/bin/python3"))
+                })
+                .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        })
+        .expect("real python3 on PATH");
+    let shim_dir = workspace.join("pybin");
+    std::fs::create_dir_all(&shim_dir).expect("pybin dir");
+    let python = shim_dir.join("python3");
+    let _ = std::fs::remove_file(&python);
+    std::os::unix::fs::symlink(&real_python, &python).expect("symlink python3");
+    let python = python.display().to_string();
+    let out_file = workspace.join("from-skill.txt");
+    let run_inv = invocation(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({
+            "command": format!(
+                "{python} {} {}",
+                canonical_skill.join("scripts/run.py").to_string_lossy(),
+                out_file.to_string_lossy()
+            ),
+            "cwd": canonical_skill.to_string_lossy()
+        }),
+    );
+    let run_outcome = tooling.invoke(&run_inv, &abort).await;
+    let ToolGateOutcome::Executed(run_result) = run_outcome else {
+        panic!("skill python script must execute without approval, got {run_outcome:?}");
+    };
+    if run_result.is_error {
+        harness.fixture.log.flush();
+    }
+    assert!(
+        !run_result.is_error,
+        "skill python script error: {}{}",
+        run_result.output,
+        fixture_log_diagnostic(&harness.fixture)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&out_file).expect("skill python script wrote workspace output"),
+        "SKILL-RESOURCE-PAYLOAD\n",
+        "skill python script must read ../references/resource.txt and write workspace"
+    );
+    assert_eq!(
+        harness.approval_requests.load(Ordering::SeqCst),
+        0,
+        "Interpreter script inside Process file boundary must not trigger approval.requested"
+    );
+
+    // 2. Explicit write to SKILL.md inside RO skill dir is refused at the gate without execution.
+    let write_md = invocation(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({
+            "command": format!(
+                "cp -- {} {}",
+                out_file.to_string_lossy(),
+                canonical_skill.join("SKILL.md").to_string_lossy()
+            ),
+            "cwd": workspace.to_string_lossy()
+        }),
+    );
+    let write_md_outcome = tooling.invoke(&write_md, &abort).await;
+    assert_read_only_write_refusal(&write_md_outcome);
+
+    // 3. Creating new-file inside RO skill dir is refused at the gate without execution.
+    let create_new = invocation(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({
+            "command": format!("touch {}", canonical_skill.join("new-file.txt").to_string_lossy()),
+            "cwd": workspace.to_string_lossy()
+        }),
+    );
+    let create_new_outcome = tooling.invoke(&create_new, &abort).await;
+    assert_read_only_write_refusal(&create_new_outcome);
+
+    // 4. Relative write when cwd = canonical_skill is also refused at the gate.
+    let rel_write = invocation(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({
+            "command": format!("cp -- {} SKILL.md", out_file.to_string_lossy()),
+            "cwd": canonical_skill.to_string_lossy()
+        }),
+    );
+    let rel_write_outcome = tooling.invoke(&rel_write, &abort).await;
+    assert_read_only_write_refusal(&rel_write_outcome);
+
+    assert_eq!(
+        harness.approval_requests.load(Ordering::SeqCst),
+        0,
+        "gate refusals must not trigger approval.requested"
+    );
 }

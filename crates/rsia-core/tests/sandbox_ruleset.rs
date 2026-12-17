@@ -1430,3 +1430,83 @@ fn a_missing_tool_path_leaves_the_tool_unset() {
     assert!(set.tool.is_none());
     assert!(!set.read.iter().any(|path| path.ends_with("missing-rsia")));
 }
+
+#[test]
+fn sandbox_and_path_guard_share_data_deny_entries() {
+    let (root, rw, _, env) = fixture();
+    let data = root.path().join("data");
+    let skill_a = data.join("skills").join("a");
+    let secrets = data.join("secrets");
+    let db = data.join("db");
+    let lock = data.join("lock");
+    for dir in [&skill_a, &secrets] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for name in rsia_core::permissions::DATA_DENY_DIRS {
+        std::fs::create_dir_all(data.join(name)).unwrap();
+    }
+    for name in rsia_core::permissions::DATA_DENY_FILES {
+        std::fs::write(data.join(name), b"").unwrap();
+    }
+    for file in [&db, &lock] {
+        std::fs::write(file, b"").unwrap();
+    }
+    let skill_md = skill_a.join("SKILL.md");
+    let secret_tok = secrets.join("tok");
+    std::fs::write(&skill_md, b"# a\n").unwrap();
+    std::fs::write(&secret_tok, b"secret\n").unwrap();
+
+    let canonical_data = std::fs::canonicalize(&data).unwrap();
+    let canonical_skill_a = std::fs::canonicalize(&skill_a).unwrap();
+    let canonical_skill_md = std::fs::canonicalize(&skill_md).unwrap();
+    let canonical_secret_tok = std::fs::canonicalize(&secret_tok).unwrap();
+
+    let external = vec![rsia_core::permissions::ExternalRoot {
+        path: canonical_skill_a.clone(),
+        mode: RootMode::Ro,
+        rule_id: rsia_protocol::PermissionRuleId::new(),
+    }];
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let paths = paths_for(&root);
+    let set = RuleSet::build_with_external(
+        &SandboxConfig::default(),
+        &roots,
+        &external,
+        SandboxMode::WorkspaceWrite,
+        &paths,
+        &env,
+        None,
+    )
+    .unwrap();
+    assert_eq!(set.access(&canonical_skill_md), PathAccess::Read);
+    assert_eq!(set.access(&canonical_secret_tok), PathAccess::Denied);
+    for name in rsia_core::permissions::DATA_DENY_DIRS {
+        let path = canonical_data.join(name);
+        assert_eq!(set.access(&path), PathAccess::Denied, "directory {name}");
+    }
+    for name in rsia_core::permissions::DATA_DENY_FILES {
+        let path = canonical_data.join(name);
+        assert_eq!(set.access(&path), PathAccess::Denied, "file {name}");
+    }
+    assert!(!set.read.contains(&canonical_data.join("skills")));
+    assert_eq!(
+        rsia_core::permissions::DATA_DENY_DIRS,
+        &[
+            "secrets",
+            "sessions",
+            "logs",
+            "state",
+            "blobs",
+            "snapshots",
+            "backups",
+            "quarantine",
+            "lab",
+            "run",
+        ]
+    );
+    assert_eq!(rsia_core::permissions::DATA_DENY_FILES, &["db", "lock"]);
+}

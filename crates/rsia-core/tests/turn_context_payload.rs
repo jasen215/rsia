@@ -108,6 +108,7 @@ fn frozen_prompt_with_limits(model_limits: Option<ModelLimits>) -> FrozenPrompt 
                     scope: SkillScope::Workspace,
                     source: SkillSource::Central,
                     body: "alpha body".to_string(),
+                    canonical_dir: None,
                 },
                 SkillEntry {
                     name: "beta".to_string(),
@@ -115,6 +116,7 @@ fn frozen_prompt_with_limits(model_limits: Option<ModelLimits>) -> FrozenPrompt 
                     scope: SkillScope::Global,
                     source: SkillSource::Global,
                     body: "beta body".to_string(),
+                    canonical_dir: None,
                 },
             ],
             skipped: vec![

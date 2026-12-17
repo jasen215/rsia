@@ -59,11 +59,10 @@ pub fn class_of(program: &str) -> CommandClass {
         "touch" | "mkdir" | "cp" | "mv" | "ln" | "tee" => CommandClass::LowWrite,
         "rm" | "rmdir" | "shred" | "truncate" => CommandClass::Destructive,
         "chmod" | "chown" | "setfacl" | "xattr" => CommandClass::Permission,
-        "npm" | "pnpm" | "yarn" | "cargo" | "pip" | "pip3" | "apt" | "apt-get" | "brew" | "dnf" => {
-            CommandClass::Package
-        }
+        "npm" | "pnpm" | "yarn" | "cargo" | "pip" | "pip3" | "apt" | "apt-get" | "brew" | "dnf"
+        | "uv" | "bun" | "deno" => CommandClass::Package,
         "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "pwsh" | "cmd" | "python" | "python3"
-        | "node" | "perl" | "ruby" | "php" => CommandClass::Interpreter,
+        | "node" | "perl" | "ruby" | "php" | "pytest" => CommandClass::Interpreter,
         "sudo" | "doas" | "su" => CommandClass::Elevation,
         "curl" | "wget" | "iwr" => CommandClass::RemoteFetch,
         "mkfs" => CommandClass::Destructive,
@@ -94,7 +93,7 @@ pub fn classify_program_at(
         return (RiskLevel::Deny, findings);
     }
 
-    match class_of(&program) {
+    match classify_runner(&program, args).unwrap_or_else(|| class_of(&program)) {
         CommandClass::ReadOnly => {
             if program == "git" {
                 return classify_git(args, cwd);
@@ -780,6 +779,153 @@ fn a_hard_reset_stays_in_a_worktree(args: &[String], cwd: Option<&Path>) -> bool
         index += 1;
     }
     directory.as_deref().is_some_and(in_linked_worktree)
+}
+
+fn classify_runner(program: &str, args: &[String]) -> Option<CommandClass> {
+    match program {
+        "uv" => classify_uv_run(args),
+        "bun" => classify_bun_run(args),
+        "deno" => classify_deno_run(args),
+        _ => None,
+    }
+}
+
+// Runners keep their own wrapper, remote-specifier and local-path policies.
+fn first_payload_argument(args: &[String]) -> Option<&String> {
+    let (first, rest) = args.split_first()?;
+    let entry = if first == "--" { rest.first()? } else { first };
+    (!entry.is_empty() && !entry.starts_with('-')).then_some(entry)
+}
+
+fn classify_uv_run(args: &[String]) -> Option<CommandClass> {
+    let (subcommand, rest) = args.split_first()?;
+    if subcommand != "run" {
+        return None;
+    }
+    let candidate = first_payload_argument(rest)?;
+    if is_uv_nested_wrapper(candidate) {
+        return None;
+    }
+    Some(CommandClass::Interpreter)
+}
+
+fn is_uv_nested_wrapper(program: &str) -> bool {
+    matches!(
+        basename(program).as_str(),
+        "env"
+            | "sudo"
+            | "doas"
+            | "su"
+            | "rtk"
+            | "nohup"
+            | "setsid"
+            | "nice"
+            | "ionice"
+            | "timeout"
+            | "stdbuf"
+            | "uv"
+            | "bun"
+            | "deno"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+            | "cargo"
+            | "pip"
+            | "pip3"
+    )
+}
+
+fn classify_bun_run(args: &[String]) -> Option<CommandClass> {
+    let (subcommand, rest) = args.split_first()?;
+    match subcommand.as_str() {
+        "run" => {
+            let entry = first_payload_argument(rest)?;
+            if is_remote_specifier(entry) {
+                return None;
+            }
+            is_local_bun_entry(entry).then_some(CommandClass::Interpreter)
+        }
+        "test" => {
+            if has_pre_separator_remote_specifier(rest) {
+                return None;
+            }
+            Some(CommandClass::Interpreter)
+        }
+        _ => None,
+    }
+}
+
+fn is_local_bun_entry(entry: &str) -> bool {
+    entry.starts_with("./")
+        || entry.starts_with("../")
+        || (cfg!(windows) && (entry.starts_with(".\\") || entry.starts_with("..\\")))
+        || Path::new(entry).is_absolute()
+}
+
+fn classify_deno_run(args: &[String]) -> Option<CommandClass> {
+    let (subcommand, rest) = args.split_first()?;
+    match subcommand.as_str() {
+        "run" => {
+            let mut payload_index = 0;
+            loop {
+                let arg = rest.get(payload_index)?;
+                if arg == "--" || !arg.starts_with('-') {
+                    break;
+                }
+                if !is_deno_run_pre_flag(arg) {
+                    return None;
+                }
+                payload_index += 1;
+            }
+            // Include the separator so the helper selects the payload entry,
+            // not the marker itself. Arguments after that entry are opaque.
+            let entry = first_payload_argument(&rest[payload_index..])?;
+            (!is_remote_specifier(entry)).then_some(CommandClass::Interpreter)
+        }
+        "test" => {
+            if has_pre_separator_remote_specifier(rest) {
+                return None;
+            }
+            Some(CommandClass::Interpreter)
+        }
+        "eval" => {
+            let (first, after) = rest.split_first()?;
+            let code = if first == "--" {
+                after.first().filter(|code| !code.is_empty())?
+            } else {
+                (!first.is_empty() && !first.starts_with('-')).then_some(first)?
+            };
+            (!is_remote_specifier(code)).then_some(CommandClass::Interpreter)
+        }
+        _ => None,
+    }
+}
+
+fn is_deno_run_pre_flag(flag: &str) -> bool {
+    matches!(flag, "-q" | "--quiet" | "--no-prompt" | "--cached-only")
+}
+
+fn has_pre_separator_remote_specifier(args: &[String]) -> bool {
+    if args.first().map(String::as_str) == Some("--") {
+        return args.get(1).is_some_and(|arg| is_remote_specifier(arg));
+    }
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if is_remote_specifier(arg) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_remote_specifier(arg: &str) -> bool {
+    let lower = arg.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("npm:")
+        || lower.starts_with("jsr:")
 }
 
 fn classify_package(program: &str, args: &[String]) -> (RiskLevel, Vec<RiskFinding>) {

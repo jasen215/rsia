@@ -5,10 +5,11 @@ mod support;
 
 use std::path::Path;
 
+use rsia_core::permissions::RiskKind;
 use rsia_core::tools::shell::{
-    Access, PathArg, Redirect, RedirectKind, RiskLevel, classify_program, classify_program_at,
-    classify_redirect, hardline_script, parse_command, path_args, pipeline_findings,
-    unwrap_segment,
+    Access, CommandClass, PathArg, Redirect, RedirectKind, RiskLevel, class_of, classify_program,
+    classify_program_at, classify_redirect, hardline_script, parse_command, path_args,
+    pipeline_findings, unwrap_segment,
 };
 use support::shell::classify_policy;
 
@@ -555,4 +556,300 @@ fn elevation_is_denied_unless_permitted() {
             .iter()
             .any(|f| f.rule_id == "shell.hardline.elevation")
     );
+}
+
+fn assert_interpreter(argv: &[&str]) {
+    let args: Vec<String> = argv[1..].iter().map(|s| (*s).to_owned()).collect();
+    let (level, findings) = classify_program(argv[0], &args);
+    assert_eq!(level, RiskLevel::Confirm, "{argv:?}: {findings:?}");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.rule_id == "shell.risk.interpreter" && f.kind == RiskKind::Interpreter),
+        "{argv:?}: {findings:?}"
+    );
+}
+
+fn assert_not_interpreter(argv: &[&str], expected_kind: RiskKind) {
+    let args: Vec<String> = argv[1..].iter().map(|s| (*s).to_owned()).collect();
+    let (level, findings) = classify_program(argv[0], &args);
+    assert_eq!(level, RiskLevel::Confirm, "{argv:?}: {findings:?}");
+    assert!(
+        findings.iter().all(|f| f.kind != RiskKind::Interpreter),
+        "{argv:?} must not be classified as Interpreter: {findings:?}"
+    );
+    assert!(
+        findings.iter().any(|f| f.kind == expected_kind),
+        "{argv:?} expected {expected_kind:?}: {findings:?}"
+    );
+}
+
+#[test]
+fn local_runner_forms_use_interpreter_findings() {
+    assert_eq!(class_of("pytest"), CommandClass::Interpreter);
+    assert_eq!(class_of("uv"), CommandClass::Package);
+    assert_eq!(class_of("bun"), CommandClass::Package);
+    assert_eq!(class_of("deno"), CommandClass::Package);
+
+    let abs_entry = if cfg!(windows) {
+        "C:\\abs\\run.ts"
+    } else {
+        "/abs/run.ts"
+    };
+    for argv in [
+        &["pytest", "tests/test_a.py"][..],
+        &["uv", "run", "python", "script.py"][..],
+        &["uv", "run", "pytest"][..],
+        &["bun", "run", "./scripts/run.ts"][..],
+        &["bun", "run", "../shared/run.ts"][..],
+        &["bun", "run", abs_entry][..],
+        &["bun", "test"][..],
+        &["deno", "run", "scripts/run.ts"][..],
+        &["deno", "test"][..],
+        &["deno", "eval", "console.log(1)"][..],
+        &["python3", "script.py"][..],
+        &["node", "script.js"][..],
+        &["bash", "script.sh"][..],
+    ] {
+        assert_interpreter(argv);
+    }
+}
+
+#[test]
+fn uv_environment_changes_and_remote_forms_stay_package() {
+    for argv in [
+        &["uv", "pip", "install", "requests"][..],
+        &["uv", "pip", "uninstall", "requests"][..],
+        &["uv", "sync"][..],
+        &["uv", "tool", "install", "ruff"][..],
+        &["uv", "tool", "run", "ruff"][..],
+        &["uv", "add", "requests"][..],
+        &["uv", "run", "--with", "requests", "python", "script.py"][..],
+        &["uv", "run", "--with=requests", "python", "script.py"][..],
+        &[
+            "uv",
+            "run",
+            "--with-requirements",
+            "reqs.txt",
+            "python",
+            "script.py",
+        ][..],
+        &[
+            "uv",
+            "run",
+            "--with-requirements=reqs.txt",
+            "python",
+            "script.py",
+        ][..],
+        &["uv", "run", "--with-editable", ".", "python", "script.py"][..],
+        &["uv", "run", "--with-editable=.", "python", "script.py"][..],
+        &["uv", "run", "--from", "pkg", "tool"][..],
+        &["uv", "run", "--from=pkg", "tool"][..],
+        &["uv", "run", "--python", "3.12", "python", "script.py"][..],
+        &["uv", "run", "--python=3.12", "python", "script.py"][..],
+        &["uv", "run", "-w", "pkg", "python", "script.py"][..],
+        &["uv", "run", "-wpkg", "python", "script.py"][..],
+        &[
+            "uv",
+            "run",
+            "env",
+            "UV_INDEX_URL=https://example.test",
+            "python",
+            "script.py",
+        ][..],
+        &[
+            "uv",
+            "run",
+            "--",
+            "env",
+            "UV_INDEX_URL=https://example.test",
+            "python",
+            "script.py",
+        ][..],
+        &["uv", "run", "sudo", "python", "script.py"][..],
+        &["uv", "run", "rtk", "python", "script.py"][..],
+        &["uv", "run", "uv", "pip", "install", "requests"][..],
+    ] {
+        assert_not_interpreter(argv, RiskKind::Package);
+    }
+    assert_not_interpreter(&["uvx", "ruff"], RiskKind::Unknown);
+}
+
+#[test]
+fn bun_and_deno_package_remote_forms_are_not_interpreter() {
+    for argv in [
+        &["bun", "install"][..],
+        &["bun", "add", "zod"][..],
+        &["bun", "update"][..],
+        &["bun", "x", "cowsay"][..],
+        &["bun", "run", "https://example.test/a.ts"][..],
+        &["bun", "run", "--", "https://example.test/a.ts"][..],
+        &["bun", "run", "http://example.test/a.ts"][..],
+        &["bun", "run", "npm:cowsay"][..],
+        &["bun", "run", "@scope/pkg"][..],
+        &["bun", "run", "--", "@scope/pkg"][..],
+        &["bun", "run", "pkg/subpath"][..],
+        &["bun", "run", "nested/path/script.ts"][..],
+        &["bun", "run", "fs"][..],
+        &["bun", "run", "undici"][..],
+        &["bun", "run", "test"][..],
+        &["bun", "run", "script.ts"][..],
+        &["bun", "test", "https://example.test/a.test.ts"][..],
+        &["bun", "test", "--", "https://example.test/a.test.ts"][..],
+        &["bun", "test", "npm:pkg"][..],
+        &["deno", "install", "-g", "jsr:@scope/tool"][..],
+        &["deno", "upgrade"][..],
+        &["deno", "run", "npm:cowsay"][..],
+        &["deno", "run", "npm:@scope/pkg"][..],
+        &["deno", "run", "jsr:@std/path"][..],
+        &["deno", "run", "jsr:@scope/pkg"][..],
+        &["deno", "run", "https://example.test/run.ts"][..],
+        &["deno", "run", "--", "https://example.test/run.ts"][..],
+        &["deno", "run", "http://example.test/run.ts"][..],
+        &["deno", "test", "https://example.test/t.ts"][..],
+        &["deno", "test", "--", "https://example.test/t.ts"][..],
+        &["bun", "test", "jsr:@scope/pkg"][..],
+        &["deno", "eval", "npm:pkg"][..],
+        &["deno", "run", "--allow-read", "scripts/run.ts"][..],
+        &["deno", "run", "--allow-write", "scripts/run.ts"][..],
+        &["deno", "run", "--allow-net", "scripts/run.ts"][..],
+        &["deno", "run", "--deny-write", "scripts/run.ts"][..],
+        &["deno", "run", "--unstable", "scripts/run.ts"][..],
+        &["deno", "run", "--unstable-kv", "scripts/run.ts"][..],
+        &["deno", "run", "--no-remote", "scripts/run.ts"][..],
+        &["deno", "run", "--no-check", "scripts/run.ts"][..],
+    ] {
+        assert_not_interpreter(argv, RiskKind::Package);
+    }
+    assert_not_interpreter(&["bunx", "cowsay"], RiskKind::Unknown);
+}
+
+#[test]
+fn runner_option_boundary_does_not_treat_payload_as_installation_options() {
+    for argv in [
+        &["uv", "run", "python", "script.py", "--with", "x"][..],
+        &["uv", "run", "python", "script.py", "--with=requests"][..],
+        &["uv", "run", "python", "script.py", "-wpkg"][..],
+        &[
+            "uv",
+            "run",
+            "python",
+            "script.py",
+            "--with-requirements",
+            "reqs.txt",
+        ][..],
+        &["uv", "run", "python", "script.py", "--with-editable", "."][..],
+        &["uv", "run", "python", "script.py", "--from", "pkg"][..],
+        &["uv", "run", "python", "script.py", "--python", "3.12"][..],
+        &["uv", "run", "--", "python", "script.py", "--with", "x"][..],
+        &["uv", "run", "--", "python", "script.py", "--with=requests"][..],
+        &["uv", "run", "--", "python", "script.py", "-wpkg"][..],
+        &["bun", "run", "./scripts/run.ts", "https://example.test/api"][..],
+        &[
+            "bun",
+            "run",
+            "--",
+            "./scripts/run.ts",
+            "https://example.test/api",
+        ][..],
+        &[
+            "bun",
+            "test",
+            "tests/a.test.ts",
+            "--",
+            "https://example.test",
+        ][..],
+        &["deno", "run", "scripts/run.ts", "https://example.test/api"][..],
+        &[
+            "deno",
+            "run",
+            "--quiet",
+            "scripts/run.ts",
+            "https://example.test/api",
+        ][..],
+        &[
+            "deno",
+            "run",
+            "--no-prompt",
+            "--cached-only",
+            "scripts/run.ts",
+        ][..],
+        &[
+            "deno",
+            "run",
+            "--",
+            "scripts/run.ts",
+            "https://example.test/api",
+        ][..],
+        &[
+            "deno",
+            "test",
+            "scripts/a_test.ts",
+            "--",
+            "https://example.test",
+        ][..],
+    ] {
+        assert_interpreter(argv);
+    }
+    for program in ["pytest", "uv", "bun", "deno"] {
+        let (level, _) = classify_program(program, &["--version".into()]);
+        assert_eq!(level, RiskLevel::Safe, "{program} --version");
+    }
+    for argv in [
+        &["uv"][..],
+        &["uv", "run"][..],
+        &["uv", "run", "--"][..],
+        &["uv", "run", "--unknown-flag", "python", "script.py"][..],
+        &["bun"][..],
+        &["bun", "run"][..],
+        &["bun", "run", "--unknown-flag", "script.ts"][..],
+        &["deno"][..],
+        &["deno", "run"][..],
+        &["deno", "eval"][..],
+        &["deno", "run", "--unknown-flag", "scripts/run.ts"][..],
+    ] {
+        assert_not_interpreter(argv, RiskKind::Package);
+    }
+}
+
+#[test]
+fn bun_run_requires_explicit_local_path_syntax() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("script.ts"), b"console.log(1)").expect("write script.ts");
+    std::fs::write(
+        dir.path().join("package.json"),
+        br#"{"scripts":{"test":"bun test"}}"#,
+    )
+    .expect("write package.json");
+
+    let check = |argv: &[&str], expect_interpreter: bool| {
+        let args: Vec<String> = argv[1..].iter().map(|s| (*s).to_owned()).collect();
+        let (level, findings) = classify_program_at(argv[0], &args, Some(dir.path()));
+        assert_eq!(level, RiskLevel::Confirm, "{argv:?}: {findings:?}");
+        let has_interp = findings
+            .iter()
+            .any(|f| f.rule_id == "shell.risk.interpreter" && f.kind == RiskKind::Interpreter);
+        assert_eq!(has_interp, expect_interpreter, "{argv:?}: {findings:?}");
+    };
+
+    let abs_entry = if cfg!(windows) {
+        "C:\\abs\\run.ts"
+    } else {
+        "/abs/run.ts"
+    };
+    // Explicit local path syntax is classified as Interpreter purely from argv syntax.
+    check(&["bun", "run", "./script.ts"], true);
+    check(&["bun", "run", "./scripts/run.ts"], true);
+    check(&["bun", "run", "../shared/run.ts"], true);
+    check(&["bun", "run", abs_entry], true);
+    // Bare files, manifest script names, scoped packages, and unknown slash names stay Package
+    // even when a matching file or package.json script exists in cwd (no host fs reads).
+    check(&["bun", "run", "script.ts"], false);
+    check(&["bun", "run", "test"], false);
+    check(&["bun", "run", "fs"], false);
+    check(&["bun", "run", "undici"], false);
+    check(&["bun", "run", "@scope/pkg"], false);
+    check(&["bun", "run", "pkg/subpath"], false);
+    check(&["bun", "run", "missing.ts"], false);
+    check(&["bun", "run", "missing-script"], false);
 }

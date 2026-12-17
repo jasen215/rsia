@@ -122,6 +122,7 @@ fn build(session: SessionId, turn: TurnId, created_at: i64) -> TurnBuild {
                 scope: SkillScope::Global,
                 source: SkillSource::Global,
                 body: "skill body".into(),
+                canonical_dir: None,
             }],
             skipped: Vec::new(),
             include_global: true,

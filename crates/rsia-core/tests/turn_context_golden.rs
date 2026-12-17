@@ -56,6 +56,10 @@ fn golden() -> serde_json::Value {
 /// The identifiers and the diagnostic absolute path are fixed here: neither
 /// enters a hash, so they only make the fixture reproducible.
 fn golden_build() -> TurnBuild {
+    golden_build_with_dir(None)
+}
+
+fn golden_build_with_dir(dir: Option<std::path::PathBuf>) -> TurnBuild {
     let golden = golden();
     let inputs = &golden["inputs"];
 
@@ -115,17 +119,26 @@ fn golden_build() -> TurnBuild {
             scope,
             source,
             body: skill["body"].as_str().expect("skill body").into(),
+            canonical_dir: None,
         }],
         skipped: Vec::new(),
         include_global: true,
     };
+    let mut skills = skills;
+    skills.entries[0].canonical_dir = dir;
 
     let tools: Vec<ToolSpec> = inputs["tools"]
         .as_array()
         .expect("tools")
         .iter()
         .map(|tool| match tool.as_str() {
-            Some("skill_manage") => skill_manage_spec(),
+            Some("skill_manage") => {
+                let mut spec = skill_manage_spec();
+                // The legacy fixture pins the original tool description.
+                spec.description =
+                    "Load a skill body by name, or list the available skills.".into();
+                spec
+            }
             other => panic!("golden tool {other:?} has no fixture spec"),
         })
         .collect();
@@ -195,6 +208,46 @@ fn golden_build() -> TurnBuild {
     build_turn_context(input).expect("golden fixture builds")
 }
 
+#[test]
+fn runtime_canonical_directory_does_not_change_context_or_payload_bytes() {
+    let plain = golden_build();
+    let runtime = golden_build_with_dir(Some("/runtime/golden-skill".into()));
+    assert_eq!(
+        plain.context.prompt_inputs_hash(),
+        runtime.context.prompt_inputs_hash()
+    );
+    assert_eq!(
+        plain.context.system_prompt_hash(),
+        runtime.context.system_prompt_hash()
+    );
+    assert_eq!(
+        plain.context.skill_snapshot_hash(),
+        runtime.context.skill_snapshot_hash()
+    );
+    assert_eq!(
+        plain.context.tool_policy_hash(),
+        runtime.context.tool_policy_hash()
+    );
+    assert_eq!(
+        serde_json::to_vec(&plain.context).unwrap(),
+        serde_json::to_vec(&runtime.context).unwrap()
+    );
+    let skill = |build: &TurnBuild| {
+        let (payload, _) = rsia_core::context::turn_context::FrozenPayload::from_prompt(
+            build.context.id(),
+            &build.frozen,
+        );
+        let entry = payload
+            .skills
+            .iter()
+            .find(|skill| skill.name == "build")
+            .unwrap();
+        serde_json::to_vec(entry).unwrap()
+    };
+    assert_eq!(skill(&plain), skill(&runtime));
+    legacy_context_hashes_match_the_checked_in_file();
+}
+
 fn expected(golden: &serde_json::Value, field: &str) -> String {
     golden["hashes"][field]
         .as_str()
@@ -203,7 +256,27 @@ fn expected(golden: &serde_json::Value, field: &str) -> String {
 }
 
 #[test]
-fn golden_hashes_match_the_checked_in_file() {
+fn current_skill_tool_description_explains_directory_purpose() {
+    let current = skill_manage_spec();
+    assert!(
+        current
+            .description
+            .split_whitespace()
+            .any(|word| word.trim_matches(|c: char| !c.is_alphanumeric()) == "dir")
+    );
+    assert!(current.description.contains("canonical"));
+    assert!(current.description.contains("script"));
+    assert!(current.description.contains("resource"));
+    assert_ne!(
+        current.description,
+        "Load a skill body by name, or list the available skills."
+    );
+}
+
+#[test]
+// The frozen legacy tool description is intentional. Current guidance is
+// tested separately, so the fixture does not claim to pin today's tool bytes.
+fn legacy_context_hashes_match_the_checked_in_file() {
     let golden = golden();
     assert_eq!(golden["spec"], "p37");
     assert_eq!(golden["safety_version"], "rsia.safety/v1");

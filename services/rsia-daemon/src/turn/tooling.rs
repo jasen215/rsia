@@ -62,6 +62,7 @@ mod git_discovery;
 mod git_fetch;
 pub(super) mod group;
 pub(crate) mod policy;
+mod skill_roots;
 mod ssh;
 mod visible;
 
@@ -607,16 +608,35 @@ pub async fn build_turn_tooling(
     let git = git::GitTooling::build(remotes.clone(), &cwd, deps.client_env.clone(), deps.log);
     let git_fetch = git_fetch::build(&deps, &remotes, &cwd, &roots, context.session_id());
 
+    let data_root = deps.permissions.data_root();
+    let home = deps.permissions.home().unwrap_or(data_root);
+    let selected_skill_roots = skill_roots::select_skill_read_roots(
+        &build.frozen.skills,
+        context.workspace_id(),
+        &roots,
+        deps.add_dirs,
+        data_root,
+        deps.permissions.home(),
+    );
+    // Freeze input aliases once, before fs and the approval gate consume the
+    // same turn-local roots. Later alias swaps must not change authorization.
+    let mut add_dirs: Vec<OneShotRoot> = deps
+        .add_dirs
+        .iter()
+        .map(|root| OneShotRoot {
+            path: std::fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone()),
+            mode: root.mode,
+        })
+        .collect();
+    add_dirs.extend(selected_skill_roots.mounts);
     let fs = crate::turn::fs_config::build(crate::turn::fs_config::FsSetup {
         deps: &deps,
         context,
         roots: &roots,
         cwd: &cwd,
         role,
+        one_shot: &add_dirs,
     });
-
-    let data_root = deps.permissions.data_root();
-    let home = deps.permissions.home().unwrap_or(data_root);
     let policy_paths = PolicyPathSet::from_environment(data_root, home);
     let workspace_bound =
         workspace_bound_posture(context, deps.write_authorizations, policy_paths.clone());
@@ -659,9 +679,12 @@ pub async fn build_turn_tooling(
     );
     // The deny set makes the data root, home credential directories, and the
     // platform system directories unreachable even when a rule names them.
+    let deny = PathDenySet::from_environment(data_root, deps.permissions.home())
+        .with_bound_workspace_roots(&roots)
+        .with_allowed_data_read_dirs(&selected_skill_roots.allowed_data_read_dirs);
     let path_guard = Arc::new(RootsGuard::with_deny_set(
         WorkspaceRoots::new(roots.clone()),
-        PathDenySet::from_environment(deps.permissions.data_root(), deps.permissions.home()),
+        deny,
     ));
     let hook = Arc::new(DaemonPolicyHook::new(
         fs.hook,
@@ -720,7 +743,7 @@ pub async fn build_turn_tooling(
         workspace_bound,
         turn_id: context.turn_id(),
         turn_set,
-        add_dirs: deps.add_dirs.to_vec(),
+        add_dirs,
         permissions,
         gate,
         hook,

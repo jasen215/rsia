@@ -37,7 +37,8 @@ const MAX_COMMAND_TOKENS: usize = 8;
 /// refused (spec 138 §4.5 rule 5).
 pub(crate) const BARE_ENTRY_DENY: &[&str] = &[
     "sh", "bash", "zsh", "dash", "fish", "python", "node", "ruby", "perl", "php", "pwsh", "cmd",
-    "env", "sudo", "git", "rm", "docker", "cargo", "npm", "pnpm", "yarn", "bun", "uv", "npx",
+    "env", "sudo", "git", "rm", "docker", "cargo", "npm", "pnpm", "yarn", "bun", "uv", "deno",
+    "pytest", "npx",
 ];
 
 /// The environment a rule is validated against.
@@ -503,4 +504,16 @@ pub(crate) fn is_versioned_interpreter(token: &str) -> bool {
 /// roots a test or a fresh install may not have created yet.
 fn canonical_or_raw(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_bare_entry_denied;
+
+    #[test]
+    fn bare_entry_deny_covers_new_runners() {
+        for program in ["pytest", "deno", "bun", "uv"] {
+            assert!(is_bare_entry_denied(program), "{program}");
+        }
+    }
 }

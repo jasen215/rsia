@@ -108,6 +108,7 @@ mod tests {
             scope: SkillScope::Global,
             source: SkillSource::Global,
             body: String::new(),
+            canonical_dir: None,
         }
     }
 

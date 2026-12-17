@@ -5,7 +5,7 @@
 //! and the gate wiring lives in `tools::policy`; neither is part of this
 //! module.
 
-use std::path::Path;
+use std::path::{Component, Path};
 
 pub mod matcher;
 pub mod resolve;
@@ -59,6 +59,70 @@ pub const CREDENTIAL_PATHS: &[&str] = &[
     ".config/git/credentials",
     ".terraform.d/credentials.tfrc.json",
 ];
+
+/// Data-root subdirectories denied in every mode. `run` is always listed, so
+/// the daemon socket directory is masked even when it is empty.
+pub const DATA_DENY_DIRS: &[&str] = &[
+    "secrets",
+    "sessions",
+    "logs",
+    "state",
+    "blobs",
+    "snapshots",
+    "backups",
+    "quarantine",
+    "lab",
+    "run",
+];
+
+/// Data-root files denied in every mode.
+pub const DATA_DENY_FILES: &[&str] = &["db", "lock"];
+
+/// Whether `canonical` is a protected path inside `data_root`.
+///
+/// Pure path predicate with no filesystem I/O. Callers pass canonical paths.
+/// Covers root-anchored `DATA_DENY_DIRS` subtrees and exact `DATA_DENY_FILES`
+/// entries, root `config.toml` / `permissions.toml`, and registry-owned `PERMISSIONS.toml`
+/// plus `generations/` subtrees inside valid internal workspaces.
+#[must_use]
+pub(crate) fn is_protected_data_path(canonical: &Path, data_root: &Path) -> bool {
+    let Ok(relative) = canonical.strip_prefix(data_root) else {
+        return false;
+    };
+    if relative.components().next().is_some_and(|component| {
+        matches!(
+            component,
+            Component::Normal(part) if DATA_DENY_DIRS.iter().any(|dir| part == *dir)
+        )
+    }) {
+        return true;
+    }
+    if DATA_DENY_FILES
+        .iter()
+        .any(|file| relative == Path::new(file))
+    {
+        return true;
+    }
+    if relative == Path::new("config.toml") || relative == Path::new("permissions.toml") {
+        return true;
+    }
+    let mut components = relative.components();
+    if let (
+        Some(Component::Normal(first)),
+        Some(Component::Normal(id)),
+        Some(Component::Normal(third)),
+    ) = (components.next(), components.next(), components.next())
+        && first == "workspaces"
+    {
+        let ws_root = data_root.join("workspaces").join(id);
+        if is_internal_workspace_root(&ws_root, data_root)
+            && (third == "PERMISSIONS.toml" || third == "generations")
+        {
+            return true;
+        }
+    }
+    false
+}
 
 /// Whether `target` is inside a credential path or covers one.
 ///

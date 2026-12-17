@@ -6,6 +6,7 @@
 //! truncates output: the body budget and output ceiling belong to feature 46
 //! and the kernel.
 
+use rsia_extension::snapshot::SkillSource;
 use serde::{Deserialize, Serialize};
 
 use rsia_extension::snapshot::{SkillScope, SkillSnapshot};
@@ -47,6 +48,9 @@ pub struct SkillManageOutput {
     pub description: Option<String>,
     pub scope: Option<SkillScope>,
     pub body: Option<String>,
+    /// Canonical directory for trusted sources, used to locate relative resources.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
     pub skills: Vec<SkillSummary>,
 }
 
@@ -65,7 +69,7 @@ pub fn skill_manage_spec() -> ToolSpec {
     let mut spec = ToolSpec::new(
         ToolId::new(SKILL_MANAGE_ID).expect("the skill tool id is non-empty"),
         SKILL_MANAGE_NAME,
-        "Load a skill body by name, or list the available skills.",
+        "Load a skill body by name, or list the available skills. On read, dir is the canonical directory for locating skill-relative scripts and resources.",
         schema,
         ToolSource::Builtin,
     );
@@ -105,6 +109,13 @@ pub fn execute_skill_manage(
                 scope: Some(entry.scope),
                 body: Some(entry.body.clone()),
                 skills: Vec::new(),
+                dir: match entry.source {
+                    SkillSource::Global | SkillSource::Central => entry
+                        .canonical_dir
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().into_owned()),
+                    SkillSource::ProjectRoot => None,
+                },
             })
         }
         SkillAction::List => {
@@ -130,6 +141,7 @@ pub fn execute_skill_manage(
                 scope: None,
                 body: None,
                 skills,
+                dir: None,
             })
         }
     }
@@ -140,6 +152,79 @@ mod tests {
     use super::*;
     use rsia_extension::snapshot::{SkillEntry, SkillSnapshot, SkillSource};
 
+    #[test]
+    fn read_discloses_dir_only_for_trusted_sources() {
+        for source in [
+            SkillSource::Global,
+            SkillSource::Central,
+            SkillSource::ProjectRoot,
+        ] {
+            let mut snap = snapshot_with("foo", "d", "body");
+            snap.entries[0].source = source;
+            snap.entries[0].canonical_dir = Some(std::path::PathBuf::from("/trusted/foo"));
+            let output = execute_skill_manage(
+                &SkillManageArgs {
+                    action: SkillAction::Read,
+                    name: Some("foo".into()),
+                },
+                &snap,
+            )
+            .unwrap();
+            let dir = if source == SkillSource::ProjectRoot {
+                None
+            } else {
+                Some("/trusted/foo".to_string())
+            };
+            assert_eq!(output.dir, dir);
+        }
+        let snap = snapshot_with("foo", "d", "body");
+        let output = execute_skill_manage(
+            &SkillManageArgs {
+                action: SkillAction::Read,
+                name: Some("foo".into()),
+            },
+            &snap,
+        )
+        .unwrap();
+        assert_eq!(output.dir, None);
+    }
+
+    #[test]
+    fn list_json_has_no_dir_and_read_omits_absent_dir() {
+        let snap = snapshot_with("foo", "d", "body");
+        let list = execute_skill_manage(
+            &SkillManageArgs {
+                action: SkillAction::List,
+                name: None,
+            },
+            &snap,
+        )
+        .unwrap();
+        let json = serde_json::to_value(list).unwrap();
+        let keys: std::collections::BTreeSet<_> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            ["body", "description", "name", "scope", "skills"]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(json["skills"][0].as_object().unwrap().len(), 3);
+        let read = execute_skill_manage(
+            &SkillManageArgs {
+                action: SkillAction::Read,
+                name: Some("foo".into()),
+            },
+            &snap,
+        )
+        .unwrap();
+        assert!(serde_json::to_value(read).unwrap().get("dir").is_none());
+    }
+
     fn snapshot_with(name: &str, description: &str, body: &str) -> SkillSnapshot {
         SkillSnapshot {
             entries: vec![SkillEntry {
@@ -148,6 +233,7 @@ mod tests {
                 scope: SkillScope::Global,
                 source: SkillSource::Global,
                 body: body.to_string(),
+                canonical_dir: None,
             }],
             ..SkillSnapshot::default()
         }
@@ -220,7 +306,7 @@ mod tests {
         assert_ne!(spec.id.as_str(), spec.name);
         assert_eq!(
             spec.description,
-            "Load a skill body by name, or list the available skills."
+            "Load a skill body by name, or list the available skills. On read, dir is the canonical directory for locating skill-relative scripts and resources."
         );
         assert_eq!(
             spec.schema,

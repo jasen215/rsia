@@ -303,6 +303,7 @@ fn system_segments_render_in_the_fixed_order() {
                     scope: SkillScope::Global,
                     source: SkillSource::Global,
                     body: "cargo build".into(),
+                    canonical_dir: None,
                 }],
                 skipped: Vec::new(),
                 include_global: true,

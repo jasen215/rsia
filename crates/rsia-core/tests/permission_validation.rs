@@ -8,8 +8,9 @@ use std::sync::OnceLock;
 use rsia_core::permissions::{
     PathAccess, PermissionEffect, PermissionMatcher, PermissionRule, PermissionScope, RuleAuthor,
     RuleEnvironment, RuleValidationError, SuggestInput, loaded_credential_rejection,
-    loaded_rule_rejection, payload_runner, render_matcher, suggest_command_from,
-    suggest_command_prefix, suggest_path, suggest_tool, validate_rule,
+    loaded_rule_rejection, payload_runner, payload_takes_argument, prefix_ends_with_payload_runner,
+    render_matcher, suggest_command_from, suggest_command_prefix, suggest_path, suggest_tool,
+    validate_rule,
 };
 use rsia_core::tools::policy::{Access, ApprovalSuggestion, PathCheck};
 use rsia_core::tools::shell::{CommandClass, UnwrappedKind};
@@ -820,4 +821,84 @@ fn a_rule_may_not_cover_a_login_token_path_or_its_parent() {
             "{relative} must stay rule-able"
         );
     }
+}
+
+#[test]
+fn new_runners_cannot_create_broad_allow_rules() {
+    for argv in [
+        &["pytest"][..],
+        &["pytest", "-k", "foo"][..],
+        &["deno"][..],
+        &["deno", "eval"][..],
+        &["deno", "run"][..],
+        &["deno", "test"][..],
+        &["bun"][..],
+        &["bun", "run"][..],
+        &["bun", "test"][..],
+        &["uv"][..],
+        &["uv", "run"][..],
+        &["uv", "run", "python"][..],
+        &["uv", "run", "--with", "pkg", "python"][..],
+    ] {
+        assert!(
+            validate_rule(&command_rule(PermissionEffect::Allow, argv), &environment()).is_err(),
+            "{argv:?} must be refused by validate_rule"
+        );
+    }
+
+    for argv in [
+        &["pytest", "tests/test_a.py"][..],
+        &["bun", "run", "test"][..],
+        &["deno", "run", "scripts/run.ts"][..],
+        &["uv", "run", "python", "scripts/x.py"][..],
+    ] {
+        assert!(
+            validate_rule(&command_rule(PermissionEffect::Allow, argv), &environment()).is_ok(),
+            "{argv:?} with a named payload must be storable"
+        );
+    }
+
+    assert!(prefix_ends_with_payload_runner(&[
+        "bun".into(),
+        "test".into()
+    ]));
+    assert!(prefix_ends_with_payload_runner(&[
+        "bun".into(),
+        "run".into()
+    ]));
+    assert!(prefix_ends_with_payload_runner(&[
+        "deno".into(),
+        "eval".into()
+    ]));
+    assert!(prefix_ends_with_payload_runner(&[
+        "deno".into(),
+        "run".into()
+    ]));
+    assert!(prefix_ends_with_payload_runner(&[
+        "deno".into(),
+        "test".into()
+    ]));
+    assert!(prefix_ends_with_payload_runner(&[
+        "uv".into(),
+        "run".into()
+    ]));
+    assert!(payload_takes_argument(
+        "uv",
+        &["run".into(), "--with".into(), "pkg".into(), "python".into()]
+    ));
+    assert!(!payload_takes_argument(
+        "bun",
+        &["run".into(), "test".into()]
+    ));
+    assert!(!prefix_ends_with_payload_runner(&[
+        "bun".into(),
+        "run".into(),
+        "test".into()
+    ]));
+
+    assert_eq!(
+        suggest(&["bun", "run", "test"]),
+        Some(vec!["bun".to_owned(), "run".to_owned(), "test".to_owned()])
+    );
+    assert_eq!(suggest(&["uv", "run", "--with", "pkg", "python"]), None);
 }
