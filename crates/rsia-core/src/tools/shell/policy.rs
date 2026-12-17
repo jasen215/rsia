@@ -509,7 +509,7 @@ fn classify_unwrapped_with(
         policy,
         checker,
         cwd,
-        env: _,
+        env,
     } = context;
     if !unwrapped.raw_program.is_empty()
         && unwrapped.raw_program.contains('/')
@@ -549,6 +549,49 @@ fn classify_unwrapped_with(
             "shell.risk.wrapper_unverified",
             "the wrapper name matches a built-in profile but its install path did not",
         );
+    }
+
+    if verdict.level != RiskLevel::Deny
+        && depth < MAX_PAYLOAD_DEPTH
+        && let Some(inner_script) = try_unwrap_posix_shell_payload(unwrapped, policy)
+    {
+        let inner_env = UnwrapEnv {
+            strip_assignments: true,
+            ..*env
+        };
+        let inner_context = ClassifyContext {
+            env: &inner_env,
+            ..context
+        };
+        let mut inner_verdict = RiskVerdict::new(RiskLevel::Safe);
+        let mut inner_paths = Vec::new();
+        let mut inner_destructive = Vec::new();
+        classify_script(
+            &inner_script,
+            inner_context,
+            &mut inner_verdict,
+            &mut inner_paths,
+            &mut inner_destructive,
+            depth + 1,
+        );
+        let should_commit = inner_verdict.level == RiskLevel::Deny
+            || (inner_verdict.level == RiskLevel::Safe
+                && !inner_verdict
+                    .findings
+                    .iter()
+                    .any(|finding| finding.kind == RiskKind::Network));
+        if should_commit {
+            verdict.level = verdict.level.max(inner_verdict.level);
+            verdict.findings.extend(inner_verdict.findings);
+            for target in inner_verdict.protected_targets {
+                if !verdict.protected_targets.contains(&target) {
+                    verdict.protected_targets.push(target);
+                }
+            }
+            paths.extend(inner_paths);
+            destructive.extend(inner_destructive);
+            return;
+        }
     }
 
     match unwrapped.kind {
@@ -832,4 +875,62 @@ pub fn classify_request(
     cwd: &Path,
 ) -> Result<Plan, ShellError> {
     evaluate(request, policy, cwd, None)
+}
+
+const POSIX_SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh"];
+
+/// Attempts to unwrap a transparent single-command POSIX shell payload.
+fn try_unwrap_posix_shell_payload(
+    unwrapped: &Unwrapped,
+    policy: &CommandPolicy,
+) -> Option<ParsedScript> {
+    if unwrapped.kind != UnwrappedKind::Unknown
+        || !unwrapped.chain.is_empty()
+        || unwrapped.forced.is_some()
+        || !unwrapped.findings.is_empty()
+    {
+        return None;
+    }
+    let [flag, payload] = unwrapped.args.as_slice() else {
+        return None;
+    };
+    if !matches!(flag.as_str(), "-c" | "-lc")
+        || payload.is_empty()
+        || has_dynamic_shell_syntax(payload)
+    {
+        return None;
+    }
+    let basename = Path::new(&unwrapped.program).file_name()?;
+    if !POSIX_SHELLS
+        .iter()
+        .any(|shell| basename == Path::new(shell).as_os_str())
+    {
+        return None;
+    }
+    let script = parse_command(payload, policy.max_command_bytes).ok()?;
+    if script.segments.len() != 1
+        || !script.operators.is_empty()
+        || !script.substitutions.is_empty()
+        || !script.segments[0].redirects.is_empty()
+        || script.had_operator
+    {
+        return None;
+    }
+    Some(script)
+}
+
+/// Returns true when a shell payload contains dynamic expansion or unquoted glob metacharacters.
+fn has_dynamic_shell_syntax(payload: &str) -> bool {
+    let mut in_single_quotes = false;
+    let mut in_double_quotes = false;
+    for &byte in payload.as_bytes() {
+        match byte {
+            b'\'' if !in_double_quotes => in_single_quotes = !in_single_quotes,
+            b'"' if !in_single_quotes => in_double_quotes = !in_double_quotes,
+            b'$' | b'`' => return true,
+            b'*' | b'?' | b'[' | b'{' | b'\\' if !in_single_quotes => return true,
+            _ => {}
+        }
+    }
+    false
 }

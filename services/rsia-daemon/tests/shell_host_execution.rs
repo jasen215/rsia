@@ -14,10 +14,11 @@ use rsia_core::domain::WorkspaceRoot;
 use rsia_core::process::lifecycle::GroupKill;
 use rsia_core::tools::output::default_policy;
 use rsia_core::tools::shell::{
-    CommandCapture, CommandExecutor, CommandPolicy, ExecRequest, ExecutionBackend, HostExecutor,
-    PolicyFingerprint, PolicyIntegrity, PolicyIntegrityState, SandboxCapabilities, ShellAuditEvent,
-    ShellAuditKind, ShellAuditSink, ShellError, ShellOrigin, ShellRequest, ShellToolConfig,
-    ShellToolProvider, TokioExecutor, UnavailableRebinder, evaluate,
+    ApprovalDisclosure, CommandCapture, CommandExecutor, CommandPolicy, ExecRequest,
+    ExecutionBackend, HostExecutor, Launch, PolicyFingerprint, PolicyIntegrity,
+    PolicyIntegrityState, RiskLevel, SandboxCapabilities, ShellAuditEvent, ShellAuditKind,
+    ShellAuditSink, ShellError, ShellOrigin, ShellRequest, ShellToolConfig, ShellToolProvider,
+    TokioExecutor, UnavailableRebinder, evaluate,
 };
 use rsia_extension::tool::output::{RedactionMode, SourceKind};
 use rsia_extension::{
@@ -344,4 +345,109 @@ fn the_host_outcome_reports_the_backend_it_used() {
     let payload = body(&result);
     assert_eq!(payload["backend"], "host");
     assert_eq!(payload["isolation"], "none");
+}
+
+#[test]
+fn a_safe_posix_shell_payload_executes_on_host_without_approval() {
+    let temp = tempfile::tempdir().expect("a temp directory");
+    let root = workspace(&temp);
+    let audit = Arc::new(RecordingAudit::default());
+    let cfg = config(
+        &root,
+        ExecutionBackend::Host,
+        Arc::new(HostExecutor::new(5_000, None)),
+        Arc::clone(&audit) as Arc<dyn ShellAuditSink>,
+    );
+    std::fs::write(root.path.join("notes.txt"), "alpha\nbeta\ngamma\n")
+        .expect("the in-workspace file is writable");
+
+    let argv_request = ShellRequest {
+        argv: Some(vec!["sh".into(), "-c".into(), "wc notes.txt".into()]),
+        command: None,
+        cwd: Some(root.path.to_string_lossy().into_owned()),
+        timeout_ms: None,
+        escalate: None,
+    };
+    let argv_plan = evaluate(&argv_request, &cfg.policy, &root.path, None)
+        .expect("the argv shell read evaluates");
+    assert_eq!(argv_plan.verdict.level, RiskLevel::Safe);
+    assert_eq!(
+        argv_plan.launch,
+        Launch::Argv(vec!["sh".into(), "-c".into(), "wc notes.txt".into()])
+    );
+
+    let command_request = ShellRequest {
+        argv: None,
+        command: Some("sh -lc 'cat notes.txt'".into()),
+        cwd: Some(root.path.to_string_lossy().into_owned()),
+        timeout_ms: None,
+        escalate: None,
+    };
+    let command_plan = evaluate(&command_request, &cfg.policy, &root.path, None)
+        .expect("the command-form shell read evaluates");
+    assert_eq!(command_plan.verdict.level, RiskLevel::Safe);
+    assert_eq!(
+        command_plan.launch,
+        Launch::Argv(vec!["sh".into(), "-lc".into(), "cat notes.txt".into()])
+    );
+
+    let provider = ShellToolProvider::new(cfg);
+
+    let wc_result = call(
+        &provider,
+        serde_json::json!({
+            "argv": ["sh", "-c", "wc notes.txt"],
+            "cwd": root.path.to_string_lossy(),
+        }),
+    );
+    assert!(!wc_result.is_error, "{}", wc_result.output);
+    let wc_payload = body(&wc_result);
+    assert_eq!(wc_payload["backend"], "host");
+    assert_eq!(wc_payload["isolation"], "none");
+    let wc_output = wc_payload["output"]
+        .as_str()
+        .expect("wc output is a string");
+    assert!(wc_output.contains("3"), "{wc_output:?}");
+    assert!(wc_output.contains("notes.txt"), "{wc_output:?}");
+
+    let cat_result = call(
+        &provider,
+        serde_json::json!({
+            "command": "sh -lc 'cat notes.txt'",
+            "cwd": root.path.to_string_lossy(),
+        }),
+    );
+    assert!(!cat_result.is_error, "{}", cat_result.output);
+    let cat_payload = body(&cat_result);
+    assert_eq!(cat_payload["backend"], "host");
+    assert_eq!(cat_payload["isolation"], "none");
+    let cat_output = cat_payload["output"]
+        .as_str()
+        .expect("cat output is a string");
+    assert!(
+        cat_output.contains("alpha\nbeta\ngamma\n"),
+        "{cat_output:?}"
+    );
+
+    let events = audit.events();
+    let executed: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == ShellAuditKind::Executed)
+        .collect();
+    assert_eq!(executed.len(), 2, "{events:?}");
+    for event in executed {
+        assert_eq!(event.origin, ShellOrigin::Agent);
+        assert_eq!(event.backend, ExecutionBackend::Host);
+        assert_eq!(event.isolation, "none");
+        assert_eq!(event.approval, ApprovalDisclosure::NotRequired);
+        assert_eq!(event.level, RiskLevel::Safe);
+        assert!(
+            !event
+                .rule_ids
+                .iter()
+                .any(|id| id == "shell.risk.interpreter")
+        );
+        assert!(event.started);
+        assert_eq!(event.group_kill, GroupKill::Ok);
+    }
 }
