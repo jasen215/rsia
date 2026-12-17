@@ -3,10 +3,11 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AgentId, SessionId, WorkspaceId, WriteAuthorizationAction, WriteAuthorizationLifetime,
+    AgentId, DomainError, PresetId, SessionId, WorkspaceId, WriteAuthorizationAction,
+    WriteAuthorizationLifetime,
 };
 
-use super::Params;
+use super::{Params, invalid_path};
 use crate::methods::common::{Capability, Cursor, Field};
 use crate::methods::views::WorkspaceRootView;
 
@@ -72,6 +73,84 @@ impl Params for AgentGetParams {
         name: "agent_id",
         required: true,
     }];
+}
+
+/// `agent.create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCreateParams {
+    pub agent_id: AgentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub personal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<PresetId>,
+}
+
+impl Params for AgentCreateParams {
+    const FIELDS: &'static [Field] = &[
+        Field {
+            name: "agent_id",
+            required: true,
+        },
+        Field {
+            name: "name",
+            required: false,
+        },
+        Field {
+            name: "workspace",
+            required: false,
+        },
+        Field {
+            name: "personal",
+            required: false,
+        },
+        Field {
+            name: "provider",
+            required: false,
+        },
+        Field {
+            name: "model",
+            required: false,
+        },
+        Field {
+            name: "preset",
+            required: false,
+        },
+    ];
+
+    fn validate(&self) -> Result<(), DomainError> {
+        if self.personal && self.workspace.is_some() {
+            return Err(invalid_path("params.workspace"));
+        }
+        if self.workspace.as_deref() == Some("") {
+            return Err(invalid_path("params.workspace"));
+        }
+        if self.provider.is_some() != self.model.is_some() {
+            return Err(invalid_path("params.model"));
+        }
+        if self.provider.as_deref() == Some("") {
+            return Err(invalid_path("params.provider"));
+        }
+        if self.model.as_deref() == Some("") {
+            return Err(invalid_path("params.model"));
+        }
+        if let Some(name) = self.name.as_deref()
+            && (name.is_empty() || name.trim() != name || name.chars().any(char::is_control))
+        {
+            return Err(invalid_path("params.name"));
+        }
+        if self.personal && WorkspaceId::parse_user(self.agent_id.as_str()).is_err() {
+            return Err(invalid_path("params.agent_id"));
+        }
+        Ok(())
+    }
 }
 
 /// `workspace.list`.

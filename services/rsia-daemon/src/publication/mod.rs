@@ -560,7 +560,7 @@ impl ConfigService {
         let snapshot = load_publication(&self.deps.paths.root, &self.deps.env, None)
             .map_err(ConfigServiceError::Invalid)?;
         validate_publication(&snapshot).map_err(ConfigServiceError::Invalid)?;
-        self.validate_channel_targets(&snapshot)?;
+        self.validate_channel_targets(&snapshot, None, None)?;
         let sandbox = snapshot
             .sandbox_config()
             .map_err(ConfigServiceError::Invalid)?;
@@ -624,9 +624,15 @@ impl ConfigService {
     /// Reading the registry here would compare against the previously
     /// published projection and reject a document that adds an Agent and a
     /// channel that references it in one apply.
+    ///
+    /// `pending_workspace` exempts one workspace that a caller is about to
+    /// materialize after apply (for example a personal agent's internal
+    /// workspace).
     fn validate_channel_targets(
         &self,
         snapshot: &PublicationSnapshot,
+        pending_workspace: Option<&WorkspaceId>,
+        pending_bot_id: Option<&str>,
     ) -> Result<(), ConfigServiceError> {
         let Some(channels) = snapshot.deployment.channels.as_ref() else {
             return Ok(());
@@ -648,6 +654,11 @@ impl ConfigService {
                     agent_field,
                     format!("agent {} is not declared under [agents]", bot.agent_id),
                 )));
+            }
+            if pending_workspace == Some(&bot.workspace_id)
+                && pending_bot_id == Some(bot.bot_id.as_str())
+            {
+                continue;
             }
             let workspace_field =
                 format!("channels.{}.{}.workspace_id", bot.channel_id, bot.bot_id);
@@ -790,8 +801,26 @@ pub enum ConfigServiceError {
         /// The value the runtime holds.
         actual: String,
     },
+    /// A validation failure tagged with a domain field (e.g. `provider`,
+    /// `model`, `workspace`, `preset`, `config.toml`).
+    Validation {
+        /// The offending field name.
+        field: &'static str,
+        /// The redaction-safe explanation.
+        message: String,
+    },
+    /// A state conflict (e.g. duplicate agent, bot, or non-empty workspace
+    /// directory).
+    Conflict {
+        /// The machine-readable conflict reason.
+        reason: &'static str,
+        /// The redaction-safe explanation.
+        message: String,
+    },
     /// Writing or publishing failed.
     ApplyFailed(String),
+    /// A storage or filesystem write failed.
+    Storage(String),
     /// Something outside the configuration failed.
     Internal(String),
 }
@@ -823,8 +852,19 @@ impl ConfigServiceError {
                 "expected": expected,
                 "actual": actual,
             })),
+            Self::Validation { field, message } => {
+                ErrorObject::from_code(ErrorCode::Validation_, message.clone())
+                    .with_details(json!({ "field": field }))
+            }
+            Self::Conflict { reason, message } => {
+                ErrorObject::from_code(ErrorCode::Conflict_, message.clone())
+                    .with_details(json!({ "reason": reason }))
+            }
             Self::ApplyFailed(message) => {
                 ErrorObject::from_code(ErrorCode::ConfigApplyFailed, message.clone())
+            }
+            Self::Storage(message) => {
+                ErrorObject::from_code(ErrorCode::StorageFull, message.clone())
             }
             Self::Internal(_) => ErrorObject::from_code(
                 ErrorCode::InternalError,
@@ -847,7 +887,10 @@ impl std::fmt::Display for ConfigServiceError {
                 formatter,
                 "version conflict on {field}: expected {expected}, actual {actual}"
             ),
+            Self::Validation { field, message } => write!(formatter, "{field}: {message}"),
+            Self::Conflict { reason, message } => write!(formatter, "{reason}: {message}"),
             Self::ApplyFailed(message) => write!(formatter, "{message}"),
+            Self::Storage(message) => write!(formatter, "{message}"),
             Self::Internal(message) => write!(formatter, "{message}"),
         }
     }
@@ -953,9 +996,18 @@ fn redacted_failure(error: ConfigServiceError) -> ConfigServiceError {
             field,
             message: redacted(&message),
         },
+        ConfigServiceError::Validation { field, message } => ConfigServiceError::Validation {
+            field,
+            message: redacted(&message),
+        },
+        ConfigServiceError::Conflict { reason, message } => ConfigServiceError::Conflict {
+            reason,
+            message: redacted(&message),
+        },
         ConfigServiceError::ApplyFailed(message) => {
             ConfigServiceError::ApplyFailed(redacted(&message))
         }
+        ConfigServiceError::Storage(message) => ConfigServiceError::Storage(redacted(&message)),
         ConfigServiceError::Internal(message) => ConfigServiceError::Internal(redacted(&message)),
         conflict @ ConfigServiceError::VersionConflict { .. } => conflict,
     }

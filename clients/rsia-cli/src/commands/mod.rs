@@ -3,7 +3,6 @@
 use std::io::Write;
 
 pub mod agent;
-pub(crate) mod agent_content;
 pub(crate) mod agent_drafts;
 pub(crate) mod agent_workspace;
 pub mod approval;
@@ -46,7 +45,6 @@ mod user_input;
 pub mod workspace;
 pub mod write_auth;
 
-pub use agent_drafts::soul_draft;
 pub use client::{connect_one_shot, connect_options};
 pub use envelope::{CliError, Ndjson, failure_envelope, success_envelope, write_json};
 pub use lock::{LockView, read_lock};

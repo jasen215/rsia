@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 
 use rsia_core::StorageError;
 use rsia_core::domain::{ResolvedWorkspace, WorkspaceRoot};
-use rsia_protocol::{Timestamp, WorkspaceId};
+use rsia_protocol::{RootMode, Timestamp, WorkspaceId};
 
 use super::db;
 use super::frontmatter::write_json_atomic;
-use super::{RegistryError, RegistryService};
+use super::{RegistryError, RegistryService, identity::canonical_cwd};
 
 pub(crate) const SCHEMA: &str = "rsia.workspace-generation/v1";
 
@@ -28,80 +28,208 @@ pub(crate) struct WorkspaceGenerationFile {
 }
 
 impl RegistryService {
-    /// The highest generation definition on disk, if any.
-    pub(crate) fn latest_generation(&self, id: WorkspaceId) -> Result<Option<u64>, RegistryError> {
-        let dir = self.workspace_generations_dir(id);
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(RegistryError::Storage(StorageError::Io {
-                    path: dir,
-                    detail: error.to_string(),
-                }));
-            }
-        };
-        let mut latest = None;
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                RegistryError::Storage(StorageError::Io {
-                    path: dir.clone(),
-                    detail: error.to_string(),
-                })
-            })?;
-            let name = entry.file_name();
-            let Some(stem) = name
-                .to_string_lossy()
-                .strip_suffix(".json")
-                .map(str::to_owned)
-            else {
-                continue;
-            };
-            let Ok(generation) = stem.parse::<u64>() else {
-                continue;
-            };
-            latest = Some(latest.map_or(generation, |current: u64| current.max(generation)));
-        }
-        Ok(latest)
-    }
-
-    /// Reuse the highest generation when its roots equal `roots`; otherwise
-    /// append `latest + 1`, starting at 1. A workspace row is not required, so
-    /// an ephemeral identity can write its first definition.
     pub fn ensure_generation_for(
         &self,
         id: WorkspaceId,
         roots: &[WorkspaceRoot],
         created_at: Timestamp,
     ) -> Result<u64, RegistryError> {
-        let latest = self.latest_generation(id.clone())?;
-        if let Some(generation) = latest
-            && let Ok(Some(definition)) = self.read_generation_file(id.clone(), generation)
-            && definition.roots == roots
-        {
-            return Ok(generation);
-        }
-        let generation = latest.map_or(1, |current| current.saturating_add(1));
-        let file = WorkspaceGenerationFile {
-            schema: SCHEMA.into(),
-            workspace_id: id.clone(),
-            generation,
-            roots: roots.to_vec(),
-            created_at,
-        };
-        write_json_atomic(
-            &self.workspace_generation_file(id.clone(), generation),
-            &file,
-        )?;
+        let dir = self.workspace_generations_dir(id.clone());
+        let (generation, created_at) = ensure_generation_file(&dir, id.clone(), roots, created_at)?;
         if let Err(error) = self.generation_upsert_row(id, generation, roots, created_at) {
-            tracing::warn!(
-                %error,
-                "workspace generation row write failed; definition file is authoritative"
-            );
+            tracing::warn!(%error, "workspace generation row write failed; definition file is authoritative");
         }
         Ok(generation)
     }
 
+    pub(crate) fn latest_generation(&self, id: WorkspaceId) -> Result<Option<u64>, RegistryError> {
+        latest_generation_file(&self.workspace_generations_dir(id))
+    }
+
+    pub(crate) fn read_generation_file(
+        &self,
+        workspace: WorkspaceId,
+        generation: u64,
+    ) -> Result<Option<WorkspaceGenerationFile>, RegistryError> {
+        let path = self.workspace_generation_file(workspace.clone(), generation);
+        read_generation_definition(&path, workspace, generation)
+    }
+}
+
+/// Whether a definition has the exact generation-1 identity of one direct handle.
+pub fn direct_workspace_definition_matches(
+    id: &WorkspaceId,
+    generation: u64,
+    roots: &[WorkspaceRoot],
+) -> bool {
+    let [root] = roots else {
+        return false;
+    };
+    generation == 1
+        && root.primary
+        && root.mode == RootMode::Rw
+        && root.path.is_absolute()
+        && WorkspaceId::ephemeral(&root.path.to_string_lossy()) == *id
+}
+
+/// Ensure a canonical direct handle's immutable generation without Git promotion
+/// or row reconciliation. The exact handle is the sole primary RW root.
+pub fn ensure_direct_workspace_generation(
+    paths: &crate::DataPaths,
+    root: &std::path::Path,
+    id: WorkspaceId,
+) -> Result<(), RegistryError> {
+    if canonical_cwd(&root.to_string_lossy())? != root
+        || WorkspaceId::ephemeral(&root.to_string_lossy()) != id
+    {
+        return Err(RegistryError::Validation {
+            field: "workspace_id",
+            detail: "direct identity must be the canonical handle root".into(),
+        });
+    }
+    let dir = paths.workspaces.join(id.as_str()).join("generations");
+    if let Some(generation) = latest_generation_file(&dir)? {
+        if generation != 1 {
+            return Err(RegistryError::Conflict {
+                reason: "workspace_generation_conflict",
+                detail: "direct identity only accepts immutable generation 1".into(),
+            });
+        }
+        if !read_generation_definition(&generation_file(&dir, 1), id.clone(), 1)?.is_some_and(
+            |definition| {
+                direct_workspace_definition_matches(&id, definition.generation, &definition.roots)
+            },
+        ) {
+            return Err(RegistryError::Conflict {
+                reason: "workspace_generation_conflict",
+                detail: "existing direct generation cannot be replaced".into(),
+            });
+        }
+        return Ok(());
+    }
+    let roots = [WorkspaceRoot {
+        path: root.to_path_buf(),
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    ensure_generation_file(
+        &dir,
+        id,
+        &roots,
+        Timestamp::from_millis(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64,
+        ),
+    )?;
+    Ok(())
+}
+
+fn generation_file(dir: &std::path::Path, generation: u64) -> std::path::PathBuf {
+    dir.join(format!("{generation}.json"))
+}
+
+fn latest_generation_file(dir: &std::path::Path) -> Result<Option<u64>, RegistryError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(RegistryError::Storage(StorageError::Io {
+                path: dir.to_path_buf(),
+                detail: error.to_string(),
+            }));
+        }
+    };
+    let mut latest: Option<u64> = None;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            RegistryError::Storage(StorageError::Io {
+                path: dir.to_path_buf(),
+                detail: error.to_string(),
+            })
+        })?;
+        let name = entry.file_name();
+        let Some(stem) = name
+            .to_string_lossy()
+            .strip_suffix(".json")
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let Ok(generation) = stem.parse::<u64>() else {
+            continue;
+        };
+        latest = Some(latest.map_or(generation, |current| current.max(generation)));
+    }
+    Ok(latest)
+}
+
+fn ensure_generation_file(
+    dir: &std::path::Path,
+    id: WorkspaceId,
+    roots: &[WorkspaceRoot],
+    created_at: Timestamp,
+) -> Result<(u64, Timestamp), RegistryError> {
+    let latest = latest_generation_file(dir)?;
+    if let Some(generation) = latest {
+        let path = generation_file(dir, generation);
+        if let Some(definition) = read_generation_definition(&path, id.clone(), generation)?
+            && definition.roots == roots
+        {
+            return Ok((generation, definition.created_at));
+        }
+    }
+    let generation = latest.map_or(1, |current| current.saturating_add(1));
+    let file = WorkspaceGenerationFile {
+        schema: SCHEMA.into(),
+        workspace_id: id,
+        generation,
+        roots: roots.to_vec(),
+        created_at,
+    };
+    write_json_atomic(&generation_file(dir, generation), &file)?;
+    Ok((generation, created_at))
+}
+
+fn read_generation_definition(
+    path: &std::path::Path,
+    workspace: WorkspaceId,
+    generation: u64,
+) -> Result<Option<WorkspaceGenerationFile>, RegistryError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(RegistryError::Storage(StorageError::Io {
+                path: path.to_path_buf(),
+                detail: error.to_string(),
+            }));
+        }
+    };
+    let file: WorkspaceGenerationFile = serde_json::from_slice(&bytes).map_err(|error| {
+        RegistryError::Storage(StorageError::Serialization {
+            detail: error.to_string(),
+        })
+    })?;
+    if file.schema != SCHEMA {
+        return Err(RegistryError::Storage(StorageError::Serialization {
+            detail: format!("expected {SCHEMA}, found {}", file.schema),
+        }));
+    }
+    if file.workspace_id != workspace || file.generation != generation {
+        return Err(RegistryError::Validation {
+            field: "workspace_generation",
+            detail: format!(
+                "{}:{} contains {}:{}",
+                workspace, generation, file.workspace_id, file.generation
+            ),
+        });
+    }
+    Ok(Some(file))
+}
+
+impl RegistryService {
     /// Resolve one generation to its immutable roots. File first, row second,
     /// and never the current `workspaces` row (spec 27 §rule 9). When both are
     /// absent, one alias hop from `workspace_list.json` is followed so a
@@ -130,46 +258,6 @@ impl RegistryService {
         self.read_generation_file(id, generation)
     }
 
-    /// The file for exactly `workspace:generation`, with no alias resolution.
-    pub(crate) fn read_generation_file(
-        &self,
-        workspace: WorkspaceId,
-        generation: u64,
-    ) -> Result<Option<WorkspaceGenerationFile>, RegistryError> {
-        let path = self.workspace_generation_file(workspace.clone(), generation);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(RegistryError::Storage(StorageError::Io {
-                    path,
-                    detail: error.to_string(),
-                }));
-            }
-        };
-        let file: WorkspaceGenerationFile = serde_json::from_slice(&bytes).map_err(|error| {
-            RegistryError::Storage(StorageError::Serialization {
-                detail: error.to_string(),
-            })
-        })?;
-        if file.schema != SCHEMA {
-            return Err(RegistryError::Storage(StorageError::Serialization {
-                detail: format!("expected {SCHEMA}, found {}", file.schema),
-            }));
-        }
-        if file.workspace_id != workspace || file.generation != generation {
-            return Err(RegistryError::Validation {
-                field: "workspace_generation",
-                detail: format!(
-                    "{}:{} contains {}:{}",
-                    workspace, generation, file.workspace_id, file.generation
-                ),
-            });
-        }
-        Ok(Some(file))
-    }
-
-    /// The file for exactly `workspace:generation`, with no alias resolution.
     fn direct_generation(
         &self,
         workspace: WorkspaceId,

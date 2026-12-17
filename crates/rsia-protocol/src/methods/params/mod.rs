@@ -188,6 +188,7 @@ mod tests {
         check::<ClientCapabilitiesParams>();
         check::<AgentListParams>();
         check::<AgentGetParams>();
+        check::<AgentCreateParams>();
         check::<WorkspaceListParams>();
         check::<WorkspaceAddParams>();
         check::<WorkspaceRenameParams>();

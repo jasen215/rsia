@@ -21,11 +21,11 @@ use std::sync::Arc;
 
 use rsia_core::config::publication::{PublicationStatus, byte_digest};
 use rsia_core::config::{
-    ConfigError, deployment_layer_from_toml, load_publication, realpath_within,
+    ConfigError, Layer, deployment_layer_from_toml, load_publication, realpath_within,
 };
 use rsia_core::context::model_limits::classify_endpoint;
 use rsia_core::sandbox::SandboxConfig;
-use rsia_protocol::ConfigApplyStatus;
+use rsia_protocol::{ConfigApplyStatus, WorkspaceId};
 use rsia_storage::ConfigPublicationRow;
 
 use super::{
@@ -65,6 +65,39 @@ pub struct ConfigApplyOutcome {
     pub overridden_paths: Vec<String>,
 }
 
+/// Output produced by a config transform inside [`ConfigService::apply_with`].
+pub(crate) struct PreparedApply {
+    /// The candidate `config.toml` text to validate and atomically write.
+    pub(crate) content: Option<String>,
+    /// One creation-only bot target exempted from the workspace lookup: either
+    /// a pending personal workspace or a fresh direct ephemeral bot. Existing
+    /// bots and config.apply never receive this exemption.
+    pub(crate) pending_workspace: Option<WorkspaceId>,
+    pub(crate) pending_bot_id: Option<String>,
+}
+
+/// Output produced by the agent-creation prepare closure inside
+/// [`ConfigService::create_agent`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CreateAgentMetadata {
+    pub(crate) workspace_id: Option<WorkspaceId>,
+    pub(crate) bot_id: Option<String>,
+    pub(crate) master_disabled: bool,
+}
+
+pub(crate) struct CreateAgentTransform {
+    pub(crate) prepared: PreparedApply,
+    pub(crate) metadata: CreateAgentMetadata,
+}
+
+/// The committed outcome of [`ConfigService::create_agent`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CreateAgentCommit {
+    /// The underlying configuration apply outcome.
+    pub(crate) outcome: ConfigApplyOutcome,
+    pub(crate) metadata: CreateAgentMetadata,
+}
+
 impl ConfigService {
     /// Apply one configuration publication.
     ///
@@ -93,15 +126,78 @@ impl ConfigService {
         &self,
         request: ConfigApplyRequest,
     ) -> Result<ConfigApplyOutcome, ConfigServiceError> {
-        let _apply = lock(&self.apply_lock);
-        let dry_run = request.dry_run;
-        match self.apply_locked(request) {
-            Ok(outcome) => {
-                if !dry_run {
-                    self.publish_generation(outcome.generation);
-                }
-                Ok(outcome)
-            }
+        let ConfigApplyRequest {
+            generation,
+            dry_run,
+            content: supplied,
+            expected_version,
+        } = request;
+        let request = ConfigApplyRequest {
+            generation,
+            dry_run,
+            content: None,
+            expected_version,
+        };
+        self.record_failure(self.apply_with(request, move |disk| {
+            Ok(PreparedApply {
+                content: supplied.or_else(|| disk.map(str::to_owned)),
+                pending_workspace: None,
+                pending_bot_id: None,
+            })
+        }))
+    }
+
+    /// Apply one `agent.create` mutation under a single `apply_lock`
+    /// acquisition.
+    ///
+    /// The prepare closure sees the exact on-disk `config.toml` bytes under
+    /// the apply lock, so its conflict checks and TOML edit operate on the
+    /// same document that is validated and atomically written. Any error from
+    /// `prepare` or from the shared apply pipeline records a redacted failure
+    /// without writing `config.toml` or claiming a new generation.
+    pub(crate) fn create_agent<F>(
+        &self,
+        prepare: F,
+    ) -> Result<CreateAgentCommit, ConfigServiceError>
+    where
+        F: FnOnce(&str) -> Result<CreateAgentTransform, ConfigServiceError>,
+    {
+        let mut metadata = None;
+        let transform = |disk: Option<&str>| -> Result<PreparedApply, ConfigServiceError> {
+            let Some(text) = disk else {
+                return Err(ConfigServiceError::Validation {
+                    field: "config.toml",
+                    message: "config.toml does not exist; run `rsia init` first".to_owned(),
+                });
+            };
+            let output = prepare(text)?;
+            metadata = Some(output.metadata);
+            Ok(output.prepared)
+        };
+        let request = ConfigApplyRequest {
+            generation: None,
+            dry_run: false,
+            content: None,
+            expected_version: None,
+        };
+        let result = self.record_failure(self.apply_with(request, transform));
+        match result {
+            Ok(outcome) => Ok(CreateAgentCommit {
+                outcome,
+                metadata: metadata.ok_or_else(|| {
+                    ConfigServiceError::Internal("agent transform did not run".into())
+                })?,
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn record_failure<T>(
+        &self,
+        result: Result<T, ConfigServiceError>,
+    ) -> Result<T, ConfigServiceError> {
+        match result {
+            Ok(value) => Ok(value),
             Err(error) => {
                 let mut state = self.published_state();
                 state.error = Some(redacted(&error.to_string()));
@@ -111,11 +207,15 @@ impl ConfigService {
         }
     }
 
-    /// The body of [`Self::apply`], run under the apply lock.
-    fn apply_locked(
+    /// The body of [`Self::apply`] and [`Self::create_agent`], run under the
+    /// apply lock.
+    fn apply_with(
         &self,
         request: ConfigApplyRequest,
+        transform: impl FnOnce(Option<&str>) -> Result<PreparedApply, ConfigServiceError>,
     ) -> Result<ConfigApplyOutcome, ConfigServiceError> {
+        let _apply = lock(&self.apply_lock);
+        let _dry_run = request.dry_run;
         let next = self.published_state();
         // A stale caller is rejected before any filesystem or registry work.
         if let Some(expected) = request.generation
@@ -148,29 +248,15 @@ impl ConfigService {
         if let Some(expected) = request.expected_version.as_deref() {
             validate_version(expected)?;
         }
-        let override_layer = match (request.content.as_deref(), disk.as_deref()) {
-            (Some(text), _) => {
-                Some(deployment_layer_from_toml(text).map_err(ConfigServiceError::Invalid)?)
-            }
-            (None, Some(bytes)) => {
-                let text = std::str::from_utf8(bytes).map_err(|error| {
-                    ConfigServiceError::Invalid(ConfigError::invalid(
-                        "config.toml",
-                        format!("the document is not UTF-8: {error}"),
-                    ))
-                })?;
-                let mut layer =
-                    deployment_layer_from_toml(text).map_err(ConfigServiceError::Invalid)?;
-                layer.origin = Some("config.toml".to_owned());
-                Some(layer)
-            }
-            // The file is absent and no document was supplied, so the builtin
-            // defaults are the whole deployment. An explicit empty layer keeps
-            // `load_publication` from touching the filesystem again.
-            (None, None) => {
-                Some(deployment_layer_from_toml("").map_err(ConfigServiceError::Invalid)?)
-            }
-        };
+        let disk_text = disk
+            .as_deref()
+            .map(|bytes| std::str::from_utf8(bytes).map_err(|_| invalid_disk_toml()))
+            .transpose()?;
+        let prepared = transform(disk_text)?;
+        let content = prepared.content;
+        let pending_workspace = prepared.pending_workspace;
+        let pending_bot_id = prepared.pending_bot_id;
+        let override_layer = build_override_layer(content.as_deref(), disk.as_deref())?;
         let candidate = Arc::new(
             load_publication(
                 &self.deps.paths.root,
@@ -195,7 +281,11 @@ impl ConfigService {
                 }
             }
         }
-        self.validate_channel_targets(&candidate)?;
+        self.validate_channel_targets(
+            &candidate,
+            pending_workspace.as_ref(),
+            pending_bot_id.as_deref(),
+        )?;
         let sandbox: SandboxConfig = candidate
             .sandbox_config()
             .map_err(ConfigServiceError::Invalid)?;
@@ -227,7 +317,7 @@ impl ConfigService {
             });
         }
 
-        if let Some(text) = request.content.as_deref() {
+        if let Some(text) = content.as_deref() {
             self.deps
                 .writer
                 .write(&self.deps.paths.root.join("config.toml"), text.as_bytes())
@@ -293,6 +383,7 @@ impl ConfigService {
         // One assignment publishes the snapshot, the generation, and the
         // provider instances together.
         *lock(&self.state) = state;
+        self.publish_generation(generation);
         Ok(ConfigApplyOutcome {
             generation,
             status: ConfigApplyStatus::Applied,
@@ -300,6 +391,40 @@ impl ConfigService {
             overridden_paths: overridden,
         })
     }
+}
+
+/// Build the deployment override layer from the candidate content and the
+/// single `config.toml` read from disk.
+fn build_override_layer(
+    content: Option<&str>,
+    disk: Option<&[u8]>,
+) -> Result<Option<Layer>, ConfigServiceError> {
+    match (content, disk) {
+        (Some(text), _) => Ok(Some(
+            deployment_layer_from_toml(text).map_err(ConfigServiceError::Invalid)?,
+        )),
+        (None, Some(bytes)) => {
+            let text = std::str::from_utf8(bytes).map_err(|_| invalid_disk_toml())?;
+            let mut layer =
+                deployment_layer_from_toml(text).map_err(ConfigServiceError::Invalid)?;
+            layer.origin = Some("config.toml".to_owned());
+            Ok(Some(layer))
+        }
+        // The file is absent and no document was supplied, so the builtin
+        // defaults are the whole deployment. An explicit empty layer keeps
+        // `load_publication` from touching the filesystem again.
+        (None, None) => Ok(Some(
+            deployment_layer_from_toml("").map_err(ConfigServiceError::Invalid)?,
+        )),
+    }
+}
+
+/// The fixed redacted error for a non-UTF-8 `config.toml`.
+fn invalid_disk_toml() -> ConfigServiceError {
+    ConfigServiceError::Invalid(ConfigError::invalid(
+        "config.toml",
+        "config.toml is not valid TOML; run `rsia config validate`",
+    ))
 }
 
 /// Read the current `config.toml` bytes, treating absence as no value.
@@ -331,4 +456,196 @@ fn validate_version(expected: &str) -> Result<(), ConfigServiceError> {
         field: "params.expected_version",
         message: "expected_version must be sha256:<64 lowercase hex>".to_owned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use rsia_core::config::ProviderConfig;
+    use rsia_core::turn::SystemClock;
+    use rsia_extension::{Provider, ProviderError};
+    use rsia_protocol::WorkspaceId;
+    use rsia_provider::ProviderBuilder;
+    use rsia_provider::diagnostics::NoDiagnostics;
+    use rsia_provider::reqwest_transport::ReqwestTransport;
+    use rsia_storage::registry::{Registry, RegistryService};
+    use rsia_storage::{DataPaths, Overrides, Platform, PlatformEnv, SqliteIndex, resolve_with};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::DaemonLog;
+    use crate::publication::{
+        ConfigServiceDeps, ProviderFactory, PublicationStore, PublicationWriter,
+    };
+
+    const BASE_CONFIG: &str = r#"
+[model]
+default_provider = "test"
+default_model = "test-model"
+
+[[providers]]
+provider_id = "test"
+kind = "openai_compatible"
+base_url = "https://example.test/v1"
+
+[[providers.models]]
+model = "test-model"
+context_window = 200000
+max_output_tokens = 8192
+"#;
+
+    struct TestBuilder(ProviderBuilder);
+
+    impl ProviderFactory for TestBuilder {
+        fn build(&self, config: &ProviderConfig) -> Result<Arc<dyn Provider>, ProviderError> {
+            self.0.build(config)
+        }
+    }
+
+    struct TestEnv {
+        _root: TempDir,
+        paths: DataPaths,
+        index: Arc<SqliteIndex>,
+        service: ConfigService,
+    }
+
+    impl TestEnv {
+        fn new(initial_config: Option<&str>) -> Self {
+            let root = tempfile::Builder::new()
+                .prefix("rsia-daemon-apply-unit-")
+                .tempdir_in("/tmp")
+                .expect("temp data root");
+            let env = PlatformEnv {
+                platform: Platform::Unix,
+                home: Some(root.path().to_path_buf()),
+                local_app_data: None,
+                rsia_home: None,
+            };
+            let overrides = Overrides {
+                root: Some(root.path().to_path_buf()),
+                socket: None,
+            };
+            let paths = resolve_with(&overrides, &env).expect("paths");
+            std::fs::create_dir_all(&paths.root).expect("create data root");
+            if let Some(text) = initial_config {
+                std::fs::write(paths.root.join("config.toml"), text).expect("write config.toml");
+            }
+            let index = Arc::new(SqliteIndex::open(&paths.db).expect("open index"));
+            let registry = Arc::new(RegistryService::open(paths.clone()).expect("open registry"));
+            let log = Arc::new(DaemonLog::open(&paths.logs).expect("open daemon log"));
+            let builder = Arc::new(TestBuilder(ProviderBuilder {
+                transport: Arc::new(ReqwestTransport::new().expect("HTTP client")),
+                diagnostics: Arc::new(NoDiagnostics),
+                limits_observer: None,
+            }));
+            let service = ConfigService::open(ConfigServiceDeps {
+                paths: paths.clone(),
+                store: Arc::clone(&index) as Arc<dyn PublicationStore>,
+                registry: Some(Arc::clone(&registry) as Arc<dyn Registry>),
+                builder,
+                clock: Arc::new(SystemClock),
+                log,
+                env: Arc::new(BTreeMap::new()),
+                writer: Arc::new(rsia_storage::paths::PlatformFs) as Arc<dyn PublicationWriter>,
+            });
+            service.reconcile_startup().expect("reconcile");
+            Self {
+                _root: root,
+                paths,
+                index,
+                service,
+            }
+        }
+
+        fn config_bytes(&self) -> Option<Vec<u8>> {
+            std::fs::read(self.paths.root.join("config.toml")).ok()
+        }
+
+        fn row_count(&self) -> i64 {
+            self.index.with_connection(|conn| {
+                conn.query_row("SELECT count(*) FROM config_publications", [], |row| {
+                    row.get(0)
+                })
+                .expect("count config_publications")
+            })
+        }
+    }
+
+    /// `create_agent` applies a candidate document that references a workspace
+    /// not yet registered in the registry when `pending_workspace` matches it,
+    /// and leaves non-pending unregistered workspaces rejected.
+    #[test]
+    fn create_agent_pending_workspace_is_only_exempted_when_requested() {
+        let env = TestEnv::new(Some(BASE_CONFIG));
+        let workspace = WorkspaceId::parse_user("scout").unwrap();
+        let candidate = format!(
+            "{BASE_CONFIG}\n[agents.scout]\nname = \"Scout\"\n\n[channels.feishu.scout]\nagent_id = \"scout\"\nworkspace_id = \"scout\"\napp_id = \"placeholder\"\napp_secret_ref = \"keychain:channel-feishu-scout\"\n"
+        );
+        let before = env.config_bytes();
+        let before_rows = env.row_count();
+        let before_generation = env.service.snapshot().1;
+        for pending in [None, Some(workspace.clone())] {
+            let result = env.service.create_agent(|_disk| {
+                Ok(CreateAgentTransform {
+                    prepared: PreparedApply {
+                        content: Some(candidate.clone()),
+                        pending_workspace: pending.clone(),
+                        pending_bot_id: Some("scout".into()),
+                    },
+                    metadata: CreateAgentMetadata {
+                        workspace_id: Some(workspace.clone()),
+                        bot_id: Some("scout".into()),
+                        master_disabled: false,
+                    },
+                })
+            });
+            if pending.is_some() {
+                let commit = result.unwrap();
+                assert_eq!(commit.outcome.generation, before_generation + 1);
+                assert_eq!(commit.metadata.workspace_id, Some(workspace.clone()));
+                assert_eq!(env.config_bytes(), Some(candidate.as_bytes().to_vec()));
+                assert_eq!(env.row_count(), before_rows + 1);
+            } else {
+                assert!(matches!(result, Err(ConfigServiceError::Invalid(_))));
+                assert_eq!(env.config_bytes(), before);
+                assert_eq!(env.row_count(), before_rows);
+            }
+        }
+    }
+
+    /// When `prepare` returns an error, `create_agent` writes nothing, claims
+    /// no generation, and records a redacted failure in `state.error`.
+    #[test]
+    fn create_agent_error_writes_nothing() {
+        let env = TestEnv::new(Some(BASE_CONFIG));
+        let before_bytes = env.config_bytes();
+        let before_rows = env.row_count();
+        let before_gen = env.service.snapshot().1;
+
+        let err = env
+            .service
+            .create_agent(|_disk| {
+                Err(ConfigServiceError::Conflict {
+                    reason: "agent_exists",
+                    message: "agent already exists".to_owned(),
+                })
+            })
+            .expect_err("prepare error must propagate");
+        assert_eq!(
+            err,
+            ConfigServiceError::Conflict {
+                reason: "agent_exists",
+                message: "agent already exists".to_owned(),
+            }
+        );
+        assert_eq!(env.config_bytes(), before_bytes);
+        assert_eq!(env.row_count(), before_rows);
+        assert_eq!(env.service.snapshot().1, before_gen);
+        assert_eq!(
+            env.service.error().as_deref(),
+            Some("agent_exists: agent already exists")
+        );
+    }
 }

@@ -8,6 +8,7 @@
 
 pub mod activity;
 pub mod agent;
+pub mod agent_create;
 pub mod announce;
 pub mod approval;
 mod approval_history;

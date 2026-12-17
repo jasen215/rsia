@@ -6,7 +6,7 @@
 //! required projection, and [`read_config_view`] for a projection that tolerates
 //! an absent file.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rsia_provider::config::{
     DeploymentReadError, DeploymentView, parse_deployment, read_deployment,
@@ -22,9 +22,8 @@ use super::envelope::CliError;
 /// credential (spec 143 AC-5), so the message is fixed.
 const INVALID_TOML: &str = "config.toml is not valid TOML; run `rsia config validate`";
 
-/// The authored `config.toml`: its path, its exact text, and its projection.
+/// The authored `config.toml`: its exact text and its projection.
 pub(crate) struct Authored {
-    pub(crate) path: PathBuf,
     pub(crate) text: String,
     pub(crate) view: DeploymentView,
 }
@@ -42,7 +41,7 @@ pub(crate) fn read_authored(root: &Path) -> Result<Authored, CliError> {
     // One read, one parse: the validated projection and the bytes a caller may
     // edit describe the same revision of the file.
     let view = parse_one(&text, &path)?;
-    Ok(Authored { path, text, view })
+    Ok(Authored { text, view })
 }
 
 /// Read and project `<root>/config.toml` without keeping its bytes.
