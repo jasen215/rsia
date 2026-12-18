@@ -20,6 +20,7 @@
 //! budget. The cron check reports ticker health, bad rows, paused jobs, and
 //! expired claims.
 
+use std::fmt::Write;
 use std::path::Path;
 
 use rsia_protocol::{
@@ -1365,6 +1366,43 @@ fn check_ssh_agent() -> Check {
     }
 }
 
+/// Format the caller's ordered report groups without reading or rewriting checks.
+fn format_text(groups: &[(&str, &[Check])]) -> String {
+    let mut output = String::new();
+    let mut counts = [0usize; 4];
+    for (title, checks) in groups {
+        if checks.is_empty() {
+            continue;
+        }
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        // Writing to String is infallible; fmt::Write returns Result for general sinks.
+        writeln!(output, "{title}").ok();
+        for check in *checks {
+            counts[check.status as usize] += 1;
+            writeln!(
+                output,
+                "  {:<11} {:<28} {}",
+                check.status.as_str(),
+                check.name,
+                check.detail
+            )
+            .ok();
+        }
+    }
+    if !output.is_empty() {
+        output.push('\n');
+    }
+    let [ok, warn, fail, unavailable] = counts;
+    writeln!(
+        output,
+        "Summary: {ok} ok, {warn} warn, {fail} fail, {unavailable} unavailable"
+    )
+    .ok();
+    output
+}
+
 /// `rsia doctor`: run every check, print the report, and return the process
 /// exit code.
 ///
@@ -1419,8 +1457,36 @@ pub async fn run(connection: GlobalArgs) -> u8 {
     if json {
         write_json(&success_envelope(json!({ "checks": checks })));
     } else if !connection.output.quiet {
-        for check in &checks {
-            println!("{} {} {}", check.status.as_str(), check.name, check.detail);
+        if connection.output.mode == OutputMode::Text {
+            let mut storage = Vec::new();
+            let mut security = Vec::new();
+            let mut runtime = Vec::new();
+            for check in checks {
+                match check.name {
+                    "data_dir" | "config" | "disk" | "write_authorization" => storage.push(check),
+                    "keychain" | "secrets" | "userns" | "security" | "sandbox" => {
+                        security.push(check);
+                    }
+                    "socket"
+                    | "version"
+                    | "agents"
+                    | "workspace_memory_over_budget"
+                    | "ssh_agent"
+                    | "mcp"
+                    | "cron" => runtime.push(check),
+                    _ => {}
+                }
+            }
+            let groups = [
+                ("Storage", storage.as_slice()),
+                ("Security & Credentials", security.as_slice()),
+                ("Daemon & Runtime", runtime.as_slice()),
+            ];
+            print!("{}", format_text(&groups));
+        } else {
+            for check in checks {
+                println!("{} {} {}", check.status.as_str(), check.name, check.detail);
+            }
         }
     }
 
@@ -1445,6 +1511,97 @@ fn exit_code(checks: &[Check]) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_omits_empty_groups_and_preserves_within_group_order() {
+        let storage = [Check {
+            name: "disk",
+            status: CheckStatus::Ok,
+            detail: "12345 MiB free".to_owned(),
+        }];
+        let security: [Check; 0] = [];
+        let runtime = [Check {
+            name: "socket",
+            status: CheckStatus::Warn,
+            detail: "reachable with warning".to_owned(),
+        }];
+        let text = format_text(&[
+            ("Storage", &storage[..]),
+            ("Security & Credentials", &security[..]),
+            ("Daemon & Runtime", &runtime[..]),
+        ]);
+        assert_eq!(
+            text,
+            "Storage\n  ok          disk                         12345 MiB free\n\n\
+             Daemon & Runtime\n  warn        socket                       reachable with warning\n\n\
+             Summary: 1 ok, 1 warn, 0 fail, 0 unavailable\n"
+        );
+        assert!(!text.contains("Security & Credentials"));
+        assert_eq!(
+            format_text(&[]),
+            "Summary: 0 ok, 0 warn, 0 fail, 0 unavailable\n"
+        );
+        assert_eq!(
+            format_text(&[("Storage", &security)]),
+            "Summary: 0 ok, 0 warn, 0 fail, 0 unavailable\n"
+        );
+    }
+
+    #[test]
+    fn text_preserves_detail_and_names_beyond_column_widths() {
+        let detail = "keep  spaces; `rsia daemon start`\nnext line";
+        let long_name = "workspace_memory_over_budget_plus_extra_name";
+        let checks = [Check {
+            name: long_name,
+            status: CheckStatus::Unavailable,
+            detail: detail.to_owned(),
+        }];
+        let text = format_text(&[("Daemon & Runtime", &checks)]);
+        assert_eq!(
+            text,
+            format!(
+                "Daemon & Runtime\n  {:<11} {:<28} {}\n\nSummary: 0 ok, 0 warn, 0 fail, 1 unavailable\n",
+                "unavailable", long_name, detail
+            )
+        );
+        assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn summary_counts_each_status_in_fixed_order() {
+        let statuses = [
+            CheckStatus::Ok,
+            CheckStatus::Warn,
+            CheckStatus::Fail,
+            CheckStatus::Unavailable,
+            CheckStatus::Ok,
+            CheckStatus::Fail,
+            CheckStatus::Fail,
+        ];
+        let checks: Vec<_> = statuses
+            .into_iter()
+            .map(|status| Check {
+                name: "test",
+                status,
+                detail: String::new(),
+            })
+            .collect();
+        let text = format_text(&[("Storage", &checks)]);
+        assert_eq!(
+            text.lines().filter(|line| line.starts_with("  ")).count(),
+            statuses.len(),
+            "{text:?}"
+        );
+        let expected_first_line = format!("  {:<11} {:<28} ", "ok", "test");
+        assert_eq!(
+            text.lines().find(|line| line.starts_with("  ")),
+            Some(expected_first_line.as_str())
+        );
+        assert_eq!(
+            text.lines().last(),
+            Some("Summary: 2 ok, 1 warn, 3 fail, 1 unavailable")
+        );
+    }
 
     fn proxy_status(listening: bool) -> rsia_protocol::NetworkProxyStatusView {
         rsia_protocol::NetworkProxyStatusView {

@@ -270,29 +270,36 @@ async fn doctor_reports_the_sandbox_view_from_security_status() {
 #[tokio::test]
 async fn doctor_names_files_enforced_and_network_not_isolated_when_egress_is_allowed() {
     let daemon = doctor_daemon_with_egress("allow", "partial");
-    let text = run_doctor_text(&daemon).await;
-    assert!(text.contains("files enforced"));
-    assert!(text.contains("network not isolated"));
-    assert!(!text.contains("refused commands"));
+    let json = run_doctor_json(&daemon).await;
+    let detail = json_check(&json, "sandbox")["detail"].as_str().unwrap();
+    assert!(detail.contains("files enforced"));
+    assert!(detail.contains("network not isolated"));
+    assert!(!detail.contains("refused commands"));
 }
 
 #[tokio::test]
 async fn doctor_keeps_the_refusal_wording_when_egress_is_denied() {
     let daemon = doctor_daemon_with_egress("deny", "partial");
-    let text = run_doctor_text(&daemon).await;
-    assert!(text.contains("refused commands"));
+    let json = run_doctor_json(&daemon).await;
+    let detail = json_check(&json, "sandbox")["detail"].as_str().unwrap();
+    assert!(detail.contains("refused commands"));
 }
 
 #[tokio::test]
 async fn doctor_names_the_bridge_endpoint_and_its_failure_step() {
     let daemon = doctor_daemon_with_bridge(true, None);
-    let text = run_doctor_text(&daemon).await;
-    assert!(text.contains("bridge 127.0.0.1:3128"), "{text}");
-    assert!(!text.contains("not ready"), "{text}");
+    let json = run_doctor_json(&daemon).await;
+    let detail = json_check(&json, "sandbox")["detail"].as_str().unwrap();
+    assert!(detail.contains("bridge 127.0.0.1:3128"), "{detail}");
+    assert!(!detail.contains("not ready"), "{detail}");
 
     let daemon = doctor_daemon_with_bridge(false, Some("userns"));
-    let text = run_doctor_text(&daemon).await;
-    assert!(text.contains("proxy bridge unavailable: userns"), "{text}");
+    let json = run_doctor_json(&daemon).await;
+    let detail = json_check(&json, "sandbox")["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("proxy bridge unavailable: userns"),
+        "{detail}"
+    );
 }
 
 /// A daemon whose sandbox probe reports `reasons` and `enforcement`.
@@ -347,18 +354,18 @@ async fn a_pending_sandbox_is_ok_and_names_the_next_turn() {
         &["selftest_pending", "auto_none", "covers_shell_only"],
         "unavailable",
     );
-    let text = run_doctor_text(&daemon).await;
-    assert!(text.contains("not self-tested yet"), "{text}");
     let json = run_doctor_json(&daemon).await;
+    let detail = json_check(&json, "sandbox")["detail"].as_str().unwrap();
+    assert!(detail.contains("not self-tested yet"), "{detail}");
     assert_eq!(json_check(&json, "sandbox")["status"], "ok", "{json}");
 }
 
 #[tokio::test]
 async fn an_unprobed_sandbox_is_ok_and_says_so() {
     let daemon = doctor_daemon_with_reasons(&["not_probed", "covers_shell_only"], "unavailable");
-    let text = run_doctor_text(&daemon).await;
-    assert!(text.contains("no probe has run yet"), "{text}");
     let json = run_doctor_json(&daemon).await;
+    let detail = json_check(&json, "sandbox")["detail"].as_str().unwrap();
+    assert!(detail.contains("no probe has run yet"), "{detail}");
     assert_eq!(json_check(&json, "sandbox")["status"], "ok", "{json}");
 }
 
@@ -368,9 +375,9 @@ async fn a_launcher_failure_warns_with_the_install_hint() {
         &["launcher_missing: bwrap was not found", "covers_shell_only"],
         "unavailable",
     );
-    let text = run_doctor_text(&daemon).await;
-    assert!(text.contains("install bubblewrap"), "{text}");
     let json = run_doctor_json(&daemon).await;
+    let detail = json_check(&json, "sandbox")["detail"].as_str().unwrap();
+    assert!(detail.contains("install bubblewrap"), "{detail}");
     assert_eq!(json_check(&json, "sandbox")["status"], "warn", "{json}");
 }
 
@@ -384,10 +391,10 @@ async fn a_failed_self_test_warns_without_the_install_hint() {
         ],
         "unavailable",
     );
-    let text = run_doctor_text(&daemon).await;
-    assert!(text.contains("self-test failed"), "{text}");
-    assert!(!text.contains("install bubblewrap"), "{text}");
     let json = run_doctor_json(&daemon).await;
+    let detail = json_check(&json, "sandbox")["detail"].as_str().unwrap();
+    assert!(detail.contains("self-test failed"), "{detail}");
+    assert!(!detail.contains("install bubblewrap"), "{detail}");
     assert_eq!(json_check(&json, "sandbox")["status"], "warn", "{json}");
 }
 
@@ -433,31 +440,26 @@ async fn a_version_mismatch_fails_with_both_versions() {
         r#"{"pid":1,"started_at":1,"version":"9.9.9","socket":"/tmp/s","layout_version":1}"#,
     )
     .unwrap();
-    let output = run_binary(&["doctor", "--root", root.to_str().unwrap()]).await;
+    let output = run_binary(&["doctor", "--json", "--root", root.to_str().unwrap()]).await;
     assert_eq!(output.status.code(), Some(1));
-    let text = String::from_utf8_lossy(&output.stdout);
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let check = json_check(&json, "version");
+    assert_eq!(check["status"], "fail");
+    let detail = check["detail"].as_str().unwrap();
     assert!(
-        text.lines().any(|line| line.starts_with("fail version ")),
-        "{text}"
+        detail.contains(&format!("client {}", env!("CARGO_PKG_VERSION"))),
+        "{detail}"
     );
-    assert!(
-        text.contains(&format!("client {}", env!("CARGO_PKG_VERSION"))),
-        "{text}"
-    );
-    assert!(text.contains("daemon 9.9.9"), "{text}");
+    assert!(detail.contains("daemon 9.9.9"), "{detail}");
 }
 
 #[tokio::test]
 async fn a_missing_lock_record_leaves_version_unavailable() {
     let dir = tempfile::tempdir().unwrap();
-    let output = run_binary(&["doctor", "--root", dir.path().to_str().unwrap()]).await;
+    let output = run_binary(&["doctor", "--json", "--root", dir.path().to_str().unwrap()]).await;
     assert_eq!(output.status.code(), Some(3));
-    let text = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        text.lines()
-            .any(|line| line.starts_with("unavailable version ")),
-        "{text}"
-    );
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json_check(&json, "version")["status"], "unavailable");
 }
 
 #[tokio::test]
@@ -472,11 +474,8 @@ async fn a_matching_lock_record_reports_version_ok() {
         ),
     )
     .unwrap();
-    let text = run_doctor_text(&daemon).await;
-    assert!(
-        text.lines().any(|line| line.starts_with("ok version ")),
-        "{text}"
-    );
+    let json = run_doctor_json(&daemon).await;
+    assert_eq!(json_check(&json, "version")["status"], "ok");
 }
 
 #[tokio::test]
@@ -484,27 +483,31 @@ async fn an_unparseable_config_names_the_validate_command() {
     let daemon = doctor_daemon(None);
     let root = daemon.root();
     std::fs::write(root.join("config.toml"), "not = [valid").unwrap();
-    let output = run_binary(&["doctor", "--root", root.to_str().unwrap()]).await;
+    let output = run_binary(&["doctor", "--json", "--root", root.to_str().unwrap()]).await;
     assert_eq!(output.status.code(), Some(1));
-    let text = String::from_utf8_lossy(&output.stdout);
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let check = json_check(&json, "config");
+    assert_eq!(check["status"], "fail");
     assert!(
-        text.lines().any(|line| line.starts_with("fail config ")),
-        "{text}"
+        check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("rsia config validate")
     );
-    assert!(text.contains("rsia config validate"), "{text}");
 }
 
 #[tokio::test]
 async fn an_unreachable_socket_names_the_start_command() {
     let dir = tempfile::tempdir().unwrap();
-    let output = run_binary(&["doctor", "--root", dir.path().to_str().unwrap()]).await;
-    let text = String::from_utf8_lossy(&output.stdout);
+    let json = run_doctor_root_json(dir.path()).await;
+    let check = json_check(&json, "socket");
+    assert_eq!(check["status"], "unavailable");
     assert!(
-        text.lines()
-            .any(|line| line.starts_with("unavailable socket ")),
-        "{text}"
+        check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("`rsia daemon start`")
     );
-    assert!(text.contains("`rsia daemon start`"), "{text}");
 }
 
 #[tokio::test]
@@ -514,12 +517,15 @@ async fn a_failed_keychain_entry_names_the_login_command() {
         "consumer": "provider:main",
         "state": "absent"
     })]);
-    let text = run_doctor_text(&daemon).await;
-    let line = text
-        .lines()
-        .find(|line| line.starts_with("warn keychain "))
-        .unwrap_or_else(|| panic!("no warn keychain line: {text}"));
-    assert!(line.contains("rsia provider login"), "{line}");
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "keychain");
+    assert_eq!(check["status"], "warn");
+    assert!(
+        check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("rsia provider login")
+    );
 }
 
 #[cfg(unix)]
@@ -546,13 +552,12 @@ async fn an_unwritable_data_dir_names_the_chmod_repair() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
     }
-    let output = run_binary(&["doctor", "--root", locked.to_str().unwrap()]).await;
-    let text = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        text.lines().any(|line| line.starts_with("fail data_dir ")),
-        "{text}"
-    );
-    assert!(text.contains("chmod u+rwx"), "{text}");
+    let output = run_binary(&["doctor", "--json", "--root", locked.to_str().unwrap()]).await;
+    assert_eq!(output.status.code(), Some(1));
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let check = json_check(&json, "data_dir");
+    assert_eq!(check["status"], "fail");
+    assert!(check["detail"].as_str().unwrap().contains("chmod u+rwx"));
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -563,7 +568,8 @@ async fn an_unwritable_data_dir_names_the_chmod_repair() {
 async fn doctor_output_contains_no_secret_material() {
     let daemon = doctor_daemon(None);
     let root = daemon.root();
-    let output = run_binary(&["doctor", "--root", root.to_str().unwrap()]).await;
+    let output = run_binary(&["doctor", "--json", "--root", root.to_str().unwrap()]).await;
+    assert_eq!(output.status.code(), Some(0));
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(!text.contains("sk-secret-123"));
     assert!(!text.contains("api_key"));
@@ -577,20 +583,8 @@ async fn doctor_reports_the_daemon_view() {
         "consumer": "provider:main",
         "state": "unavailable"
     })]);
-    let text = run_doctor_text(&daemon).await;
-    assert!(!text.contains("main=present"), "{text}");
-    assert!(
-        text.lines()
-            .any(|line| line.starts_with("unavailable keychain ")),
-        "{text}"
-    );
-    assert!(
-        text.lines().any(|line| line.starts_with("ok disk ")),
-        "{text}"
-    );
-    assert!(text.contains("provider:main=unavailable"), "{text}");
-
     let json = run_doctor_json(&daemon).await;
+    assert_eq!(json_check(&json, "disk")["status"], "ok");
     let check = json_check(&json, "keychain");
     assert_eq!(check["status"], "unavailable");
     assert!(
@@ -663,12 +657,6 @@ async fn secrets_names_only_store_entries() {
     let detail = check["detail"].as_str().unwrap();
     assert!(detail.contains("provider:a=present"), "{detail}");
     assert!(!detail.contains("provider:b"), "{detail}");
-
-    let text = run_doctor_text(&daemon).await;
-    assert!(
-        text.lines().any(|line| line.starts_with("ok secrets ")),
-        "{text}"
-    );
 }
 
 #[tokio::test]
@@ -691,12 +679,6 @@ async fn secrets_warns_for_an_absent_store_entry() {
     let detail = check["detail"].as_str().unwrap();
     assert!(detail.contains("provider:a=absent"), "{detail}");
     assert!(!detail.contains("provider:b"), "{detail}");
-
-    let text = run_doctor_text(&daemon).await;
-    assert!(
-        text.lines().any(|line| line.starts_with("warn secrets ")),
-        "{text}"
-    );
 }
 
 #[tokio::test]
@@ -730,19 +712,6 @@ fn mcp_server(name: &str, state: &str, tool_count: usize) -> Value {
     json!({"name": name, "state": state, "tool_count": tool_count})
 }
 
-/// Run the binary in text mode and return stdout.
-async fn run_doctor_text(daemon: &RunningDaemon) -> String {
-    let root = daemon.root();
-    let output = run_binary(&["doctor", "--root", root.to_str().unwrap()]).await;
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
 /// Run the binary in JSON mode and return the parsed envelope.
 async fn run_doctor_json(daemon: &RunningDaemon) -> Value {
     let root = daemon.root();
@@ -756,19 +725,6 @@ async fn run_doctor_json(daemon: &RunningDaemon) -> Value {
     serde_json::from_slice(&output.stdout).expect("json stdout")
 }
 
-/// The detail of the text line whose second field is `name`.
-fn text_detail(stdout: &str, name: &str) -> String {
-    stdout
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.split_whitespace();
-            let _status = fields.next()?;
-            let field = fields.next()?;
-            (field == name).then(|| fields.collect::<Vec<_>>().join(" "))
-        })
-        .unwrap_or_else(|| panic!("no text line for {name}: {stdout}"))
-}
-
 /// The JSON check object named `name`.
 fn json_check<'a>(json: &'a Value, name: &str) -> &'a Value {
     json["data"]["checks"]
@@ -779,16 +735,244 @@ fn json_check<'a>(json: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing check {name}: {json}"))
 }
 
+/// Parse and validate one text report without trimming its detail.
+fn text_rows(stdout: &str, plain: bool) -> Vec<(String, String, String)> {
+    let mut rows = Vec::new();
+    let mut group_index = None;
+    let mut groups_seen = [false; 3];
+    for line in stdout.lines() {
+        if plain && !line.starts_with("  ") {
+            assert!(!line.starts_with("Summary:"), "{stdout}");
+            assert!(
+                !["Storage", "Security & Credentials", "Daemon & Runtime"].contains(&line),
+                "{stdout}"
+            );
+        }
+        if !plain {
+            if line.is_empty() || line.starts_with("Summary:") {
+                continue;
+            }
+            if let Some(index) = ["Storage", "Security & Credentials", "Daemon & Runtime"]
+                .iter()
+                .position(|title| *title == line)
+            {
+                assert!(
+                    group_index.is_none_or(|previous| previous < index),
+                    "{stdout}"
+                );
+                assert!(!groups_seen[index], "{stdout}");
+                group_index = Some(index);
+                groups_seen[index] = true;
+                continue;
+            }
+        }
+        if plain {
+            let fields: Vec<_> = line.splitn(3, ' ').collect();
+            assert_eq!(fields.len(), 3, "{line:?}");
+            rows.push((
+                fields[0].to_owned(),
+                fields[1].to_owned(),
+                fields[2].to_owned(),
+            ));
+        } else {
+            assert!(line.starts_with("  "), "unexpected report line: {line:?}");
+            assert!(group_index.is_some(), "{stdout}");
+            assert_eq!(line.as_bytes()[13], b' ', "{line:?}");
+            assert_eq!(line.as_bytes()[42], b' ', "{line:?}");
+            let status = line[2..13].trim_end();
+            let name = line[14..43].trim_end();
+            assert!(
+                ["ok", "warn", "fail", "unavailable"].contains(&status),
+                "{line:?}"
+            );
+            rows.push((status.to_owned(), name.to_owned(), line[43..].to_owned()));
+        }
+    }
+    if !plain && !rows.is_empty() {
+        assert_eq!(groups_seen, [true; 3], "{stdout}");
+    }
+    rows
+}
+
+/// Compare mode data without assuming that the shared volume's free space is stable.
+fn assert_mode_rows(checks: &Value, stdout: &str, plain: bool) {
+    let rows = text_rows(stdout, plain);
+    let checks = checks.as_array().unwrap();
+    assert_eq!(rows.len(), checks.len());
+    for check in checks {
+        let name = check["name"].as_str().unwrap();
+        let row = rows.iter().find(|row| row.1 == name).unwrap();
+        assert_eq!(row.0, check["status"].as_str().unwrap());
+        if name == "disk" {
+            let free = row
+                .2
+                .strip_suffix(" MiB free")
+                .and_then(|mib| mib.parse::<u64>().ok());
+            assert!(free.is_some(), "{row:?}");
+        } else {
+            assert_eq!(row.2, check["detail"].as_str().unwrap());
+        }
+    }
+    if !plain {
+        let counts: Vec<_> = ["ok", "warn", "fail", "unavailable"]
+            .into_iter()
+            .map(|status| rows.iter().filter(|row| row.0 == status).count())
+            .collect();
+        let expected_summary = format!(
+            "Summary: {} ok, {} warn, {} fail, {} unavailable",
+            counts[0], counts[1], counts[2], counts[3]
+        );
+        assert_eq!(stdout.lines().last(), Some(expected_summary.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn default_and_plain_modes_have_their_own_formats() {
+    let daemon = doctor_daemon(None);
+    let root = daemon.root();
+    let default = run_binary(&["doctor", "--root", root.to_str().unwrap()]).await;
+    let plain = run_binary(&["doctor", "--plain", "--root", root.to_str().unwrap()]).await;
+    assert_eq!(default.status.code(), Some(0));
+    assert_eq!(plain.status.code(), Some(0));
+    let default = String::from_utf8(default.stdout).unwrap();
+    let plain = String::from_utf8(plain.stdout).unwrap();
+    let json = run_doctor_json(&daemon).await;
+    assert_mode_rows(&json["data"]["checks"], &default, false);
+    assert_mode_rows(&json["data"]["checks"], &plain, true);
+    assert!(!default.contains('\u{1b}'));
+}
+
+#[tokio::test]
+async fn default_formatting_preserves_exit_codes() {
+    for missing in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = if missing {
+            dir.path().join("missing")
+        } else {
+            dir.path().to_path_buf()
+        };
+        let output = run_binary(&["doctor", "--root", root.to_str().unwrap()]).await;
+        assert_eq!(output.status.code(), Some(if missing { 1 } else { 3 }));
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.lines().last().unwrap().starts_with("Summary: "));
+        let rows = text_rows(&text, false);
+        if missing {
+            assert!(rows.iter().any(|row| row.0 == "fail"));
+        } else {
+            assert!(
+                rows.iter()
+                    .any(|row| row.1 == "socket" && row.0 == "unavailable")
+            );
+        }
+    }
+    let daemon = doctor_daemon(None);
+    let output = run_binary(&["doctor", "--root", daemon.root().to_str().unwrap()]).await;
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .starts_with("Summary: ")
+    );
+}
+
+#[test]
+fn mode_comparison_allows_only_dynamic_disk_free_space() {
+    let checks = json!([
+        {"name": "disk", "status": "ok", "detail": "1 MiB free"},
+        {"name": "config", "status": "ok", "detail": "readable"},
+        {"name": "socket", "status": "ok", "detail": "reachable"}
+    ]);
+    let default = "Storage\n  ok          disk                         1 MiB free\n\n\
+        Security & Credentials\n  ok          config                       readable\n\n\
+        Daemon & Runtime\n  ok          socket                       reachable\n\n\
+        Summary: 3 ok, 0 warn, 0 fail, 0 unavailable\n";
+    let verbose = default.replace("1 MiB free", "2 MiB free");
+    assert_mode_rows(&checks, default, false);
+    assert_mode_rows(&checks, &verbose, false);
+}
+
+#[test]
+#[should_panic(expected = "assertion `left == right` failed")]
+fn mode_comparison_rejects_changed_non_disk_detail() {
+    let checks = json!([
+        {"name": "disk", "status": "ok", "detail": "1 MiB free"},
+        {"name": "config", "status": "ok", "detail": "readable"},
+        {"name": "socket", "status": "ok", "detail": "reachable"}
+    ]);
+    let report = "Storage\n  ok          disk                         1 MiB free\n\n\
+        Security & Credentials\n  ok          config                       not readable\n\n\
+        Daemon & Runtime\n  ok          socket                       reachable\n\n\
+        Summary: 3 ok, 0 warn, 0 fail, 0 unavailable\n";
+    assert_mode_rows(&checks, report, false);
+}
+
+#[tokio::test]
+async fn mode_dispatch_preserves_json_quiet_and_verbose_stdout() {
+    let daemon = doctor_daemon(None);
+    let root = daemon.root();
+    let default = run_binary(&["doctor", "--root", root.to_str().unwrap()]).await;
+    let verbose = run_binary(&["doctor", "--verbose", "--root", root.to_str().unwrap()]).await;
+    assert_eq!(default.status.code(), Some(0));
+    assert_eq!(verbose.status.code(), Some(0));
+    let default_checks = run_doctor_json(&daemon).await;
+    let verbose_checks = run_doctor_json(&daemon).await;
+    assert_mode_rows(
+        &default_checks["data"]["checks"],
+        &String::from_utf8(default.stdout).unwrap(),
+        false,
+    );
+    assert_mode_rows(
+        &verbose_checks["data"]["checks"],
+        &String::from_utf8(verbose.stdout).unwrap(),
+        false,
+    );
+    for args in [
+        vec!["doctor", "--json"],
+        vec!["doctor", "--json", "--quiet"],
+    ] {
+        let output =
+            run_binary(&[args.as_slice(), &["--root", root.to_str().unwrap()]].concat()).await;
+        assert_eq!(output.status.code(), Some(0));
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["schema_version"], 1);
+        assert!(json["data"]["checks"].is_array());
+    }
+    for args in [
+        vec!["doctor", "--quiet"],
+        vec!["doctor", "--quiet", "--verbose"],
+    ] {
+        let output =
+            run_binary(&[args.as_slice(), &["--root", root.to_str().unwrap()]].concat()).await;
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn plain_and_json_remain_mutually_exclusive() {
+    let output = run_binary(&["doctor", "--plain", "--json"]).await;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+}
+
+#[tokio::test]
+async fn text_preserves_safe_detail_in_cli_report() {
+    let daemon = doctor_daemon(None);
+    let output = run_binary(&["doctor", "--root", daemon.root().to_str().unwrap()]).await;
+    assert_eq!(output.status.code(), Some(0));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains("sk-secret-123"));
+    assert!(!text.contains("api_key"));
+    assert!(!text.contains("sk-"));
+    assert!(!text.contains('\u{1b}'));
+}
+
 #[tokio::test]
 async fn mcp_is_not_configured_when_security_status_omits_it() {
     let daemon = doctor_daemon(None);
-    let text = run_doctor_text(&daemon).await;
-    assert_eq!(text_detail(&text, "mcp"), "not configured");
-    assert!(
-        text.lines()
-            .any(|line| line.starts_with("unavailable mcp ")),
-        "{text}"
-    );
     let json = run_doctor_json(&daemon).await;
     let check = json_check(&json, "mcp");
     assert_eq!(check["status"], "unavailable");
@@ -835,12 +1019,6 @@ async fn mcp_failed_and_unavailable_servers_warn_without_failing() {
         mcp_server("github", "failed", 0),
         mcp_server("npm", "unavailable", 7),
     ])));
-    let text = run_doctor_text(&daemon).await;
-    assert_eq!(text_detail(&text, "mcp"), "github:failed,npm:unavailable");
-    assert!(
-        text.lines().any(|line| line.starts_with("warn mcp ")),
-        "{text}"
-    );
     let json = run_doctor_json(&daemon).await;
     let check = json_check(&json, "mcp");
     assert_eq!(check["status"], "warn");
@@ -851,8 +1029,6 @@ async fn mcp_failed_and_unavailable_servers_warn_without_failing() {
 #[tokio::test]
 async fn mcp_starting_server_is_unavailable() {
     let daemon = doctor_daemon(Some(json!([mcp_server("github", "starting", 0)])));
-    let text = run_doctor_text(&daemon).await;
-    assert_eq!(text_detail(&text, "mcp"), "starting: github");
     let json = run_doctor_json(&daemon).await;
     let check = json_check(&json, "mcp");
     assert_eq!(check["status"], "unavailable");
@@ -865,8 +1041,6 @@ async fn mcp_all_disabled_is_unavailable_not_ok() {
         mcp_server("github", "disabled", 0),
         mcp_server("npm", "disabled", 0),
     ])));
-    let text = run_doctor_text(&daemon).await;
-    assert_eq!(text_detail(&text, "mcp"), "all disabled");
     let json = run_doctor_json(&daemon).await;
     let check = json_check(&json, "mcp");
     assert_eq!(check["status"], "unavailable");
@@ -879,8 +1053,6 @@ async fn mcp_ready_servers_report_counts() {
         mcp_server("github", "ready", 2),
         mcp_server("npm", "ready", 3),
     ])));
-    let text = run_doctor_text(&daemon).await;
-    assert_eq!(text_detail(&text, "mcp"), "2 servers, 5 tools");
     let json = run_doctor_json(&daemon).await;
     let check = json_check(&json, "mcp");
     assert_eq!(check["status"], "ok");
@@ -896,8 +1068,6 @@ async fn mcp_failures_win_over_starting_and_details_truncate() {
         mcp_server("d", "failed", 0),
         mcp_server("e", "starting", 0),
     ])));
-    let text = run_doctor_text(&daemon).await;
-    assert_eq!(text_detail(&text, "mcp"), "a:failed,b:failed,c:failed,+1");
     let json = run_doctor_json(&daemon).await;
     let check = json_check(&json, "mcp");
     assert_eq!(check["status"], "warn");
@@ -907,15 +1077,6 @@ async fn mcp_failures_win_over_starting_and_details_truncate() {
 #[tokio::test]
 async fn doctor_warns_and_names_the_login_command_for_auth_required_servers() {
     let daemon = doctor_daemon(Some(json!([mcp_server("github", "auth_required", 0)])));
-    let text = run_doctor_text(&daemon).await;
-    assert_eq!(
-        text_detail(&text, "mcp"),
-        "login required: github (rsia mcp login github)"
-    );
-    assert!(
-        text.lines().any(|line| line.starts_with("warn mcp ")),
-        "{text}"
-    );
     let json = run_doctor_json(&daemon).await;
     let check = json_check(&json, "mcp");
     assert_eq!(check["status"], "warn");
@@ -931,8 +1092,6 @@ async fn mcp_failures_win_over_auth_required() {
         mcp_server("npm", "failed", 0),
         mcp_server("github", "auth_required", 0),
     ])));
-    let text = run_doctor_text(&daemon).await;
-    assert_eq!(text_detail(&text, "mcp"), "npm:failed");
     let json = run_doctor_json(&daemon).await;
     let check = json_check(&json, "mcp");
     assert_eq!(check["status"], "warn");
@@ -949,8 +1108,6 @@ async fn mcp_auth_required_details_truncate() {
     ])));
     let detail =
         "login required: a (rsia mcp login a),b (rsia mcp login b),c (rsia mcp login c),+1";
-    let text = run_doctor_text(&daemon).await;
-    assert_eq!(text_detail(&text, "mcp"), detail);
     let json = run_doctor_json(&daemon).await;
     let check = json_check(&json, "mcp");
     assert_eq!(check["status"], "warn");
@@ -965,8 +1122,6 @@ async fn mcp_starting_details_truncate() {
         mcp_server("c", "starting", 0),
         mcp_server("d", "starting", 0),
     ])));
-    let text = run_doctor_text(&daemon).await;
-    assert_eq!(text_detail(&text, "mcp"), "starting: a, b, c, +1");
     let json = run_doctor_json(&daemon).await;
     let check = json_check(&json, "mcp");
     assert_eq!(check["status"], "unavailable");
@@ -1520,18 +1675,14 @@ max_security_profile = \"workspace-write\"
 ",
     )
     .unwrap();
-    let text = run_doctor_text(&daemon).await;
-    let line = text
-        .lines()
-        .find(|line| line.starts_with("ok security "))
-        .unwrap_or_else(|| panic!("no ok security line: {text}"));
-    assert!(
-        line.contains(
-            "profile=read-only max=workspace-write approval=ask sandbox=bubblewrap egress=deny"
-        ),
-        "{line}"
-    );
-    assert!(line.contains("credentials=unavailable"), "{line}");
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "security");
+    assert_eq!(check["status"], "ok");
+    let detail = check["detail"].as_str().unwrap();
+    assert!(detail.contains(
+        "profile=read-only max=workspace-write approval=ask sandbox=bubblewrap egress=deny"
+    ));
+    assert!(detail.contains("credentials=unavailable"), "{detail}");
 }
 
 #[tokio::test]
@@ -1548,17 +1699,12 @@ max_security_profile = \"danger-full-access\"
 ",
     )
     .unwrap();
-    let text = run_doctor_text(&daemon).await;
-    let line = text
-        .lines()
-        .find(|line| line.starts_with("warn security "))
-        .unwrap_or_else(|| panic!("no warn security line: {text}"));
-    assert!(
-        line.contains(
-            "relaxed: agents.scout.max_security_profile=danger-full-access allows local sessions to request danger-full-access; set agents.scout.max_security_profile=\"workspace-write\" to narrow"
-        ),
-        "{line}"
-    );
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "security");
+    assert_eq!(check["status"], "warn");
+    assert!(check["detail"].as_str().unwrap().contains(
+        "relaxed: agents.scout.max_security_profile=danger-full-access allows local sessions to request danger-full-access; set agents.scout.max_security_profile=\"workspace-write\" to narrow"
+    ));
 }
 
 #[tokio::test]
@@ -1578,17 +1724,12 @@ workspace_write = \"ask\"
 ",
     )
     .unwrap();
-    let text = run_doctor_text(&daemon).await;
-    let line = text
-        .lines()
-        .find(|line| line.starts_with("warn security "))
-        .unwrap_or_else(|| panic!("no warn security line: {text}"));
-    assert!(
-        line.contains(
-            "conflict: permissions.workspace_write=ask never prompts under danger-full-access (approval=never); remove permissions.workspace_write"
-        ),
-        "{line}"
-    );
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "security");
+    assert_eq!(check["status"], "warn");
+    assert!(check["detail"].as_str().unwrap().contains(
+        "conflict: permissions.workspace_write=ask never prompts under danger-full-access (approval=never); remove permissions.workspace_write"
+    ));
 }
 
 #[tokio::test]
@@ -1599,14 +1740,13 @@ async fn doctor_does_not_warn_about_allow_egress_or_a_normal_profile() {
         "[permissions]\nworkspace_write = \"ask\"\n",
     )
     .unwrap();
-    let text = run_doctor_text(&daemon).await;
-    let line = text
-        .lines()
-        .find(|line| line.starts_with("ok security "))
-        .unwrap_or_else(|| panic!("no ok security line: {text}"));
-    assert!(!line.contains("relaxed:"), "{line}");
-    assert!(!line.contains("conflict:"), "{line}");
-    assert!(line.contains("egress=allow"), "{line}");
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "security");
+    assert_eq!(check["status"], "ok");
+    let detail = check["detail"].as_str().unwrap();
+    assert!(!detail.contains("relaxed:"), "{detail}");
+    assert!(!detail.contains("conflict:"), "{detail}");
+    assert!(detail.contains("egress=allow"), "{detail}");
 }
 
 #[tokio::test]
@@ -1623,15 +1763,20 @@ security_profile = \"read-only\"
 ",
     )
     .unwrap();
-    let output = run_binary(&["doctor", "--root", dir.path().to_str().unwrap()]).await;
+    let output = run_binary(&["doctor", "--json", "--root", dir.path().to_str().unwrap()]).await;
     assert_eq!(output.status.code(), Some(3));
-    let text = String::from_utf8_lossy(&output.stdout);
-    let line = text
-        .lines()
-        .find(|line| line.starts_with("unavailable security "))
-        .unwrap_or_else(|| panic!("no unavailable security line: {text}"));
-    assert!(line.contains("profile=read-only max=read-only"), "{line}");
-    assert!(line.contains("sandbox=unknown egress=unknown"), "{line}");
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let check = json_check(&json, "security");
+    assert_eq!(check["status"], "unavailable");
+    let detail = check["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("profile=read-only max=read-only"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("sandbox=unknown egress=unknown"),
+        "{detail}"
+    );
 }
 
 #[tokio::test]
