@@ -49,8 +49,10 @@ const MINIMAL_PRESET: &str = "01JCE7Y8Z6QK4M2N8V3T5B9X21";
 struct Behavior {
     /// `config.apply` reports that a restart is required.
     restart_required: bool,
-    /// `credential.put` answers `unsupported`, as a headless keychain would.
+    /// `credential.put` answers `unsupported`.
     put_unsupported: bool,
+    /// Other backend states the daemon reports on a write.
+    put_state: Option<&'static str>,
 }
 
 struct Output {
@@ -202,6 +204,13 @@ fn fixture_with(behavior: Behavior) -> Fixture {
                 code: rsia_protocol::ErrorCode::InternalError,
                 message: "the secret backend is unsupported".into(),
                 data: json!({ "secret_ref": secret_ref, "state": "unsupported" }),
+            };
+        }
+        if let Some(state) = behavior.put_state {
+            return Reply::ErrorData {
+                code: rsia_protocol::ErrorCode::Forbidden,
+                message: format!("the secret backend is {state}"),
+                data: json!({ "secret_ref": secret_ref, "state": state }),
             };
         }
         let mut table = put_credentials.lock().expect("credential table");
@@ -842,26 +851,70 @@ async fn the_preset_flag_is_written_into_the_agent_table() {
 }
 
 #[tokio::test]
-async fn interactive_init_writes_the_keychain_reference_through_the_daemon() {
+async fn init_defaults_to_the_encrypted_store() {
     let fx = fixture();
     let options = interactive_options(fx.project(), None);
     // One answer stores the secret, the next accepts the bindings update.
     let mut prompter = ScriptedPrompter::new(&[], &[true, true], &[TYPED_VALUE]);
+    let capture = tempfile::tempdir().expect("capture dir");
+    let captured = capture.path().join("stdio.txt");
 
-    let report = run_runner(&fx, &options, &mut prompter)
+    let report = capture_stdio(&captured, run_runner(&fx, &options, &mut prompter))
         .await
         .expect("run init");
 
-    // The write is one daemon request behind the default keychain reference.
+    // The default reference is written once through the daemon.
     let puts = fx.daemon.requests_named("credential.put");
     assert_eq!(puts.len(), 1, "exactly one credential.put");
-    assert_eq!(puts[0].params["secret_ref"], "keychain:moonshot");
+    assert_eq!(puts[0].params["secret_ref"], STORE_REF);
     assert_eq!(puts[0].params["value"], TYPED_VALUE);
     // The reference reaches the config; the value never does.
+    assert!(
+        fx.config()
+            .contains("secret_ref = \"store:providers/moonshot\"")
+    );
+    assert!(!fx.config().contains(TYPED_VALUE));
+    assert_eq!(report.secret, SecretLine::Present);
+    assert_eq!(report.result, Outcome::Ready);
+    let stdio = std::fs::read_to_string(captured).expect("captured stdio");
+    assert!(
+        stdio.contains("secret_ref store:providers/moonshot"),
+        "{stdio}"
+    );
+    assert!(!stdio.contains(TYPED_VALUE), "{stdio}");
+}
+
+#[tokio::test]
+async fn init_secret_ref_can_select_the_keychain() {
+    let fx = fixture();
+    fx.declare("keychain:moonshot", "present");
+    let options = interactive_options(fx.project(), Some("keychain:moonshot"));
+    let mut prompter = ScriptedPrompter::new(&[], &[true], &[]);
+    let report = run_runner(&fx, &options, &mut prompter)
+        .await
+        .expect("run init");
+    assert!(fx.daemon.requests_named("credential.put").is_empty());
     assert!(fx.config().contains("secret_ref = \"keychain:moonshot\""));
     assert!(!fx.config().contains(TYPED_VALUE));
     assert_eq!(report.secret, SecretLine::Present);
     assert_eq!(report.result, Outcome::Ready);
+}
+
+#[tokio::test]
+async fn init_secret_ref_can_write_a_missing_keychain() {
+    let fx = fixture();
+    let options = interactive_options(fx.project(), Some("keychain:moonshot"));
+    let mut prompter = ScriptedPrompter::new(&[], &[true], &[TYPED_VALUE]);
+    let report = run_runner(&fx, &options, &mut prompter)
+        .await
+        .expect("run init");
+    let puts = fx.daemon.requests_named("credential.put");
+    assert_eq!(puts.len(), 1);
+    assert_eq!(puts[0].params["secret_ref"], "keychain:moonshot");
+    assert_eq!(puts[0].params["value"], TYPED_VALUE);
+    assert!(fx.config().contains("secret_ref = \"keychain:moonshot\""));
+    assert!(!fx.config().contains(TYPED_VALUE));
+    assert_eq!(report.secret, SecretLine::Present);
 }
 
 #[tokio::test]
@@ -894,7 +947,7 @@ async fn an_unsupported_keychain_write_exits_three_and_names_the_store() {
         put_unsupported: true,
         ..Behavior::default()
     });
-    let options = interactive_options(fx.project(), None);
+    let options = interactive_options(fx.project(), Some("keychain:moonshot"));
     let mut prompter = ScriptedPrompter::new(&[], &[true], &[TYPED_VALUE]);
 
     let error = run_runner(&fx, &options, &mut prompter)
@@ -921,6 +974,119 @@ async fn an_unsupported_keychain_write_exits_three_and_names_the_store() {
 }
 
 #[tokio::test]
+async fn a_store_failure_does_not_fall_back_to_the_keychain() {
+    let fx = fixture_with(Behavior {
+        put_unsupported: true,
+        ..Behavior::default()
+    });
+    let options = interactive_options(fx.project(), None);
+    let mut prompter = ScriptedPrompter::new(&[], &[true], &[TYPED_VALUE]);
+    let error = run_runner(&fx, &options, &mut prompter)
+        .await
+        .expect_err("store failure");
+    assert_eq!(error.exit_code(), 3, "{error}");
+    let message = error.display_message();
+    assert!(
+        message.contains("--secret-ref keychain:moonshot"),
+        "{message}"
+    );
+    assert!(!message.contains(TYPED_VALUE));
+    let puts = fx.daemon.requests_named("credential.put");
+    assert_eq!(puts.len(), 1);
+    assert_eq!(puts[0].params["secret_ref"], STORE_REF);
+    assert!(fx.daemon.requests_named("config.apply").is_empty());
+    assert!(!fx.root().join("config.toml").exists());
+    assert!(!fx.root().join("secrets").exists());
+}
+
+#[tokio::test]
+async fn a_denied_init_backend_does_not_fall_back() {
+    a_backend_failure_does_not_fall_back("denied", 4).await;
+}
+
+#[tokio::test]
+async fn an_unavailable_init_backend_does_not_fall_back() {
+    a_backend_failure_does_not_fall_back("unavailable", 3).await;
+}
+
+async fn a_backend_failure_does_not_fall_back(state: &'static str, exit: u8) {
+    for (source, other) in [
+        (STORE_REF, "keychain:moonshot"),
+        ("keychain:moonshot", STORE_REF),
+    ] {
+        let fx = fixture_with(Behavior {
+            put_state: Some(state),
+            ..Behavior::default()
+        });
+        let options = interactive_options(fx.project(), Some(source));
+        let mut prompter = ScriptedPrompter::new(&[], &[true], &[TYPED_VALUE]);
+        let error = run_runner(&fx, &options, &mut prompter)
+            .await
+            .expect_err("backend failure");
+        assert_eq!(error.exit_code(), exit, "{error}");
+        let message = error.display_message();
+        let expected_state = if state == "unavailable" {
+            "secret backend unavailable".to_owned()
+        } else {
+            format!("the secret backend is {state}")
+        };
+        assert!(message.contains(&expected_state), "{message}");
+        assert!(
+            message.contains(&format!("--secret-ref {other}")),
+            "{message}"
+        );
+        assert!(!message.contains(TYPED_VALUE));
+        let puts = fx.daemon.requests_named("credential.put");
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].params["secret_ref"], source);
+        assert!(fx.daemon.requests_named("config.apply").is_empty());
+        assert!(!fx.root().join("config.toml").exists());
+        assert!(!fx.root().join("secrets").exists());
+    }
+}
+
+#[tokio::test]
+async fn init_declining_the_store_prompt_writes_nothing() {
+    let fx = fixture();
+    let options = interactive_options(fx.project(), None);
+    let mut prompter = ScriptedPrompter::new(&[], &[false, true], &[]);
+    let capture = tempfile::tempdir().expect("capture dir");
+    let captured = capture.path().join("stdio.txt");
+    let report = capture_stdio(&captured, run_runner(&fx, &options, &mut prompter))
+        .await
+        .expect("decline secret");
+    assert_eq!(report.secret, SecretLine::Unverified);
+    assert_eq!(report.result, Outcome::Partial);
+    assert!(fx.daemon.requests_named("credential.put").is_empty());
+    assert!(fx.daemon.requests_named("config.apply").is_empty());
+    assert!(!fx.root().join("secrets").exists());
+    let stdio = std::fs::read_to_string(captured).expect("captured stdio");
+    assert!(
+        stdio.contains("write it later with rsia provider add moonshot"),
+        "{stdio}"
+    );
+    assert!(!stdio.contains("--store"));
+    assert!(!stdio.contains(TYPED_VALUE));
+}
+
+#[tokio::test]
+async fn init_cancelling_the_secret_prompt_writes_nothing() {
+    for answers in [&[][..], &[true][..]] {
+        let fx = fixture();
+        let options = interactive_options(fx.project(), None);
+        let mut prompter = ScriptedPrompter::new(&[], answers, &[]);
+        let error = run_runner(&fx, &options, &mut prompter)
+            .await
+            .expect_err("cancelled prompt");
+        assert_eq!(error.exit_code(), 130, "{error}");
+        assert!(fx.daemon.requests_named("credential.put").is_empty());
+        assert!(fx.daemon.requests_named("config.apply").is_empty());
+        assert!(!fx.root().join("config.toml").exists());
+        assert!(!fx.root().join("secrets").exists());
+    }
+}
+
+#[tokio::test]
 async fn no_output_contains_the_secret_value() {
     let fx = fixture();
     let options = interactive_options(fx.project(), None);
@@ -944,6 +1110,50 @@ async fn no_output_contains_the_secret_value() {
         "the capture must see the Runner's own output"
     );
     assert!(!stdio.contains(TYPED_VALUE), "{stdio}");
+    assert!(
+        prompter
+            .transcript()
+            .iter()
+            .any(|line| line.contains("store the API key for moonshot now? [y/N]"))
+    );
+    assert!(
+        fx.config()
+            .contains("secret_ref = \"store:providers/moonshot\"")
+    );
+
+    let decline_fx = fixture();
+    let options = interactive_options(decline_fx.project(), None);
+    let mut prompter = ScriptedPrompter::new(&[], &[false, true], &[]);
+    let report = capture_stdio(&captured, run_runner(&decline_fx, &options, &mut prompter))
+        .await
+        .expect("decline secret");
+    assert_eq!(report.secret, SecretLine::Unverified);
+    let stdio = std::fs::read_to_string(&captured).expect("captured stdio");
+    assert!(!stdio.contains(TYPED_VALUE));
+    assert!(
+        decline_fx
+            .daemon
+            .requests_named("credential.put")
+            .is_empty()
+    );
+    let denial_fx = fixture_with(Behavior {
+        put_state: Some("denied"),
+        ..Behavior::default()
+    });
+    let options = interactive_options(denial_fx.project(), Some("keychain:moonshot"));
+    let mut prompter = ScriptedPrompter::new(&[], &[true], &[TYPED_VALUE]);
+    let error = capture_stdio(&captured, run_runner(&denial_fx, &options, &mut prompter))
+        .await
+        .expect_err("denied backend");
+    assert_eq!(error.exit_code(), 4);
+    let message = error.display_message();
+    assert!(
+        message.contains("--secret-ref store:providers/moonshot"),
+        "{message}"
+    );
+    assert!(!message.contains(TYPED_VALUE));
+    assert!(denial_fx.daemon.requests_named("config.apply").is_empty());
+    assert!(!denial_fx.root().join("secrets").exists());
     assert!(!fx.config().contains(TYPED_VALUE), "{}", fx.config());
 }
 

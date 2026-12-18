@@ -172,11 +172,13 @@ pub(crate) fn validate(command: &Command) -> Result<(), UsageError> {
                 from_env,
                 no_secret,
                 store,
+                keychain,
                 set_default,
                 ..
             } => {
                 let _ = flag_once(*no_secret, "--no-secret")?;
                 let _ = flag_once(*store, "--store")?;
+                let _ = flag_once(*keychain, "--keychain")?;
                 let _ = flag_once(*set_default, "--set-default")?;
                 let mut group = 0_usize;
                 if api_key.is_some() {
@@ -193,9 +195,14 @@ pub(crate) fn validate(command: &Command) -> Result<(), UsageError> {
                         "usage: --api-key, --from-env, and --no-secret are mutually exclusive",
                     ));
                 }
-                if *store > 0 && api_key.is_none() && from_env.is_none() {
+                if *store > 0 && *keychain > 0 {
                     return Err(UsageError::new(
-                        "usage: --store requires --api-key or --from-env",
+                        "usage: --store and --keychain are mutually exclusive",
+                    ));
+                }
+                if (*store > 0 || *keychain > 0) && api_key.is_none() && from_env.is_none() {
+                    return Err(UsageError::new(
+                        "usage: --store and --keychain require --api-key or --from-env",
                     ));
                 }
                 reject_ndjson(connection)

@@ -35,7 +35,7 @@ async fn personal_text_preserves_binding_note_and_next_steps() {
     assert_eq!(
         stdout(&out),
         format!(
-            "agent article\nworkspace article\npersonal yes (workspace_mode fixed)\nbot article disabled\nconfig {}\nnote channels.feishu.enabled is false; enable it too\nnext:\n  1. set [channels.feishu.article].app_id\n  2. set [channels.feishu.article].app_secret_ref (default keychain:channel-feishu-article)\n  3. set [channels.feishu.article].enabled = true\n  4. run: rsia config apply\n",
+            "agent article\nworkspace article\npersonal yes (workspace_mode fixed)\nbot article disabled\nconfig {}\nnote channels.feishu.enabled is false; enable it too\nnext:\n  1. set [channels.feishu.article].app_id\n  2. set [channels.feishu.article].app_secret_ref (default store:channels/feishu/article)\n  3. set [channels.feishu.article].enabled = true\n  4. run: rsia config apply\n",
             std::path::absolute(fx.config_path()).unwrap().display()
         )
     );

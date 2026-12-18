@@ -15,22 +15,21 @@ use crate::commands::credential;
 
 /// The source a run without `--secret-ref` picks.
 ///
-/// The encrypted store stays reachable only through an explicit
-/// `--secret-ref store:...`; a daemon that cannot serve the keychain answers
-/// `unsupported` and the user reruns with that reference. The CLI never probes
-/// the backend and never switches to it on failure.
+/// The encrypted store is the default; the keychain stays reachable through an
+/// explicit `--secret-ref keychain:<provider_id>`. The CLI never probes a
+/// backend and never switches to the other one on failure.
 #[must_use]
 pub fn default_source(provider_id: &str) -> SecretSource {
-    SecretSource::Keychain {
-        provider_id: provider_id.to_owned(),
+    SecretSource::Store {
+        entry_id: format!("providers/{provider_id}"),
     }
 }
 
 /// Stores `value` behind `source` through the daemon.
 ///
 /// A put failure is a step failure: nothing is skipped and no local backend is
-/// tried. When the daemon reports `unsupported`, the error names the `store:`
-/// reference that would work on this host.
+/// tried. When the daemon reports `unsupported`, `denied`, or unavailable,
+/// the error names the other backend's reference for the same provider.
 ///
 /// # Errors
 ///
@@ -44,7 +43,7 @@ pub(crate) async fn put(
 ) -> Result<(), CliError> {
     let view = credential::put_on(client, &source.ref_string(), value)
         .await
-        .map_err(|error| unsupported_route(error, source))?;
+        .map_err(|error| failure_route(error, source))?;
     if view.state == CredentialStateView::Present {
         return Ok(());
     }
@@ -58,46 +57,58 @@ pub(crate) async fn put(
 
 /// The rerun hint that replaces `source` on a daemon that cannot serve it.
 ///
-/// Only a `keychain:` source is pointed at the store; a `store:` source that
-/// the daemon cannot serve has no second managed backend to offer, and the
-/// generic form covers a run whose provider id is not known yet.
+/// A `keychain:` source names the store reference that would work, and a
+/// `store:` entry in the provider namespace names the keychain counterpart.
+/// Any other entry (an empty id, a non-provider namespace, or an unknown
+/// scheme) has no single counterpart reference, so the generic form covers it.
 fn rerun_hint(source: &SecretSource) -> String {
     match source {
         SecretSource::Keychain { provider_id } if !provider_id.is_empty() => {
             format!("rerun with --secret-ref store:providers/{provider_id}")
         }
-        SecretSource::Keychain { .. } | SecretSource::Store { .. } => {
-            "rerun with --secret-ref <managed-ref>".to_string()
-        }
+        SecretSource::Store { entry_id } => entry_id
+            .strip_prefix("providers/")
+            .filter(|provider_id| !provider_id.is_empty())
+            .map_or_else(
+                || "rerun with --secret-ref <managed-ref>".to_string(),
+                |provider_id| format!("rerun with --secret-ref keychain:{provider_id}"),
+            ),
+        SecretSource::Keychain { .. } => "rerun with --secret-ref <managed-ref>".to_string(),
     }
 }
 
-/// Append the store route to a daemon `unsupported` answer.
+/// Append the other backend's route for unsupported, denied, or unavailable
+/// backend failures without changing the failure's exit code.
 ///
-/// Every other failure keeps the daemon's own wording: a denied or unavailable
-/// keychain wants authorization or a backend fix, not a different reference.
-fn unsupported_route(error: CliError, source: &SecretSource) -> CliError {
-    if backend_state(&error) != Some("unsupported") {
-        return error;
+/// Other failures keep the daemon's own wording and variant.
+fn failure_route(error: CliError, source: &SecretSource) -> CliError {
+    let route = rerun_hint(source);
+    match error {
+        CliError::Server { mut data } => match backend_state(&data) {
+            Some("unsupported") => CliError::Unavailable(format!("{}; {route}", data.message)),
+            Some("denied") => {
+                data.message = format!("{}; {route}", data.message);
+                CliError::Server { data }
+            }
+            _ => CliError::Server { data },
+        },
+        CliError::Unavailable(message)
+            if message.starts_with(credential::BACKEND_UNAVAILABLE_PREFIX) =>
+        {
+            CliError::Unavailable(format!("{message}; {route}"))
+        }
+        other => other,
     }
-    CliError::Unavailable(format!(
-        "{}; {}",
-        error.display_message(),
-        rerun_hint(source)
-    ))
 }
 
 /// The backend state word a failed credential call carried, when it carried one.
-fn backend_state(error: &CliError) -> Option<&str> {
-    match error {
-        CliError::Server { data } => data.details.as_ref()?.get("state")?.as_str(),
-        _ => None,
-    }
+fn backend_state(data: &rsia_protocol::ErrorData) -> Option<&str> {
+    data.details.as_ref()?.get("state")?.as_str()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{default_source, rerun_hint, unsupported_route};
+    use super::{default_source, failure_route, rerun_hint};
     use crate::commands::CliError;
     use rsia_protocol::{ErrorCode, ErrorData};
     use rsia_provider::secret::SecretSource;
@@ -115,45 +126,54 @@ mod tests {
                 class: ErrorCode::InternalError.class(),
                 retryable: false,
                 code: ErrorCode::InternalError.as_str().to_string(),
-                message: "the secret backend is unsupported".into(),
+                message: format!("the secret backend is {state}"),
                 details: Some(json!({"secret_ref": "keychain:moonshot", "state": state})),
             },
         }
     }
 
     #[test]
-    fn the_default_source_is_the_keychain() {
+    fn the_default_source_is_the_store() {
         assert_eq!(
             default_source("moonshot"),
-            SecretSource::Keychain {
-                provider_id: "moonshot".into()
+            SecretSource::Store {
+                entry_id: "providers/moonshot".into()
             }
         );
     }
 
     #[test]
-    fn the_rerun_hint_names_the_store_only_for_a_known_keychain_provider() {
+    fn the_rerun_hint_names_the_other_backend() {
         assert_eq!(
             rerun_hint(&keychain()),
             "rerun with --secret-ref store:providers/moonshot"
         );
+        assert_eq!(
+            rerun_hint(&SecretSource::Store {
+                entry_id: "providers/moonshot".into()
+            }),
+            "rerun with --secret-ref keychain:moonshot"
+        );
+        // A keychain without a provider id and a store entry outside the
+        // provider namespace have no single counterpart reference, so the
+        // generic form names the placeholder instead of guessing.
         assert_eq!(
             rerun_hint(&SecretSource::Keychain {
                 provider_id: String::new()
             }),
             "rerun with --secret-ref <managed-ref>"
         );
-        assert_eq!(
-            rerun_hint(&SecretSource::Store {
-                entry_id: "providers/moonshot".into()
-            }),
-            "rerun with --secret-ref <managed-ref>"
-        );
+        for entry_id in [String::new(), "channels/feishu/bot-a".to_string()] {
+            assert_eq!(
+                rerun_hint(&SecretSource::Store { entry_id }),
+                "rerun with --secret-ref <managed-ref>"
+            );
+        }
     }
 
     #[test]
     fn an_unsupported_backend_names_the_store_route() {
-        let error = unsupported_route(state_error("unsupported"), &keychain());
+        let error = failure_route(state_error("unsupported"), &keychain());
         assert_eq!(error.exit_code(), 3);
         let message = error.display_message();
         assert!(
@@ -163,9 +183,43 @@ mod tests {
     }
 
     #[test]
-    fn another_backend_state_keeps_the_daemon_error() {
-        let error = unsupported_route(state_error("denied"), &keychain());
-        assert!(!matches!(error, CliError::Unavailable(_)), "{error:?}");
-        assert!(error.display_message().contains("unsupported"));
+    fn an_unsupported_store_names_the_keychain_route() {
+        let error = failure_route(state_error("unsupported"), &default_source("moonshot"));
+        assert_eq!(error.exit_code(), 3);
+        let message = error.display_message();
+        assert!(
+            message.contains("--secret-ref keychain:moonshot"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_denied_backend_names_the_other_route() {
+        for (source, other) in [
+            (keychain(), "store:providers/moonshot"),
+            (default_source("moonshot"), "keychain:moonshot"),
+        ] {
+            let original = state_error("denied");
+            let expected = state_error("denied");
+            let original_exit = original.exit_code();
+            let error = failure_route(original, &source);
+            assert!(
+                matches!(error, CliError::Server { data: ref actual } if matches!(&expected, CliError::Server { data } if actual.code == data.code && actual.details == data.details))
+            );
+            assert_eq!(error.exit_code(), original_exit);
+            let message = error.display_message();
+            assert!(
+                message.contains("the secret backend is denied"),
+                "{message}"
+            );
+            assert!(
+                message.contains(&format!("--secret-ref {other}")),
+                "{message}"
+            );
+            assert!(
+                !message.contains("security delete-generic-password"),
+                "{message}"
+            );
+        }
     }
 }

@@ -386,9 +386,12 @@ pub enum ProviderCommand {
         /// record that the endpoint needs no credential
         #[arg(long, action = ArgAction::Count)]
         no_secret: u8,
-        /// write the value to the encrypted store instead of the keychain
+        /// select the encrypted store explicitly (already the default)
         #[arg(long, action = ArgAction::Count)]
         store: u8,
+        /// write the value to the OS keychain instead of the encrypted store
+        #[arg(long, action = ArgAction::Count)]
+        keychain: u8,
         /// also make this provider/model the deployment default
         #[arg(long, action = ArgAction::Count)]
         set_default: u8,

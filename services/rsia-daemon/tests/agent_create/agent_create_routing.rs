@@ -47,10 +47,6 @@ fn direct_workspace_binding_ignores_corrupt_display_list() {
         assert_eq!(bot.agent_id.as_str(), "scout");
         assert_eq!(bot.workspace_id.as_str(), id);
         assert_eq!(bot.app_id, format!("replace-me-{bot_id}"));
-        assert_eq!(
-            bot.app_secret_ref,
-            format!("keychain:channel-feishu-{bot_id}")
-        );
         let before = entries(&e);
         let config_before = e.bytes();
         assert_eq!(
@@ -63,6 +59,24 @@ fn direct_workspace_binding_ignores_corrupt_display_list() {
         assert_eq!(before, entries(&e));
         assert_eq!(config_before, e.bytes());
         assert_eq!(std::fs::read_to_string(list).unwrap(), "corrupt");
+    });
+}
+#[test]
+fn the_bot_skeleton_defaults_to_the_store() {
+    let e = Env::new(Some(CONFIG));
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let d = e.dir();
+        let v = e
+            .create(json!({"agent_id":"scout","workspace":d}))
+            .await
+            .unwrap();
+        let bot_id = v["bot_id"].as_str().unwrap();
+        let doc = e.shared.config.snapshot().0.deployment.clone();
+        let bot = &doc.channels.unwrap().feishu.unwrap().bots[bot_id];
+        assert_eq!(
+            bot.app_secret_ref,
+            format!("store:channels/feishu/{bot_id}")
+        );
     });
 }
 #[test]

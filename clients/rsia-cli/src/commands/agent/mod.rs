@@ -24,7 +24,7 @@ fn next_steps(bot_id: &str) -> [String; 4] {
     [
         format!("set [channels.feishu.{bot_id}].app_id"),
         format!(
-            "set [channels.feishu.{bot_id}].app_secret_ref (default keychain:channel-feishu-{bot_id})"
+            "set [channels.feishu.{bot_id}].app_secret_ref (default store:channels/feishu/{bot_id})"
         ),
         format!("set [channels.feishu.{bot_id}].enabled = true"),
         "run: rsia config apply".to_string(),

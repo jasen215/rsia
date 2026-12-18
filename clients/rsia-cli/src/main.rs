@@ -94,6 +94,7 @@ async fn run(args: Vec<String>) -> u8 {
                 from_env,
                 no_secret,
                 store,
+                keychain,
                 set_default,
             } => {
                 rsia_cli::commands::provider_manage::provider_add(
@@ -105,6 +106,7 @@ async fn run(args: Vec<String>) -> u8 {
                         from_env,
                         no_secret: no_secret > 0,
                         store: store > 0,
+                        keychain: keychain > 0,
                         set_default: set_default > 0,
                     },
                     connection,

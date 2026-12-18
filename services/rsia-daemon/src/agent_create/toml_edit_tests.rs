@@ -113,7 +113,7 @@ fn disabled_five_key_skeleton() {
     assert!(text.starts_with("[channels.feishu]\nenabled = true\n"));
     assert!(text.contains("enabled = false"));
     assert!(text.contains("replace-me-scout"));
-    assert!(text.contains("keychain:channel-feishu-scout"));
+    assert!(text.contains("store:channels/feishu/scout"));
     assert!(!text.contains("[channels]\n"));
 }
 #[test]
