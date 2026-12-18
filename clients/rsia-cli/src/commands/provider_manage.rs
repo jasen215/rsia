@@ -3,15 +3,17 @@
 //!
 //! `add` publishes the definition through one `config.apply` and only then
 //! stores the credential with one `credential.put`; the daemon is the only
-//! credential writer, so the CLI never opens a local store. There is no
-//! fallback: an explicit `--store` selects `store:providers/<id>`, anything
-//! else selects `keychain:<id>`. A failed put leaves the applied definition
-//! in place and names the route that stores the value later. `remove`,
-//! `set-key`, and `clear-key` live here too so the four verbs share one
-//! projection of the authored document and one credential-target rule.
+//! credential writer, so the CLI never opens a local store. Credential writes
+//! default to the encrypted store; `--keychain` is the explicit opt-in. There
+//! is no fallback: an explicit `--keychain` selects `keychain:<id>`, anything
+//! else selects `store:providers/<id>`. A failed put leaves the applied
+//! definition in place and names the explicit route that stores the value
+//! later. `remove`, `set-key`, and `clear-key` live here too so the four verbs
+//! share one projection of the authored document and one credential-target
+//! rule.
 
 use rsia_client::Client;
-use rsia_protocol::{ConfigApplyView, ErrorCode, ErrorData, ModelCatalogView};
+use rsia_protocol::{ConfigApplyView, ErrorCode, ModelCatalogView};
 use rsia_provider::config::{
     DeploymentReadError, DeploymentView, ProviderView, base_url_is_loopback, read_deployment,
     valid_base_url,
@@ -46,6 +48,7 @@ pub struct AddOptions {
     pub from_env: Option<String>,
     pub no_secret: bool,
     pub store: bool,
+    pub keychain: bool,
     pub set_default: bool,
 }
 
@@ -143,14 +146,14 @@ async fn add(options: &AddOptions, connection: &GlobalArgs) -> Result<Added, Cli
         CredentialChoice::Inline(value) => {
             let value = capture_inline(value)?;
             Some(PendingCredential {
-                source: credential_source(&provider_id, options.store),
+                source: credential_source(&provider_id, options.keychain),
                 value,
             })
         }
         CredentialChoice::FromEnv(name) => {
             let value = capture_from_env_with_hint(name, "pass --api-key")?;
             Some(PendingCredential {
-                source: credential_source(&provider_id, options.store),
+                source: credential_source(&provider_id, options.keychain),
                 value,
             })
         }
@@ -275,16 +278,17 @@ fn choose_credential(
 
 /// The reference `add` stores the credential behind.
 ///
-/// An explicit `--store` is the only way to leave the keychain; there is no
-/// probe and no fallback, so the definition and the write always agree.
-fn credential_source(provider_id: &str, force_store: bool) -> SecretSource {
-    if force_store {
-        SecretSource::Store {
-            entry_id: format!("providers/{provider_id}"),
-        }
-    } else {
+/// The encrypted store is the default; an explicit `--keychain` is the only
+/// way to leave it. There is no probe and no fallback, so the definition and
+/// the write always agree.
+fn credential_source(provider_id: &str, use_keychain: bool) -> SecretSource {
+    if use_keychain {
         SecretSource::Keychain {
             provider_id: provider_id.to_owned(),
+        }
+    } else {
+        SecretSource::Store {
+            entry_id: format!("providers/{provider_id}"),
         }
     }
 }
@@ -345,8 +349,9 @@ fn apply_failure(error: CliError, credential_pending: bool) -> CliError {
 /// the user should do next depends on the reference they chose and the state
 /// the backend reported, not just on the error text. A keychain that is
 /// unavailable or otherwise unusable in this daemon needs a `store:` reference
-/// (a different write is no fix), while an authorized keychain and a store
-/// failure both want the value written again with `set-key`.
+/// (a different write is no fix), while an authorized keychain wants the value
+/// written again with `set-key`; a store failure needs `secrets/` fixed or the
+/// provider re-added with `--keychain`.
 fn put_failure(error: CliError, source: &SecretSource, provider_id: &str) -> CliError {
     if is_transport_hint(&error) {
         return error;
@@ -356,7 +361,8 @@ fn put_failure(error: CliError, source: &SecretSource, provider_id: &str) -> Cli
         let message = if state == Some("denied") {
             format!(
                 "provider `{provider_id}` was added, but the credential was not stored: {}; \
-                 after authorizing, run `rsia provider set-key {provider_id}`",
+                 after authorizing, run `rsia provider set-key {provider_id}`; alternatively run \
+                 `rsia provider remove {provider_id}` and re-add it with --store",
                 error.display_message()
             )
         } else {
@@ -369,20 +375,11 @@ fn put_failure(error: CliError, source: &SecretSource, provider_id: &str) -> Cli
         return reworded(error, message);
     }
     let message = format!(
-        "provider `{provider_id}` was added, but the credential was not stored: {}; \
-         fix the backend and run `rsia provider set-key {provider_id}`",
+        "provider `{provider_id}` was added, but the credential store failed: {}; \
+         fix the secrets/ directory or run `rsia provider remove {provider_id}` and re-add it with --keychain",
         error.display_message()
     );
-    match error {
-        CliError::Unavailable(_) => CliError::Unavailable(message),
-        CliError::Server { mut data } => {
-            data.message = message;
-            CliError::Server { data }
-        }
-        _ => CliError::Server {
-            data: ErrorData::for_code(ErrorCode::InternalError, message),
-        },
-    }
+    reworded(error, message)
 }
 
 /// The backend state a credential call reported, when it named one.
@@ -877,9 +874,9 @@ mod tests {
     }
 
     #[test]
-    fn only_an_explicit_store_leaves_the_keychain() {
-        assert_eq!(credential_source("beta", true), source_store("beta"));
-        assert_eq!(credential_source("beta", false), source_keychain("beta"));
+    fn keychain_is_opt_in_and_store_is_default() {
+        assert_eq!(credential_source("beta", false), source_store("beta"));
+        assert_eq!(credential_source("beta", true), source_keychain("beta"));
     }
 
     #[test]
@@ -891,12 +888,55 @@ mod tests {
     }
 
     #[test]
+    fn a_store_backend_failure_names_the_keychain_route() {
+        let error = CliError::Io("backend failed".to_string());
+        let message = put_failure(error, &source_store("beta"), "beta").to_string();
+        assert!(message.contains("secrets/"), "{message}");
+        assert!(message.contains("rsia provider remove beta"), "{message}");
+        assert!(message.contains("--keychain"), "{message}");
+        assert!(!message.contains("set-key"), "{message}");
+    }
+
+    #[test]
     fn a_transport_hint_passes_through_unchanged() {
         let error = CliError::Unavailable(credential::restart_daemon_hint().to_string());
         assert_eq!(
             put_failure(error.clone(), &source_store("beta"), "beta"),
             error
         );
+    }
+
+    #[test]
+    fn rewording_a_server_error_preserves_code_class_retryable_and_details() {
+        use rsia_protocol::{ErrorClass, ErrorData};
+
+        let details = json!({"secret_ref": "keychain:openai", "state": "denied"});
+        let original = CliError::Server {
+            data: ErrorData {
+                class: ErrorClass::Auth,
+                retryable: true,
+                code: ErrorCode::Forbidden.as_str().to_string(),
+                message: "keychain denied".to_string(),
+                details: Some(details.clone()),
+            },
+        };
+        let result = reworded(original, "updated message".to_string());
+        assert_eq!(result.exit_code(), 4);
+        let actual = match result {
+            CliError::Server { data } => data,
+            _ => ErrorData {
+                class: ErrorClass::Internal,
+                retryable: false,
+                code: String::new(),
+                message: String::new(),
+                details: None,
+            },
+        };
+        assert_eq!(actual.code, ErrorCode::Forbidden.as_str());
+        assert_eq!(actual.class, ErrorClass::Auth);
+        assert!(actual.retryable);
+        assert_eq!(actual.details, Some(details));
+        assert_eq!(actual.message, "updated message");
     }
 
     #[test]

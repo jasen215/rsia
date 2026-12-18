@@ -16,6 +16,9 @@ use crate::cli::GlobalArgs;
 
 use super::{CliError, connect_one_shot};
 
+/// Public prefix for an unavailable secret backend message.
+pub(crate) const BACKEND_UNAVAILABLE_PREFIX: &str = "secret backend unavailable;";
+
 /// The one hint every "daemon is not there" failure ends with.
 #[must_use]
 pub fn start_daemon_hint() -> &'static str {
@@ -242,10 +245,9 @@ fn map_state_error(state: &str, message: &str, secret_ref: &str) -> CliError {
                 details,
             )
         }
-        "unavailable" => CliError::Unavailable(
-            "secret backend unavailable; use a store: reference, or run the daemon in a logged-in graphical session"
-                .to_string(),
-        ),
+        "unavailable" => CliError::Unavailable(format!(
+            "{BACKEND_UNAVAILABLE_PREFIX} use a store: reference, or run the daemon in a logged-in graphical session"
+        )),
         "insecure" | "corrupt" => CliError::config_invalid(
             "the credential store under ~/.rsia/secrets is insecure or corrupt; fix permissions or restore it from backup",
         ),

@@ -38,7 +38,7 @@ fn personal_create_materializes_assets_without_display_list() {
         assert_eq!(bot.agent_id.as_str(), "rsia-pa");
         assert_eq!(bot.workspace_id.as_str(), "rsia-pa");
         assert_eq!(bot.app_id, format!("replace-me-{bot_id}"));
-        assert_eq!(bot.app_secret_ref, format!("keychain:channel-feishu-{bot_id}"));
+        assert_eq!(bot.app_secret_ref, format!("store:channels/feishu/{bot_id}"));
         assert_eq!(private_mode(root.parent().unwrap()), 0o700);
         assert_eq!(private_mode(&root), 0o700);
         assert_eq!(std::fs::read_to_string(root.join("SOUL.md")).unwrap(),

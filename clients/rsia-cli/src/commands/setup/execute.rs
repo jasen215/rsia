@@ -14,6 +14,7 @@ use rsia_client::ClientError;
 use rsia_protocol::{
     AgentId, AgentView, ConfigApplyView, ErrorCode, ErrorData, WorkspaceId, WorkspaceSummary,
 };
+use rsia_provider::secret::SecretSource;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -210,7 +211,13 @@ impl Runner<'_> {
             plan::validate_value("agent name", &name)?;
             self.selection.agent_name = ValuePick::Flag(name);
         }
-        if !self.selection.no_secret && self.selection.secret_ref.value().is_none() {
+        if !self.selection.no_secret
+            && (self.selection.secret_ref.value().is_none()
+                || !matches!(
+                    self.secret_probe().await,
+                    SecretProbe::Daemon(rsia_protocol::CredentialStateView::Present)
+                ))
+        {
             self.prompt_secret().await?;
         }
         Ok(())
@@ -218,9 +225,9 @@ impl Runner<'_> {
 
     /// The Secret step's source question.
     ///
-    /// The default is the keychain, and the write is one `credential.put` on
-    /// the connection the run already holds. A failed put fails the step: the
-    /// run never falls back to a local store.
+    /// The default is the encrypted store, and the write is one
+    /// `credential.put` on the connection the run already holds. A failed put
+    /// fails the step: the run never falls back to the other backend.
     async fn prompt_secret(&mut self) -> Result<(), CliError> {
         let provider = self
             .selection
@@ -228,14 +235,19 @@ impl Runner<'_> {
             .value()
             .cloned()
             .ok_or_else(|| CliError::Usage("missing --provider <value>".into()))?;
-        let source = secret::default_source(&provider);
-        let label = format!("store the API key in Keychain for {provider} now? [y/N] ");
+        let source = match self.selection.secret_ref.value() {
+            Some(reference) => SecretSource::parse(reference, &provider)
+                .map_err(|error| CliError::config_invalid(error.to_string()))?,
+            None => secret::default_source(&provider),
+        };
+        let label = format!("store the API key for {provider} now? [y/N] ");
         if self.prompter.ask_yes_no(&label)? {
             let value = self.prompter.ask_secret("api key: ")?;
             secret::put(self.client, &source, &value).await?;
             self.selection.secret_ref = ValuePick::Flag(source.ref_string());
+            eprintln!("secret_ref {}", source.ref_string());
         } else {
-            eprintln!("write it later with rsia provider add {provider} --store");
+            eprintln!("write it later with rsia provider add {provider}");
         }
         Ok(())
     }

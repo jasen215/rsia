@@ -354,6 +354,7 @@ fn parses_provider_add_with_a_prompted_key() {
                 from_env: None,
                 no_secret: 0,
                 store: 0,
+                keychain: 0,
                 set_default: 0,
             },
             connection: cli::GlobalArgs::default(),
@@ -387,7 +388,41 @@ fn parses_provider_add_with_an_inline_key_store_and_default() {
                 from_env: None,
                 no_secret: 0,
                 store: 1,
+                keychain: 0,
                 set_default: 1,
+            },
+            connection: cli::GlobalArgs::default(),
+        })
+    );
+}
+
+#[test]
+fn parses_provider_add_with_a_keychain_flag() {
+    assert_eq!(
+        cli::parse_args(
+            [
+                "provider",
+                "add",
+                "openrouter",
+                "--model",
+                "m",
+                "--api-key",
+                "sk-x",
+                "--keychain",
+            ]
+            .map(String::from)
+        ),
+        Ok(cli::Command::Provider {
+            command: cli::ProviderCommand::Add {
+                template_id: Some("openrouter".into()),
+                model: "m".into(),
+                base_url: None,
+                api_key: Some("sk-x".into()),
+                from_env: None,
+                no_secret: 0,
+                store: 0,
+                keychain: 1,
+                set_default: 0,
             },
             connection: cli::GlobalArgs::default(),
         })
@@ -417,6 +452,65 @@ fn rejects_store_without_a_value_source() {
             .to_vec();
         args.extend(extra.into_iter().map(String::from));
         assert_eq!(cli::parse_args(args).unwrap_err().exit_code(), 2);
+    }
+}
+
+#[tokio::test]
+async fn store_and_keychain_flags_are_mutually_exclusive() {
+    for flags in [["--store", "--keychain"], ["--keychain", "--store"]] {
+        let running = start(BASE_CONFIG, vec!["alpha"], applied);
+        let mut args = vec!["openai", "--model", "m", "--api-key", "sk"];
+        args.extend(flags);
+        let out = add_in(&running, &args).await;
+        assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+        assert!(running.daemon.requests_named("config.apply").is_empty());
+        assert!(running.daemon.requests_named("credential.put").is_empty());
+        assert_eq!(
+            std::fs::read(running.root().join("config.toml")).unwrap(),
+            BASE_CONFIG.as_bytes()
+        );
+    }
+}
+
+#[tokio::test]
+async fn repeated_keychain_is_a_usage_error() {
+    let running = start(BASE_CONFIG, vec!["alpha"], applied);
+    let out = add_in(
+        &running,
+        &[
+            "openai",
+            "--model",
+            "m",
+            "--api-key",
+            "sk",
+            "--keychain",
+            "--keychain",
+        ],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(running.daemon.requests_named("config.apply").is_empty());
+    assert!(running.daemon.requests_named("credential.put").is_empty());
+    assert_eq!(
+        std::fs::read(running.root().join("config.toml")).unwrap(),
+        BASE_CONFIG.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn rejects_keychain_without_a_value_source() {
+    for extra in [vec!["--keychain"], vec!["--no-secret", "--keychain"]] {
+        let running = start(BASE_CONFIG, vec!["alpha"], applied);
+        let mut args = vec!["openai", "--model", "m"];
+        args.extend(extra);
+        let out = add_in(&running, &args).await;
+        assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+        assert!(running.daemon.requests_named("config.apply").is_empty());
+        assert!(running.daemon.requests_named("credential.put").is_empty());
+        assert_eq!(
+            std::fs::read(running.root().join("config.toml")).unwrap(),
+            BASE_CONFIG.as_bytes()
+        );
     }
 }
 
@@ -531,21 +625,247 @@ async fn add_store_uses_the_store_reference() {
     );
 }
 
-#[tokio::test]
-async fn add_defaults_to_the_keychain() {
+async fn assert_provider_add_credential_route(
+    extra_flag: Option<&str>,
+    expected_ref: &str,
+    secret: &str,
+) {
     let running = start(BASE_CONFIG, vec!["alpha"], applied);
-    let out = add_in(&running, &["openai", "--model", "gpt-5", "--api-key", "sk"]).await;
+    let mut args = vec!["openai", "--model", "gpt-5", "--api-key", secret];
+    if let Some(flag) = extra_flag {
+        args.push(flag);
+    }
+    let out = add_in(&running, &args).await;
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let out_stdout = stdout(&out);
+    let out_stderr = stderr(&out);
+    assert!(
+        out_stdout.contains(&format!("secret_ref {expected_ref}")),
+        "{out_stdout}"
+    );
     let puts = running.daemon.requests_named("credential.put");
     assert_eq!(puts.len(), 1);
-    assert_eq!(puts[0].params["secret_ref"], "keychain:openai");
-    let view = parse_deployment(&applied_content(&running), Path::new("config.toml")).unwrap();
+    assert_eq!(puts[0].params["secret_ref"], expected_ref);
+    assert_eq!(puts[0].params["value"], secret);
+    let applied = applied_content(&running);
+    let view = parse_deployment(&applied, Path::new("config.toml")).unwrap();
     assert_eq!(
         view.provider("openai")
             .expect("openai")
             .secret_ref
             .as_deref(),
-        Some("keychain:openai")
+        Some(expected_ref)
+    );
+    let authored = std::fs::read_to_string(running.root().join("config.toml")).unwrap();
+    assert!(
+        !out_stdout.contains(secret),
+        "the value must not appear in stdout: {out_stdout}"
+    );
+    assert!(
+        !out_stderr.contains(secret),
+        "the value must not appear in stderr: {out_stderr}"
+    );
+    assert!(
+        !authored.contains(secret),
+        "the value must not appear in authored config.toml: {authored}"
+    );
+    assert!(
+        !applied.contains(secret),
+        "the value must not appear in applied config: {applied}"
+    );
+}
+
+#[tokio::test]
+async fn provider_add_defaults_to_the_store() {
+    assert_provider_add_credential_route(
+        None,
+        "store:providers/openai",
+        "sk-sentinel-default-store-33-7",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn provider_add_keychain_flag_selects_the_keychain() {
+    assert_provider_add_credential_route(
+        Some("--keychain"),
+        "keychain:openai",
+        "sk-sentinel-explicit-keychain-33-7",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_existing_keychain_reference_is_not_migrated() {
+    let config = BASE_CONFIG.replace(
+        "base_url = \"https://alpha.test/v1\"",
+        "base_url = \"https://alpha.test/v1\"\nsecret_ref = \"keychain:alpha\"",
+    );
+    let running = start(&config, vec!["alpha"], applied);
+    let set_out = set_key_in(&running, &["alpha", "--api-key", "sk-new"]).await;
+    assert_eq!(
+        set_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&set_out)
+    );
+    let puts = running.daemon.requests_named("credential.put");
+    assert_eq!(puts.len(), 1);
+    assert_eq!(puts[0].params["secret_ref"], "keychain:alpha");
+    assert_eq!(puts[0].params["value"], "sk-new");
+    assert_eq!(
+        std::fs::read_to_string(running.root().join("config.toml")).unwrap(),
+        config,
+        "set-key must not rewrite the authored reference"
+    );
+
+    let add_out = add_in(&running, &["openai", "--model", "gpt-5", "--api-key", "sk"]).await;
+    assert_eq!(
+        add_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&add_out)
+    );
+    let puts = running.daemon.requests_named("credential.put");
+    assert_eq!(puts.len(), 2);
+    assert_eq!(puts[1].params["secret_ref"], "store:providers/openai");
+    let view = parse_deployment(&applied_content(&running), Path::new("config.toml")).unwrap();
+    assert_eq!(
+        view.provider("alpha").expect("alpha").secret_ref.as_deref(),
+        Some("keychain:alpha"),
+        "the existing keychain reference must remain untouched"
+    );
+    assert_eq!(
+        view.provider("openai")
+            .expect("openai")
+            .secret_ref
+            .as_deref(),
+        Some("store:providers/openai")
+    );
+}
+
+#[tokio::test]
+async fn a_store_failure_does_not_fall_back_to_the_keychain() {
+    let secret = "test-store-secret-value";
+    let running = start_with_put(BASE_CONFIG, vec!["alpha"], applied, || Reply::ErrorData {
+        code: ErrorCode::InternalError,
+        message: "secret backend unavailable".to_string(),
+        data: json!({"secret_ref": "store:providers/openai", "state": "unavailable"}),
+    });
+    let out = add_in(
+        &running,
+        &["openai", "--model", "gpt-5", "--api-key", secret],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(3), "stderr: {}", stderr(&out));
+    let puts = running.daemon.requests_named("credential.put");
+    assert_eq!(
+        puts.len(),
+        1,
+        "a store failure must not fall back to a second keychain write"
+    );
+    assert_eq!(puts[0].params["secret_ref"], "store:providers/openai");
+    let text = stderr(&out);
+    assert!(text.contains("secrets/"), "{text}");
+    assert!(text.contains("rsia provider remove openai"), "{text}");
+    assert!(text.contains("--keychain"), "{text}");
+    assert!(
+        !text.contains(secret),
+        "the value must not be printed: {text}"
+    );
+
+    let json_secret = "test-store-json-secret-value";
+    let json_running = start_with_put(BASE_CONFIG, vec!["alpha"], applied, || Reply::ErrorData {
+        code: ErrorCode::InternalError,
+        message: "secret backend unavailable".to_string(),
+        data: json!({"secret_ref": "store:providers/openai", "state": "unavailable"}),
+    });
+    let json_out = add_in(
+        &json_running,
+        &[
+            "openai",
+            "--model",
+            "gpt-5",
+            "--api-key",
+            json_secret,
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(
+        json_out.status.code(),
+        Some(3),
+        "stderr: {}",
+        stderr(&json_out)
+    );
+    let json_puts = json_running.daemon.requests_named("credential.put");
+    assert_eq!(
+        json_puts.len(),
+        1,
+        "a JSON store failure must not fall back to a second keychain write"
+    );
+    assert_eq!(json_puts[0].params["secret_ref"], "store:providers/openai");
+    assert_eq!(json_puts[0].params["value"], json_secret);
+    let json_stdout = stdout(&json_out);
+    let json_stderr = stderr(&json_out);
+    assert!(
+        !json_stdout.contains(json_secret) && !json_stderr.contains(json_secret),
+        "the value must not be printed: stdout={json_stdout} stderr={json_stderr}"
+    );
+    let envelope: Value =
+        serde_json::from_str(&json_stdout).expect("valid JSON failure envelope on stdout");
+    assert_eq!(envelope["schema_version"], 1, "{envelope}");
+    assert_eq!(envelope["ok"], false, "{envelope}");
+    // Assert the synthesized Unavailable JSON contract (no lost ErrorData details).
+    assert_eq!(envelope["error"]["class"], "internal", "{envelope}");
+    assert_eq!(envelope["error"]["code"], "", "{envelope}");
+    assert_eq!(envelope["error"]["retryable"], false, "{envelope}");
+    assert!(envelope["error"].get("details").is_none(), "{envelope}");
+    let json_message = envelope["error"]["message"]
+        .as_str()
+        .expect("error.message is a string");
+    assert!(json_message.contains("secrets/"), "{json_message}");
+    assert!(
+        json_message.contains("rsia provider remove openai"),
+        "{json_message}"
+    );
+    assert!(json_message.contains("--keychain"), "{json_message}");
+}
+
+#[tokio::test]
+async fn a_keychain_failure_does_not_fall_back_to_the_store() {
+    let secret = "test-keychain-secret-value";
+    let running = start_with_put(BASE_CONFIG, vec!["alpha"], applied, || Reply::ErrorData {
+        code: ErrorCode::InternalError,
+        message: "secret backend unavailable".to_string(),
+        data: json!({"secret_ref": "keychain:openai", "state": "unavailable"}),
+    });
+    let out = add_in(
+        &running,
+        &[
+            "openai",
+            "--model",
+            "gpt-5",
+            "--api-key",
+            secret,
+            "--keychain",
+        ],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(3), "stderr: {}", stderr(&out));
+    let puts = running.daemon.requests_named("credential.put");
+    assert_eq!(
+        puts.len(),
+        1,
+        "a keychain failure must not fall back to a second store write"
+    );
+    assert_eq!(puts[0].params["secret_ref"], "keychain:openai");
+    let text = stderr(&out);
+    assert!(text.contains("rsia provider remove openai"), "{text}");
+    assert!(text.contains("--store"), "{text}");
+    assert!(
+        !text.contains(secret),
+        "the value must not be printed: {text}"
     );
 }
 
@@ -564,16 +884,13 @@ async fn add_keeps_the_config_when_put_fails() {
             "gpt-5",
             "--api-key",
             "sk-secret-value-123",
-            "--store",
         ],
     )
     .await;
     assert_eq!(out.status.code(), Some(3), "stderr: {}", stderr(&out));
     let text = stderr(&out);
-    assert!(
-        text.contains("rsia provider set-key openai"),
-        "the failure must name the rotation route: {text}"
-    );
+    assert!(text.contains("secrets/"), "{text}");
+    assert!(text.contains("--keychain"), "{text}");
     assert!(
         !text.contains("sk-secret-value-123"),
         "the value must not be printed: {text}"
@@ -597,7 +914,18 @@ async fn add_names_the_store_route_when_the_keychain_is_unavailable() {
         message: "secret backend unavailable".to_string(),
         data: json!({"secret_ref": "keychain:openai", "state": "unavailable"}),
     });
-    let out = add_in(&running, &["openai", "--model", "gpt-5", "--api-key", "sk"]).await;
+    let out = add_in(
+        &running,
+        &[
+            "openai",
+            "--model",
+            "gpt-5",
+            "--api-key",
+            "sk",
+            "--keychain",
+        ],
+    )
+    .await;
     assert_eq!(out.status.code(), Some(3), "stderr: {}", stderr(&out));
     let text = stderr(&out);
     assert!(text.contains("rsia provider remove openai"), "{text}");
@@ -621,9 +949,22 @@ async fn add_names_set_key_after_authorizing_a_denied_keychain() {
         message: "keychain denied".to_string(),
         data: json!({"secret_ref": "keychain:openai", "state": "denied"}),
     });
-    let out = add_in(&running, &["openai", "--model", "gpt-5", "--api-key", "sk"]).await;
+    let out = add_in(
+        &running,
+        &[
+            "openai",
+            "--model",
+            "gpt-5",
+            "--api-key",
+            "sk",
+            "--keychain",
+        ],
+    )
+    .await;
     assert_eq!(out.status.code(), Some(4), "stderr: {}", stderr(&out));
     let text = stderr(&out);
+    assert!(text.contains("rsia provider remove openai"), "{text}");
+    assert!(text.contains("--store"), "{text}");
     assert!(text.contains("authorize"), "{text}");
     assert!(text.contains("security delete-generic-password"), "{text}");
     assert!(

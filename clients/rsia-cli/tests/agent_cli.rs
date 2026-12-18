@@ -80,7 +80,7 @@ async fn bound_create_renders_next_steps_and_master_note() {
     assert!(text.contains("note channels.feishu.enabled is false; enable it too"));
     for (index, step) in [
         "set [channels.feishu.scout].app_id",
-        "set [channels.feishu.scout].app_secret_ref (default keychain:channel-feishu-scout)",
+        "set [channels.feishu.scout].app_secret_ref (default store:channels/feishu/scout)",
         "set [channels.feishu.scout].enabled = true",
         "run: rsia config apply",
     ]

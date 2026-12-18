@@ -106,7 +106,7 @@ impl AppendDocument {
         bot.insert("app_id", toml_edit::value(format!("replace-me-{bot_id}")));
         bot.insert(
             "app_secret_ref",
-            toml_edit::value(format!("keychain:channel-feishu-{bot_id}")),
+            toml_edit::value(format!("store:channels/feishu/{bot_id}")),
         );
         let node_text = bot.to_string();
         feishu.insert(bot_id, Item::Table(bot));
