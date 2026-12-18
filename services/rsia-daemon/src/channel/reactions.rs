@@ -4,8 +4,8 @@
 //! [`ChannelCapabilities`](rsia_channel::ChannelCapabilities):
 //!
 //! - a **reaction** platform (Feishu) has no "typing" indicator, so an
-//!   accepted message gets one emoji receipt while its turn runs and the
-//!   receipt is withdrawn when the turn ends. The lifecycle is durable: every
+//!   accepted message gets one emoji receipt while its turn and reply delivery
+//!   run. All outbox parts must settle before the receipt is withdrawn. The lifecycle is durable: every
 //!   add writes a `channel_reactions` row even when the platform refuses the
 //!   emoji, so the sweep can tell "wanted and failed" (`reaction_id = None`)
 //!   from "placed and not yet withdrawn";
@@ -51,7 +51,11 @@ pub struct ReactionService {
     clock: Arc<dyn Clock>,
     log: Arc<DaemonLog>,
     adapters: Arc<dyn AdapterLookup>,
-    /// Recently finished turns, so an add racing a `TurnEnd` can be dropped.
+    /// Recently settled turns ready to withdraw a receipt, so an add racing
+    /// delivery completion cannot leave an orphan behind.
+    /// The lock is held through the local insert in `add`, never across I/O.
+    /// Lock order is always `finished` -> index; `finish_turn` releases the
+    /// index lock before acquiring this one.
     finished: Mutex<BTreeMap<TurnId, Timestamp>>,
     /// The latest accepted turn of each conversation that started a typing
     /// indicator. A conversation has one indicator, so only that turn may
@@ -155,29 +159,7 @@ impl ReactionService {
             }
         };
 
-        // A `TurnEnd` can land while the platform call is in flight.
-        if self.turn_finished(turn_id) {
-            if let Some(reaction_id) = reaction_id.as_deref() {
-                let placed = ChannelReactionRow {
-                    channel_id: key.channel_id.clone(),
-                    bot_id: key.bot_id.clone(),
-                    platform_message_id: platform_message_id.to_string(),
-                    reaction_id: Some(reaction_id.to_string()),
-                    emoji: emoji.to_string(),
-                    turn_id: Some(turn_id),
-                    created_at: self.clock.now(),
-                    removed_at: None,
-                };
-                if !self.remove_row(key, &placed).await {
-                    // The receipt is on the platform and its withdrawal was
-                    // refused, so keep the row for the sweep to retry.
-                    self.store(&placed);
-                }
-            }
-            return;
-        }
-
-        let row = ChannelReactionRow {
+        let placed = ChannelReactionRow {
             channel_id: key.channel_id.clone(),
             bot_id: key.bot_id.clone(),
             platform_message_id: platform_message_id.to_string(),
@@ -187,7 +169,18 @@ impl ReactionService {
             created_at: self.clock.now(),
             removed_at: None,
         };
-        self.store(&row);
+        let remove_now = {
+            let finished = lock(&self.finished);
+            if finished.contains_key(&turn_id) {
+                true
+            } else {
+                self.store(&placed);
+                false
+            }
+        };
+        if remove_now && placed.reaction_id.is_some() && !self.remove_row(key, &placed).await {
+            self.store(&placed);
+        }
     }
 
     /// Withdraw every receipt of one finished turn.
@@ -229,31 +222,52 @@ impl ReactionService {
         }
     }
 
-    /// Record that a turn has finished, so a late add is dropped.
+    /// Record that a turn has no unfinished outbox parts, returning true only
+    /// for the first caller. A late add must withdraw its platform receipt.
     ///
     /// The map is bounded: entries older than the sweep window are discarded,
     /// so it only ever holds turns that could still race their own add.
-    pub fn mark_turn_finished(&self, turn_id: TurnId) {
+    pub fn mark_turn_finished(&self, turn_id: TurnId) -> bool {
         let now = self.clock.now();
         let mut finished = lock(&self.finished);
-        finished.insert(turn_id, now);
+        let first = finished.insert(turn_id, now).is_none();
         let now_ms = now.as_millis();
         finished.retain(|_, at| now_ms.saturating_sub(at.as_millis()) < REACTION_SWEEP_AFTER_MS);
+        first
     }
 
-    /// Mark one turn finished and withdraw its receipts off the caller's path.
-    ///
-    /// The finish is recorded synchronously, so a receipt add still in flight
-    /// withdraws itself. The platform removal may take up to the HTTP timeout,
-    /// so it runs in a spawned task: a blocked adapter must not stall the
-    /// dispatcher or the turn-end fan-out.
+    /// Withdraw receipts off the caller's path once all outbox parts have
+    /// reached a terminal state (or no reply was enqueued).
     pub fn finish_turn(self: &Arc<Self>, key: &ConversationKey, turn_id: TurnId) {
-        self.mark_turn_finished(turn_id);
+        if self.has_unfinished_outbox(&key.channel_id, &key.bot_id, turn_id) {
+            return;
+        }
+        if !self.mark_turn_finished(turn_id) {
+            return;
+        }
         let removal = Arc::clone(self);
         let key = key.clone();
         tokio::spawn(async move {
             removal.remove_turn(&key, turn_id).await;
         });
+    }
+
+    /// Treat unfinished rows, including read failures, as a withdrawal gate.
+    fn has_unfinished_outbox(
+        &self,
+        channel_id: &rsia_protocol::ChannelId,
+        bot_id: &rsia_protocol::BotId,
+        turn_id: TurnId,
+    ) -> bool {
+        match self.index.channel_outbox_turn_has_unfinished(turn_id) {
+            Ok(unfinished) => unfinished,
+            Err(error) => {
+                self.log.warn(&format!(
+                    "channel.reaction_outbox_check_failed channel={channel_id} bot={bot_id} turn={turn_id} error={error}"
+                ));
+                true
+            }
+        }
     }
 
     /// Retry every withdrawal that is older than the sweep window.
@@ -274,6 +288,11 @@ impl ReactionService {
             }
         };
         for row in &rows {
+            if let Some(turn_id) = row.turn_id
+                && self.has_unfinished_outbox(&row.channel_id, &row.bot_id, turn_id)
+            {
+                continue;
+            }
             let key = ConversationKey {
                 channel_id: row.channel_id.clone(),
                 bot_id: row.bot_id.clone(),

@@ -23,6 +23,7 @@ use rsia_core::turn::Clock;
 use rsia_daemon::DaemonLog;
 use rsia_daemon::channel::draft::DraftRegistry;
 use rsia_daemon::channel::outbox::{OutboxService, PART_FAILED_NOTICE};
+use rsia_daemon::channel::reactions::ReactionService;
 use rsia_daemon::channel::settings::{AdapterLookup, BotKey, BotSettings};
 use rsia_daemon::turn::{DeltaNotice, DraftNotifier, TurnNotifier};
 use rsia_extension::SeamFuture;
@@ -94,6 +95,9 @@ struct Sent {
 struct FakeAdapter {
     id: ChannelId,
     script: Mutex<VecDeque<Result<SentPart, SendFailure>>>,
+    receipt_id: Mutex<Option<String>>,
+    held_send_text: Mutex<Option<String>>,
+    removes: Mutex<Vec<String>>,
     sends: Mutex<Vec<Sent>>,
     updates: Mutex<Vec<(String, String)>>,
     update_result: AtomicBool,
@@ -113,6 +117,9 @@ impl FakeAdapter {
         Self {
             id: channel(),
             script: Mutex::new(VecDeque::new()),
+            receipt_id: Mutex::new(None),
+            held_send_text: Mutex::new(None),
+            removes: Mutex::new(Vec::new()),
             sends: Mutex::new(Vec::new()),
             updates: Mutex::new(Vec::new()),
             update_result: AtomicBool::new(true),
@@ -238,6 +245,7 @@ impl ChannelAdapter for FakeAdapter {
         let part_no = part.part_no;
         let format = part.format;
         let text = part.text.clone();
+        let held_text = text.clone();
         let reply_to = reply_to.map(str::to_owned);
         Box::pin(async move {
             if self.draft_sends.swap(0, Ordering::SeqCst) > 0 {
@@ -263,6 +271,9 @@ impl ChannelAdapter for FakeAdapter {
                 .pop_front();
             // Let a second drain task interleave when the service runs two.
             tokio::task::yield_now().await;
+            if self.held_send_text.lock().unwrap().as_deref() == Some(held_text.as_str()) {
+                std::future::pending::<()>().await;
+            }
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             match scripted {
                 Some(result) => result,
@@ -302,15 +313,24 @@ impl ChannelAdapter for FakeAdapter {
         _platform_message_id: &str,
         _emoji: &str,
     ) -> SeamFuture<'_, Result<Option<String>, ChannelError>> {
-        Box::pin(async { Ok(None) })
+        let id = self
+            .receipt_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        Box::pin(async { Ok(id) })
     }
 
     fn remove_reaction(
         &self,
         _key: &ConversationKey,
         _platform_message_id: &str,
-        _reaction_id: &str,
+        reaction_id: &str,
     ) -> SeamFuture<'_, Result<(), ChannelError>> {
+        self.removes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(reaction_id.to_string());
         Box::pin(async { Ok(()) })
     }
 
@@ -682,6 +702,476 @@ fn approval_card(text: impl Into<String>) -> rsia_channel::ApprovalCard {
         }],
         tone: rsia_channel::ApprovalCardTone::Pending,
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TerminalScenario {
+    Delivered,
+    Failed,
+    Abandoned,
+}
+
+impl TerminalScenario {
+    fn status(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::Failed => "failed",
+            Self::Abandoned => "abandoned",
+        }
+    }
+}
+
+#[tokio::test]
+async fn outbox_withdrawal_follows_all_terminal_storage_writes() {
+    for scenario in [
+        TerminalScenario::Delivered,
+        TerminalScenario::Failed,
+        TerminalScenario::Abandoned,
+    ] {
+        let mut harness = Harness::new("pa", "ou_a");
+        let reactions = attach_receipts(&mut harness);
+        let turn = TurnId::new();
+        seed_pending(&harness, turn, 1, "reply");
+        let key = peer_key("pa", "ou_a");
+        reactions.add(&key, "om_in", turn, "OneSecond").await;
+        reactions.finish_turn(&key, turn);
+        tokio::task::yield_now().await;
+        assert!(harness.adapter.removes.lock().unwrap().is_empty());
+        match scenario {
+            TerminalScenario::Delivered => {}
+            TerminalScenario::Failed => harness.adapter.push(Err(SendFailure::Permanent {
+                kind: SendErrorKind::RateLimited,
+            })),
+            TerminalScenario::Abandoned => {
+                for _ in 0..5 {
+                    harness.adapter.push(Err(retryable()));
+                }
+            }
+        }
+        drive_due(&harness).await;
+        tokio::task::yield_now().await;
+        assert_eq!(*harness.adapter.removes.lock().unwrap(), ["re_1"]);
+        assert_eq!(rows(&harness.index)[0].status, scenario.status());
+        assert_eq!(
+            harness.index.channel_reactions_for_turn(turn).unwrap()[0].removed_at,
+            Some(harness.clock.now())
+        );
+    }
+}
+
+#[tokio::test]
+async fn outbox_keeps_receipt_across_plain_anchor_and_retry_rewrites() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum RewriteScenario {
+        Plain,
+        Anchor,
+        OneSecond,
+        ThirtySeconds,
+        OneHundredTwentySeconds,
+        Yield,
+    }
+    impl RewriteScenario {
+        fn attempts(self) -> u32 {
+            match self {
+                Self::ThirtySeconds => 1,
+                Self::OneHundredTwentySeconds => 2,
+                _ => 0,
+            }
+        }
+        fn is_rewrite(self) -> bool {
+            matches!(self, Self::Plain | Self::Anchor)
+        }
+        fn failure(self) -> SendFailure {
+            match self {
+                Self::Plain => SendFailure::Permanent {
+                    kind: SendErrorKind::BadFormat,
+                },
+                Self::Anchor => SendFailure::Permanent {
+                    kind: SendErrorKind::NotFound,
+                },
+                Self::Yield => SendFailure::Retryable {
+                    kind: SendErrorKind::RateLimited,
+                    retry_after: Some(Duration::from_secs(120)),
+                },
+                Self::OneSecond | Self::ThirtySeconds | Self::OneHundredTwentySeconds => {
+                    retryable()
+                }
+            }
+        }
+        fn delay(self) -> Option<i64> {
+            match self {
+                Self::OneSecond => Some(1_000),
+                Self::ThirtySeconds => Some(30_000),
+                Self::OneHundredTwentySeconds => Some(120_000),
+                _ => None,
+            }
+        }
+    }
+    impl std::fmt::Display for RewriteScenario {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{self:?}")
+        }
+    }
+    for scenario in [
+        RewriteScenario::Plain,
+        RewriteScenario::Anchor,
+        RewriteScenario::OneSecond,
+        RewriteScenario::ThirtySeconds,
+        RewriteScenario::OneHundredTwentySeconds,
+        RewriteScenario::Yield,
+    ] {
+        let mut harness = Harness::new("pa", "ou_a");
+        let reactions = attach_receipts(&mut harness);
+        let turn = TurnId::new();
+        let mut row = turn_row(turn, 1, "reply");
+        row.attempts = scenario.attempts();
+        if scenario == RewriteScenario::Plain {
+            row.format = OutboundFormat::Card;
+            row.plain_body = Some("plain reply".into());
+        }
+        if scenario == RewriteScenario::Anchor {
+            row.reply_to = Some("om_old".into());
+        }
+        let part = row.part_id;
+        let format = row.format;
+        harness.index.channel_outbox_insert_all(&[row]).unwrap();
+        let key = peer_key("pa", "ou_a");
+        reactions.add(&key, "om_in", turn, "OneSecond").await;
+        reactions.finish_turn(&key, turn);
+        harness.adapter.push(Err(scenario.failure()));
+        if scenario.is_rewrite() {
+            assert!(first_rewrite_pending(&harness).await);
+        } else {
+            harness.service.drain_bot(&bot_key("pa"), 0).await;
+        }
+        assert!(
+            harness.adapter.removes.lock().unwrap().is_empty(),
+            "{scenario}"
+        );
+        let stored = &rows(&harness.index)[0];
+        assert_ne!(
+            stored.status,
+            "delivered",
+            "{scenario}: format={format:?}, sends={:?}, log={}",
+            harness.adapter.sends.lock().unwrap(),
+            harness.log_text()
+        );
+        if scenario == RewriteScenario::Plain {
+            assert_eq!(stored.format, "plain");
+        }
+        if scenario == RewriteScenario::Anchor {
+            assert_eq!(stored.reply_to, None);
+        }
+        if let Some(expected) = scenario.delay() {
+            assert_eq!(
+                stored.next_attempt_at,
+                Some(START + expected),
+                "scenario={scenario}, sends={:?}, log={}",
+                harness.adapter.sends.lock().unwrap(),
+                harness.log_text()
+            );
+            continue;
+        }
+        harness.adapter.held_send_text.lock().unwrap().take();
+        harness
+            .index
+            .channel_outbox_retry(part, harness.clock.now(), harness.clock.now())
+            .unwrap();
+        harness.service.drain_bot(&bot_key("pa"), 0).await;
+        await_removals(&harness, 1).await;
+        assert_eq!(rows(&harness.index)[0].status, "delivered");
+    }
+}
+
+#[tokio::test]
+async fn outbox_notice_stays_unfinished_until_delivery_or_abandonment() {
+    for success in [true, false] {
+        let mut harness = Harness::new("pa", "ou_a");
+        let reactions = attach_receipts(&mut harness);
+        let turn = TurnId::new();
+        let row = turn_row(turn, 1, "reply");
+        let part = row.part_id;
+        harness.index.channel_outbox_insert_all(&[row]).unwrap();
+        let key = peer_key("pa", "ou_a");
+        reactions.add(&key, "om_in", turn, "OneSecond").await;
+        reactions.finish_turn(&key, turn);
+        for _ in 0..4 {
+            harness.adapter.push(Err(retryable()));
+        }
+        drive_due(&harness).await;
+        assert!(harness.adapter.removes.lock().unwrap().is_empty());
+        assert_eq!(rows(&harness.index)[0].body, PART_FAILED_NOTICE);
+        if !success {
+            harness.adapter.push(Err(retryable()));
+        }
+        harness.adapter.held_send_text.lock().unwrap().take();
+        harness
+            .index
+            .channel_outbox_retry(part, harness.clock.now(), harness.clock.now())
+            .unwrap();
+        harness.service.drain_bot(&bot_key("pa"), 0).await;
+        await_removals(&harness, 1).await;
+        assert_eq!(
+            rows(&harness.index)[0].status,
+            if success { "delivered" } else { "abandoned" }
+        );
+    }
+}
+
+#[tokio::test]
+async fn outbox_storage_failure_never_notifies_receipt() {
+    for status in ["delivered", "failed", "abandoned"] {
+        let mut harness = Harness::new("pa", "ou_a");
+        let reactions = attach_receipts(&mut harness);
+        let turn = TurnId::new();
+        let mut row = turn_row(turn, 1, "reply");
+        if status == "abandoned" {
+            row.attempts = 4;
+            row.body = PART_FAILED_NOTICE.into();
+        }
+        harness.index.channel_outbox_insert_all(&[row]).unwrap();
+        let key = peer_key("pa", "ou_a");
+        reactions.add(&key, "om_in", turn, "OneSecond").await;
+        reactions.finish_turn(&key, turn);
+        harness.index.with_connection(|conn| conn.execute_batch(&format!(
+            "CREATE TRIGGER reject_terminal BEFORE UPDATE ON channel_outbox WHEN NEW.status = '{status}' BEGIN SELECT RAISE(ABORT, 'test reject'); END;"
+        )).unwrap());
+        if status == "failed" {
+            harness.adapter.push(Err(SendFailure::Permanent {
+                kind: SendErrorKind::RateLimited,
+            }));
+        }
+        if status == "abandoned" {
+            harness.adapter.push(Err(retryable()));
+        }
+        assert_eq!(harness.service.drain_bot(&bot_key("pa"), 0).await, None);
+        tokio::task::yield_now().await;
+        assert!(
+            harness.adapter.removes.lock().unwrap().is_empty(),
+            "scenario={status} rows={:?} log={}",
+            rows(&harness.index)
+                .iter()
+                .map(|row| (&row.turn_id, &row.status))
+                .collect::<Vec<_>>(),
+            harness.log_text()
+        );
+        harness
+            .index
+            .with_connection(|conn| conn.execute_batch("DROP TRIGGER reject_terminal").unwrap());
+        let part = PartId::parse(&rows(&harness.index)[0].part_id).unwrap();
+        harness.adapter.script.lock().unwrap().clear();
+        harness
+            .index
+            .channel_outbox_retry(part, harness.clock.now(), harness.clock.now())
+            .unwrap();
+        harness.service.drain_bot(&bot_key("pa"), 0).await;
+        await_removals(&harness, 1).await;
+    }
+}
+
+#[tokio::test]
+async fn outbox_null_turn_and_missing_adapter_never_withdraw_receipt() {
+    let mut harness = Harness::new("pa", "ou_a");
+    let reactions = attach_receipts(&mut harness);
+    let turn = TurnId::new();
+    seed_pending(&harness, turn, 1, "reply");
+    reactions
+        .add(&peer_key("pa", "ou_a"), "om_in", turn, "OneSecond")
+        .await;
+    let mut no_turn = turn_row(TurnId::new(), 2, "not a turn");
+    no_turn.turn_id = None;
+    no_turn.created_at = Timestamp::from_millis(START - 1);
+    no_turn.updated_at = no_turn.created_at;
+    harness.index.channel_outbox_insert_all(&[no_turn]).unwrap();
+    *harness.adapter.held_send_text.lock().unwrap() = Some("reply".into());
+    let inspect = async {
+        loop {
+            if rows(&harness.index)
+                .iter()
+                .any(|row| row.turn_id.is_none() && row.status == "delivered")
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let key = bot_key("pa");
+    tokio::select! { biased; _ = harness.service.drain_bot(&key, 0) => panic!("target reply unexpectedly finished"), _ = inspect => {} }
+    assert!(
+        harness.adapter.removes.lock().unwrap().is_empty(),
+        "NULL row must not withdraw a receipt while its target reply is unfinished"
+    );
+    harness.adapter.held_send_text.lock().unwrap().take();
+    harness.service.recover().unwrap();
+    harness.service.drain_bot(&bot_key("pa"), 0).await;
+    await_removals(&harness, 1).await;
+    assert_eq!(
+        harness.adapter.removes.lock().unwrap().len(),
+        1,
+        "rows={:?}, receipt={:?}, log={}",
+        rows(&harness.index)
+            .iter()
+            .map(|row| (&row.turn_id, &row.status))
+            .collect::<Vec<_>>(),
+        harness.index.channel_reactions_for_turn(turn),
+        harness.log_text()
+    );
+    let mut missing = turn_row(TurnId::new(), 3, "waiting for adapter");
+    missing.next_attempt_at = Some(Timestamp::from_millis(START + 60_000));
+    harness.index.channel_outbox_insert_all(&[missing]).unwrap();
+    harness
+        .lookup
+        .adapters
+        .lock()
+        .unwrap()
+        .remove(&bot_key("pa"));
+    harness.service.drain_bot(&bot_key("pa"), 0).await;
+    assert_eq!(rows(&harness.index).last().unwrap().status, "pending");
+    assert!(
+        harness.adapter.removes.lock().unwrap().len() == 1,
+        "rows={:?} log={}",
+        rows(&harness.index)
+            .iter()
+            .map(|row| (&row.turn_id, &row.status))
+            .collect::<Vec<_>>(),
+        harness.log_text()
+    );
+}
+
+#[tokio::test]
+async fn outbox_withdrawal_only_runs_after_last_part() {
+    let mut harness = Harness::with_interval("pa", "ou_a", 500);
+    let reactions = attach_receipts(&mut harness);
+    let turn = TurnId::new();
+    seed_pending(&harness, turn, 1, "first");
+    let mut second = turn_row(turn, 2, "second");
+    second.next_attempt_at = Some(Timestamp::from_millis(START + 500));
+    let part = second.part_id;
+    harness.index.channel_outbox_insert_all(&[second]).unwrap();
+    let key = peer_key("pa", "ou_a");
+    reactions.add(&key, "om_in", turn, "OneSecond").await;
+    reactions.finish_turn(&key, turn);
+    assert_eq!(
+        harness.service.drain_bot(&bot_key("pa"), 0).await,
+        Some(Duration::from_millis(500))
+    );
+    assert!(harness.adapter.removes.lock().unwrap().is_empty());
+    assert_eq!(rows(&harness.index)[0].status, "delivered");
+    harness
+        .index
+        .channel_outbox_retry(part, harness.clock.now(), harness.clock.now())
+        .unwrap();
+    harness.service.drain_bot(&bot_key("pa"), 0).await;
+    reactions.finish_turn(&key, turn);
+    tokio::task::yield_now().await;
+    assert_eq!(harness.adapter.removes.lock().unwrap().len(), 1);
+}
+
+async fn await_removals(harness: &Harness, expected: usize) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if harness.adapter.removes.lock().unwrap().len() == expected {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!(
+        "expected {expected} removals, log={}, receipts={:?}",
+        harness.log_text(),
+        harness
+            .index
+            .channel_reactions_stale(Timestamp::from_millis(i64::MAX))
+    );
+}
+
+async fn first_rewrite_pending(harness: &Harness) -> bool {
+    *harness.adapter.held_send_text.lock().unwrap() = Some("plain reply".into());
+    let inspect = async {
+        loop {
+            if harness.adapter.sends.lock().unwrap().len() == 2 {
+                return true;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let key = bot_key("pa");
+    tokio::select! {
+        biased;
+        _ = harness.service.drain_bot(&key, 0) => false,
+        pending = inspect => pending,
+    }
+}
+
+async fn drive_due(harness: &Harness) {
+    for _ in 0..6 {
+        if rows(&harness.index)
+            .iter()
+            .all(|row| row.status != "pending")
+        {
+            return;
+        }
+        harness.index.with_connection(|conn| {
+            conn.execute(
+                "UPDATE channel_outbox SET next_attempt_at = ?1 WHERE status = 'pending'",
+                [harness.clock.now().as_millis()],
+            )
+            .unwrap()
+        });
+        let _ = harness.service.drain_bot(&bot_key("pa"), 0).await;
+    }
+}
+
+fn attach_receipts(harness: &mut Harness) -> Arc<ReactionService> {
+    let lookup = Arc::clone(&harness.lookup) as Arc<dyn AdapterLookup>;
+    let reactions = Arc::new(ReactionService::new(
+        Arc::clone(&harness.index),
+        harness.clock.clone(),
+        Arc::clone(&harness.log),
+        Arc::clone(&lookup),
+    ));
+    *harness.adapter.receipt_id.lock().unwrap() = Some("re_1".into());
+    harness.service = Arc::new(
+        OutboxService::new(
+            Arc::clone(&harness.index),
+            harness.clock.clone(),
+            Arc::clone(&harness.log),
+            Arc::clone(&lookup),
+            Arc::clone(&harness.registry),
+        )
+        .with_reactions(Arc::clone(&reactions)),
+    );
+    reactions
+}
+
+fn turn_row(turn: TurnId, part_no: u32, body: &str) -> ChannelOutboxRow {
+    ChannelOutboxRow {
+        part_id: PartId::new(),
+        channel_id: channel(),
+        bot_id: BotId::new("pa"),
+        target_kind: TargetKind::Direct,
+        target_id: PeerId::new("ou_a"),
+        thread_id: None,
+        turn_id: Some(turn),
+        part_no,
+        body: body.into(),
+        plain_body: None,
+        format: OutboundFormat::Plain,
+        status: OutboundStatus::Pending,
+        lane: OutboundLane::Interactive,
+        attempts: 0,
+        next_attempt_at: None,
+        platform_message_id: None,
+        reply_to: None,
+        created_at: Timestamp::from_millis(START),
+        updated_at: Timestamp::from_millis(START),
+    }
+}
+
+fn seed_pending(harness: &Harness, turn: TurnId, part_no: u32, body: &str) {
+    harness
+        .index
+        .channel_outbox_insert_all(&[turn_row(turn, part_no, body)])
+        .unwrap();
 }
 
 #[test]

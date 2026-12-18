@@ -23,7 +23,9 @@ use rsia_daemon::channel::settings::{AdapterLookup, BotKey};
 use rsia_extension::SeamFuture;
 use rsia_protocol::{ConversationKey, TargetKind, Timestamp, TurnId};
 use rsia_storage::SqliteIndex;
-use rsia_storage::channel::ChannelReactionRow;
+use rsia_storage::channel::{
+    ChannelOutboxRow, ChannelReactionRow, OutboundFormat, OutboundLane, OutboundStatus,
+};
 use tempfile::TempDir;
 
 const CHANNEL: &str = "feishu";
@@ -341,7 +343,7 @@ struct Harness {
     log: Arc<DaemonLog>,
     adapter: Arc<FakeAdapter>,
     _lookup: Arc<TestLookup>,
-    service: ReactionService,
+    service: Arc<ReactionService>,
 }
 
 impl Harness {
@@ -362,12 +364,12 @@ impl Harness {
         let adapter = Arc::new(FakeAdapter::new(supports_ack_reaction));
         let lookup = Arc::new(TestLookup::default());
         lookup.insert(Arc::clone(&adapter), bot_key("pa"));
-        let service = ReactionService::new(
+        let service = Arc::new(ReactionService::new(
             Arc::clone(&index),
             clock.clone(),
             Arc::clone(&log),
             Arc::clone(&lookup) as Arc<dyn AdapterLookup>,
-        );
+        ));
         Self {
             _root: root,
             index,
@@ -804,4 +806,272 @@ async fn a_reaction_platform_is_unchanged() {
     assert_eq!(harness.adapter.activity(), Vec::<&str>::new());
     assert_eq!(harness.rows(turn).len(), 1);
     assert_eq!(harness.adapter.adds().len(), 1);
+}
+
+fn outbox_row(
+    turn: TurnId,
+    part_no: u32,
+    status: rsia_storage::channel::OutboundStatus,
+) -> ChannelOutboxRow {
+    ChannelOutboxRow {
+        part_id: rsia_protocol::PartId::new(),
+        channel_id: channel(),
+        bot_id: BotId::new("pa"),
+        target_kind: TargetKind::Direct,
+        target_id: PeerId::new("ou_user"),
+        thread_id: None,
+        turn_id: Some(turn),
+        part_no,
+        body: "reply".into(),
+        plain_body: None,
+        format: OutboundFormat::Plain,
+        status,
+        lane: OutboundLane::Interactive,
+        attempts: 0,
+        next_attempt_at: None,
+        platform_message_id: None,
+        reply_to: None,
+        created_at: Timestamp::from_millis(START),
+        updated_at: Timestamp::from_millis(START),
+    }
+}
+
+async fn settle_tasks() {
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn finish_turn_waits_for_every_outbox_part() {
+    let key = peer_key("pa", "ou_user");
+    for status in [
+        OutboundStatus::Delivered,
+        OutboundStatus::Failed,
+        OutboundStatus::Abandoned,
+    ] {
+        let harness = Harness::new();
+        let turn = TurnId::new();
+        let first = outbox_row(turn, 1, OutboundStatus::Pending);
+        let last = outbox_row(turn, 2, OutboundStatus::Pending);
+        let first_id = first.part_id;
+        let last_id = last.part_id;
+        harness
+            .index
+            .channel_outbox_insert_all(&[first, last])
+            .unwrap();
+        harness.service.add(&key, "om_in", turn, "OneSecond").await;
+        harness.service.finish_turn(&key, turn);
+        settle_tasks().await;
+        assert!(harness.adapter.removes().is_empty());
+        assert_eq!(harness.rows(turn)[0].removed_at, None);
+        harness
+            .index
+            .channel_outbox_delivered(first_id, "om_first", harness.clock.now())
+            .unwrap();
+        harness.service.finish_turn(&key, turn);
+        settle_tasks().await;
+        assert!(harness.adapter.removes().is_empty());
+        match status {
+            OutboundStatus::Delivered => {
+                harness
+                    .index
+                    .channel_outbox_delivered(last_id, "om_last", harness.clock.now())
+            }
+            OutboundStatus::Failed => harness
+                .index
+                .channel_outbox_failed(last_id, harness.clock.now()),
+            OutboundStatus::Abandoned => harness
+                .index
+                .channel_outbox_abandon(last_id, harness.clock.now()),
+            _ => unreachable!("terminal table"),
+        }
+        .unwrap();
+        harness.service.finish_turn(&key, turn);
+        harness.service.finish_turn(&key, turn);
+        settle_tasks().await;
+        assert_eq!(harness.adapter.removes().len(), 1);
+        assert_eq!(harness.rows(turn)[0].removed_at, Some(harness.clock.now()));
+    }
+}
+
+#[tokio::test]
+async fn finish_turn_allows_zero_rows_and_draft_delivered_row() {
+    for has_row in [false, true] {
+        let harness = Harness::new();
+        let key = peer_key("pa", "ou_user");
+        let turn = TurnId::new();
+        if has_row {
+            harness
+                .index
+                .channel_outbox_insert_all(&[outbox_row(turn, 1, OutboundStatus::Delivered)])
+                .unwrap();
+        }
+        harness.service.add(&key, "om_in", turn, "OneSecond").await;
+        harness.service.finish_turn(&key, turn);
+        settle_tasks().await;
+        assert_eq!(harness.adapter.removes().len(), 1);
+        assert!(harness.rows(turn)[0].removed_at.is_some());
+    }
+}
+
+#[tokio::test]
+async fn unfinished_outbox_does_not_finish_in_flight_add() {
+    let harness = Harness::new();
+    let key = peer_key("pa", "ou_user");
+    let turn = TurnId::new();
+    let row = outbox_row(turn, 1, OutboundStatus::Pending);
+    let part = row.part_id;
+    harness.index.channel_outbox_insert_all(&[row]).unwrap();
+    let add = harness.service.add(&key, "om_in", turn, "OneSecond");
+    let finish = async {
+        harness.service.finish_turn(&key, turn);
+    };
+    tokio::join!(add, finish);
+    assert_eq!(harness.rows(turn).len(), 1);
+    assert_eq!(harness.rows(turn)[0].removed_at, None);
+    assert!(harness.adapter.removes().is_empty());
+    harness
+        .index
+        .channel_outbox_delivered(part, "om_done", harness.clock.now())
+        .unwrap();
+    harness.service.finish_turn(&key, turn);
+    settle_tasks().await;
+    assert_eq!(harness.adapter.removes().len(), 1);
+}
+
+#[tokio::test]
+async fn finished_mark_is_consumed_once() {
+    let harness = Harness::new();
+    assert!(harness.service.mark_turn_finished(TurnId::new()));
+    let turn = TurnId::new();
+    let key = peer_key("pa", "ou_user");
+    assert!(harness.service.mark_turn_finished(turn));
+    assert!(!harness.service.mark_turn_finished(turn));
+    harness.service.add(&key, "om_in", turn, "OneSecond").await;
+    harness.service.finish_turn(&key, turn);
+    harness.service.finish_turn(&key, turn);
+    settle_tasks().await;
+    assert!(harness.adapter.adds().is_empty());
+    assert!(harness.adapter.removes().is_empty());
+}
+
+#[tokio::test]
+async fn sweep_preserves_old_reactions_with_unfinished_outbox() {
+    let harness = Harness::new();
+    let key = peer_key("pa", "ou_user");
+    let turn = TurnId::new();
+    harness.service.add(&key, "om_in", turn, "OneSecond").await;
+    let mut outbox = outbox_row(turn, 1, OutboundStatus::Pending);
+    let part = outbox.part_id;
+    harness
+        .index
+        .channel_outbox_insert_all(&[outbox.clone()])
+        .unwrap();
+    harness.clock.advance(11 * 60 * 1000);
+    harness.service.sweep().await;
+    assert!(harness.adapter.removes().is_empty());
+    harness
+        .index
+        .channel_outbox_delivered(part, "om_first", harness.clock.now())
+        .unwrap();
+    outbox.part_id = rsia_protocol::PartId::new();
+    outbox.part_no = 2;
+    outbox.status = OutboundStatus::Attempting;
+    let attempting = outbox.part_id;
+    harness.index.channel_outbox_insert_all(&[outbox]).unwrap();
+    harness.service.sweep().await;
+    assert!(harness.adapter.removes().is_empty());
+    harness
+        .index
+        .channel_outbox_delivered(attempting, "om_last", harness.clock.now())
+        .unwrap();
+    harness.service.sweep().await;
+    assert_eq!(harness.adapter.removes().len(), 1);
+}
+
+#[tokio::test]
+async fn receipt_check_failure_is_logged_and_skips_withdrawal() {
+    let harness = Harness::new();
+    let key = peer_key("pa", "ou_user");
+    let turn = TurnId::new();
+    harness
+        .service
+        .add(&key, "om_private_peer", turn, "OneSecond")
+        .await;
+    harness
+        .index
+        .channel_outbox_insert_all(&[outbox_row(turn, 1, OutboundStatus::Delivered)])
+        .unwrap();
+    let rename = |sql: &str| {
+        harness
+            .index
+            .with_connection(|conn| conn.execute_batch(sql).unwrap())
+    };
+    rename("ALTER TABLE channel_outbox RENAME TO channel_outbox_unavailable");
+    harness.service.finish_turn(&key, turn);
+    settle_tasks().await;
+    harness.clock.advance(11 * 60 * 1000);
+    harness.service.sweep().await;
+    assert!(harness.adapter.removes().is_empty());
+    let log = harness.log_text();
+    assert!(log.contains("channel.reaction_outbox_check_failed"));
+    assert!(log.contains("channel=feishu bot=pa"));
+    assert!(log.contains(&format!("turn={turn}")));
+    assert!(!log.contains("ou_private_peer"));
+    rename("ALTER TABLE channel_outbox_unavailable RENAME TO channel_outbox");
+    harness.service.sweep().await;
+    assert_eq!(harness.adapter.removes().len(), 1);
+}
+
+#[tokio::test]
+async fn failed_first_withdrawal_is_recovered_by_sweep() {
+    let harness = Harness::new();
+    let key = peer_key("pa", "ou_user");
+    let turn = TurnId::new();
+    harness.service.add(&key, "om_in", turn, "OneSecond").await;
+    harness.adapter.fail_removes();
+    harness.service.finish_turn(&key, turn);
+    settle_tasks().await;
+    assert_eq!(harness.rows(turn)[0].removed_at, None);
+    assert!(
+        harness
+            .log_text()
+            .contains("channel.reaction_remove_failed")
+    );
+    harness.clock.advance(11 * 60 * 1000);
+    *harness
+        .adapter
+        .remove_fails
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = false;
+    harness.service.sweep().await;
+    assert_eq!(harness.adapter.removes().len(), 2);
+    assert!(harness.rows(turn)[0].removed_at.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn add_and_finish_serialized_without_orphans() {
+    for _ in 0..64 {
+        let harness = Harness::new();
+        let key = peer_key("pa", "ou_user");
+        let turn = TurnId::new();
+        harness
+            .index
+            .channel_outbox_insert_all(&[outbox_row(turn, 1, OutboundStatus::Delivered)])
+            .unwrap();
+        let add = harness.service.add(&key, "om_in", turn, "OneSecond");
+        let finish = async {
+            harness.service.finish_turn(&key, turn);
+        };
+        tokio::join!(add, finish);
+        settle_tasks().await;
+        assert_eq!(harness.adapter.removes().len(), 1);
+        assert!(
+            harness
+                .rows(turn)
+                .iter()
+                .all(|row| row.removed_at.is_some())
+        );
+    }
 }
