@@ -53,6 +53,14 @@ fn text_turn(text: &str) -> ScriptedTurn {
     }
 }
 
+/// Multi-chunk output for delivery timing cases that need an in-flight reply.
+fn delivery_turn(text: &str) -> ScriptedTurn {
+    ScriptedTurn::Text {
+        chunks: vec![text.to_string(), "done".to_string()],
+        delay: Some(Duration::from_millis(20)),
+    }
+}
+
 /// The bot key the fixture built for `name`.
 fn key_of(fixture: &ChannelFixture, name: &str) -> BotKey {
     fixture
@@ -454,6 +462,31 @@ fn row_state(
             )
         })
         .expect("the outbox row")
+}
+
+/// The first outbox part of one turn.
+fn first_part(fixture: &ChannelFixture, turn: TurnId) -> PartId {
+    fixture.base.index.with_connection(|conn| {
+        conn.query_row(
+            "SELECT part_id FROM channel_outbox WHERE turn_id = ?1 AND part_no = 1",
+            [turn.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .map(|id| PartId::parse(&id).expect("stored part id"))
+        .expect("first outbox part")
+    })
+}
+
+/// The stored reply anchor of one outbox row.
+fn row_reply_to(fixture: &ChannelFixture, part_id: PartId) -> Option<String> {
+    fixture.base.index.with_connection(|conn| {
+        conn.query_row(
+            "SELECT reply_to FROM channel_outbox WHERE part_id = ?1",
+            [part_id.to_string()],
+            |row| row.get(0),
+        )
+        .expect("read the reply anchor")
+    })
 }
 
 /// Every `part_no = 0` recovery prefix of one turn.
@@ -1177,13 +1210,528 @@ async fn acceptance_streaming_off_sends_one_message_without_edits() {
     fixture.service.shutdown().await;
 }
 
-/// AC-28, AC-29: the ack receipt is placed within a second and withdrawn on
-/// `TurnEnd`, and the sweep retries a refused withdrawal until the platform
-/// reports the reaction gone.
+/// AC-28, AC-29: the ack receipt is placed within a second and withdrawn after
+/// every reply part settles; the sweep retries a refused withdrawal until the
+/// platform reports the reaction gone.
+async fn delivery_fixture(interval: u32, streaming: bool) -> (ChannelFixture, BotKey) {
+    let mut settings = bot("pa");
+    settings.part_interval_ms = interval;
+    settings.streaming = streaming;
+    let mut fixture = ChannelFixture::new(vec![settings], vec![delivery_turn("the answer")]);
+    let key = key_of(&fixture, "pa");
+    bind(&fixture, &key, "alice");
+    fixture.service.start().await;
+    let adapter = fixture.factory.latest("pa").expect("started adapter");
+    adapter.script_reaction_id("re_1");
+    fixture.adapters.insert(key.clone(), adapter);
+    (fixture, key)
+}
+
+async fn start_delivery_async(fixture: &ChannelFixture, key: &BotKey) -> TurnId {
+    accepted(
+        fixture
+            .ingest(
+                key,
+                event(fixture, key, "alice", Some("hello"), true, "evt-delivery"),
+            )
+            .await,
+    )
+    .1
+}
+
+fn delivery_rows(fixture: &ChannelFixture, turn: TurnId) -> Vec<(u32, String)> {
+    fixture.base.index.with_connection(|conn| {
+        let mut statement = conn
+            .prepare(
+                "SELECT part_no, status FROM channel_outbox WHERE turn_id = ?1 ORDER BY part_no",
+            )
+            .unwrap();
+        statement
+            .query_map([turn.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    })
+}
+
+async fn delivery_done(fixture: &ChannelFixture, key: &BotKey, turn: TurnId) {
+    fixture
+        .wait_until("reply parts settle", || {
+            !fixture
+                .base
+                .index
+                .channel_outbox_turn_has_unfinished(turn)
+                .unwrap()
+        })
+        .await;
+    fixture
+        .wait_until("receipt is withdrawn", || {
+            fixture.adapters[key].reaction_removes().len() == 1
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn acceptance_reaction_stays_until_reply_send_completes() {
+    let (fixture, key) = delivery_fixture(1, false).await;
+    let adapter = &fixture.adapters[&key];
+    adapter.set_send_delay(Duration::from_millis(300));
+    let turn = start_delivery_async(&fixture, &key).await;
+    fixture
+        .wait_until("send is in flight", || {
+            adapter.events().contains(&"send_started") && adapter.events().contains(&"add_returned")
+        })
+        .await;
+    assert!(adapter.reaction_removes().is_empty());
+    delivery_done(&fixture, &key, turn).await;
+    let events = adapter.events();
+    assert!(
+        events
+            .iter()
+            .position(|event| *event == "add_returned")
+            .unwrap()
+            < events
+                .iter()
+                .position(|event| *event == "send_completed")
+                .unwrap()
+    );
+    assert!(
+        events
+            .iter()
+            .position(|event| *event == "send_completed")
+            .unwrap()
+            < events
+                .iter()
+                .position(|event| *event == "remove_started")
+                .unwrap()
+    );
+    assert!(
+        fixture.base.index.channel_reactions_for_turn(turn).unwrap()[0]
+            .removed_at
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn acceptance_fast_delivery_and_slow_add_remove_once() {
+    let (fixture, key) = delivery_fixture(1, false).await;
+    let adapter = &fixture.adapters[&key];
+    adapter.hold_add();
+    let turn = start_delivery_async(&fixture, &key).await;
+    fixture
+        .wait_until("fast reply settles", || {
+            !delivery_rows(&fixture, turn).is_empty()
+                && !fixture
+                    .base
+                    .index
+                    .channel_outbox_turn_has_unfinished(turn)
+                    .unwrap()
+        })
+        .await;
+    assert!(adapter.reaction_removes().is_empty());
+    adapter.release_add();
+    delivery_done(&fixture, &key, turn).await;
+}
+
+#[tokio::test]
+async fn acceptance_slow_add_stores_row_until_delivery() {
+    let (fixture, key) = delivery_fixture(1, false).await;
+    let adapter = &fixture.adapters[&key];
+    adapter.hold_add();
+    adapter.hold_send();
+    let turn = start_delivery_async(&fixture, &key).await;
+    fixture
+        .wait_until("pending reply exists", || {
+            !delivery_rows(&fixture, turn).is_empty()
+        })
+        .await;
+    adapter.release_add();
+    fixture
+        .wait_until("add returns", || adapter.events().contains(&"add_returned"))
+        .await;
+    let rows = fixture.base.index.channel_reactions_for_turn(turn).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].removed_at, None);
+    assert!(adapter.reaction_removes().is_empty());
+    adapter.release_send();
+    delivery_done(&fixture, &key, turn).await;
+}
+
+#[tokio::test]
+async fn acceptance_reaction_waits_for_last_of_three_parts() {
+    let (fixture, key) = delivery_fixture(1, false).await;
+    let adapter = &fixture.adapters[&key];
+    adapter.use_parts(3);
+    adapter.set_send_delay(Duration::from_millis(300));
+    let turn = start_delivery_async(&fixture, &key).await;
+    fixture
+        .wait_until("first delivered and second sending", || {
+            delivery_rows(&fixture, turn)
+                .first()
+                .is_some_and(|(_, status)| status == "delivered")
+                && adapter.sends().len() == 2
+        })
+        .await;
+    assert!(adapter.reaction_removes().is_empty());
+    delivery_done(&fixture, &key, turn).await;
+    assert_eq!(
+        delivery_rows(&fixture, turn),
+        vec![
+            (1, "delivered".into()),
+            (2, "delivered".into()),
+            (3, "delivered".into())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn acceptance_streaming_single_draft_withdraws_after_finalize() {
+    let (fixture, key) = delivery_fixture(1, true).await;
+    fixture.adapters[&key].enable_edit("om_preview");
+    let turn = start_delivery_async(&fixture, &key).await;
+    delivery_done(&fixture, &key, turn).await;
+    assert_eq!(delivery_rows(&fixture, turn), vec![(1, "delivered".into())]);
+    assert!(
+        fixture.adapters[&key]
+            .edits()
+            .iter()
+            .any(|(_, text)| text.contains("the answer"))
+    );
+}
+
+#[tokio::test]
+async fn acceptance_streaming_multiple_drafts_wait_for_remaining_parts() {
+    let (fixture, key) = delivery_fixture(1, true).await;
+    let adapter = &fixture.adapters[&key];
+    adapter.enable_edit("om_preview");
+    adapter.use_parts(3);
+    adapter.set_send_delay(Duration::from_millis(300));
+    let turn = start_delivery_async(&fixture, &key).await;
+    fixture
+        .wait_until("first part finalized", || {
+            delivery_rows(&fixture, turn).len() == 3
+                && delivery_rows(&fixture, turn)[0].1 == "delivered"
+        })
+        .await;
+    fixture
+        .wait_until("turn fan-out finishes", || fixture.turn_finished())
+        .await;
+    assert!(adapter.reaction_removes().is_empty());
+    delivery_done(&fixture, &key, turn).await;
+    assert_eq!(
+        delivery_rows(&fixture, turn),
+        vec![
+            (1, "delivered".into()),
+            (2, "delivered".into()),
+            (3, "delivered".into())
+        ]
+    );
+    assert_eq!(
+        adapter.sends(),
+        vec!["part 1: the answer", "part 2", "part 3"]
+    );
+    assert_eq!(adapter.edits().len(), 1);
+}
+
+#[tokio::test]
+async fn acceptance_streaming_finalize_failure_waits_for_outbox_fallback() {
+    let (fixture, key) = delivery_fixture(1, true).await;
+    let adapter = &fixture.adapters[&key];
+    adapter.enable_edit("om_preview");
+    adapter.use_parts(3);
+    adapter.fail_next_edit();
+    adapter.set_send_delay(Duration::from_millis(50));
+    let turn = start_delivery_async(&fixture, &key).await;
+    fixture
+        .wait_until("finalize failed and queued parts", || {
+            fixture.turn_finished() && delivery_rows(&fixture, turn).len() == 3
+        })
+        .await;
+    assert!(adapter.reaction_removes().is_empty());
+    delivery_done(&fixture, &key, turn).await;
+    assert_eq!(
+        delivery_rows(&fixture, turn)
+            .iter()
+            .filter(|(_, status)| status == "delivered")
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn acceptance_plain_fallback_preserves_receipt() {
+    let (fixture, key) = delivery_fixture(1, false).await;
+    let adapter = &fixture.adapters[&key];
+    adapter.enable_cards();
+    adapter.set_send_delay(Duration::from_millis(300));
+    adapter.fail_next_send(SendFailure::Permanent {
+        kind: SendErrorKind::BadFormat,
+    });
+    let turn = start_delivery_async(&fixture, &key).await;
+    fixture
+        .wait_until("plain retry is pending", || {
+            delivery_rows(&fixture, turn)
+                .first()
+                .is_some_and(|(_, status)| status == "pending" || status == "attempting")
+                && row_state(&fixture, first_part(&fixture, turn)).2 == "plain"
+        })
+        .await;
+    assert!(adapter.reaction_removes().is_empty());
+    delivery_done(&fixture, &key, turn).await;
+    assert_eq!(adapter.sends().len(), 2);
+    assert_eq!(
+        adapter.formats(),
+        vec![
+            rsia_channel::PartFormat::Card,
+            rsia_channel::PartFormat::Plain
+        ]
+    );
+}
+
+#[tokio::test]
+async fn acceptance_anchor_retry_preserves_receipt() {
+    let (fixture, key) = delivery_fixture(1, false).await;
+    let adapter = &fixture.adapters[&key];
+    adapter.set_send_delay(Duration::from_millis(300));
+    adapter.fail_next_send(SendFailure::Permanent {
+        kind: SendErrorKind::NotFound,
+    });
+    let turn = start_delivery_async(&fixture, &key).await;
+    fixture
+        .wait_until("anchor retry is pending", || {
+            delivery_rows(&fixture, turn)
+                .first()
+                .is_some_and(|(_, status)| status == "pending" || status == "attempting")
+                && row_reply_to(&fixture, first_part(&fixture, turn)).is_none()
+        })
+        .await;
+    assert!(adapter.reaction_removes().is_empty());
+    delivery_done(&fixture, &key, turn).await;
+    assert_eq!(adapter.sends().len(), 2);
+}
+
+#[tokio::test]
+async fn acceptance_retry_after_yield_preserves_receipt() {
+    let (fixture, key) = delivery_fixture(1, false).await;
+    let adapter = &fixture.adapters[&key];
+    adapter.fail_next_send(SendFailure::Retryable {
+        kind: SendErrorKind::RateLimited,
+        retry_after: Some(Duration::from_secs(120)),
+    });
+    let turn = start_delivery_async(&fixture, &key).await;
+    fixture
+        .wait_until("retry-after row is parked", || {
+            delivery_rows(&fixture, turn)
+                .first()
+                .is_some_and(|(_, status)| status == "pending")
+                && row_state(&fixture, first_part(&fixture, turn)).1.is_some()
+        })
+        .await;
+    assert!(adapter.reaction_removes().is_empty());
+    let now = fixture.base.runtime.clock.now().as_millis();
+    fixture
+        .base
+        .index
+        .with_connection(|conn| {
+            conn.execute(
+                "UPDATE channel_outbox SET next_attempt_at = ?1 WHERE turn_id = ?2",
+                rusqlite::params![now, turn.to_string()],
+            )
+        })
+        .expect("make the retry due");
+    fixture.drain(&key).await;
+    delivery_done(&fixture, &key, turn).await;
+    assert_eq!(adapter.sends().len(), 2);
+}
+
+#[tokio::test]
+async fn acceptance_permanent_failure_withdraws_receipt() {
+    let (fixture, key) = delivery_fixture(1, false).await;
+    let adapter = &fixture.adapters[&key];
+    adapter.fail_next_send(SendFailure::Permanent {
+        kind: SendErrorKind::RateLimited,
+    });
+    let turn = start_delivery_async(&fixture, &key).await;
+    fixture
+        .wait_until("permanent failure settles", || {
+            delivery_rows(&fixture, turn)
+                .first()
+                .is_some_and(|(_, status)| status == "failed")
+        })
+        .await;
+    delivery_done(&fixture, &key, turn).await;
+    assert_eq!(delivery_rows(&fixture, turn), vec![(1, "failed".into())]);
+}
+
+#[tokio::test]
+async fn acceptance_zero_rows_on_render_failure_clear_receipt() {
+    let (fixture, key) = delivery_fixture(1, false).await;
+    fixture.adapters[&key].fail_render();
+    let turn = start_delivery_async(&fixture, &key).await;
+    fixture
+        .wait_until("empty render withdraws receipt", || {
+            fixture.adapters[&key].reaction_removes().len() == 1
+        })
+        .await;
+    assert!(delivery_rows(&fixture, turn).is_empty());
+}
+
+#[tokio::test]
+async fn acceptance_recovery_prefix_and_pending_body_keep_receipt() {
+    let (fixture, key) = delivery_fixture(1, false).await;
+    let adapter = &fixture.adapters[&key];
+    adapter.set_send_delay(Duration::from_millis(300));
+    let turn = start_delivery_async(&fixture, &key).await;
+    fixture
+        .wait_until("body send is in flight", || adapter.sends().len() == 1)
+        .await;
+    let mut prefix = base_row(
+        &key,
+        "alice",
+        Some(turn),
+        0,
+        "recovery prefix",
+        fixture.base.runtime.clock.now(),
+    );
+    let prefix_id = prefix.part_id;
+    prefix.status = OutboundStatus::Pending;
+    adapter.hold_send_text("recovery prefix");
+    insert_outbox(&fixture, &[prefix]);
+    fixture
+        .base
+        .index
+        .with_connection(|conn| {
+            conn.execute(
+                "UPDATE channel_outbox SET status = 'delivered' WHERE turn_id = ?1 AND part_no = 1",
+                [turn.to_string()],
+            )
+        })
+        .expect("mark body delivered");
+    fixture.service.outbox().recover().expect("recover outbox");
+    fixture
+        .wait_until("recovery prefix is pending", || {
+            (row_state(&fixture, prefix_id).0 == "pending"
+                || row_state(&fixture, prefix_id).0 == "attempting")
+                && adapter.sends().contains(&"recovery prefix".to_string())
+        })
+        .await;
+    assert!(adapter.reaction_removes().is_empty());
+    adapter.release_send_text();
+    delivery_done(&fixture, &key, turn).await;
+    assert_eq!(adapter.reaction_removes().len(), 1);
+}
+
+#[tokio::test]
+async fn acceptance_sweep_does_not_remove_waiting_production_receipt() {
+    let (fixture, key) = delivery_fixture(1, false).await;
+    let adapter = &fixture.adapters[&key];
+    adapter.set_send_delay(Duration::from_millis(300));
+    let turn = start_delivery_async(&fixture, &key).await;
+    fixture
+        .wait_until("reply is in flight", || adapter.sends().len() == 1)
+        .await;
+    let old = fixture.base.runtime.clock.now().as_millis() - 11 * 60 * 1000;
+    fixture
+        .base
+        .index
+        .with_connection(|conn| {
+            conn.execute(
+                "UPDATE channel_reactions SET created_at = ?1 WHERE turn_id = ?2",
+                rusqlite::params![old, turn.to_string()],
+            )
+        })
+        .expect("age reaction");
+    fixture.reactions.sweep().await;
+    assert!(adapter.reaction_removes().is_empty());
+    delivery_done(&fixture, &key, turn).await;
+    assert_eq!(adapter.reaction_removes().len(), 1);
+}
+
+#[tokio::test]
+async fn acceptance_typing_stops_only_after_delivery() {
+    let fixture = ChannelFixture::new(vec![telegram_bot("tg")], vec![delivery_turn("the answer")]);
+    let tg = key_of(&fixture, "tg");
+    bind(&fixture, &tg, "alice");
+    let adapter = &fixture.adapters[&tg];
+    adapter.without_ack_reaction();
+    adapter.set_send_delay(Duration::from_millis(300));
+    let turn = start_delivery_async(&fixture, &tg).await;
+    fixture
+        .wait_until("typing and reply are active", || {
+            adapter.activity() == ["start"] && adapter.sends().len() == 1
+        })
+        .await;
+    assert_eq!(adapter.activity(), ["start"]);
+    fixture
+        .wait_until("typing stops after delivery", || {
+            adapter.activity() == ["start", "stop"]
+                && !fixture
+                    .base
+                    .index
+                    .channel_outbox_turn_has_unfinished(turn)
+                    .unwrap()
+        })
+        .await;
+    assert!(adapter.reaction_adds().is_empty());
+    assert_eq!(
+        adapter
+            .activity()
+            .iter()
+            .filter(|event| **event == "stop")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn acceptance_blocked_withdrawal_does_not_delay_next_turn() {
+    let (fixture, key) = delivery_fixture(1, false).await;
+    let adapter = &fixture.adapters[&key];
+    adapter.set_send_delay(Duration::from_millis(200));
+    adapter.hold_remove();
+    let first = start_delivery_async(&fixture, &key).await;
+    fixture
+        .wait_until("first delivery starts removal", || {
+            delivery_rows(&fixture, first)
+                .first()
+                .is_some_and(|(_, status)| status == "delivered")
+                && adapter.events().contains(&"remove_started")
+        })
+        .await;
+    assert_eq!(adapter.reaction_removes().len(), 1);
+    accepted(
+        fixture
+            .ingest(
+                &key,
+                event(
+                    &fixture,
+                    &key,
+                    "alice",
+                    Some("second"),
+                    true,
+                    "evt-delivery-second",
+                ),
+            )
+            .await,
+    );
+    fixture
+        .wait_until("second turn starts while removal is held", || {
+            turn_start_count(&fixture) >= 2
+        })
+        .await;
+    adapter.release_remove();
+    fixture
+        .wait_until("first receipt removal completes", || {
+            adapter.reaction_removes().len() == 1
+        })
+        .await;
+    fixture.service.shutdown().await;
+}
+
 #[tokio::test]
 async fn acceptance_reactions() {
     // AC-28: one direct message places the configured emoji within a second;
-    // the same reaction id is withdrawn when the turn ends.
+    // the same reaction id is withdrawn after the reply is delivered.
     let fixture = ChannelFixture::new(
         vec![bot("pa")],
         vec![ScriptedTurn::Text {

@@ -36,6 +36,7 @@ use rsia_storage::channel::{ChannelOutboxRow, OutboundFormat, OutboundLane, Outb
 use tokio::sync::Notify;
 
 use crate::channel::draft::DraftRegistry;
+use crate::channel::reactions::ReactionService;
 use crate::channel::redaction_policy;
 use crate::channel::settings::{AdapterLookup, BotKey};
 use crate::log::DaemonLog;
@@ -81,6 +82,7 @@ pub struct OutboxService {
     /// Signalled after every durable enqueue, reschedule, and recovery, so a
     /// worker that is parked picks a new row up without waiting for a turn.
     wake: Arc<Notify>,
+    reactions: Option<Arc<ReactionService>>,
 }
 
 impl OutboxService {
@@ -99,6 +101,20 @@ impl OutboxService {
             adapters,
             drafts,
             wake: Arc::new(Notify::new()),
+            reactions: None,
+        }
+    }
+
+    /// Attach receipt withdrawal to durable terminal outbox outcomes.
+    #[must_use]
+    pub fn with_reactions(mut self, reactions: Arc<ReactionService>) -> Self {
+        self.reactions = Some(reactions);
+        self
+    }
+
+    fn notify_turn_settled(&self, key: &ConversationKey, turn_id: Option<TurnId>) {
+        if let (Some(reactions), Some(turn_id)) = (self.reactions.as_ref(), turn_id) {
+            reactions.finish_turn(key, turn_id);
         }
     }
 
@@ -702,6 +718,7 @@ impl OutboxService {
                     "channel.outbox_delivered channel={} bot={} part_no={}",
                     row.channel_id, row.bot_id, row.part_no
                 ));
+                self.notify_turn_settled(&key, row.turn_id);
                 true
             }
             Err(SendFailure::Permanent {
@@ -747,6 +764,7 @@ impl OutboxService {
                     "channel.outbox_failed channel={} bot={} part_no={} kind={kind:?}",
                     row.channel_id, row.bot_id, row.part_no
                 ));
+                self.notify_turn_settled(&key, row.turn_id);
                 true
             }
             Err(SendFailure::Retryable { kind, retry_after }) => {
@@ -767,7 +785,7 @@ impl OutboxService {
                     ));
                     return true;
                 }
-                self.retry_by_schedule(row, now, kind)
+                self.retry_by_schedule(&key, row, now, kind)
             }
         }
     }
@@ -780,6 +798,7 @@ impl OutboxService {
     /// notice abandons the part.
     fn retry_by_schedule(
         &self,
+        key: &ConversationKey,
         row: &ChannelOutboxRow,
         now: rsia_protocol::Timestamp,
         kind: SendErrorKind,
@@ -831,6 +850,7 @@ impl OutboxService {
             "channel.outbox_abandoned channel={} bot={} part_no={} attempts={} kind={kind:?}",
             row.channel_id, row.bot_id, row.part_no, row.attempts
         ));
+        self.notify_turn_settled(key, row.turn_id);
         true
     }
 

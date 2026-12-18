@@ -2049,6 +2049,28 @@ impl SqliteIndex {
         Ok(claimed)
     }
 
+    /// Whether a turn still has a pending or attempting outbox part.
+    ///
+    /// Recovery prefixes carry the same turn id and therefore also keep the
+    /// acknowledgement receipt alive. This query never changes stored rows.
+    pub fn channel_outbox_turn_has_unfinished(
+        &self,
+        turn_id: TurnId,
+    ) -> Result<bool, StorageError> {
+        self.lock()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM channel_outbox \
+                  WHERE turn_id = ?1 AND status IN (?2, ?3))",
+                params![
+                    turn_id.to_string(),
+                    OutboundStatus::Pending.as_str(),
+                    OutboundStatus::Attempting.as_str(),
+                ],
+                |row| row.get(0),
+            )
+            .map_err(db_error)
+    }
+
     /// The earliest future time a pending part of this bot may be claimed.
     ///
     /// `None` means no pending part is scheduled ahead. A row that is past due

@@ -269,13 +269,22 @@ impl ChannelService {
             Arc::clone(&lookup),
             Arc::clone(&deps.log),
         ));
-        let outbox = Arc::new(OutboxService::new(
+        let reactions = Arc::new(ReactionService::new(
             Arc::clone(&deps.index),
             Arc::clone(&deps.clock),
             Arc::clone(&deps.log),
             Arc::clone(&lookup),
-            Arc::clone(&drafts),
         ));
+        let outbox = Arc::new(
+            OutboxService::new(
+                Arc::clone(&deps.index),
+                Arc::clone(&deps.clock),
+                Arc::clone(&deps.log),
+                Arc::clone(&lookup),
+                Arc::clone(&drafts),
+            )
+            .with_reactions(Arc::clone(&reactions)),
+        );
         let roots = Arc::new(PublishedRoots::new(
             Arc::clone(&lookup),
             Arc::clone(&deps.registry),
@@ -297,12 +306,6 @@ impl ChannelService {
                 log: Arc::clone(&deps.log),
                 shutdown: shutdown.clone(),
             }));
-        let reactions = Arc::new(ReactionService::new(
-            Arc::clone(&deps.index),
-            Arc::clone(&deps.clock),
-            Arc::clone(&deps.log),
-            Arc::clone(&lookup),
-        ));
         let pairing = Arc::new(PairingService::new(
             Arc::clone(&deps.index),
             Arc::clone(&deps.clock),
@@ -1078,6 +1081,7 @@ impl ChannelService {
                                         // The outbox never ran, so no one else
                                         // can release this turn's draft.
                                         outbox.abandon_draft(*turn_id);
+                                        reactions.mark_turn_finished(*turn_id);
                                         continue;
                                     }
                                     Err(error) => {
@@ -1087,6 +1091,7 @@ impl ChannelService {
                                         ));
                                         queues.finished_by_turn(*turn_id);
                                         outbox.abandon_draft(*turn_id);
+                                        reactions.mark_turn_finished(*turn_id);
                                         continue;
                                     }
                                 };

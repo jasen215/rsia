@@ -129,6 +129,14 @@ pub fn document(master: bool, bots: &[BotDoc]) -> String {
     text
 }
 
+/// Keeps the fake concurrency count correct when a test cancels a held send.
+struct FakeSendFlight<'a>(&'a AtomicU32);
+impl Drop for FakeSendFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The adapter one fake factory built for one bot.
 ///
 /// A normal fake records its ingress, reports healthy, and blocks in `start`
@@ -148,6 +156,18 @@ pub struct FakeAdapter {
     ingress: Mutex<Option<Arc<dyn InboundIngress>>>,
     /// The text of every part this adapter was asked to send.
     sends: Mutex<Vec<String>>,
+    events: Mutex<Vec<&'static str>>,
+    send_hold: AtomicBool,
+    send_hold_index: AtomicU32,
+    send_calls: AtomicU32,
+    formats: Mutex<Vec<rsia_channel::PartFormat>>,
+    send_release: tokio::sync::Notify,
+    send_hold_text: Mutex<Option<String>>,
+    add_hold: AtomicBool,
+    add_release: tokio::sync::Notify,
+    parts: AtomicU32,
+    render_cards: AtomicBool,
+    fail_render: AtomicBool,
     /// When each `send` call began, in call order.
     send_instants: Mutex<Vec<Instant>>,
     /// A queued outcome for each `send`; an empty queue means success.
@@ -171,6 +191,7 @@ pub struct FakeAdapter {
     remove_release: tokio::sync::Notify,
     /// Whether the adapter reports message-edit support.
     edit_enabled: AtomicBool,
+    edit_failure: AtomicBool,
     /// Whether the adapter reports acknowledgement-reaction support.
     ack_reaction: AtomicBool,
     /// Every activity call the adapter observed, in order.
@@ -205,6 +226,18 @@ impl FakeAdapter {
             health: Mutex::new(ListenerHealth::Unknown),
             ingress: Mutex::new(None),
             sends: Mutex::new(Vec::new()),
+            events: Mutex::new(Vec::new()),
+            send_hold: AtomicBool::new(false),
+            send_hold_index: AtomicU32::new(0),
+            send_calls: AtomicU32::new(0),
+            formats: Mutex::new(Vec::new()),
+            send_release: tokio::sync::Notify::new(),
+            send_hold_text: Mutex::new(None),
+            add_hold: AtomicBool::new(false),
+            add_release: tokio::sync::Notify::new(),
+            parts: AtomicU32::new(0),
+            render_cards: AtomicBool::new(false),
+            fail_render: AtomicBool::new(false),
             send_instants: Mutex::new(Vec::new()),
             send_script: Mutex::new(VecDeque::new()),
             send_delay: Mutex::new(None),
@@ -217,6 +250,7 @@ impl FakeAdapter {
             remove_hold: AtomicBool::new(false),
             remove_release: tokio::sync::Notify::new(),
             edit_enabled: AtomicBool::new(false),
+            edit_failure: AtomicBool::new(false),
             ack_reaction: AtomicBool::new(true),
             activity: Mutex::new(Vec::new()),
             preview_id: Mutex::new(None),
@@ -233,9 +267,31 @@ impl FakeAdapter {
             .unwrap_or_else(PoisonError::into_inner) = Some(id.to_string());
     }
 
+    pub fn fail_next_edit(&self) {
+        self.edit_failure.store(true, Ordering::SeqCst);
+    }
+
     /// Report no acknowledgement reaction, so receipts use the typing path.
     pub fn without_ack_reaction(&self) {
         self.ack_reaction.store(false, Ordering::SeqCst);
+    }
+
+    pub fn release_send_text(&self) {
+        self.send_hold_text
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        self.send_release.notify_waiters();
+    }
+
+    pub fn hold_send_index(&self, index: u32) {
+        self.send_hold_index.store(index, Ordering::SeqCst);
+    }
+    pub fn formats(&self) -> Vec<rsia_channel::PartFormat> {
+        self.formats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Every activity call, in order: `"start"` or `"stop"`.
@@ -304,6 +360,45 @@ impl FakeAdapter {
     pub fn release_remove(&self) {
         self.remove_hold.store(false, Ordering::SeqCst);
         self.remove_release.notify_one();
+    }
+
+    /// Ordered send and receipt observations for delivery-timing acceptance.
+    pub fn events(&self) -> Vec<&'static str> {
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+    pub fn hold_send(&self) {
+        self.send_hold.store(true, Ordering::SeqCst);
+    }
+    pub fn release_send(&self) {
+        self.send_hold.store(false, Ordering::SeqCst);
+        self.send_hold_index.store(0, Ordering::SeqCst);
+        self.send_release.notify_waiters();
+    }
+    pub fn hold_send_text(&self, text: &str) {
+        *self
+            .send_hold_text
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(text.into());
+    }
+    pub fn hold_add(&self) {
+        self.add_hold.store(true, Ordering::SeqCst);
+    }
+    pub fn release_add(&self) {
+        self.add_hold.store(false, Ordering::SeqCst);
+        self.add_release.notify_waiters();
+    }
+    pub fn use_parts(&self, parts: usize) {
+        self.parts
+            .store(u32::try_from(parts).expect("part count"), Ordering::SeqCst);
+    }
+    pub fn enable_cards(&self) {
+        self.render_cards.store(true, Ordering::SeqCst);
+    }
+    pub fn fail_render(&self) {
+        self.fail_render.store(true, Ordering::SeqCst);
     }
 
     /// The text of every part this adapter was asked to send.
@@ -443,11 +538,37 @@ impl ChannelAdapter for FakeAdapter {
     }
 
     fn render(&self, draft: &OutboundDraft) -> Result<Vec<OutboundPart>, ChannelError> {
+        if self.fail_render.load(Ordering::SeqCst) {
+            return Err(ChannelError::Protocol("test render failure".into()));
+        }
+        let format = if self.render_cards.load(Ordering::SeqCst) {
+            PartFormat::Card
+        } else {
+            PartFormat::Plain
+        };
+        let parts = self.parts.load(Ordering::SeqCst);
+        if parts > 0 {
+            return Ok((1..=parts)
+                .map(|part_no| {
+                    let text = if part_no == 1 {
+                        format!("part 1: {}", draft.text)
+                    } else {
+                        format!("part {part_no}")
+                    };
+                    OutboundPart {
+                        part_no,
+                        text: text.clone(),
+                        plain_text: text,
+                        format,
+                    }
+                })
+                .collect());
+        }
         Ok(vec![OutboundPart {
             part_no: 1,
             text: draft.text.clone(),
             plain_text: draft.text.clone(),
-            format: PartFormat::Plain,
+            format,
         }])
     }
 
@@ -457,16 +578,22 @@ impl ChannelAdapter for FakeAdapter {
         part: &OutboundPart,
         _reply_to: Option<&str>,
     ) -> SeamFuture<'_, Result<SentPart, SendFailure>> {
-        let running = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-        self.max_in_flight.fetch_max(running, Ordering::SeqCst);
-        self.sends
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(part.text.clone());
         self.send_instants
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(Instant::now());
+        self.formats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(part.format);
+        self.sends
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(part.text.clone());
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push("send_started");
         let failure = self
             .send_script
             .lock()
@@ -476,11 +603,34 @@ impl ChannelAdapter for FakeAdapter {
             .send_delay
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let held_text = part.text.clone();
+        let call = self.send_calls.fetch_add(1, Ordering::SeqCst) + 1;
         Box::pin(async move {
+            let running = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(running, Ordering::SeqCst);
+            let _flight = FakeSendFlight(&self.in_flight);
+            loop {
+                let released = self.send_release.notified();
+                let current_text = self
+                    .send_hold_text
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                if (!self.send_hold.load(Ordering::SeqCst)
+                    && current_text.as_deref() != Some(held_text.as_str()))
+                    || self.send_hold_index.load(Ordering::SeqCst) == call
+                {
+                    break;
+                }
+                released.await;
+            }
             if let Some(delay) = delay {
                 tokio::time::sleep(delay).await;
             }
-            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            self.events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push("send_completed");
             match failure {
                 Some(failure) => Err(failure),
                 None => Ok(SentPart {
@@ -504,7 +654,7 @@ impl ChannelAdapter for FakeAdapter {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((platform_message_id.to_string(), part.text.clone()));
-        Box::pin(async { true })
+        Box::pin(async move { !self.edit_failure.swap(false, Ordering::SeqCst) })
     }
 
     fn activity_start(&self, _key: &ConversationKey) -> SeamFuture<'_, ()> {
@@ -543,7 +693,17 @@ impl ChannelAdapter for FakeAdapter {
                 value: emoji.to_string(),
                 reaction_id: reaction_id.clone(),
             });
-        Box::pin(async move { Ok(reaction_id) })
+        Box::pin(async move {
+            let released = self.add_release.notified();
+            if self.add_hold.load(Ordering::SeqCst) {
+                released.await;
+            }
+            self.events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push("add_returned");
+            Ok(reaction_id)
+        })
     }
 
     fn remove_reaction(
@@ -560,6 +720,10 @@ impl ChannelAdapter for FakeAdapter {
                 value: reaction_id.to_string(),
                 reaction_id: None,
             });
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push("remove_started");
         let outcome = self
             .remove_script
             .lock()

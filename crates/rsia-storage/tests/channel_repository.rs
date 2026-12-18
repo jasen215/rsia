@@ -889,3 +889,167 @@ fn outbox_part_reports_the_stored_format_and_delivery_id() {
     assert_eq!(facts.platform_message_id.as_deref(), Some("om_card"));
     assert!(index.channel_outbox_part(PartId::new()).unwrap().is_none());
 }
+
+#[test]
+fn outbox_turn_has_unfinished_counts_pending_and_attempting_only() {
+    let index = SqliteIndex::open_in_memory().unwrap();
+    let turn = TurnId::new();
+    assert!(!index.channel_outbox_turn_has_unfinished(turn).unwrap());
+    for (part_no, status) in [
+        OutboundStatus::Delivered,
+        OutboundStatus::Failed,
+        OutboundStatus::Abandoned,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        index
+            .channel_outbox_insert_all(&[outbox(
+                u32::try_from(part_no).unwrap() + 1,
+                Some(turn),
+                OutboundLane::Interactive,
+                status,
+                ts(1_000),
+            )])
+            .unwrap();
+        assert!(!index.channel_outbox_turn_has_unfinished(turn).unwrap());
+    }
+    let pending = outbox(
+        4,
+        Some(turn),
+        OutboundLane::Interactive,
+        OutboundStatus::Pending,
+        ts(1_000),
+    );
+    let part = pending.part_id;
+    index.channel_outbox_insert_all(&[pending]).unwrap();
+    assert!(index.channel_outbox_turn_has_unfinished(turn).unwrap());
+    index
+        .channel_outbox_claim(&channel(), &bot(), ts(2_000), 0, 1)
+        .unwrap();
+    assert!(index.channel_outbox_turn_has_unfinished(turn).unwrap());
+    index
+        .channel_outbox_delivered(part, "om_done", ts(3_000))
+        .unwrap();
+    assert!(!index.channel_outbox_turn_has_unfinished(turn).unwrap());
+}
+
+#[test]
+fn outbox_turn_has_unfinished_isolates_turn_ids_and_null_turns() {
+    let index = SqliteIndex::open_in_memory().unwrap();
+    let turn = TurnId::new();
+    let other = TurnId::new();
+    index
+        .channel_outbox_insert_all(&[
+            outbox(
+                1,
+                Some(turn),
+                OutboundLane::Interactive,
+                OutboundStatus::Delivered,
+                ts(1_000),
+            ),
+            outbox(
+                1,
+                Some(other),
+                OutboundLane::Interactive,
+                OutboundStatus::Pending,
+                ts(1_000),
+            ),
+            outbox(
+                2,
+                None,
+                OutboundLane::Interactive,
+                OutboundStatus::Attempting,
+                ts(1_000),
+            ),
+        ])
+        .unwrap();
+    assert!(!index.channel_outbox_turn_has_unfinished(turn).unwrap());
+    assert!(index.channel_outbox_turn_has_unfinished(other).unwrap());
+}
+
+#[test]
+fn outbox_turn_has_unfinished_keeps_recovery_prefix_unfinished() {
+    let index = SqliteIndex::open_in_memory().unwrap();
+    let turn = TurnId::new();
+    let prefix = outbox(
+        0,
+        Some(turn),
+        OutboundLane::Interactive,
+        OutboundStatus::Pending,
+        ts(1_000),
+    );
+    let part = prefix.part_id;
+    index
+        .channel_outbox_insert_all(&[
+            prefix,
+            outbox(
+                1,
+                Some(turn),
+                OutboundLane::Interactive,
+                OutboundStatus::Delivered,
+                ts(1_000),
+            ),
+        ])
+        .unwrap();
+    assert!(index.channel_outbox_turn_has_unfinished(turn).unwrap());
+    index
+        .channel_outbox_delivered(part, "om_prefix", ts(2_000))
+        .unwrap();
+    assert!(!index.channel_outbox_turn_has_unfinished(turn).unwrap());
+}
+
+#[test]
+fn outbox_turn_has_unfinished_follows_real_state_transitions() {
+    for status in [
+        OutboundStatus::Delivered,
+        OutboundStatus::Failed,
+        OutboundStatus::Abandoned,
+    ] {
+        let index = SqliteIndex::open_in_memory().unwrap();
+        let turn = TurnId::new();
+        let row = outbox(
+            1,
+            Some(turn),
+            OutboundLane::Interactive,
+            OutboundStatus::Pending,
+            ts(1_000),
+        );
+        let part = row.part_id;
+        index.channel_outbox_insert_all(&[row]).unwrap();
+        index
+            .channel_outbox_claim(&channel(), &bot(), ts(2_000), 0, 1)
+            .unwrap();
+        assert!(index.channel_outbox_turn_has_unfinished(turn).unwrap());
+        let before = index
+            .with_connection(|conn| {
+                conn.query_row(
+                    "SELECT body || ':' || updated_at FROM channel_outbox WHERE part_id = ?1",
+                    [part.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .unwrap();
+        for _ in 0..3 {
+            assert!(index.channel_outbox_turn_has_unfinished(turn).unwrap());
+        }
+        let after = index
+            .with_connection(|conn| {
+                conn.query_row(
+                    "SELECT body || ':' || updated_at FROM channel_outbox WHERE part_id = ?1",
+                    [part.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(after, before);
+        match status {
+            OutboundStatus::Delivered => index.channel_outbox_delivered(part, "om_done", ts(3_000)),
+            OutboundStatus::Failed => index.channel_outbox_failed(part, ts(3_000)),
+            OutboundStatus::Abandoned => index.channel_outbox_abandon(part, ts(3_000)),
+            _ => unreachable!("terminal status table"),
+        }
+        .unwrap();
+        assert!(!index.channel_outbox_turn_has_unfinished(turn).unwrap());
+    }
+}
