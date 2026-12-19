@@ -14,7 +14,6 @@ use crate::file_change::DaemonFileChangeSink;
 use crate::workspace_lease::RootLease;
 
 use super::tooling::ToolingDeps;
-use super::tooling::policy::WriteAuthorizationGate;
 use super::tooling_hooks::DaemonPolicyClock;
 
 /// The inputs one turn's fs construction reads.
@@ -31,7 +30,6 @@ pub(super) struct FsSetup<'a> {
 pub(super) struct BuiltFs {
     pub(super) provider: Arc<FsToolProvider>,
     pub(super) hook: FsWritePolicyHook,
-    pub(super) authorization: WriteAuthorizationGate,
 }
 
 /// Builds the fs provider and its write hooks for `setup`.
@@ -68,20 +66,8 @@ pub(super) fn build(setup: FsSetup<'_>) -> BuiltFs {
         missing_baseline_is_stale: role == PromptRole::Subagent,
     };
     let hook = FsWritePolicyHook::from_config(&config);
-    let authorization = WriteAuthorizationGate::new(
-        Arc::clone(deps.write_authorizations),
-        context.session_id(),
-        context.workspace_id(),
-        context.workspace_generation(),
-        context.workspace_trust(),
-        context.local_operator(),
-        context.permission_preset().to_owned(),
-        config.roots.clone(),
-        config.cwd.clone(),
-    );
     BuiltFs {
         provider: Arc::new(FsToolProvider::new(config)),
         hook,
-        authorization,
     }
 }

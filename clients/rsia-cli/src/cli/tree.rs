@@ -341,43 +341,6 @@ pub(crate) struct TrustWordsArgs {
     pub(crate) words: Vec<String>,
 }
 
-#[derive(Debug, clap::Parser)]
-#[command(
-    name = "write-auth",
-    about = "grant, inspect, or revoke workspace write authorization"
-)]
-pub(crate) struct WriteAuthArgs {
-    #[command(subcommand)]
-    pub(crate) command: Option<WriteAuthTree>,
-}
-
-#[derive(Debug, clap::Subcommand)]
-pub(crate) enum WriteAuthTree {
-    Grant(WriteAuthGrantArgs),
-    Status(WriteAuthSimpleArgs),
-    Revoke(WriteAuthSimpleArgs),
-}
-
-#[derive(Debug, clap::Args)]
-pub(crate) struct WriteAuthGrantArgs {
-    #[arg(long = "for", value_enum, required = true)]
-    pub(crate) lifetime: Option<super::AuthorizationLifetimeArg>,
-    #[arg(long = "expires-in", action = ArgAction::Append, allow_hyphen_values = true)]
-    pub(crate) expires_in: Vec<String>,
-    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true)]
-    pub(crate) session: Vec<String>,
-    #[arg(value_name = "handle", num_args = 0..)]
-    pub(crate) words: Vec<String>,
-}
-
-#[derive(Debug, clap::Args)]
-pub(crate) struct WriteAuthSimpleArgs {
-    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true)]
-    pub(crate) session: Vec<String>,
-    #[arg(value_name = "handle", num_args = 0..)]
-    pub(crate) words: Vec<String>,
-}
-
 /// The `workspace` verbs (pure display list).
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum WorkspaceTree {
@@ -826,7 +789,7 @@ pub(crate) struct PermissionsRevokeArgs {
 }
 
 /// The single declaration for parsing and help: the semantic tree plus the
-/// five deferred subtrees and the `permissions` surface. `parse_args` parses
+/// six deferred subtrees and the `permissions` surface. `parse_args` parses
 /// through this, so `--help` lists every command and `rsia help <command>`
 /// works. `permissions` stays outside the parse tree (41.5 §3.4); 41.11 only
 /// changes its grammar, so this render-only declaration and the help bridge
@@ -835,7 +798,6 @@ pub(crate) fn root() -> clap::Command {
     <Args as clap::CommandFactory>::command()
         .subcommand(<WorkspaceArgs as clap::CommandFactory>::command().display_order(8))
         .subcommand(<TrustArgs as clap::CommandFactory>::command().display_order(9))
-        .subcommand(<WriteAuthArgs as clap::CommandFactory>::command().display_order(10))
         .subcommand(<AgentArgs as clap::CommandFactory>::command().display_order(9))
         .subcommand(<ChannelArgs as clap::CommandFactory>::command().display_order(13))
         .subcommand(<CronArgs as clap::CommandFactory>::command().display_order(14))

@@ -228,7 +228,6 @@ fn method_names_match_the_spec_table_in_order() {
         "workspace.add",
         "workspace.remove",
         "workspace.reorder",
-        "workspace.write_authorization",
         "preset.list",
         "preset.get",
         "preset.resolve",
@@ -293,6 +292,14 @@ fn method_names_match_the_spec_table_in_order() {
         "log.record",
     ];
     assert_eq!(Method::names(), expected);
+}
+
+#[test]
+fn retired_write_authorization_method_is_not_registered() {
+    let name = "workspace.write_authorization";
+    assert!(Method::find(name).is_none());
+    assert!(!Method::names().contains(&name));
+    assert!(!METHODS_TXT.contains(name));
 }
 
 #[test]

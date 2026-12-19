@@ -244,8 +244,8 @@ async fn an_exhausted_token_budget_blocks_the_goal() {
 /// A goal round keeps the cron origin its session froze.
 ///
 /// The round is kernel-authored, so before the fix it fabricated
-/// `local_operator = true` and entered the workspace write gate even though the
-/// session is not a local-operator session.
+/// `local_operator = true` and could not preserve the session's non-local
+/// execution origin.
 #[tokio::test]
 async fn a_cron_origin_goal_round_keeps_the_non_local_origin() {
     let mut fixture = Fixture::new_with_goal(vec![

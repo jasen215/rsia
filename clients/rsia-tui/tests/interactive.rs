@@ -17,6 +17,14 @@ use rsia_tui::{
 };
 use rsia_ui_model::UiNodeId;
 use tokio::sync::mpsc;
+
+/// Keep the paging fixture at two full windows after write-auth was removed:
+/// 13 canonical commands, one alias candidate, and two ordinary skills.
+fn paging_harness() -> support::harness::Harness {
+    let (factory, daemon) = support::fake_daemon::fake_with_page(0);
+    let daemon = daemon.with_skills(&["bar", "foo"]);
+    support::harness::Harness::with_daemon(factory, daemon, 80, 24)
+}
 use unicode_width::UnicodeWidthStr;
 
 use support::fake_daemon::{fake_vanishing_page, fake_with_burst, fake_with_page_text};
@@ -1869,10 +1877,11 @@ async fn cursor_movement_keeps_the_selection() {
 
 #[tokio::test(start_paused = true)]
 async fn typing_resets_the_selection_and_the_window() {
-    let mut harness = Harness::first_page(80, 24);
+    let mut harness = paging_harness();
     harness.run_until_quiet().await;
     harness.type_text("/").await;
     wait_for(&mut harness, "› /help").await;
+    wait_for(&mut harness, "1/16").await;
     harness.press(KeyCode::PageDown, KeyModifiers::NONE).await;
     // Sixteen matches in an eight-row window: the first page down moves a
     // whole window (row 8) and keeps the selection's window row.
@@ -1932,10 +1941,11 @@ async fn a_resize_keeps_the_selection() {
 
 #[tokio::test(start_paused = true)]
 async fn page_keys_move_a_whole_window() {
-    let mut harness = Harness::first_page(80, 24);
+    let mut harness = paging_harness();
     harness.run_until_quiet().await;
     harness.type_text("/").await;
     wait_for(&mut harness, "› /help").await;
+    wait_for(&mut harness, "1/16").await;
     harness.press(KeyCode::PageDown, KeyModifiers::NONE).await;
     wait_for(&mut harness, "› /quit").await;
     assert!(harness.last_frame().contains("9/16"));

@@ -530,7 +530,6 @@ impl Harness {
                 cron_origin: self.cron_origin,
                 excluded_tool_ids: &[],
                 excluded_tool_prefixes: &[],
-                write_authorizations: &fixture.write_authorizations,
             },
         )
         .await
@@ -1903,32 +1902,11 @@ async fn a_client_turn_without_a_cron_service_reports_unavailable() {
 }
 
 #[tokio::test]
-async fn the_user_shell_never_carries_the_posture() {
-    use rsia_core::turn::Clock;
-    use rsia_protocol::{SandboxMode, Timestamp};
-    use rsia_storage::registry::Registry;
-    use std::sync::atomic::AtomicI64;
+async fn the_user_shell_never_carries_process_containment() {
+    use rsia_protocol::SandboxMode;
     use support::method_fixture::Fixture;
 
-    struct FixedClock(AtomicI64);
-    impl Clock for FixedClock {
-        fn now(&self) -> Timestamp {
-            Timestamp::from_millis(self.0.load(Ordering::SeqCst))
-        }
-    }
-
-    let clock = Arc::new(FixedClock(AtomicI64::new(1_793_232_000_000)));
-    let mut fixture =
-        Fixture::new_with_write_authorizations(vec![], Arc::clone(&clock) as Arc<dyn Clock>);
-    let workspace = fixture
-        .registry
-        .get_workspace(fixture.workspace.clone())
-        .expect("the workspace resolves");
-    fixture
-        .runtime
-        .write_authorizations
-        .grant_workspace(&workspace, Some(600), "local_operator")
-        .expect("the workspace grant stores");
+    let mut fixture = Fixture::new(vec![]);
 
     let conn = fixture.conn_for(fixture.session).with_local_operator();
     fixture
@@ -1987,10 +1965,7 @@ async fn the_user_shell_never_carries_the_posture() {
         !executed.contains("isolation=workspace_bounded"),
         "{executed}"
     );
-    assert!(
-        !executed.contains("authorization=workspace_write"),
-        "{executed}"
-    );
+    assert!(executed.contains("authorization=-"), "{executed}");
     assert!(!executed.contains("approval=contained"), "{executed}");
 }
 
@@ -2786,7 +2761,6 @@ max_output_tokens = 8192
             cron_origin: false,
             excluded_tool_ids: &[],
             excluded_tool_prefixes: &[],
-            write_authorizations: &fixture.write_authorizations,
         },
     )
     .await

@@ -24,8 +24,9 @@ lint:
 # Tests that must run outside the network-denial wrapper. Add a new entry to
 # exactly one of the two groups below and write the reason; never mask an
 # environment dependency with a by-name exclusion again (p189 §3.1).
-# A. Real sandbox backends: nested bwrap/Seatbelt hangs on the runners.
-naked_backend := 'binary(sandbox_execution) or binary(sandbox_probe) or binary(sandbox_selftest) or binary(sandbox_shell) or binary(sandbox_root_read) or binary(sandbox_rebind) or binary(sandbox_runtime_linux) or binary(sandbox_runtime_macos) or binary(sandbox_credential_forwarding) or binary(sandbox_ssh)'
+# A. Real sandbox backends: nested bwrap/Seatbelt hangs on the runners, and
+# availability probes need the loopback granted by their actual network policy.
+naked_backend := 'binary(sandbox_execution) or binary(sandbox_probe) or binary(sandbox_selftest) or binary(sandbox_shell) or binary(workspace_bounded_shell) or binary(sandbox_root_read) or binary(sandbox_rebind) or binary(sandbox_runtime_linux) or binary(sandbox_runtime_macos) or binary(sandbox_credential_forwarding) or binary(sandbox_ssh)'
 # B. Loopback and session processes: the wrapper denies every IP, while the
 # MCP/OAuth/daemon acceptance suites need host loopback.
 # `mcp::{host,http,oauth}` is the loopback set; the other `mcp::*` tests are

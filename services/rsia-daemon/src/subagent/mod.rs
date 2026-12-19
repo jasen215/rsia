@@ -94,8 +94,7 @@ pub struct TaskToolContext {
     pub approval_key: Option<rsia_channel::ConversationKey>,
     /// Whether the parent turn was started by the local operator.
     ///
-    /// A child inherits the fact so the workspace write gate freezes the same
-    /// posture as its parent.
+    /// A child inherits the fact to preserve the parent's local execution origin.
     pub local_operator: bool,
     /// The child's one-result sink, present only on a child turn.
     pub completion: Option<Arc<CompletionSink>>,

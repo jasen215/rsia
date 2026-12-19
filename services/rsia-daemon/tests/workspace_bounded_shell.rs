@@ -1,7 +1,7 @@
 //! End-to-end acceptance for the workspace-bounded shell posture (spec 276).
 //!
 //! Every turn-level test runs through the real daemon handler stack
-//! (`turn.start`, `approval.respond`, `WriteAuthorizationService`,
+//! (`turn.start`, `approval.respond`,
 //! `DaemonSandboxAudit`, and `SandboxService`) under `files_only_sandbox()`
 //! so an uncontained interpreter only passes without approval when the
 //! workspace-bounded posture is active.
@@ -13,7 +13,6 @@ mod support;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use rsia_core::EventStore;
@@ -38,7 +37,6 @@ use rsia_core::tools::policy::{
     ToolInvocation,
 };
 use rsia_core::tools::{BuiltinToolProvider, ToolRegistry, ToolView, builtin_tool_specs};
-use rsia_core::turn::Clock;
 use rsia_daemon::sandbox_proxy::SandboxProxyRegistry;
 use rsia_daemon::{
     ApprovalHub, ConnectionContext, GoalStore, Handler, McpHost, MemoryStore, PermissionService,
@@ -58,26 +56,6 @@ use rsia_testkit::ScriptedTurn;
 use serde_json::{Value, json};
 use support::method_fixture::{Fixture, files_only_sandbox, user_message};
 use tokio::time::timeout;
-
-const NOW_MS: i64 = 1_793_232_000_000;
-
-struct FixedClock(AtomicI64);
-
-impl FixedClock {
-    fn new(millis: i64) -> Self {
-        Self(AtomicI64::new(millis))
-    }
-
-    fn as_clock(self: &Arc<Self>) -> Arc<dyn Clock> {
-        Arc::clone(self) as Arc<dyn Clock>
-    }
-}
-
-impl Clock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp::from_millis(self.0.load(Ordering::SeqCst))
-    }
-}
 
 struct QuietApprovalSender;
 
@@ -156,18 +134,6 @@ fn workspace_root(fixture: &Fixture) -> PathBuf {
         .roots[0]
         .path
         .clone()
-}
-
-fn grant_workspace(fixture: &Fixture) {
-    let workspace = fixture
-        .registry
-        .get_workspace(fixture.workspace.clone())
-        .expect("the workspace resolves");
-    fixture
-        .runtime
-        .write_authorizations
-        .grant_workspace(&workspace, Some(600), "local_operator")
-        .expect("the workspace grant stores");
 }
 
 fn log_lines(fixture: &Fixture) -> Vec<String> {
@@ -281,26 +247,11 @@ fn seatbelt_available() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-#[tokio::test]
-async fn an_authorized_python_write_and_delete_needs_no_approval() {
-    if !seatbelt_available() {
-        return;
-    }
-    let target_name = "p276-probe.txt";
-    let script =
-        format!("open({target_name:?}, 'w').write('ok'); import os; os.remove({target_name:?})");
-    let python = sandbox_python3();
-    let call = tool_call("shell_exec", json!({ "argv": [python, "-c", script] }));
-    let clock = Arc::new(FixedClock::new(NOW_MS));
-    let mut fixture = Fixture::new_with_write_authorizations_and_real_sandbox(
-        tool_turn(call),
-        files_only_sandbox(),
-        clock.as_clock(),
-    );
+async fn assert_contained_call(call: ToolCall) {
+    let mut fixture = Fixture::new_with_real_sandbox(tool_turn(call), files_only_sandbox());
     fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
-    grant_workspace(&fixture);
-    let target = workspace_root(&fixture).join(target_name);
-    let conn = accepting_conn(&fixture).await;
+    let target = workspace_root(&fixture).join("probe.txt");
+    let conn = fixture.conn_for(fixture.session).with_local_operator();
 
     let (params, _) = user_message("create and delete the probe");
     fixture
@@ -313,11 +264,11 @@ async fn an_authorized_python_write_and_delete_needs_no_approval() {
         !notices
             .iter()
             .any(|notice| notice.method == "approval.requested"),
-        "workspace-bounded python create+delete must not prompt: {notices:?}"
+        "workspace-bounded interpreter create+delete must not prompt: {notices:?}"
     );
     assert!(
         !target.exists(),
-        "the python script created and deleted the file"
+        "the interpreter created and deleted the file"
     );
     let events = fixture
         .store
@@ -339,7 +290,7 @@ async fn an_authorized_python_write_and_delete_needs_no_approval() {
     assert_eq!(
         payload["exit_code"],
         json!(0),
-        "shell_exec must exit 0 inside Seatbelt: {payload}"
+        "shell_exec must exit 0 inside the real backend: {payload}"
     );
 
     let lines = log_lines(&fixture);
@@ -381,17 +332,75 @@ async fn an_authorized_python_write_and_delete_needs_no_approval() {
     );
 }
 
+fn sandbox_interpreter(name: &str) -> Option<String> {
+    if name == "python3" {
+        return Some(sandbox_python3());
+    }
+    let platform_binary = PathBuf::from("/opt/homebrew/bin").join(name);
+    if name == "node" && platform_binary.is_file() {
+        return Some(platform_binary.display().to_string());
+    }
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .chain(
+            ["/bin", "/usr/bin", "/opt/homebrew/bin"]
+                .into_iter()
+                .map(PathBuf::from),
+        )
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+        .map(|path| path.display().to_string())
+}
+
+async fn assert_contained_interpreter(name: &str, payload: &str) {
+    if !seatbelt_available() {
+        eprintln!("SKIP {name}: real macOS Seatbelt unavailable");
+        return;
+    }
+    let Some(executable) = sandbox_interpreter(name) else {
+        eprintln!("SKIP {name}: interpreter not installed");
+        return;
+    };
+    let flag = if name == "node" { "-e" } else { "-c" };
+    let call = tool_call("shell_exec", json!({"argv":[executable,flag,payload]}));
+    assert_contained_call(call).await;
+}
+
+#[tokio::test]
+async fn python_bounded_write_and_delete_needs_no_grant() {
+    assert_contained_interpreter(
+        "python3",
+        "open('probe.txt', 'w').write('ok'); import os; os.remove('probe.txt')",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bash_bounded_write_and_delete_needs_no_grant() {
+    assert_contained_interpreter("bash", "printf ok > probe.txt && rm probe.txt").await;
+}
+
+#[tokio::test]
+async fn node_bounded_write_and_delete_needs_no_grant() {
+    assert_contained_interpreter(
+        "node",
+        "const fs = require('fs'); fs.writeFileSync('probe.txt', 'ok'); fs.unlinkSync('probe.txt')",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn private_temp_write_and_delete_are_contained() {
+    let script = "import os; p = os.path.join(os.environ['TMPDIR'], 'p287-temp.txt'); open(p, 'w').write('ok'); os.remove(p)";
+    assert_contained_interpreter("python3", script).await;
+}
+
 #[tokio::test]
 async fn a_protected_delete_still_prompts() {
     let call = tool_call("shell_exec", json!({ "argv": ["rm", ".git/HEAD"] }));
-    let clock = Arc::new(FixedClock::new(NOW_MS));
-    let mut fixture = Fixture::new_with_write_authorizations_and_sandbox(
-        tool_turn(call),
-        files_only_sandbox(),
-        clock.as_clock(),
-    );
+    let mut fixture = Fixture::new_with_sandbox_config(tool_turn(call), files_only_sandbox());
     fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
-    grant_workspace(&fixture);
     let cwd = workspace_root(&fixture);
     let init = std::process::Command::new("git")
         .args(["init", "-q"])
@@ -431,14 +440,11 @@ async fn an_external_write_still_prompts_and_mounts_only_the_grant() {
             "escalate": {"root": outside.display().to_string(), "access": "write"}
         }),
     );
-    let clock = Arc::new(FixedClock::new(NOW_MS));
-    let mut fixture = Fixture::new_with_write_authorizations_and_sandbox(
+    let mut fixture = Fixture::new_with_sandbox_config(
         tool_turn(call),
         rsia_core::sandbox::SandboxConfig::default(),
-        clock.as_clock(),
     );
     fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
-    grant_workspace(&fixture);
     let conn = accepting_conn(&fixture).await;
 
     let (params, _) = user_message("write outside");
@@ -475,91 +481,67 @@ async fn an_external_write_still_prompts_and_mounts_only_the_grant() {
 }
 
 #[tokio::test]
-async fn revoking_the_authorization_invalidates_the_posture_next_turn() {
-    let target_name = "p276-revoke.txt";
-    let script = format!("open({target_name:?}, 'w').write('ok')");
-    let call = tool_call("shell_exec", json!({ "argv": ["python3", "-c", script] }));
+async fn successive_turns_keep_process_containment_without_persistent_grants() {
+    if !seatbelt_available() {
+        eprintln!("SKIP successive turns: real macOS Seatbelt unavailable");
+        return;
+    }
+    let script = "open('p287-second-turn.txt', 'w').write('ok')";
+    let call = tool_call(
+        "shell_exec",
+        json!({"argv":[sandbox_python3(), "-c", script]}),
+    );
     let mut turns = tool_turn(call.clone());
     turns.extend(tool_turn(call));
-    let clock = Arc::new(FixedClock::new(NOW_MS));
-    let mut fixture = Fixture::new_with_write_authorizations_and_sandbox(
-        turns,
-        files_only_sandbox(),
-        clock.as_clock(),
-    );
+    let mut fixture = Fixture::new_with_real_sandbox(turns, files_only_sandbox());
     fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
-    grant_workspace(&fixture);
-    let conn = accepting_conn(&fixture).await;
-
-    // Turn 1: posture active, no approval prompt.
+    let conn = fixture.conn_for(fixture.session).with_local_operator();
     let (params, _) = user_message("turn one");
     fixture
         .handler()
         .handle(params, &local_meta(), &conn)
         .await
-        .expect("turn 1 starts");
+        .unwrap();
     let notices = drain_until(&mut fixture, "turn.finished").await;
-    assert!(
-        !notices
-            .iter()
-            .any(|notice| notice.method == "approval.requested"),
-        "turn 1 runs under the posture without prompting"
-    );
-
-    // Revoke the workspace authorization.
-    let workspace = fixture
-        .registry
-        .get_workspace(fixture.workspace.clone())
-        .expect("the workspace resolves");
-    fixture
-        .runtime
-        .write_authorizations
-        .revoke_workspace(&workspace)
-        .expect("the grant revokes");
-
-    // Turn 2: posture is gone; the interpreter write prompts again on Host.
+    assert!(!notices.iter().any(|n| n.method == "approval.requested"));
     let (params, _) = user_message("turn two");
     fixture
         .handler()
         .handle(params, &local_meta(), &conn)
         .await
-        .expect("turn 2 starts");
-    let requested = next_method(&mut fixture, "approval.requested").await;
-    let approval_id: ApprovalId =
-        serde_json::from_value(requested.params["payload"]["approval_id"].clone())
-            .expect("an approval id");
-    respond_body(&fixture, &conn, approval_id, json!({"grant": "once"})).await;
-    let _ = next_method(&mut fixture, "turn.finished").await;
-
-    let lines = log_lines(&fixture);
-    let last_executed = lines
-        .iter()
-        .rfind(|line| line.contains("shell.audit kind=Executed"))
-        .expect("turn 2 attempted execution");
-    assert!(last_executed.contains("backend=host"), "{last_executed}");
-    assert!(
-        !last_executed.contains("isolation=workspace_bounded"),
-        "{last_executed}"
+        .unwrap();
+    let notices = drain_until(&mut fixture, "turn.finished").await;
+    assert!(!notices.iter().any(|n| n.method == "approval.requested"));
+    let log = log_lines(&fixture).join("\n");
+    assert_eq!(
+        log.lines()
+            .filter(|line| {
+                line.contains("shell.audit kind=Executed")
+                    && line.contains("backend=process")
+                    && line.contains("isolation=workspace_bounded")
+                    && line.contains("approval=contained")
+                    && line.contains("authorization=workspace_write")
+            })
+            .count(),
+        2,
+        "two contained process audits; daemon log:\n{log}"
     );
-    assert!(last_executed.contains("authorization=-"), "{last_executed}");
+    assert_eq!(
+        std::fs::read_to_string(workspace_root(&fixture).join("p287-second-turn.txt")).unwrap(),
+        "ok"
+    );
 }
 
 #[tokio::test]
-async fn a_generation_change_invalidates_the_posture() {
+async fn a_generation_change_uses_the_new_frozen_generation() {
     let target_name = "p276-gen.txt";
     let script = format!("open({target_name:?}, 'w').write('ok')");
     let call = tool_call("shell_exec", json!({ "argv": ["python3", "-c", script] }));
     let mut turns = tool_turn(call.clone());
     turns.extend(tool_turn(call));
-    let clock = Arc::new(FixedClock::new(NOW_MS));
-    let mut fixture = Fixture::new_with_write_authorizations_and_sandbox(
-        turns,
-        files_only_sandbox(),
-        clock.as_clock(),
-    );
+    let mut fixture = Fixture::new_with_sandbox_config(turns, files_only_sandbox());
     fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
-    grant_workspace(&fixture);
-    let conn = accepting_conn(&fixture).await;
+    let conn = fixture.conn_for(fixture.session).with_local_operator();
 
     // Turn 1: posture active, no prompt.
     let (params, _) = user_message("turn one");
@@ -576,9 +558,7 @@ async fn a_generation_change_invalidates_the_posture() {
         "turn 1 runs under the posture"
     );
 
-    // Bump the workspace generation in the registry so the grant (pinned to the
-    // old generation) no longer matches a new session bound to the bumped
-    // generation.
+    // A new session freezes the bumped generation and the new root set.
     let workspace = fixture
         .registry
         .get_workspace(fixture.workspace.clone())
@@ -629,30 +609,24 @@ async fn a_generation_change_invalidates_the_posture() {
         })
         .expect("bumped session")
         .session_id;
-    let conn2 = accepting_conn_for(&fixture, bumped_session).await;
+    let conn2 = fixture.conn_for(bumped_session).with_local_operator();
 
-    // Turn 2 on the bumped session: grant generation no longer matches; turn
-    // prompts as unauthorized.
+    // Turn 2 on the bumped session: new session uses the new generation and real roots.
     let (params, _) = user_message("turn two");
     fixture
         .handler()
         .handle(params, &local_meta(), &conn2)
         .await
         .expect("turn 2 starts");
-    let requested = next_method(&mut fixture, "approval.requested").await;
-    let approval_id: ApprovalId =
-        serde_json::from_value(requested.params["payload"]["approval_id"].clone())
-            .expect("an approval id");
-    respond_body(&fixture, &conn2, approval_id, json!({"decision": "deny"})).await;
     let _ = next_method(&mut fixture, "turn.finished").await;
 }
 
-/// Helper that builds a real `TurnTooling` with an active workspace grant on
-/// `role` and `cron_origin`, then runs `shell_exec` on `python3 -c ...` so we
-/// verify both `workspace_bound()` and the resulting `shell.audit` line.
+/// Builds real turn tooling with the frozen role and cron origin, then runs
+/// a shell payload to verify containment and audit provenance.
 struct BoundaryHarness {
     _temp: tempfile::TempDir,
     _data_root: PathBuf,
+    _sandbox_data: PathBuf,
     _home: PathBuf,
     context: Arc<TurnContext>,
     frozen: Arc<FrozenPrompt>,
@@ -678,21 +652,19 @@ struct BoundaryHarness {
 impl BoundaryHarness {
     fn new(role: PromptRole, local_operator: bool) -> Self {
         let temp = tempfile::tempdir().expect("temp root");
-        let workspace_dir = temp.path().join("workspace");
         let data_root = temp.path().join("data");
         let home = temp.path().join("home");
-        std::fs::create_dir_all(&workspace_dir).expect("workspace");
         std::fs::create_dir_all(&data_root).expect("data root");
         std::fs::create_dir_all(&home).expect("home root");
 
-        let clock = Arc::new(FixedClock::new(NOW_MS));
-        let fixture = Fixture::new_with_write_authorizations_and_sandbox(
-            vec![],
-            files_only_sandbox(),
-            clock.as_clock(),
-        );
-        grant_workspace(&fixture);
+        let fixture = Fixture::new_with_sandbox_config(vec![], files_only_sandbox());
 
+        let workspace_record = fixture
+            .registry
+            .get_workspace(fixture.workspace.clone())
+            .unwrap();
+        let session_generation = workspace_record.generation;
+        let workspace_dir = workspace_record.roots[0].path.clone();
         let digest =
             BlobRef::parse("0000000000000000000000000000000000000000000000000000000000000000")
                 .expect("a zero digest");
@@ -728,7 +700,7 @@ impl BoundaryHarness {
             session: SessionBinding {
                 agent_id: AgentId::parse("agent-a").expect("agent id"),
                 workspace_id: fixture.workspace.clone(),
-                workspace_generation: 1,
+                workspace_generation: session_generation,
                 preset_id: PresetId::new(),
                 preset_generation: 1,
                 preset_prompt_hash: digest.clone(),
@@ -844,6 +816,7 @@ impl BoundaryHarness {
         Self {
             _temp: temp,
             _data_root: data_root,
+            _sandbox_data: sandbox_data,
             _home: home,
             context,
             frozen,
@@ -908,7 +881,6 @@ impl BoundaryHarness {
             cron_origin,
             excluded_tool_ids: &[],
             excluded_tool_prefixes: &[],
-            write_authorizations: &self.fixture.runtime.write_authorizations,
         };
         let build = TurnBuild {
             context: Arc::clone(&self.context),
@@ -950,13 +922,13 @@ impl BoundaryHarness {
             .expect("turn tooling builds")
     }
 
-    async fn invoke_shell(&self, tooling: &TurnTooling) {
+    async fn shell_outcome(&self, tooling: &TurnTooling, code: Option<&str>) -> ToolGateOutcome {
         let id = tooling.resolve("shell_exec").expect("shell_exec resolves");
         let python = sandbox_python3();
         let call = ToolCall::new(
             ToolCallId::new(),
             id.clone(),
-            json!({"argv": [python, "-c", "print(1)"]}),
+            json!({"argv": [python, "-c", code.unwrap_or("print(1)")]}),
         );
         tooling.validate(&call).expect("shell_exec args validate");
         let notice = ApprovalNotice {
@@ -973,15 +945,16 @@ impl BoundaryHarness {
             ctx: &self.context,
             notice,
         };
-        let outcome = tooling
+        tooling
             .invoke(&invocation, &rsia_core::turn::AbortCell::new())
-            .await;
+            .await
+    }
+
+    async fn invoke_shell(&self, tooling: &TurnTooling) {
+        let outcome = self.shell_outcome(tooling, None).await;
         assert!(
-            matches!(
-                outcome,
-                ToolGateOutcome::Executed(ref result) if !result.is_error
-            ),
-            "shell_exec invocation must succeed: {outcome:?}"
+            matches!(outcome, ToolGateOutcome::Executed(ref result) if !result.is_error),
+            "{outcome:?}"
         );
         let log = log_lines(&self.fixture).join("\n");
         let executed = log
@@ -1013,23 +986,63 @@ async fn a_cron_turn_cannot_create_the_bounded_posture() {
 }
 
 #[tokio::test]
-async fn a_subagent_turn_never_carries_the_bounded_posture() {
+async fn a_subagent_inherits_the_parent_containment_boundary() {
     if !seatbelt_available() {
         return;
     }
-    // A subagent spawned from an authorized session never carries the bounded
-    // posture, so its shell calls keep existing approval semantics.
-    let harness = BoundaryHarness::new(PromptRole::Subagent, false);
+    let harness = BoundaryHarness::new(PromptRole::Subagent, true);
     let tooling = harness.build_tooling(false).await;
+    assert!(tooling.workspace_bound().is_some());
     assert!(
-        tooling.workspace_bound().is_none(),
-        "a subagent turn must never carry the bounded posture"
+        matches!(harness.shell_outcome(&tooling, None).await, ToolGateOutcome::Executed(ref result) if !result.is_error)
     );
-    harness.invoke_shell(&tooling).await;
     let log = log_lines(&harness.fixture).join("\n");
-    assert!(!log.contains("isolation=workspace_bounded"), "{log}");
-    assert!(!log.contains("authorization=workspace_write"), "{log}");
-    assert!(!log.contains("approval=contained"), "{log}");
+    assert!(log.contains("backend=process"), "{log}");
+    assert!(log.contains("isolation=workspace_bounded"), "{log}");
+    assert!(log.contains("approval=contained"), "{log}");
+    let remote = BoundaryHarness::new(PromptRole::Subagent, false);
+    let tooling = remote.build_tooling(false).await;
+    assert!(tooling.workspace_bound().is_none());
+    remote.invoke_shell(&tooling).await;
+}
+
+#[tokio::test]
+async fn non_local_group_turn_cannot_create_the_bounded_posture() {
+    if !seatbelt_available() {
+        return;
+    }
+    let harness = BoundaryHarness::new(PromptRole::Parent, false);
+    let tooling = harness.build_tooling(false).await;
+    assert!(tooling.workspace_bound().is_none());
+    harness.invoke_shell(&tooling).await;
+}
+
+#[tokio::test]
+async fn private_temp_freezing_failure_closes_process_execution() {
+    if !seatbelt_available() {
+        return;
+    }
+    let harness = BoundaryHarness::new(PromptRole::Parent, true);
+    let temp_base = rsia_core::sandbox::writable::exec_base(&harness._sandbox_data);
+    let tooling = harness.build_tooling(false).await;
+    assert!(tooling.workspace_bound().is_some());
+    std::fs::rename(&temp_base, temp_base.with_file_name("exec-away")).unwrap();
+    std::fs::write(&temp_base, b"not a directory").unwrap();
+    let outcome = harness
+        .shell_outcome(
+            &tooling,
+            Some("from pathlib import Path; Path('frozen-probe-ran').write_text('ran')"),
+        )
+        .await;
+    let log = log_lines(&harness.fixture).join("\n");
+    assert!(
+        matches!(outcome, ToolGateOutcome::Executed(ref result)
+            if result.is_error && result.output.contains("sandbox_unavailable")),
+        "{outcome:?}; {log}"
+    );
+    assert!(!harness._data_root.join("frozen-probe-ran").exists());
+    assert!(log.contains("backend=process"), "{log}");
+    assert!(log.contains("isolation=workspace_bounded"), "{log}");
 }
 
 #[tokio::test]
@@ -1038,14 +1051,8 @@ async fn a_protected_write_prompts_and_the_approved_target_runs() {
         "shell_exec",
         json!({ "argv": ["cp", "notes.txt", "AGENTS.md"] }),
     );
-    let clock = Arc::new(FixedClock::new(NOW_MS));
-    let mut fixture = Fixture::new_with_write_authorizations_and_sandbox(
-        tool_turn(call),
-        files_only_sandbox(),
-        clock.as_clock(),
-    );
+    let mut fixture = Fixture::new_with_sandbox_config(tool_turn(call), files_only_sandbox());
     fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
-    grant_workspace(&fixture);
     let cwd = workspace_root(&fixture);
     std::fs::write(cwd.join("notes.txt"), "updated\n").expect("write notes.txt");
     let agents = cwd.join("AGENTS.md");
@@ -1099,14 +1106,8 @@ async fn an_unapproved_protected_target_stays_kernel_denied_on_linux() {
         json!({ "argv": [python, "-c", second_script] }),
     );
     let turns = vec![ScriptedTurn::ToolCalls(vec![call1, call2]), text_turn()];
-    let clock = Arc::new(FixedClock::new(NOW_MS));
-    let mut fixture = Fixture::new_with_write_authorizations_and_real_sandbox(
-        turns,
-        files_only_sandbox(),
-        clock.as_clock(),
-    );
+    let mut fixture = Fixture::new_with_real_sandbox(turns, files_only_sandbox());
     fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
-    grant_workspace(&fixture);
     let cwd = workspace_root(&fixture);
     let init = std::process::Command::new("git")
         .args(["init", "-q"])
@@ -1179,14 +1180,11 @@ async fn a_generic_approval_does_not_open_the_protected_boundary() {
             "escalate": {"root": outside.display().to_string(), "access": "write"}
         }),
     );
-    let clock = Arc::new(FixedClock::new(NOW_MS));
-    let mut fixture = Fixture::new_with_write_authorizations_and_sandbox(
+    let mut fixture = Fixture::new_with_sandbox_config(
         tool_turn(call),
         rsia_core::sandbox::SandboxConfig::default(),
-        clock.as_clock(),
     );
     fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
-    grant_workspace(&fixture);
     let agents = workspace_root(&fixture).join(agents_name);
     std::fs::write(&agents, "policy-v1\n").expect("write AGENTS.md");
     let conn = accepting_conn(&fixture).await;

@@ -183,7 +183,6 @@ fn posture_for(data_root: &std::path::Path, home: &std::path::Path) -> Workspace
     WorkspaceBoundExecution {
         protected: PolicyPathSet::from_environment(data_root, home),
         workspace_generation: 1,
-        authorization_id: Some("grant-276".to_owned()),
     }
 }
 

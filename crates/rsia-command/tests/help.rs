@@ -37,7 +37,7 @@ fn ac4_help_lists_every_command_with_usage_and_aliases() {
             .iter()
             .any(|line| line.contains("/trust  show or change workspace trust"))
     );
-    assert_eq!(lines.len(), 16);
+    assert_eq!(lines.len(), 15);
     assert!(!lines.iter().any(|line| line.contains("/skill")));
 }
 

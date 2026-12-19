@@ -1,13 +1,13 @@
 #![allow(dead_code, unused_imports)]
-//! Parsing for `rsia workspace`, `rsia trust`, and `rsia write-auth` (spec 40 §4, spec 280).
+//! Parsing for `rsia workspace` and `rsia trust` (spec 40 §4).
 
 use rsia_protocol::RootMode;
 
 use std::path::{Path, PathBuf};
 
 use rsia_cli::cli::{
-    AuthorizationLifetimeArg, Command, GlobalArgs, OutputFlags, OutputMode, ProviderCommand,
-    TrustCommand, WorkspaceCommand, WriteAuthCommand, parse_args, parse_mode,
+    Command, GlobalArgs, OutputFlags, OutputMode, ProviderCommand, TrustCommand, WorkspaceCommand,
+    parse_args, parse_mode,
 };
 use rsia_protocol::WorkspaceTrust;
 
@@ -74,9 +74,6 @@ fn parses_every_workspace_subcommand() {
 fn removed_workspace_subcommands_and_add_flags_exit_2_with_replacement_hints() {
     let cases = [
         ("workspace update proj --mode ro", "workspace rename"),
-        ("workspace authorize proj --for session", "write-auth grant"),
-        ("workspace write-authorization proj", "write-auth status"),
-        ("workspace revoke-write proj", "write-auth revoke"),
         ("workspace add /w/proj --to other", "--add-dir"),
         ("workspace add /w/proj --id my-project", "--name"),
         ("workspace add /w/proj --mode ro", "--add-dir"),
@@ -143,63 +140,6 @@ fn parses_trust_commands_and_default_status() {
         })) if h == "proj"
     ));
     assert_eq!(parse("trust status a b").unwrap_err().exit_code(), 2);
-}
-
-#[test]
-fn parses_write_auth_commands_and_preserves_lifetime_rules() {
-    assert!(matches!(
-        parse("write-auth grant proj --for session"),
-        Ok(Command::WriteAuth(WriteAuthCommand::Grant {
-            handle: Some(h),
-            lifetime: AuthorizationLifetimeArg::Session,
-            expires_in_seconds: None,
-            session: None,
-            ..
-        })) if h == "proj"
-    ));
-    assert!(matches!(
-        parse("write-auth grant proj --for workspace"),
-        Ok(Command::WriteAuth(WriteAuthCommand::Grant {
-            lifetime: AuthorizationLifetimeArg::Workspace,
-            expires_in_seconds: Some(604_800),
-            ..
-        }))
-    ));
-    assert!(matches!(
-        parse("write-auth grant proj --for workspace --expires-in 30d"),
-        Ok(Command::WriteAuth(WriteAuthCommand::Grant {
-            expires_in_seconds: Some(2_592_000),
-            ..
-        }))
-    ));
-    assert!(matches!(
-        parse("write-auth status proj --session 01JCE7Y8Z6QK4M2N8V3T5B9X1B"),
-        Ok(Command::WriteAuth(WriteAuthCommand::Status {
-            handle: Some(h),
-            session: Some(s),
-            ..
-        })) if h == "proj" && s == "01JCE7Y8Z6QK4M2N8V3T5B9X1B"
-    ));
-    assert!(matches!(
-        parse("write-auth revoke proj"),
-        Ok(Command::WriteAuth(WriteAuthCommand::Revoke {
-            handle: Some(h),
-            session: None,
-            ..
-        })) if h == "proj"
-    ));
-    let conflict =
-        parse("write-auth grant proj --for workspace --session 01JCE7Y8Z6QK4M2N8V3T5B9X1B")
-            .unwrap_err();
-    assert_eq!(conflict.exit_code(), 2);
-    assert!(
-        conflict
-            .to_string()
-            .contains("--session is only valid with --for session")
-    );
-    assert!(parse("write-auth grant proj --for workspace --expires-in 0").is_err());
-    assert!(parse("write-auth grant proj --for workspace --expires-in 31d").is_err());
-    assert!(parse("write-auth grant proj --for session --expires-in 1d").is_err());
 }
 
 #[test]

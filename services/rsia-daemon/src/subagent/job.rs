@@ -299,7 +299,6 @@ pub async fn run_job(runtime: Arc<TurnRuntime>, plan: JobPlan) -> JobOutcome {
                     // delegated call under an `inherit` group reaches the Owner.
                     approval_key: parts.approval_key.as_ref(),
                     client_env: None,
-                    write_authorizations: &runtime.write_authorizations,
                 },
             )
             .await

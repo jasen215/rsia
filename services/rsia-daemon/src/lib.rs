@@ -67,8 +67,6 @@ pub mod ui_page;
 pub mod workspace;
 pub mod workspace_lease;
 pub mod workspace_trust;
-pub mod workspace_write_authorization;
-pub mod write_authorization;
 
 pub use activity::{ConnectionActivity, InFlight};
 pub use announce::{
@@ -150,9 +148,3 @@ pub use ui_page::{
     derive_title, project_nodes,
 };
 pub use workspace_lease::{RootLease, SweepReport, WorkspaceLeases};
-pub use workspace_write_authorization::{
-    WorkspaceWriteAuthorizationAudit, WorkspaceWriteAuthorizationHandler,
-};
-pub use write_authorization::{
-    AuthorizationCheck, WORKSPACE_WRITE_SCOPE, WriteAuthorizationError, WriteAuthorizationService,
-};

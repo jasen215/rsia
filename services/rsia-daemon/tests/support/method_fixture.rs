@@ -8,6 +8,7 @@
 //! only needs the one registration the router unit tests already cover.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -281,20 +282,16 @@ struct BuildOverrides {
     extra_announcer: Option<Arc<dyn rsia_daemon::EventAnnouncer>>,
     sandbox: SandboxConfig,
     workspace: SessionWorkspace,
+    /// A workspace registered at a caller-owned directory.
+    workspace_root: Option<PathBuf>,
+    /// The isolated data root, when targets must be scripted before construction.
+    data_paths: Option<DataPaths>,
     /// The deployment document to write instead of [`CONFIG`].
     config: Option<String>,
     /// The providers reconciliation builds, keyed by `provider_id`.
     by_id: BTreeMap<String, Arc<dyn Provider>>,
     /// The compaction policy the turn runtime is built with, or the default.
     compaction: Option<rsia_core::context::compaction::CompactionPolicy>,
-    /// When set, the turn context reports workspace write authorization
-    /// through a service over this clock, so `security.status` carries the
-    /// posture fields. `None` keeps the no-service default every other fixture
-    /// relies on.
-    write_authorizations_clock: Option<Arc<dyn rsia_core::turn::Clock>>,
-    /// Corrupt the authorization document before the service opens, so every
-    /// check reports `unavailable`.
-    unavailable_write_authorizations: bool,
     /// Use the real OS sandbox launcher instead of the stub `for_test` builder.
     real_sandbox: bool,
 }
@@ -509,6 +506,29 @@ impl Fixture {
         Self::build_routed(config, providers, None)
     }
 
+    /// A registered fixture with caller-owned isolated roots.
+    ///
+    /// Acceptance can construct absolute targets before passing the provider's
+    /// script, so the gate always receives the path that will be asserted.
+    pub fn new_with_paths(
+        turns: Vec<ScriptedTurn>,
+        data_root: &TempDir,
+        workspace_root: &TempDir,
+    ) -> Self {
+        Self::build_with(
+            Some(turns),
+            true,
+            None,
+            None,
+            None,
+            BuildOverrides {
+                data_paths: Some(super::layout(data_root, None)),
+                workspace_root: Some(workspace_root.path().to_path_buf()),
+                ..BuildOverrides::default()
+            },
+        )
+    }
+
     /// [`Self::new_routed`] whose compaction service uses `policy`.
     ///
     /// The overflow acceptance tests need a real fold at the method layer, so
@@ -522,27 +542,8 @@ impl Fixture {
         Self::build_routed(config, providers, Some(policy))
     }
 
-    /// A fixture whose turn context reports workspace write authorization
-    /// through a service over `clock`.
-    ///
-    /// The service is the same instance `runtime.write_authorizations` names,
-    /// so a test grants or revokes through it and then reads the result from
-    /// `security.status { session_id }`. Without this constructor the context
-    /// has no service and the four posture fields stay absent.
-    pub fn new_with_write_authorizations(
-        turns: Vec<ScriptedTurn>,
-        clock: Arc<dyn rsia_core::turn::Clock>,
-    ) -> Self {
-        Self::new_with_write_authorizations_and_sandbox(turns, SandboxConfig::default(), clock)
-    }
-
-    /// [`Self::new_with_write_authorizations`] with an explicit sandbox
-    /// configuration, such as [`files_only_sandbox`].
-    pub fn new_with_write_authorizations_and_sandbox(
-        turns: Vec<ScriptedTurn>,
-        sandbox_config: SandboxConfig,
-        clock: Arc<dyn rsia_core::turn::Clock>,
-    ) -> Self {
+    /// The fixture with the real OS sandbox launcher, not the stub builder.
+    pub fn new_with_real_sandbox(turns: Vec<ScriptedTurn>, sandbox_config: SandboxConfig) -> Self {
         Self::build_with(
             Some(turns),
             true,
@@ -551,50 +552,7 @@ impl Fixture {
             None,
             BuildOverrides {
                 sandbox: sandbox_config,
-                write_authorizations_clock: Some(clock),
-                ..BuildOverrides::default()
-            },
-        )
-    }
-
-    /// Like [`Self::new_with_write_authorizations_and_sandbox`], but prepares
-    /// the real OS sandbox launcher (Seatbelt / Bubblewrap) instead of the
-    /// stub test builder so acceptance tests exercise real containment.
-    pub fn new_with_write_authorizations_and_real_sandbox(
-        turns: Vec<ScriptedTurn>,
-        sandbox_config: SandboxConfig,
-        clock: Arc<dyn rsia_core::turn::Clock>,
-    ) -> Self {
-        Self::build_with(
-            Some(turns),
-            true,
-            None,
-            None,
-            None,
-            BuildOverrides {
-                sandbox: sandbox_config,
-                write_authorizations_clock: Some(clock),
                 real_sandbox: true,
-                ..BuildOverrides::default()
-            },
-        )
-    }
-
-    /// [`Self::new_with_write_authorizations`] with a corrupt authorization
-    /// document, so every check reports `unavailable`.
-    pub fn new_with_unavailable_write_authorizations(
-        turns: Vec<ScriptedTurn>,
-        clock: Arc<dyn rsia_core::turn::Clock>,
-    ) -> Self {
-        Self::build_with(
-            Some(turns),
-            true,
-            None,
-            None,
-            None,
-            BuildOverrides {
-                write_authorizations_clock: Some(clock),
-                unavailable_write_authorizations: true,
                 ..BuildOverrides::default()
             },
         )
@@ -721,16 +679,16 @@ impl Fixture {
             extra_announcer,
             sandbox: sandbox_config,
             workspace: selector,
+            workspace_root,
+            data_paths,
             config: config_text,
             by_id,
             compaction: compaction_policy,
-            write_authorizations_clock,
-            unavailable_write_authorizations,
             real_sandbox,
         }: BuildOverrides,
     ) -> Self {
         let root = temp_root();
-        let paths = paths(&root);
+        let paths = data_paths.unwrap_or_else(|| paths(&root));
         std::fs::create_dir_all(&paths.root).expect("data root");
         let document = config_text.unwrap_or_else(|| config_with(secret_ref));
         std::fs::write(paths.root.join("config.toml"), document).expect("config.toml");
@@ -759,10 +717,10 @@ impl Fixture {
                 (None, Some(cwd.to_string_lossy().into_owned()))
             }
             SessionWorkspace::Registered | SessionWorkspace::Internal => {
-                let path = match selector {
+                let path = workspace_root.unwrap_or_else(|| match selector {
                     SessionWorkspace::Internal => paths.workspaces.join("article"),
                     _ => project.path().to_path_buf(),
-                };
+                });
                 let workspace = registry
                     .register_workspace(RegisterWorkspace { path, name: None })
                     .expect("workspace");
@@ -862,33 +820,12 @@ impl Fixture {
             Arc::clone(&index),
         ));
         let registry_port: Arc<dyn Registry> = registry.clone();
-        let write_authorization_clock: Arc<dyn rsia_core::turn::Clock> = write_authorizations_clock
-            .clone()
-            .unwrap_or_else(|| Arc::new(SystemClock));
-        if unavailable_write_authorizations {
-            // The service reads the document once in `open`, so the corruption
-            // must land first.
-            let path = paths.workspace_write_authorizations();
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).expect("the state directory");
-            }
-            std::fs::write(&path, b"{ this is not json").expect("the corrupt document");
-        }
-        let write_authorizations = Arc::new(rsia_daemon::WriteAuthorizationService::open(
-            &paths,
-            Arc::clone(&registry) as Arc<dyn Registry>,
-            write_authorization_clock,
-        ));
-        let mut context = rsia_daemon::TurnContextService::new(
+        let context = Arc::new(rsia_daemon::TurnContextService::new(
             paths.clone(),
             Arc::clone(&index),
             Arc::clone(&registry_port),
             context_store as Arc<dyn TurnContextStore>,
-        );
-        if write_authorizations_clock.is_some() {
-            context = context.with_write_authorizations(Arc::clone(&write_authorizations));
-        }
-        let context = Arc::new(context);
+        ));
         let events: Arc<dyn EventStore> = match fail_on {
             Some(fail_on) => Arc::new(FailingStore::new(
                 Arc::clone(&store) as Arc<dyn EventStore>,
@@ -1005,7 +942,6 @@ impl Fixture {
             session_warnings: Arc::new(rsia_daemon::turn::SessionWarningTracker::new()),
             idempotency: Arc::new(SqliteIdempotencyStore::new(Arc::clone(&index))),
             config: Arc::clone(&config),
-            write_authorizations,
             clock,
             ids: Arc::new(UlidIdSource),
             log: Arc::clone(&log),
@@ -1419,7 +1355,6 @@ impl Fixture {
             provider_builder: Arc::clone(&self.provider_builder),
             provider_test_cache: Arc::new(TestCache::new()),
             workspace_leases: Arc::clone(&self.leases),
-            write_authorizations: Some(Arc::clone(&self.runtime.write_authorizations)),
             turn: with_turn.then(|| Arc::clone(&self.runtime)),
             estop: Arc::new(rsia_daemon::estop::EstopService::new(
                 Arc::clone(&self.index),

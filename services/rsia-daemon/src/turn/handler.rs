@@ -1392,7 +1392,6 @@ impl TurnStartHandler {
                     group_audit: group_audit.as_ref(),
                     approval_key: approval_key.as_ref(),
                     client_env: self.runtime.client_env_for(session),
-                    write_authorizations: &self.runtime.write_authorizations,
                 },
             )
             .await
@@ -1934,8 +1933,8 @@ pub(crate) fn continue_from_queue<'a>(
 /// The start options a parked input re-opens its session with.
 ///
 /// The queued entry, not the default, carries the origin: a steer submitted by
-/// the local operator must keep `local_operator` so the workspace write gate
-/// still applies to the turn it opens. A cron, channel, or group steer is
+/// the local operator must keep `local_operator` to retain its local execution
+/// posture. A cron, channel, or group steer is
 /// queued with `false`, so this cannot promote a non-local turn.
 fn continuation_options(input: &QueuedInput) -> TurnStartOptions {
     TurnStartOptions {
@@ -2065,8 +2064,8 @@ mod tests {
 
     /// A steer typed by the local operator re-opens the session as its own
     /// turn. That turn has no wire request, so the queued entry is the only
-    /// source of `local_operator`; defaulting it to `false` would skip the
-    /// workspace write authorization gate for the operator's own turn.
+    /// source of `local_operator`; defaulting it to `false` would lose the
+    /// operator's local execution posture for that turn.
     #[test]
     fn a_queued_local_steer_reopens_with_the_local_operator_fact() {
         let queue = SessionInputQueue::new();

@@ -9,12 +9,11 @@ use rsia_protocol::{AddDirParams, AgentId};
 use super::global::GlobalArgs;
 use super::{
     AgentCommand, ChannelCommand, CronCommand, GoalCommand, TrustCommand, WorkspaceCommand,
-    WriteAuthCommand,
 };
 
 /// One parsed command.
 ///
-/// The five deferred subtrees (`workspace`, `agent`, `channel`, `cron`, `goal`)
+/// The six deferred subtrees (`workspace`, `trust`, `agent`, `channel`, `cron`, `goal`)
 /// are declared but skipped: `parse_args` resolves them through each module's
 /// `resolve`, so their payload stays in [`super::tree`].
 #[derive(Debug, Clone, PartialEq, Eq, clap::Subcommand)]
@@ -99,9 +98,6 @@ pub enum Command {
     /// inspect or set workspace trust
     #[command(skip)]
     Trust(TrustCommand),
-    /// grant, inspect, or revoke workspace write authorization
-    #[command(skip)]
-    WriteAuth(WriteAuthCommand),
     /// create an Agent or list Agents
     #[command(skip)]
     Agent(AgentCommand),
@@ -212,7 +208,6 @@ impl Command {
             } => *slot = connection,
             Self::Workspace(_)
             | Self::Trust(_)
-            | Self::WriteAuth(_)
             | Self::Agent(_)
             | Self::Channel { .. }
             | Self::Cron { .. }

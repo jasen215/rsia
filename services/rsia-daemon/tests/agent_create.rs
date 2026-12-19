@@ -104,7 +104,6 @@ impl Env {
                 index.clone(),
                 Arc::new(SystemClock),
             )),
-            write_authorizations: None,
             turn: None,
             estop: Arc::new(rsia_daemon::estop::EstopService::new(
                 index,

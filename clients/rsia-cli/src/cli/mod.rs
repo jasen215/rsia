@@ -24,7 +24,6 @@ mod trust;
 mod validate;
 mod value;
 mod workspace;
-mod write_auth;
 
 use std::fmt;
 
@@ -47,7 +46,6 @@ pub use global::{ApprovalPolicy, GlobalArgs, OutputFlags, OutputMode, default_fo
 pub use goal::GoalCommand;
 pub use trust::TrustCommand;
 pub use workspace::WorkspaceCommand;
-pub use write_auth::{AuthorizationLifetimeArg, WriteAuthCommand};
 
 /// A command line the CLI cannot parse.
 #[derive(Debug, Clone, PartialEq, Eq)]

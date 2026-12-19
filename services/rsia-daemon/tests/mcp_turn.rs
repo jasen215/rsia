@@ -330,7 +330,6 @@ impl Harness {
                 cron_origin: false,
                 excluded_tool_ids: &[],
                 excluded_tool_prefixes: &[],
-                write_authorizations: &fixture.write_authorizations,
             },
         )
         .await

@@ -406,7 +406,6 @@ fn root_help_lists_commands_in_the_declared_order() {
             "agent",
             "trust",
             "provider",
-            "write-auth",
             "config",
             "skills",
             "channel",

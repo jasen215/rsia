@@ -233,10 +233,6 @@ fn posture_roundtrips_the_frozen_values() {
             sandbox: SandboxMode::WorkspaceWrite,
             approval: ApprovalPolicy::Ask,
             trust: WorkspaceTrust::Untrusted,
-            workspace_write: None,
-            workspace_write_scope: None,
-            workspace_write_expires_at: None,
-            workspace_write_reason: None,
         }),
     };
     let json = serde_json::to_value(&view).unwrap();
@@ -267,10 +263,6 @@ fn posture_reports_the_frozen_trust_and_old_payloads_default_untrusted() {
             sandbox: SandboxMode::ReadOnly,
             approval: ApprovalPolicy::Ask,
             trust: WorkspaceTrust::Untrusted,
-            workspace_write: None,
-            workspace_write_scope: None,
-            workspace_write_expires_at: None,
-            workspace_write_reason: None,
         }),
     };
     let json = serde_json::to_value(&view).unwrap();
@@ -290,6 +282,57 @@ fn an_old_status_payload_without_posture_still_deserializes() {
     let json = serde_json::json!({"engaged": false, "scope": "global"});
     let view: SecurityStatusView = serde_json::from_value(json).unwrap();
     assert_eq!(view.posture, None);
+}
+
+#[test]
+fn posture_omits_workspace_write_authorization_fields() {
+    let view = SecurityStatusView {
+        execution: None,
+        host_ssh: None,
+        engaged: false,
+        scope: rsia_protocol::EstopScope::Global,
+        since: None,
+        reason: None,
+        sandbox: None,
+        mcp: None,
+        permissions: None,
+        posture: Some(SessionPostureView {
+            execution: None,
+            profile: "workspace-write".into(),
+            sandbox: SandboxMode::WorkspaceWrite,
+            approval: ApprovalPolicy::Ask,
+            trust: WorkspaceTrust::Untrusted,
+        }),
+    };
+    let posture = serde_json::to_value(&view).unwrap()["posture"].clone();
+    for field in [
+        "workspace_write",
+        "workspace_write_scope",
+        "workspace_write_expires_at",
+        "workspace_write_reason",
+    ] {
+        assert!(posture.get(field).is_none(), "retired field: {field}");
+    }
+}
+
+#[test]
+fn unknown_workspace_write_authorization_fields_are_ignored() {
+    let mut input = serde_json::json!({
+        "profile": "workspace-write",
+        "sandbox": "workspace_write",
+        "approval": "ask",
+        "trust": "untrusted",
+        "workspace_write": "unavailable",
+        "workspace_write_scope": "workspace-write",
+        "workspace_write_expires_at": 1799999999,
+        "workspace_write_reason": "ignored"
+    });
+    let posture: SessionPostureView = serde_json::from_value(input.clone()).unwrap();
+    input
+        .as_object_mut()
+        .unwrap()
+        .retain(|key, _| !key.starts_with("workspace_write"));
+    assert_eq!(serde_json::to_value(posture).unwrap(), input);
 }
 
 #[test]

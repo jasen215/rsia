@@ -92,13 +92,13 @@ pub struct ShellAuditEvent {
     /// The run id for a user shell or cron run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
-    /// The authorization the posture rests on: `workspace_write` (spec 276 §7).
+    /// Historical workspace-write label, not a persistent grant identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<String>,
     /// The roots snapshot fingerprint the posture froze.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roots_fingerprint: Option<String>,
-    /// The workspace generation the authorization was checked against (spec 276 §7).
+    /// The workspace generation recorded with this execution posture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
     /// The verdict level.
@@ -125,9 +125,7 @@ impl ShellAuditSink for NoopAudit {
     fn record(&self, _event: ShellAuditEvent) {}
 }
 
-/// Resolves the `(isolation, authorization, roots_fingerprint)` audit fields
-/// for a policy: bounded-posture values when `workspace_bound` is active, and
-/// the backend's isolation with `None` posture fields otherwise (spec 276 §7).
+/// Resolves the frozen audit posture fields.
 pub(super) fn posture_fields(
     policy: &super::types::CommandPolicy,
 ) -> (String, Option<String>, Option<String>, Option<u64>) {

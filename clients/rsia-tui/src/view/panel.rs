@@ -11,7 +11,7 @@
 use ratatui::style::Style;
 use ratatui::text::Line;
 use rsia_keymap::{ActionId, Binding, DEFAULT_BINDINGS, primary_chord};
-use rsia_protocol::{WorkspaceTrust, WorkspaceWriteAuthorizationView};
+use rsia_protocol::WorkspaceTrust;
 use unicode_width::UnicodeWidthStr;
 
 use crate::theme::theme;
@@ -135,62 +135,7 @@ pub enum PanelKind {
     Todos,
     /// The workspace trust picker: two choices, automatic context only.
     Trust,
-    /// The workspace write authorization picker: session, workspace, or revoke.
-    WriteAuth,
 }
-
-/// The three workspace write authorization choices, in panel order.
-///
-/// Movement is capped at the first and last choice; there is no hidden
-/// "allow everything" choice (spec 250 §5.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WriteAuthChoice {
-    /// Authorize writes for this session only.
-    AllowSession,
-    /// Authorize writes for this workspace for seven days.
-    AllowWorkspace,
-    /// Revoke the current workspace grant.
-    Revoke,
-}
-
-impl WriteAuthChoice {
-    /// The three choices in display order.
-    const ALL: [Self; 3] = [Self::AllowSession, Self::AllowWorkspace, Self::Revoke];
-
-    /// The row index of this choice.
-    #[must_use]
-    pub const fn index(self) -> usize {
-        match self {
-            Self::AllowSession => 0,
-            Self::AllowWorkspace => 1,
-            Self::Revoke => 2,
-        }
-    }
-
-    /// The choice at `index`, clamped to the last row.
-    #[must_use]
-    fn from_index(index: usize) -> Self {
-        Self::ALL[index.min(Self::ALL.len() - 1)]
-    }
-
-    /// The next choice, capped at [`Self::Revoke`].
-    #[must_use]
-    pub fn next(self) -> Self {
-        Self::from_index(self.index() + 1)
-    }
-
-    /// The previous choice, capped at [`Self::AllowSession`].
-    #[must_use]
-    pub fn previous(self) -> Self {
-        Self::from_index(self.index().saturating_sub(1))
-    }
-}
-
-/// The two fixed explanations every write authorization panel shows.
-pub const WRITE_AUTH_DISCLAIMERS: [&str; 2] = [
-    "this does not trust project instructions or skills",
-    "this does not open writes outside the workspace, network, credentials, or danger",
-];
 
 /// One panel's content, handed to [`PanelState::open`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,8 +145,6 @@ pub struct PanelContent {
     lines: Vec<String>,
     /// The trust state a [`PanelKind::Trust`] panel picks from.
     trust: Option<WorkspaceTrust>,
-    /// The status a [`PanelKind::WriteAuth`] panel shows.
-    write_auth: Option<WorkspaceWriteAuthorizationView>,
 }
 
 impl PanelContent {
@@ -213,7 +156,6 @@ impl PanelContent {
             title: title.into(),
             lines,
             trust: None,
-            write_auth: None,
         }
     }
 
@@ -232,27 +174,6 @@ impl PanelContent {
             title: format!("workspace trust · {workspace} · {}", current.as_str()),
             lines: vec![keep.to_string(), change.to_string()],
             trust: Some(current),
-            write_auth: None,
-        }
-    }
-
-    /// The workspace write authorization picker for `workspace`.
-    ///
-    /// The body is exactly the three choices; the status outcome is in the
-    /// title, and any reason is rendered separately with the fixed
-    /// disclaimers.
-    #[must_use]
-    pub fn write_auth(workspace: &str, status: &WorkspaceWriteAuthorizationView) -> Self {
-        Self {
-            kind: PanelKind::WriteAuth,
-            title: format!("workspace write · {workspace} · {}", status.workspace_write),
-            lines: vec![
-                "allow this session".to_string(),
-                "allow this workspace for 7 days".to_string(),
-                "revoke".to_string(),
-            ],
-            trust: None,
-            write_auth: Some(status.clone()),
         }
     }
 }
@@ -276,10 +197,6 @@ pub struct PanelState {
     /// The highlighted trust choice: `0` keeps the current state, `1` changes
     /// it. It is separate from `scroll`, which only moves an info panel.
     pub trust_selection: usize,
-    /// The source status when the open panel is [`PanelKind::WriteAuth`].
-    pub write_auth_status: Option<WorkspaceWriteAuthorizationView>,
-    /// The highlighted write authorization choice.
-    pub write_auth_choice: Option<WriteAuthChoice>,
 }
 
 impl PanelState {
@@ -288,7 +205,6 @@ impl PanelState {
     /// first choice, which keeps the current state.
     pub fn open(&mut self, content: PanelContent) {
         if content.kind == PanelKind::Trust
-            || content.kind == PanelKind::WriteAuth
             || !self.open
             || self.kind != content.kind
             || self.title != content.title
@@ -298,15 +214,8 @@ impl PanelState {
         if content.kind == PanelKind::Trust {
             self.trust_selection = 0;
         }
-        if content.kind == PanelKind::WriteAuth {
-            self.write_auth_choice = Some(WriteAuthChoice::AllowSession);
-        }
         self.trust = match content.kind {
             PanelKind::Trust => content.trust,
-            _ => None,
-        };
-        self.write_auth_status = match content.kind {
-            PanelKind::WriteAuth => content.write_auth,
             _ => None,
         };
         self.open = true;
@@ -321,8 +230,6 @@ impl PanelState {
         self.open = false;
         self.trust = None;
         self.trust_selection = 0;
-        self.write_auth_status = None;
-        self.write_auth_choice = None;
     }
 
     /// Whether the open panel is the workspace trust picker.
@@ -332,12 +239,6 @@ impl PanelState {
     #[must_use]
     pub fn is_trust(&self) -> bool {
         self.open && self.trust.is_some()
-    }
-
-    /// Whether the open panel is the workspace write authorization picker.
-    #[must_use]
-    pub fn is_write_auth(&self) -> bool {
-        self.open && self.write_auth_status.is_some()
     }
 
     /// Moves the trust selection to the next choice, capped at the last one.
@@ -356,20 +257,6 @@ impl PanelState {
     pub fn trust_previous(&mut self) {
         if self.trust.is_some() {
             self.trust_selection = self.trust_selection.saturating_sub(1);
-        }
-    }
-
-    /// Moves the write authorization selection to the next choice, capped.
-    pub fn write_auth_next(&mut self) {
-        if let Some(choice) = self.write_auth_choice {
-            self.write_auth_choice = Some(choice.next());
-        }
-    }
-
-    /// Moves the write authorization selection to the previous choice, capped.
-    pub fn write_auth_previous(&mut self) {
-        if let Some(choice) = self.write_auth_choice {
-            self.write_auth_choice = Some(choice.previous());
         }
     }
 
@@ -582,14 +469,8 @@ pub fn body(view: &crate::TuiState, width: u16) -> PanelBody {
             rows,
             counter_total,
         }
-    } else if view.panel.is_trust() || view.panel.is_write_auth() {
-        let selection = if view.panel.is_trust() {
-            view.panel.trust_selection
-        } else {
-            view.panel
-                .write_auth_choice
-                .map_or(0, WriteAuthChoice::index)
-        };
+    } else if view.panel.is_trust() {
+        let selection = view.panel.trust_selection;
         let rows = view
             .panel
             .lines

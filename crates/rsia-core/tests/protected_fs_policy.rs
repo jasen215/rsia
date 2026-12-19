@@ -24,7 +24,6 @@ fn make_posture(data_root: &Path, home: &Path, generation: u64) -> WorkspaceBoun
     WorkspaceBoundExecution {
         protected: PolicyPathSet::from_environment(data_root, home),
         workspace_generation: generation,
-        authorization_id: None,
     }
 }
 
@@ -320,7 +319,6 @@ fn the_daemon_flow_reaches_the_reopen_argv_for_an_approved_git_head() {
     let posture = WorkspaceBoundExecution {
         protected,
         workspace_generation: 1,
-        authorization_id: Some("grant".to_owned()),
     };
     let writable = EffectiveWritableRoots::resolve(
         &[rsia_core::domain::WorkspaceRoot {
