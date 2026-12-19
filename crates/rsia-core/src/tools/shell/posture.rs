@@ -10,19 +10,15 @@ use super::policy_paths::PolicyPathSet;
 /// One turn's workspace-bounded execution posture (spec 276 §3.1).
 ///
 /// Created by the daemon only when a local-operator `workspace-write` turn
-/// holds an active p250 authorization and the Process backend enforces the
+/// runs under `workspace-write` and the Process backend enforces the
 /// file boundary. The writable roots and their fingerprint stay on
 /// `CommandPolicy.writable`, the single snapshot p274 froze.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceBoundExecution {
     /// The frozen protected-path set for this turn.
     pub protected: PolicyPathSet,
-    /// Provenance and audit metadata: the workspace generation the
-    /// authorization was checked against (recorded on `ShellAuditEvent`).
+    /// Workspace generation recorded with the bounded execution posture.
     pub workspace_generation: u64,
-    /// Provenance and audit metadata: the durable grant's id, or `None` for
-    /// a session grant.
-    pub authorization_id: Option<String>,
 }
 
 impl WorkspaceBoundExecution {

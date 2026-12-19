@@ -121,26 +121,23 @@ pub fn evaluate(
             format!("command substitution: {substitution}"),
         );
     }
-    // Resolve write/delete targets and canonicalize write/temp roots at most
-    // once per command evaluation so the posture checks, bounded safe-set, and
-    // write-approval-all check share the same resolved paths.
+    // Resolve write/delete targets and canonicalize roots once per command for
+    // bounded posture and safe-set checks.
     let has_workspace_bound = policy.workspace_bound.is_some();
-    let canonical_write_roots =
-        if has_workspace_bound || policy.write_approval == WriteApproval::All {
-            Some(canonical_roots(&policy.write_roots))
-        } else {
-            None
-        };
-    let write_targets: Vec<(&PathArg, Option<PathBuf>)> =
-        if has_workspace_bound || policy.write_approval == WriteApproval::All {
-            paths
-                .iter()
-                .filter(|arg| matches!(arg.access, Access::Write | Access::Both))
-                .map(|arg| (arg, resolve_candidate(&cwd, &arg.value)))
-                .collect()
-        } else {
-            Vec::new()
-        };
+    let canonical_write_roots = if has_workspace_bound {
+        Some(canonical_roots(&policy.write_roots))
+    } else {
+        None
+    };
+    let write_targets: Vec<(&PathArg, Option<PathBuf>)> = if has_workspace_bound {
+        paths
+            .iter()
+            .filter(|arg| matches!(arg.access, Access::Write | Access::Both))
+            .map(|arg| (arg, resolve_candidate(&cwd, &arg.value)))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let resolved_destructive: Vec<(&str, bool, Option<PathBuf>)> = if has_workspace_bound {
         destructive
             .iter()
@@ -254,23 +251,11 @@ pub fn evaluate(
     if policy.write_approval == WriteApproval::All
         && matches!(verdict.level, RiskLevel::Low | RiskLevel::Contained)
     {
-        let bounded_inside_roots = policy.workspace_bound.is_some()
-            && policy.capabilities.files
-            && !verdict
-                .findings
-                .iter()
-                .any(|f| f.rule_id == "shell.path.protected")
-            && all_write_paths_inside_roots(
-                &write_targets,
-                canonical_write_roots.as_deref().unwrap_or(&[]),
-            );
-        if !bounded_inside_roots {
-            verdict.add(
-                RiskLevel::Confirm,
-                "shell.risk.write_approval_all",
-                "every write asks for approval",
-            );
-        }
+        verdict.add(
+            RiskLevel::Confirm,
+            "shell.risk.write_approval_all",
+            "every write asks for approval",
+        );
     }
     let policy_writes: Vec<String> = paths
         .iter()
@@ -815,30 +800,6 @@ fn classify_payload(
 
 fn has_risk_operator(script: &super::parse::ParsedScript) -> bool {
     !script.operators.is_empty()
-}
-
-fn all_write_paths_inside_roots(
-    write_targets: &[(&PathArg, Option<PathBuf>)],
-    canonical_write_roots: &[PathBuf],
-) -> bool {
-    if canonical_write_roots.is_empty() {
-        return false;
-    }
-    if write_targets.is_empty() {
-        return false;
-    }
-    for (arg, resolved) in write_targets {
-        if safe_set::has_glob(&arg.value) {
-            return false;
-        }
-        let Some(resolved) = resolved.as_deref() else {
-            return false;
-        };
-        if !under_any_root(resolved, canonical_write_roots) {
-            return false;
-        }
-    }
-    true
 }
 
 fn basename_matches(program: &str, expected: &str) -> bool {

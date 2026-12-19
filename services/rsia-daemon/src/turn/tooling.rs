@@ -70,40 +70,23 @@ use self::policy::DaemonPolicyHook;
 pub use self::policy::turn_tool_policy;
 use self::visible::validate_frozen;
 use crate::workspace_lease::WorkspaceLeases;
-use crate::write_authorization::{AuthorizationCheck, WriteAuthorizationService};
 
 /// The approval timeout a client-origin turn freezes.
 pub(crate) const APPROVAL_TIMEOUT_MS: u64 = DEFAULT_APPROVAL_TIMEOUT_MS;
 
 /// The posture one turn starts with, or `None` when any condition fails.
-///
-/// Conditions (spec 276 §3.1): local operator, `workspace-write` preset,
-/// and `WriteAuthorizationService::status(session, workspace)` is `Allowed`.
-/// The workspace identity and generation are validated by the service; an
-/// unavailable store is not a posture (the fs gate keeps its fail-closed
-/// refusal).
+/// The shell builder must also require actual Process containment.
 #[must_use]
 pub fn workspace_bound_posture(
     context: &rsia_core::context::turn_context::TurnContext,
-    service: &WriteAuthorizationService,
     protected: PolicyPathSet,
 ) -> Option<WorkspaceBoundExecution> {
-    if !context.local_operator()
-        || SecurityProfile::parse(context.permission_preset())
-            != Some(SecurityProfile::WorkspaceWrite)
-    {
-        return None;
-    }
-    let AuthorizationCheck::Allowed {
-        authorization_id, ..
-    } = service.status(context.session_id(), &context.workspace_id())
-    else {
-        return None;
-    };
-    Some(WorkspaceBoundExecution {
+    (context.local_operator()
+        && SecurityProfile::parse(context.permission_preset())
+            == Some(SecurityProfile::WorkspaceWrite))
+    .then_some(WorkspaceBoundExecution {
         protected,
         workspace_generation: context.workspace_generation(),
-        authorization_id,
     })
 }
 
@@ -189,8 +172,6 @@ pub struct ToolingDeps<'a> {
     pub approval_key: Option<&'a ConversationKey>,
     /// The client environment snapshot the session was created with.
     pub client_env: Option<ClientEnv>,
-    /// The process workspace write authorization store this turn evaluates.
-    pub write_authorizations: &'a Arc<WriteAuthorizationService>,
 }
 
 /// Why a turn's tooling could not be built.
@@ -248,7 +229,7 @@ pub struct TurnTooling {
     /// The frozen permission policy.
     pub policy: ToolPolicy,
     /// The workspace-bounded execution posture this turn runs under, if any.
-    workspace_bound: Option<WorkspaceBoundExecution>,
+    workspace_bound: Option<Arc<WorkspaceBoundExecution>>,
     /// The turn this tooling belongs to.
     pub turn_id: TurnId,
     turn_set: Arc<TurnToolSet>,
@@ -290,7 +271,7 @@ impl TurnTooling {
     /// The workspace-bounded execution posture this turn was built with, if any.
     #[must_use]
     pub fn workspace_bound(&self) -> Option<&WorkspaceBoundExecution> {
-        self.workspace_bound.as_ref()
+        self.workspace_bound.as_deref()
     }
 
     /// Resolves a wire name to its frozen tool id.
@@ -638,8 +619,7 @@ pub async fn build_turn_tooling(
         one_shot: &add_dirs,
     });
     let policy_paths = PolicyPathSet::from_environment(data_root, home);
-    let workspace_bound =
-        workspace_bound_posture(context, deps.write_authorizations, policy_paths.clone());
+    let workspace_bound = workspace_bound_posture(context, policy_paths.clone());
     let execution = if context.local_operator() && workspace_bound.is_none() {
         ExecutionBackend::Host
     } else {
@@ -656,7 +636,7 @@ pub async fn build_turn_tooling(
         cwd: &cwd,
         mode,
         execution,
-        workspace_bound: workspace_bound.clone(),
+        workspace_bound,
         policy_paths,
     })
     .await;
@@ -692,7 +672,6 @@ pub async fn build_turn_tooling(
         ssh.hook,
         git.hook,
         git_fetch.hook,
-        fs.authorization,
     ));
     let preconditions = Arc::new(DaemonPreExecution {
         shell: shell.precondition,
@@ -740,7 +719,7 @@ pub async fn build_turn_tooling(
         specs: build.frozen.tools.clone(),
         registered_specs,
         policy,
-        workspace_bound,
+        workspace_bound: shell.workspace_bound,
         turn_id: context.turn_id(),
         turn_set,
         add_dirs,

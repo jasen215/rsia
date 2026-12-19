@@ -196,7 +196,6 @@ mod tests {
         check::<WorkspaceReorderParams>();
         check::<WorkspaceTrustGetParams>();
         check::<WorkspaceTrustSetParams>();
-        check::<WorkspaceWriteAuthorizationParams>();
         check::<PresetListParams>();
         check::<PresetGetParams>();
         check::<PresetResolveParams>();

@@ -40,6 +40,7 @@ pub(super) fn command_policy(
         .filter(|root| root.mode == RootMode::Ro)
         .map(|root| root.path.clone())
         .collect();
+    let has_private_temp = writable.private_temp.is_some();
     let mut policy = CommandPolicy::new(read, write, read_only).with_writable(writable);
     policy.capabilities = capabilities;
     policy.sandbox_mode = mode;
@@ -55,6 +56,8 @@ pub(super) fn command_policy(
     };
     if let Some(posture) = workspace_bound
         && execution != ExecutionBackend::Host
+        && capabilities.files
+        && has_private_temp
     {
         policy = policy.with_workspace_bound(posture);
     }
@@ -234,6 +237,67 @@ mod tests {
             assert_eq!(actual, capabilities, "{mode:?}");
             assert_eq!(actual.summary(), promise, "{mode:?}");
         }
+    }
+
+    #[test]
+    fn workspace_bound_requires_real_process_files_and_private_temp() {
+        use rsia_core::domain::WorkspaceRoot;
+        use rsia_core::sandbox::SandboxBackend;
+        use rsia_core::sandbox::writable::PrivateTempRoot;
+        use rsia_core::tools::shell::WorkspaceBoundExecution;
+        use rsia_protocol::RootMode;
+        let posture = WorkspaceBoundExecution {
+            protected: rsia_core::tools::shell::PolicyPathSet::default(),
+            workspace_generation: 1,
+        };
+        let roots = vec![WorkspaceRoot {
+            path: "/workspace".into(),
+            mode: RootMode::Rw,
+            primary: true,
+        }];
+        let writable = EffectiveWritableRoots::resolve(
+            &roots,
+            SandboxMode::WorkspaceWrite,
+            &[],
+            &[],
+            PrivateTempRoot::for_backend(SandboxBackend::Seatbelt, std::path::Path::new("/data")),
+        );
+        let unavailable = command_policy(
+            &roots,
+            SandboxMode::WorkspaceWrite,
+            SandboxCapabilities::unavailable(),
+            WorkspaceWriteDefault::Auto,
+            ExecutionBackend::Process,
+            ShellOrigin::Agent,
+            rsia_core::tools::shell::PolicyPathSet::default(),
+            writable.clone(),
+            Some(posture.clone()),
+        );
+        assert!(unavailable.workspace_bound.is_none());
+        let no_temp = command_policy(
+            &roots,
+            SandboxMode::WorkspaceWrite,
+            SandboxCapabilities::enforced(),
+            WorkspaceWriteDefault::Auto,
+            ExecutionBackend::Process,
+            ShellOrigin::Agent,
+            rsia_core::tools::shell::PolicyPathSet::default(),
+            EffectiveWritableRoots::resolve(&roots, SandboxMode::WorkspaceWrite, &[], &[], None),
+            Some(posture.clone()),
+        );
+        assert!(no_temp.workspace_bound.is_none());
+        let contained = command_policy(
+            &roots,
+            SandboxMode::WorkspaceWrite,
+            SandboxCapabilities::enforced(),
+            WorkspaceWriteDefault::Auto,
+            ExecutionBackend::Process,
+            ShellOrigin::Agent,
+            rsia_core::tools::shell::PolicyPathSet::default(),
+            writable,
+            Some(posture),
+        );
+        assert!(contained.workspace_bound.is_some());
     }
 
     #[test]

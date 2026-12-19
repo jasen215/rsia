@@ -1,10 +1,9 @@
 #![allow(dead_code, unused_imports)]
-//! Workspace write authorization at the resolution boundary (spec 250 §4.3).
+//! Filesystem permission-resolution invariants.
 //!
-//! The daemon gate produces a `workspace_write_authorization` approval context.
-//! These tests prove the core resolver keeps that verdict: an explicit deny
-//! and a read-only root still refuse, and neither an allow rule nor a session
-//! grant can suppress the non-rememberable gate prompt.
+//! A synthetic, non-rememberable approval exercises the generic resolver;
+//! it is not a production P250 gate. Real daemon integration lives in
+//! workspace_execution_policy.
 
 mod support;
 
@@ -27,14 +26,13 @@ use serde_json::json;
 use support::gate_fixtures::{FixedPermissions, fake_deps_with_paths, invocation_with_caps};
 use support::policy::turn_context;
 
-/// The approval reason code the daemon gate reports.
-const GATE_CODE: &str = "workspace_write_authorization";
+/// A synthetic approval reason, not a production daemon approval contract.
+const SYNTHETIC_APPROVAL_CODE: &str = "synthetic_fs_write_approval";
 
-/// Stands in for `DaemonPolicyHook`: it publishes the gate verdict and no
-/// precondition error, so the resolver is the only thing that can refuse.
-struct GateReasonHook;
+/// A test-only approval hook with no daemon or grant-store integration.
+struct SyntheticApprovalHook;
 
-impl ToolPolicyHook for GateReasonHook {
+impl ToolPolicyHook for SyntheticApprovalHook {
     fn approval_context(
         &self,
         _call: &ToolCall,
@@ -42,8 +40,11 @@ impl ToolPolicyHook for GateReasonHook {
     ) -> ApprovalContext {
         ApprovalContext {
             need: ApprovalNeed::Required {
-                reason: ApprovalReason::new(GATE_CODE, "approve this workspace write once")
-                    .expect("a valid gate code"),
+                reason: ApprovalReason::new(
+                    SYNTHETIC_APPROVAL_CODE,
+                    "approve this workspace write once",
+                )
+                .expect("a valid gate code"),
                 rememberable: false,
             },
             meta: ApprovalRequestMeta::none(),
@@ -147,7 +148,7 @@ fn an_explicit_deny_still_wins() {
     let deny = path_rule(PermissionEffect::Deny, &root_path);
     let deny_id = deny.id.to_string();
     let deps = fake_deps_with_paths(vec![root(&root_path, RootMode::Rw)])
-        .with_hook(Box::new(GateReasonHook))
+        .with_hook(Box::new(SyntheticApprovalHook))
         .with_permissions(Box::new(FixedPermissions::new(
             snapshot(vec![deny]),
             defaults(),
@@ -167,7 +168,7 @@ fn a_read_only_profile_still_refuses_the_write() {
     let temp = tempfile::tempdir().expect("a temporary workspace");
     let root_path = std::fs::canonicalize(temp.path()).expect("a canonical root");
     let deps = fake_deps_with_paths(vec![root(&root_path, RootMode::Ro)])
-        .with_hook(Box::new(GateReasonHook))
+        .with_hook(Box::new(SyntheticApprovalHook))
         .with_permissions(Box::new(FixedPermissions::from_defaults(defaults())));
     let failure = deps
         .pre_approval(
@@ -192,7 +193,7 @@ fn assert_gate_requirement(pre: &rsia_core::tools::policy::PreApproval) {
     else {
         panic!("the gate reason must survive the resolver as an approval");
     };
-    assert_eq!(reason.code, GATE_CODE);
+    assert_eq!(reason.code, SYNTHETIC_APPROVAL_CODE);
     assert!(!rememberable);
     assert!(!cacheable);
     assert!(!pre.rule_resolvable);
@@ -208,7 +209,7 @@ fn a_matching_allow_rule_cannot_suppress_the_gate() {
     let temp = tempfile::tempdir().expect("a temporary workspace");
     let root_path = std::fs::canonicalize(temp.path()).expect("a canonical root");
     let deps = fake_deps_with_paths(vec![root(&root_path, RootMode::Rw)])
-        .with_hook(Box::new(GateReasonHook))
+        .with_hook(Box::new(SyntheticApprovalHook))
         .with_permissions(Box::new(FixedPermissions::new(
             snapshot(vec![path_rule(PermissionEffect::Allow, &root_path)]),
             defaults(),
@@ -241,7 +242,7 @@ fn a_permission_session_grant_cannot_suppress_the_gate() {
         created_at: Timestamp::from_millis(1),
     };
     let deps = fake_deps_with_paths(vec![root(&root_path, RootMode::Rw)])
-        .with_hook(Box::new(GateReasonHook))
+        .with_hook(Box::new(SyntheticApprovalHook))
         .with_permissions(Box::new(
             FixedPermissions::from_defaults(defaults()).with_grants(vec![grant]),
         ));
@@ -262,7 +263,7 @@ fn a_policy_error_cannot_be_resolved_by_the_gate() {
     let temp = tempfile::tempdir().expect("a temporary workspace");
     let root_path = std::fs::canonicalize(temp.path()).expect("a canonical root");
     let deps = fake_deps_with_paths(vec![root(&root_path, RootMode::Rw)])
-        .with_hook(Box::new(GateReasonHook))
+        .with_hook(Box::new(SyntheticApprovalHook))
         .with_permissions(Box::new(FixedPermissions::from_defaults(defaults())));
     let pre = deps
         .pre_approval(
@@ -284,7 +285,7 @@ fn a_store_failure_precondition_refuses_before_the_gate_prompt() {
     let deps = support::gate_fixtures::fake_deps_with_precondition(Err(PolicyError::Forbidden {
         capability: Capability::FsWrite,
     }))
-    .with_hook(Box::new(GateReasonHook));
+    .with_hook(Box::new(SyntheticApprovalHook));
     let outcome = deps.invoke(
         invocation_with_caps(
             "fs.write",

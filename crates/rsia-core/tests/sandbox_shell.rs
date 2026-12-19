@@ -973,7 +973,6 @@ async fn a_fingerprint_mismatch_between_carrier_and_handle_refuses_the_call() {
     let posture_a = WorkspaceBoundExecution {
         protected: PolicyPathSet::from_environment(data_root.path(), workspace.path()),
         workspace_generation: 1,
-        authorization_id: None,
     };
     let writable = EffectiveWritableRoots::resolve(
         &[rsia_core::domain::WorkspaceRoot {
@@ -1079,7 +1078,6 @@ async fn a_call_without_a_carrier_on_a_bounded_handle_is_refused() {
     let posture = WorkspaceBoundExecution {
         protected: PolicyPathSet::from_environment(data_root.path(), workspace.path()),
         workspace_generation: 1,
-        authorization_id: None,
     };
     let writable = EffectiveWritableRoots::resolve(
         &[rsia_core::domain::WorkspaceRoot {
@@ -1174,7 +1172,6 @@ async fn an_approved_reopen_carrier_passes_the_launch_gate() {
     let posture = WorkspaceBoundExecution {
         protected: PolicyPathSet::from_environment(data_root.path(), workspace.path()),
         workspace_generation: 1,
-        authorization_id: None,
     };
     let writable = EffectiveWritableRoots::resolve(
         &[rsia_core::domain::WorkspaceRoot {
@@ -1278,7 +1275,6 @@ async fn a_symlink_swapped_after_freeze_is_still_refused_at_launch() {
     let posture = WorkspaceBoundExecution {
         protected: PolicyPathSet::from_environment(data_root.path(), workspace.path()),
         workspace_generation: 2,
-        authorization_id: None,
     };
     let writable = EffectiveWritableRoots::resolve(
         &[rsia_core::domain::WorkspaceRoot {
@@ -1379,7 +1375,6 @@ async fn a_carrier_for_another_call_id_is_refused() {
     let posture = WorkspaceBoundExecution {
         protected: PolicyPathSet::from_environment(data_root.path(), workspace.path()),
         workspace_generation: 3,
-        authorization_id: None,
     };
     let writable = EffectiveWritableRoots::resolve(
         &[rsia_core::domain::WorkspaceRoot {

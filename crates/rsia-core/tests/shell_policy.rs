@@ -1344,7 +1344,6 @@ fn bounded_policy(
     policy.with_workspace_bound(rsia_core::tools::shell::WorkspaceBoundExecution {
         protected: rsia_core::tools::shell::PolicyPathSet::from_environment(data_root, home),
         workspace_generation: 1,
-        authorization_id: Some("grant-276".to_owned()),
     })
 }
 
@@ -1431,7 +1430,7 @@ fn deleting_an_existing_file_and_directory_needs_no_approval_under_the_posture()
 }
 
 #[test]
-fn workspace_write_ask_still_prompts_outside_the_posture_roots() {
+fn workspace_write_ask_prompts_for_writes_and_payloads_under_the_posture() {
     let fixture = fixture();
     let outside = tempfile::tempdir().expect("outside");
     let data_root = fixture.rw.parent().expect("parent").join("data");
@@ -1464,11 +1463,13 @@ fn workspace_write_ask_still_prompts_outside_the_posture_roots() {
         None,
     )
     .expect("in-root write evaluates");
+    assert_eq!(in_root_plan.verdict.level, RiskLevel::Confirm);
     assert!(
-        matches!(
-            in_root_plan.verdict.level,
-            RiskLevel::Low | RiskLevel::Contained
-        ),
+        in_root_plan
+            .verdict
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id == "shell.risk.write_approval_all"),
         "{:?}",
         in_root_plan.verdict
     );
@@ -1589,7 +1590,8 @@ fn an_absent_private_temp_root_under_a_symlink_ancestor_matches_its_target() {
     );
     let mut policy = bounded_policy(&fixture, &data_root, &home).with_writable(writable);
     policy.allow_shell_operators = true;
-    policy.write_approval = WriteApproval::All;
+    // This case checks canonicalization, not an explicit ask.
+    policy.write_approval = WriteApproval::Bounded;
     policy = policy.for_call(None);
     let target = policy.temp_roots[0].join("ordinary.txt");
     let plan = evaluate(

@@ -812,7 +812,6 @@ impl CronHarness {
                 provider_builder: Arc::clone(&fixture.provider_builder),
                 provider_test_cache: Arc::new(rsia_daemon::provider_test::TestCache::new()),
                 workspace_leases: Arc::clone(&fixture.leases),
-                write_authorizations: Some(Arc::clone(&fixture.runtime.write_authorizations)),
                 turn: Some(Arc::clone(&fixture.runtime)),
                 estop: Arc::new(rsia_daemon::estop::EstopService::new(
                     Arc::clone(&fixture.index),

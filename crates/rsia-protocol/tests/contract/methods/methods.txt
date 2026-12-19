@@ -11,7 +11,6 @@ workspace.rename	command	WorkspaceRenameParams	WorkspaceSummary
 workspace.add	command	WorkspaceAddParams	WorkspaceSummary
 workspace.remove	command	WorkspaceRemoveParams	WorkspaceRemovedView
 workspace.reorder	command	WorkspaceReorderParams	WorkspaceListValue
-workspace.write_authorization	command	WorkspaceWriteAuthorizationParams	WorkspaceWriteAuthorizationView
 preset.list	query	PresetListParams	Page<PresetSummary>
 preset.get	query	PresetGetParams	PresetView
 preset.resolve	query	PresetResolveParams	ResolvedPresetView

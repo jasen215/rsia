@@ -52,6 +52,7 @@ pub(super) struct BuiltShell {
     pub(super) provider: Arc<ShellToolProvider>,
     pub(super) hook: ShellPolicyHook,
     pub(super) precondition: ShellPreExecution,
+    pub(super) workspace_bound: Option<Arc<WorkspaceBoundExecution>>,
     /// The turn's network approval seam; dropping it clears the proxy's.
     pub(super) network_approver: Option<NetworkApproverGuard>,
 }
@@ -233,6 +234,13 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
             protected,
         })
     };
+    let workspace_bound = workspace_bound.filter(|_| {
+        execution == ExecutionBackend::Process
+            && mode == SandboxMode::WorkspaceWrite
+            && capabilities.files
+            && promise != SandboxPromise::Unavailable
+            && writable.private_temp.is_some()
+    });
     let config = ShellToolConfig {
         policy: command_policy(
             roots,
@@ -260,6 +268,7 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
     BuiltShell {
         hook: ShellPolicyHook::from_config(&config),
         precondition: ShellPreExecution::from_config(&config),
+        workspace_bound: config.policy.workspace_bound.clone(),
         provider: Arc::new(ShellToolProvider::new(config)),
         network_approver,
     }

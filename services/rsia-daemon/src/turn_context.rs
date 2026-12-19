@@ -537,8 +537,6 @@ pub struct TurnContextService {
     /// so its policy segment states the enforcement, backend, and egress
     /// policy actually in force.
     sandbox: Option<Arc<SandboxService>>,
-    /// The workspace write authorization store a local turn checks (p250).
-    write_authorizations: Option<Arc<crate::write_authorization::WriteAuthorizationService>>,
     /// Serializes the temporary MCP registration two concurrent turn starts
     /// would otherwise race on (`self.tools` is shared).
     mcp_snapshot: Mutex<()>,
@@ -596,7 +594,6 @@ impl TurnContextService {
             prefix_trackers: Mutex::new(HashMap::new()),
             mcp: None,
             sandbox: None,
-            write_authorizations: None,
             mcp_snapshot: Mutex::new(()),
             tools,
             _builtin_registration: builtin_registration,
@@ -700,16 +697,6 @@ impl TurnContextService {
     #[must_use]
     pub fn with_sandbox(mut self, sandbox: Arc<SandboxService>) -> Self {
         self.sandbox = Some(sandbox);
-        self
-    }
-
-    /// Evaluate workspace write authorizations through `service`.
-    #[must_use]
-    pub fn with_write_authorizations(
-        mut self,
-        service: Arc<crate::write_authorization::WriteAuthorizationService>,
-    ) -> Self {
-        self.write_authorizations = Some(service);
         self
     }
 
@@ -1308,11 +1295,6 @@ impl TurnContextService {
 
     /// The effective values of `session`'s latest frozen turn.
     ///
-    /// With a write authorization service installed, the read evaluates the
-    /// current grant through the same `status` path the gate uses, so it may
-    /// lazily persist an expired workspace grant or drop a stale session grant
-    /// exactly as a gate check would.
-    ///
     /// # Errors
     ///
     /// A store failure; a session with no context returns `None`.
@@ -1323,51 +1305,13 @@ impl TurnContextService {
         let Some(context) = self.store.latest_context(session)? else {
             return Ok(None);
         };
-        let mut view = SessionPostureView {
+        let view = SessionPostureView {
             profile: context.permission_preset().to_owned(),
             sandbox: context.sandbox_mode(),
             approval: context.approval_policy(),
             trust: context.workspace_trust(),
-            workspace_write: None,
-            workspace_write_scope: None,
-            workspace_write_expires_at: None,
-            workspace_write_reason: None,
             execution: None,
         };
-        if let Some(service) = self.write_authorizations.as_ref() {
-            view.workspace_write_scope =
-                Some(crate::write_authorization::WORKSPACE_WRITE_SCOPE.to_owned());
-            match service.status(context.session_id(), &context.workspace_id()) {
-                crate::AuthorizationCheck::Allowed { expires_at, .. } => {
-                    view.workspace_write = Some(
-                        rsia_protocol::WriteAuthorizationOutcome::Authorized
-                            .as_str()
-                            .to_owned(),
-                    );
-                    // The wire carries Unix seconds. The store records whole
-                    // seconds, so this division is exact for every record it
-                    // writes; a future sub-second producer would need its own
-                    // conversion.
-                    view.workspace_write_expires_at =
-                        expires_at.map(|instant| instant.as_millis() / 1000);
-                }
-                crate::AuthorizationCheck::NotAuthorized { outcome, reason } => {
-                    view.workspace_write = Some(outcome.as_str().to_owned());
-                    view.workspace_write_reason = Some(reason);
-                }
-                crate::AuthorizationCheck::Unavailable { .. } => {
-                    view.workspace_write = Some(
-                        rsia_protocol::WriteAuthorizationOutcome::Unavailable
-                            .as_str()
-                            .to_owned(),
-                    );
-                    // The underlying error may name a path, so the wire carries
-                    // one fixed string and never the I/O detail.
-                    view.workspace_write_reason =
-                        Some(crate::write_authorization::UNAVAILABLE_REASON.to_owned());
-                }
-            }
-        }
         Ok(Some(view))
     }
 

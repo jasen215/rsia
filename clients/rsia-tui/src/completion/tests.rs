@@ -51,7 +51,7 @@ const AREA: ratatui::layout::Rect = ratatui::layout::Rect {
 #[test]
 fn skills_follow_static_commands_and_render_with_a_slash() {
     let found = items(&skill_view("/", &["deploy"]));
-    assert_eq!(found.len(), 16);
+    assert_eq!(found.len(), 15);
     assert!(matches!(found.first(), Some(OverlayItem::Command(row)) if row.name == "help"));
     assert!(matches!(found.last(), Some(OverlayItem::Skill(name)) if name.as_str() == "deploy"));
 
@@ -117,7 +117,7 @@ fn an_unavailable_or_empty_skill_list_adds_no_rows_or_empty_state() {
     assert!(items(&unavailable).is_empty());
 
     let empty = skill_view("/", &[]);
-    assert_eq!(items(&empty).len(), 15);
+    assert_eq!(items(&empty).len(), 14);
     assert!(
         !overlay_lines(&empty, 40, 8)
             .iter()

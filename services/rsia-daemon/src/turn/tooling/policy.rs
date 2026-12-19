@@ -3,215 +3,26 @@
 //! Routes approval and path checks to the owning fs or shell hook, and keeps
 //! the always-exempt task and skill tools out of the approval prompt.
 
-use std::path::PathBuf;
-use std::sync::Arc;
-
 use rsia_core::context::skill_tool::SKILL_MANAGE_ID;
 use rsia_core::context::turn_context::TurnBuild;
 use rsia_core::domain::SessionBinding;
 use rsia_core::permissions::EffectiveRoots;
-use rsia_core::tools::fs::{FS_EDIT_ID, FS_WRITE_ID, FsRoots, write::FsWritePolicyHook};
+use rsia_core::tools::fs::{FS_EDIT_ID, FS_WRITE_ID, write::FsWritePolicyHook};
 use rsia_core::tools::git::{GIT_FETCH_ID, GIT_PUSH_ID, GitFetchPolicyHook};
 use rsia_core::tools::policy::{
-    ApprovalContext, ApprovalNeed, ApprovalReason, ApprovalRequestMeta, ApprovalRoute, HookFacts,
-    PathCheck, PolicyError, ToolPolicy, ToolPolicyHook,
+    ApprovalContext, ApprovalNeed, ApprovalRequestMeta, ApprovalRoute, HookFacts, PathCheck,
+    ToolPolicy, ToolPolicyHook,
 };
 use rsia_core::tools::shell::{SHELL_EXEC_ID, ShellPolicyHook};
 use rsia_core::tools::ssh::{SSH_EXEC_ID, SshExecPolicyHook};
 use rsia_core::tools::task::{TASK_COMPLETE_ID, TASK_DELEGATE_ID};
-use rsia_extension::{Capability, ToolCall};
-use rsia_protocol::{GroupToolProfile, SessionId, WorkspaceId, WorkspaceTrust};
+use rsia_extension::ToolCall;
+use rsia_protocol::GroupToolProfile;
 
 use super::{APPROVAL_TIMEOUT_MS, ToolingDeps};
 use crate::turn::tooling_hooks::fs_path_checks;
-use crate::write_authorization::{AuthorizationCheck, WriteAuthorizationService};
 
 use super::git::GitPolicyHook;
-
-/// The approval reason code a workspace write authorization reports.
-const WORKSPACE_WRITE_AUTHORIZATION_CODE: &str = "workspace_write_authorization";
-
-/// What the write authorization gate decided for one call.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum WriteAuthorizationDecision {
-    /// The gate does not apply; the existing approval and path checks decide.
-    NotApplicable,
-    /// A session or workspace grant authorizes the write.
-    Allowed,
-    /// No grant authorizes the write; the operator may approve this one call.
-    RequiresApproval(String),
-    /// The authorization store cannot be read, so the write fails closed.
-    Unavailable(String),
-}
-
-/// The frozen write authorization facts for one local turn.
-///
-/// The gate only applies to an untrusted workspace, a local-operator turn, the
-/// `workspace-write` profile, and a target inside a frozen workspace root. Every
-/// other call is left to the existing profile, trust, root, deny, and path
-/// behavior, so the gate never widens or replaces it.
-pub(crate) struct WriteAuthorizationGate {
-    service: Arc<WriteAuthorizationService>,
-    session: SessionId,
-    workspace: WorkspaceId,
-    generation: u64,
-    trust: WorkspaceTrust,
-    local_operator: bool,
-    preset: String,
-    roots: FsRoots,
-    cwd: PathBuf,
-}
-
-impl WriteAuthorizationGate {
-    /// Freezes the turn's write authorization inputs.
-    #[allow(clippy::too_many_arguments)] // The frozen turn facts are distinct.
-    pub(crate) fn new(
-        service: Arc<WriteAuthorizationService>,
-        session: SessionId,
-        workspace: WorkspaceId,
-        generation: u64,
-        trust: WorkspaceTrust,
-        local_operator: bool,
-        preset: String,
-        roots: FsRoots,
-        cwd: PathBuf,
-    ) -> Self {
-        Self {
-            service,
-            session,
-            workspace,
-            generation,
-            trust,
-            local_operator,
-            preset,
-            roots,
-            cwd,
-        }
-    }
-
-    /// The decision this call gets from the frozen authorization facts.
-    pub(crate) fn decide(&self, call: &ToolCall) -> WriteAuthorizationDecision {
-        if self.trust != WorkspaceTrust::Untrusted
-            || !self.local_operator
-            || rsia_core::config::SecurityProfile::parse(&self.preset)
-                != Some(rsia_core::config::SecurityProfile::WorkspaceWrite)
-        {
-            return WriteAuthorizationDecision::NotApplicable;
-        }
-        if !matches!(call.tool_id.as_str(), FS_WRITE_ID | FS_EDIT_ID) {
-            return WriteAuthorizationDecision::NotApplicable;
-        }
-        let Some(path) = call.args.get("path").and_then(serde_json::Value::as_str) else {
-            return WriteAuthorizationDecision::NotApplicable;
-        };
-        // An external or invalid target is the existing path check's refusal,
-        // not the authorization gate's: the grant only covers workspace roots.
-        if self.roots.resolve_write(&self.cwd, path).is_err() {
-            return WriteAuthorizationDecision::NotApplicable;
-        }
-        match self.service.status(self.session, &self.workspace) {
-            AuthorizationCheck::Allowed { .. } => WriteAuthorizationDecision::Allowed,
-            AuthorizationCheck::NotAuthorized { reason, .. } => {
-                WriteAuthorizationDecision::RequiresApproval(reason)
-            }
-            AuthorizationCheck::Unavailable { reason } => {
-                WriteAuthorizationDecision::Unavailable(reason)
-            }
-        }
-    }
-
-    /// The approval summary for a refused write.
-    ///
-    /// It names the workspace and its frozen generation, never the file
-    /// content or the call arguments.
-    fn approval_summary(&self, reason: &str) -> String {
-        format!(
-            "allow workspace writes in workspace {} (generation {}; {reason}); \
-             approve once or grant a session or workspace authorization",
-            self.workspace, self.generation
-        )
-    }
-
-    /// The approval summary for a write the store cannot authorize.
-    ///
-    /// The store failure is the refusal, so the summary names no target and no
-    /// call argument. `policy_error` forbids the call before approval; this
-    /// context is the fail-closed second read that keeps a transient store
-    /// failure from silently allowing the write.
-    fn unavailable_summary(&self) -> String {
-        format!(
-            "the workspace write authorization store is unavailable in workspace {} \
-             (generation {}); the write is refused",
-            self.workspace, self.generation
-        )
-    }
-
-    /// Refuses a write whose authorization store is unreadable.
-    fn route_policy_error(&self, call: &ToolCall) -> Option<PolicyError> {
-        let WriteAuthorizationDecision::Unavailable(reason) = self.decide(call) else {
-            return None;
-        };
-        tracing::warn!(
-            tool = call.tool_id.as_str(),
-            reason = %reason,
-            "write_authorization_store_unavailable"
-        );
-        Some(PolicyError::Forbidden {
-            capability: Capability::FsWrite,
-        })
-    }
-
-    /// Applies the gate to a write's base approval context.
-    ///
-    /// A base approval the fs hook already requires (a `force_write`) wins: the
-    /// operator sees the stricter prompt, and the authorization gate adds only
-    /// where no prompt exists.
-    fn route_approval(&self, call: &ToolCall, base: ApprovalContext) -> ApprovalContext {
-        if matches!(base.need, ApprovalNeed::Required { .. }) {
-            return base;
-        }
-        match self.decide(call) {
-            WriteAuthorizationDecision::NotApplicable | WriteAuthorizationDecision::Allowed => base,
-            WriteAuthorizationDecision::Unavailable(reason) => {
-                // `policy_error` already forbids the common corrupt-store path.
-                // The gate reads the store again here, so a transient failure
-                // between the two reads must still require approval instead of
-                // falling back to the unprompted base context.
-                tracing::warn!(
-                    tool = call.tool_id.as_str(),
-                    reason = %reason,
-                    "write_authorization_store_unavailable_during_approval"
-                );
-                ApprovalContext {
-                    need: ApprovalNeed::Required {
-                        reason: ApprovalReason {
-                            code: WORKSPACE_WRITE_AUTHORIZATION_CODE.to_owned(),
-                            summary: self.unavailable_summary(),
-                        },
-                        rememberable: false,
-                    },
-                    meta: ApprovalRequestMeta::none(),
-                    command: base.command,
-                    command_display: base.command_display,
-                }
-            }
-            WriteAuthorizationDecision::RequiresApproval(reason) => ApprovalContext {
-                need: ApprovalNeed::Required {
-                    reason: ApprovalReason {
-                        code: WORKSPACE_WRITE_AUTHORIZATION_CODE.to_owned(),
-                        summary: self.approval_summary(&reason),
-                    },
-                    rememberable: false,
-                },
-                // No persistent rule and no session grant may resolve this
-                // approval: only one call or an explicit authorization grant.
-                meta: ApprovalRequestMeta::none(),
-                command: base.command,
-                command_display: base.command_display,
-            },
-        }
-    }
-}
 
 /// Routes a call's approval and path checks to the owning tool hook.
 pub(crate) struct DaemonPolicyHook {
@@ -220,7 +31,6 @@ pub(crate) struct DaemonPolicyHook {
     ssh: SshExecPolicyHook,
     git: GitPolicyHook,
     git_fetch: GitFetchPolicyHook,
-    authorization: WriteAuthorizationGate,
 }
 
 impl DaemonPolicyHook {
@@ -231,7 +41,6 @@ impl DaemonPolicyHook {
         ssh: SshExecPolicyHook,
         git: GitPolicyHook,
         git_fetch: GitFetchPolicyHook,
-        authorization: WriteAuthorizationGate,
     ) -> Self {
         Self {
             fs,
@@ -239,7 +48,6 @@ impl DaemonPolicyHook {
             ssh,
             git,
             git_fetch,
-            authorization,
         }
     }
 }
@@ -278,26 +86,14 @@ impl ToolPolicyHook for DaemonPolicyHook {
         }
     }
 
-    fn policy_error(
-        &self,
-        call: &ToolCall,
-        _ctx: &rsia_core::context::turn_context::TurnContext,
-    ) -> Option<PolicyError> {
-        self.authorization.route_policy_error(call)
-    }
-
     fn approval_context(
         &self,
         call: &ToolCall,
         ctx: &rsia_core::context::turn_context::TurnContext,
     ) -> ApprovalContext {
         match call.tool_id.as_str() {
-            FS_WRITE_ID => self
-                .authorization
-                .route_approval(call, self.fs.approval_context(call, ctx)),
-            FS_EDIT_ID => self
-                .authorization
-                .route_approval(call, ApprovalContext::not_required()),
+            FS_WRITE_ID => self.fs.approval_context(call, ctx),
+            FS_EDIT_ID => ApprovalContext::not_required(),
             SHELL_EXEC_ID => self.shell.approval_context(call, ctx),
             SSH_EXEC_ID => self.ssh.approval_context(call, ctx),
             // Without roots the commit cannot be frozen, so this entry never
@@ -321,12 +117,8 @@ impl ToolPolicyHook for DaemonPolicyHook {
         roots: &EffectiveRoots,
     ) -> ApprovalContext {
         match call.tool_id.as_str() {
-            FS_WRITE_ID => self
-                .authorization
-                .route_approval(call, self.fs.approval_context_with_roots(call, ctx, roots)),
-            FS_EDIT_ID => self
-                .authorization
-                .route_approval(call, ApprovalContext::not_required()),
+            FS_WRITE_ID => self.fs.approval_context_with_roots(call, ctx, roots),
+            FS_EDIT_ID => ApprovalContext::not_required(),
             SHELL_EXEC_ID => self.shell.approval_context_with_roots(call, ctx, roots),
             SSH_EXEC_ID => self.ssh.approval_context_with_roots(call, ctx, roots),
             GIT_PUSH_ID => self.git.approval_context(call, roots),
@@ -431,6 +223,7 @@ mod tests {
     use rsia_core::domain::{SessionBinding, WorkspaceMode, WorkspaceRoot};
     use rsia_core::host_ssh::audit::HostAuditRecord;
     use rsia_core::permissions::EffectiveRoots;
+    use rsia_core::tools::fs::FsRoots;
     use rsia_core::tools::fs::{
         FsToolConfig, ReadRecord, ReadRecordStore, ReadStoreError, SinkError, WriteLease,
         WriteLocks,
@@ -445,13 +238,12 @@ mod tests {
         CommandPolicy, NoopAudit, ShellToolConfig, TokioExecutor, UnavailableRebinder,
     };
     use rsia_core::tools::ssh::{SshAuditSink, SshExecToolConfig};
-    use rsia_core::turn::Clock;
     use rsia_extension::tool::output::{RedactionMode, SourceKind};
     use rsia_extension::{InstructionSnapshot, MemorySnapshot, SeamFuture, SkillSnapshot, ToolId};
     use rsia_protocol::{
         AgentId, ApprovalPolicy, BlobRef, Budget, ClientId, PresetId, PromptMode, PromptRole,
         RootMode, SandboxMode, SessionId, Timestamp, ToolCallId, TurnContextId, TurnId,
-        WorkspaceId,
+        WorkspaceId, WorkspaceTrust,
     };
     use rsia_storage::paths::{Overrides, Platform, PlatformEnv, resolve_with};
     use rsia_storage::registry::{CreateSession, RegisterWorkspace, Registry, RegistryService};
@@ -459,16 +251,6 @@ mod tests {
 
     use super::*;
     use crate::turn::tooling::git::GitPolicyHook;
-    use crate::write_authorization::WORKSPACE_WRITE_SCOPE;
-
-    /// The fixture clock; the gate tests never depend on wall time.
-    struct TestClock;
-
-    impl Clock for TestClock {
-        fn now(&self) -> Timestamp {
-            Timestamp::from_millis(1_793_232_000_000)
-        }
-    }
 
     struct NoopSshAudit;
 
@@ -481,12 +263,11 @@ mod tests {
         _project: TempDir,
         root: PathBuf,
         session: SessionId,
-        service: Arc<WriteAuthorizationService>,
         workspace: rsia_core::domain::Workspace,
     }
 
     impl World {
-        fn new(corrupt_store: bool) -> Self {
+        fn new() -> Self {
             let temp = tempfile::tempdir().expect("a temporary data root");
             let project = tempfile::tempdir().expect("a temporary workspace root");
             let root = project.path().join("workspace");
@@ -504,11 +285,6 @@ mod tests {
                 },
             )
             .expect("the data paths resolve");
-            if corrupt_store {
-                std::fs::create_dir_all(&paths.state).expect("the state directory");
-                std::fs::write(paths.workspace_write_authorizations(), b"{not json")
-                    .expect("the corrupt store");
-            }
             let registry = Arc::new(RegistryService::open(paths.clone()).expect("registry opens"));
             let agent = AgentId::parse("agent-a").expect("an agent id");
             let mut agent_config = rsia_testkit::agent_config(agent.clone(), "Authorizer");
@@ -538,48 +314,13 @@ mod tests {
                 })
                 .expect("the session is created")
                 .session_id;
-            let service = Arc::new(WriteAuthorizationService::open(
-                &paths,
-                registry,
-                Arc::new(TestClock),
-            ));
             Self {
                 _temp: temp,
                 _project: project,
                 root,
                 session,
-                service,
                 workspace,
             }
-        }
-
-        fn gate(
-            &self,
-            trust: WorkspaceTrust,
-            local_operator: bool,
-            preset: &str,
-        ) -> WriteAuthorizationGate {
-            WriteAuthorizationGate::new(
-                Arc::clone(&self.service),
-                self.session,
-                self.workspace.id.clone(),
-                self.workspace.generation,
-                trust,
-                local_operator,
-                preset.to_owned(),
-                FsRoots::new(vec![WorkspaceRoot {
-                    path: self.root.clone(),
-                    mode: RootMode::Rw,
-                    primary: true,
-                }]),
-                self.root.clone(),
-            )
-        }
-
-        fn grant(&self) {
-            self.service
-                .grant_workspace(&self.workspace, None, "test")
-                .expect("the workspace grant is stored");
         }
     }
 
@@ -653,31 +394,22 @@ mod tests {
         }
     }
 
-    /// Builds the real `DaemonPolicyHook` over one frozen gate.
-    fn daemon_hook(world: &World, local_operator: bool) -> DaemonPolicyHook {
-        daemon_hook_for(
-            world,
-            WorkspaceTrust::Untrusted,
-            local_operator,
-            WORKSPACE_WRITE_SCOPE,
-            BTreeMap::new(),
-        )
+    fn daemon_hook(world: &World) -> DaemonPolicyHook {
+        daemon_hook_for(world, BTreeMap::new())
     }
-
-    /// Builds the real `DaemonPolicyHook` with explicit frozen facts.
     fn daemon_hook_for(
         world: &World,
-        trust: WorkspaceTrust,
-        local_operator: bool,
-        preset: &str,
         git_remotes: BTreeMap<String, rsia_core::tools::git::HostGitRemote>,
     ) -> DaemonPolicyHook {
-        let gate = world.gate(trust, local_operator, preset);
         let fs_config = FsToolConfig {
-            roots: gate.roots.clone(),
-            cwd: gate.cwd.clone(),
-            session_id: gate.session,
-            workspace_id: gate.workspace.clone(),
+            roots: FsRoots::new(vec![WorkspaceRoot {
+                path: world.root.clone(),
+                mode: RootMode::Rw,
+                primary: true,
+            }]),
+            cwd: world.root.clone(),
+            session_id: world.session,
+            workspace_id: world.workspace.id.clone(),
             store: Arc::new(EmptyStore),
             clock: Arc::new(TestPolicyClock),
             redaction: default_policy(SourceKind::FileRead, RedactionMode::Sentinel),
@@ -688,7 +420,7 @@ mod tests {
         };
         let shell_config = ShellToolConfig {
             policy: CommandPolicy::new(Vec::new(), Vec::new(), Vec::new()),
-            cwd: gate.cwd.clone(),
+            cwd: world.root.clone(),
             executor: Arc::new(TokioExecutor::new()),
             audit: Arc::new(NoopAudit),
             redaction: default_policy(SourceKind::Terminal, RedactionMode::Sentinel),
@@ -705,25 +437,25 @@ mod tests {
             ssh: Some(PathBuf::from("/usr/bin/ssh")),
             platform_supported: true,
             write_roots: Vec::new(),
-            session_id: gate.session,
+            session_id: world.session,
             audit: Arc::new(NoopSshAudit),
             redaction: default_policy(SourceKind::Terminal, RedactionMode::Sentinel),
         };
         let git_tool = Arc::new(GitPushTool::new(
             git_remotes.clone(),
-            gate.cwd.clone(),
+            world.root.clone(),
             None,
             Arc::new(GitPushFreeze::default()),
             Arc::new(NoopGitPushAudit),
         ));
         let fetch_config = Arc::new(GitFetchToolConfig {
             remotes: Arc::new(git_remotes),
-            cwd: gate.cwd.clone(),
+            cwd: world.root.clone(),
             git: Some(PathBuf::from("/usr/bin/git")),
             ssh: Some(PathBuf::from("/usr/bin/ssh")),
             platform_supported: true,
-            write_roots: vec![gate.cwd.clone()],
-            session_id: gate.session,
+            write_roots: vec![world.root.clone()],
+            session_id: world.session,
             audit: Arc::new(NoopGitFetchAudit),
         });
         let git_fetch = Arc::new(GitFetchTool::new(
@@ -736,7 +468,6 @@ mod tests {
             SshExecPolicyHook::from_config(Arc::new(ssh_config)),
             GitPolicyHook::new(git_tool),
             rsia_core::tools::git::GitFetchPolicyHook::new(fetch_config, git_fetch),
-            gate,
         )
     }
 
@@ -768,13 +499,23 @@ mod tests {
     }
 
     #[test]
+    fn fs_hook_does_not_add_workspace_grant_approval() {
+        let world = World::new();
+        let hook = daemon_hook(&world);
+        let ctx = turn_context();
+        for tool in [FS_WRITE_ID, FS_EDIT_ID] {
+            assert_eq!(
+                hook.approval_need(&call(tool, "src/main.rs"), &ctx),
+                ApprovalNeed::NotRequired
+            );
+        }
+    }
+
+    #[test]
     fn a_discovered_fetch_requires_approval_in_the_daemon_hook() {
-        let world = World::new(false);
+        let world = World::new();
         let hook = daemon_hook_for(
             &world,
-            WorkspaceTrust::Trusted,
-            true,
-            WORKSPACE_WRITE_SCOPE,
             BTreeMap::from([("origin".into(), discovered_remote())]),
         );
         let ctx = turn_context();
@@ -851,7 +592,7 @@ mod tests {
             local_operator: true,
             sandbox_facts: None,
             approval_policy: ApprovalPolicy::Ask,
-            permission_preset: WORKSPACE_WRITE_SCOPE.into(),
+            permission_preset: "workspace-write".into(),
             config_generation: 1,
             prompt_update: PromptUpdate::InPlace,
             prompt_mode: PromptMode::Composed,
@@ -891,320 +632,9 @@ mod tests {
         )
     }
 
-    fn edit_call(path: &str) -> ToolCall {
-        ToolCall::new(
-            ToolCallId::new(),
-            ToolId::new(FS_EDIT_ID).expect("a static tool id"),
-            serde_json::json!({ "path": path, "old": "a", "new": "b" }),
-        )
-    }
-
-    fn write(preset: &str, world: &World) -> WriteAuthorizationDecision {
-        world
-            .gate(WorkspaceTrust::Untrusted, true, preset)
-            .decide(&call(FS_WRITE_ID, "src/main.rs"))
-    }
-
-    #[test]
-    fn an_untrusted_workspace_write_without_authorization_requires_approval() {
-        let world = World::new(false);
-        assert!(matches!(
-            write("workspace-write", &world),
-            WriteAuthorizationDecision::RequiresApproval(_)
-        ));
-    }
-
-    #[test]
-    fn a_granted_workspace_write_is_allowed() {
-        let world = World::new(false);
-        world.grant();
-        assert_eq!(
-            write("workspace-write", &world),
-            WriteAuthorizationDecision::Allowed
-        );
-    }
-
-    #[test]
-    fn a_trusted_workspace_is_not_gated() {
-        let world = World::new(false);
-        let gate = world.gate(WorkspaceTrust::Trusted, true, "workspace-write");
-        assert_eq!(
-            gate.decide(&call(FS_WRITE_ID, "src/main.rs")),
-            WriteAuthorizationDecision::NotApplicable
-        );
-    }
-
-    #[test]
-    fn a_non_local_turn_is_not_gated() {
-        let world = World::new(false);
-        let gate = world.gate(WorkspaceTrust::Untrusted, false, "workspace-write");
-        assert_eq!(
-            gate.decide(&call(FS_WRITE_ID, "src/main.rs")),
-            WriteAuthorizationDecision::NotApplicable
-        );
-    }
-
-    #[test]
-    fn a_read_only_or_danger_preset_is_not_gated() {
-        let world = World::new(false);
-        for preset in ["read-only", "danger-full-access"] {
-            assert_eq!(
-                write(preset, &world),
-                WriteAuthorizationDecision::NotApplicable,
-                "{preset}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_external_target_is_not_gated() {
-        let world = World::new(false);
-        let gate = world.gate(WorkspaceTrust::Untrusted, true, "workspace-write");
-        assert_eq!(
-            gate.decide(&call(FS_WRITE_ID, "/etc/passwd")),
-            WriteAuthorizationDecision::NotApplicable
-        );
-    }
-
-    #[test]
-    fn fs_edit_is_gated_like_fs_write() {
-        let world = World::new(false);
-        let gate = world.gate(WorkspaceTrust::Untrusted, true, "workspace-write");
-        assert!(matches!(
-            gate.decide(&edit_call("src/main.rs")),
-            WriteAuthorizationDecision::RequiresApproval(_)
-        ));
-    }
-
-    #[test]
-    fn an_unavailable_store_is_reported() {
-        let world = World::new(true);
-        assert!(matches!(
-            write("workspace-write", &world),
-            WriteAuthorizationDecision::Unavailable(_)
-        ));
-    }
-
-    #[test]
-    fn a_missing_path_is_not_gated() {
-        let world = World::new(false);
-        let gate = world.gate(WorkspaceTrust::Untrusted, true, "workspace-write");
-        let malformed = ToolCall::new(
-            ToolCallId::new(),
-            ToolId::new(FS_WRITE_ID).expect("a static tool id"),
-            serde_json::json!({}),
-        );
-        assert_eq!(
-            gate.decide(&malformed),
-            WriteAuthorizationDecision::NotApplicable
-        );
-    }
-
-    #[test]
-    fn an_unavailable_store_forbids_before_approval() {
-        let world = World::new(true);
-        let gate = world.gate(WorkspaceTrust::Untrusted, true, "workspace-write");
-        assert_eq!(
-            gate.route_policy_error(&call(FS_WRITE_ID, "src/main.rs")),
-            Some(PolicyError::Forbidden {
-                capability: Capability::FsWrite
-            })
-        );
-    }
-
-    #[test]
-    fn a_refused_write_carries_a_non_rememberable_authorization_reason() {
-        let world = World::new(false);
-        let gate = world.gate(WorkspaceTrust::Untrusted, true, "workspace-write");
-        let context = gate.route_approval(
-            &call(FS_WRITE_ID, "src/main.rs"),
-            ApprovalContext::not_required(),
-        );
-        let ApprovalNeed::Required {
-            reason,
-            rememberable,
-        } = context.need
-        else {
-            panic!("the gate must require approval");
-        };
-        assert_eq!(reason.code, WORKSPACE_WRITE_AUTHORIZATION_CODE);
-        assert!(!rememberable);
-        assert!(!context.meta.rememberable);
-        assert!(!context.meta.rule_resolvable);
-        assert!(context.meta.suggestions.is_empty());
-        assert!(reason.summary.contains(&world.workspace.id.to_string()));
-        assert!(reason.summary.contains("approve once"));
-        assert!(reason.summary.contains("workspace authorization"));
-        assert!(!reason.summary.contains("src/main.rs"));
-    }
-
-    #[test]
-    fn a_force_write_approval_wins_over_the_gate() {
-        let world = World::new(false);
-        let gate = world.gate(WorkspaceTrust::Untrusted, true, "workspace-write");
-        let base = ApprovalContext {
-            need: ApprovalNeed::Required {
-                reason: ApprovalReason {
-                    code: "force_write".to_owned(),
-                    summary: "force write".to_owned(),
-                },
-                rememberable: false,
-            },
-            meta: ApprovalRequestMeta::none(),
-            command: None,
-            command_display: None,
-        };
-        assert_eq!(
-            gate.route_approval(&call(FS_WRITE_ID, "src/main.rs"), base.clone()),
-            base
-        );
-    }
-
-    #[test]
-    fn a_granted_write_needs_no_approval_from_the_gate() {
-        let world = World::new(false);
-        world.grant();
-        let gate = world.gate(WorkspaceTrust::Untrusted, true, "workspace-write");
-        assert_eq!(
-            gate.route_approval(
-                &call(FS_WRITE_ID, "src/main.rs"),
-                ApprovalContext::not_required()
-            ),
-            ApprovalContext::not_required()
-        );
-    }
-
-    /// Asserts one approval context carries the gate reason and no escape.
-    fn assert_gate_context(context: &ApprovalContext, world: &World) {
-        let ApprovalNeed::Required {
-            reason,
-            rememberable,
-        } = &context.need
-        else {
-            panic!("the workspace gate must require approval");
-        };
-        assert_eq!(reason.code, WORKSPACE_WRITE_AUTHORIZATION_CODE);
-        assert!(!rememberable);
-        assert!(!context.meta.rememberable);
-        assert!(!context.meta.rule_resolvable);
-        assert!(!context.meta.session_rememberable);
-        assert!(context.meta.suggestions.is_empty());
-        assert!(reason.summary.contains(&world.workspace.id.to_string()));
-        for argument in ["src/main.rs", "\"old\"", "\"new\"", "secret"] {
-            assert!(
-                !reason.summary.contains(argument),
-                "the gate summary must not carry call arguments: {argument}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_unavailable_store_requires_approval_instead_of_silently_allowing() {
-        let world = World::new(true);
-        let hook = daemon_hook(&world, true);
-        let ctx = turn_context();
-        let context = hook.approval_context(&call(FS_WRITE_ID, "src/main.rs"), &ctx);
-        let ApprovalNeed::Required {
-            reason,
-            rememberable,
-        } = &context.need
-        else {
-            panic!("an unreadable store must not fall back to the base context");
-        };
-        assert_eq!(reason.code, WORKSPACE_WRITE_AUTHORIZATION_CODE);
-        assert!(!rememberable);
-        assert!(!context.meta.rememberable);
-        assert!(!context.meta.rule_resolvable);
-        assert!(context.meta.suggestions.is_empty());
-        assert!(reason.summary.contains("unavailable"));
-        assert!(reason.summary.contains("refused"));
-        assert!(!reason.summary.contains("src/main.rs"));
-    }
-
-    #[test]
-    fn policy_error_forbids_a_write_when_the_store_is_corrupt() {
-        let world = World::new(true);
-        let hook = daemon_hook(&world, true);
-        let ctx = turn_context();
-        for call in [call(FS_WRITE_ID, "src/main.rs"), edit_call("src/main.rs")] {
-            assert_eq!(
-                hook.policy_error(&call, &ctx),
-                Some(PolicyError::Forbidden {
-                    capability: Capability::FsWrite,
-                }),
-                "{}",
-                call.tool_id
-            );
-        }
-    }
-
-    #[test]
-    fn policy_error_is_none_when_the_gate_does_not_apply() {
-        let world = World::new(true);
-        let ctx = turn_context();
-        let trusted = daemon_hook_for(
-            &world,
-            WorkspaceTrust::Trusted,
-            true,
-            WORKSPACE_WRITE_SCOPE,
-            BTreeMap::new(),
-        );
-        assert_eq!(
-            trusted.policy_error(&call(FS_WRITE_ID, "src/main.rs"), &ctx),
-            None
-        );
-        let read_only = daemon_hook_for(
-            &world,
-            WorkspaceTrust::Untrusted,
-            true,
-            "read-only",
-            BTreeMap::new(),
-        );
-        assert_eq!(
-            read_only.policy_error(&call(FS_WRITE_ID, "src/main.rs"), &ctx),
-            None
-        );
-    }
-
-    #[test]
-    fn approval_context_returns_the_gate_reason_for_fs_write_and_fs_edit() {
-        let world = World::new(false);
-        let hook = daemon_hook(&world, true);
-        let ctx = turn_context();
-        for call in [call(FS_WRITE_ID, "src/main.rs"), edit_call("src/main.rs")] {
-            assert_gate_context(&hook.approval_context(&call, &ctx), &world);
-        }
-    }
-
-    #[test]
-    fn approval_context_with_roots_returns_the_gate_reason_for_fs_write_and_fs_edit() {
-        let world = World::new(false);
-        let hook = daemon_hook(&world, true);
-        let ctx = turn_context();
-        let roots = effective_roots(&world);
-        for call in [call(FS_WRITE_ID, "src/main.rs"), edit_call("src/main.rs")] {
-            assert_gate_context(
-                &hook.approval_context_with_roots(&call, &ctx, &roots),
-                &world,
-            );
-        }
-    }
-
-    #[test]
-    fn hook_facts_carries_the_gate_context_for_fs_write_and_fs_edit() {
-        let world = World::new(false);
-        let hook = daemon_hook(&world, true);
-        let ctx = turn_context();
-        let roots = effective_roots(&world);
-        for call in [call(FS_WRITE_ID, "src/main.rs"), edit_call("src/main.rs")] {
-            let facts = hook.hook_facts(&call, &ctx, &roots);
-            assert_gate_context(&facts.context, &world);
-        }
-    }
-
     #[test]
     fn hook_facts_freezes_a_git_push_before_the_prompt() {
-        let world = World::new(false);
+        let world = World::new();
         let git = rsia_core::sandbox::HostTools::from_process_env()
             .0
             .git
@@ -1255,13 +685,7 @@ mod tests {
             )]),
             BTreeMap::new(),
         );
-        let hook = daemon_hook_for(
-            &world,
-            WorkspaceTrust::Untrusted,
-            true,
-            WORKSPACE_WRITE_SCOPE,
-            remotes,
-        );
+        let hook = daemon_hook_for(&world, remotes);
         let ctx = turn_context();
         let roots = effective_roots(&world);
         let call = ToolCall::new(
@@ -1290,128 +714,6 @@ mod tests {
                 access: Access::Read,
                 escalated: false,
             }]
-        );
-    }
-
-    #[test]
-    fn approval_need_agrees_with_approval_context_for_a_gated_write() {
-        let world = World::new(false);
-        let hook = daemon_hook(&world, true);
-        let ctx = turn_context();
-        for call in [call(FS_WRITE_ID, "src/main.rs"), edit_call("src/main.rs")] {
-            let routed = hook.approval_context(&call, &ctx);
-            let need = hook.approval_need(&call, &ctx);
-            assert_eq!(need, routed.need, "{}", call.tool_id);
-            assert!(
-                matches!(need, ApprovalNeed::Required { .. }),
-                "the gate requirement reaches both entry points: {}",
-                call.tool_id
-            );
-        }
-    }
-
-    #[test]
-    fn approval_need_is_not_required_for_an_allowed_grant() {
-        let world = World::new(false);
-        world.grant();
-        let hook = daemon_hook(&world, true);
-        let ctx = turn_context();
-        for call in [call(FS_WRITE_ID, "src/main.rs"), edit_call("src/main.rs")] {
-            assert_eq!(hook.approval_need(&call, &ctx), ApprovalNeed::NotRequired);
-            assert_eq!(
-                hook.approval_context(&call, &ctx).need,
-                ApprovalNeed::NotRequired
-            );
-        }
-    }
-
-    #[test]
-    fn approval_need_is_not_required_for_trusted_and_read_only_turns() {
-        let world = World::new(false);
-        let ctx = turn_context();
-        let trusted = daemon_hook_for(
-            &world,
-            WorkspaceTrust::Trusted,
-            true,
-            WORKSPACE_WRITE_SCOPE,
-            BTreeMap::new(),
-        );
-        let read_only = daemon_hook_for(
-            &world,
-            WorkspaceTrust::Untrusted,
-            true,
-            "read-only",
-            BTreeMap::new(),
-        );
-        for call in [call(FS_WRITE_ID, "src/main.rs"), edit_call("src/main.rs")] {
-            for hook in [&trusted, &read_only] {
-                assert_eq!(hook.approval_need(&call, &ctx), ApprovalNeed::NotRequired);
-                assert_eq!(
-                    hook.approval_context(&call, &ctx).need,
-                    ApprovalNeed::NotRequired
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_session_grant_makes_the_gate_allowed() {
-        let world = World::new(false);
-        world
-            .service
-            .grant_session(world.session, &world.workspace)
-            .expect("the session grant is stored");
-        let gate = world.gate(WorkspaceTrust::Untrusted, true, WORKSPACE_WRITE_SCOPE);
-        assert_eq!(
-            gate.decide(&call(FS_WRITE_ID, "src/main.rs")),
-            WriteAuthorizationDecision::Allowed
-        );
-        let hook = daemon_hook(&world, true);
-        let ctx = turn_context();
-        assert_eq!(
-            hook.approval_context(&call(FS_WRITE_ID, "src/main.rs"), &ctx)
-                .need,
-            ApprovalNeed::NotRequired
-        );
-    }
-
-    #[test]
-    fn approving_once_does_not_cover_the_next_write() {
-        let world = World::new(false);
-        let hook = daemon_hook(&world, true);
-        let ctx = turn_context();
-        for attempt in 0..2 {
-            let context = hook.approval_context(&call(FS_WRITE_ID, "src/main.rs"), &ctx);
-            assert_gate_context(&context, &world);
-            assert!(
-                matches!(
-                    world.service.status(world.session, &world.workspace.id),
-                    AuthorizationCheck::NotAuthorized { .. }
-                ),
-                "attempt {attempt} must not leave a grant behind"
-            );
-        }
-    }
-
-    #[test]
-    fn a_cron_turn_cannot_use_a_workspace_authorization() {
-        let world = World::new(false);
-        let hook = daemon_hook(&world, false);
-        let ctx = turn_context();
-        assert_eq!(
-            hook.approval_context(&call(FS_WRITE_ID, "src/main.rs"), &ctx)
-                .need,
-            ApprovalNeed::NotRequired
-        );
-    }
-
-    #[test]
-    fn a_group_turn_cannot_use_a_workspace_authorization() {
-        let world = World::new(false);
-        let gate = world.gate(WorkspaceTrust::Untrusted, false, WORKSPACE_WRITE_SCOPE);
-        assert_eq!(
-            gate.decide(&edit_call("src/main.rs")),
-            WriteAuthorizationDecision::NotApplicable
         );
     }
 }

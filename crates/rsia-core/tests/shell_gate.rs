@@ -1318,7 +1318,6 @@ fn a_policy_without_the_posture_keeps_the_existing_fingerprint() {
         rsia_core::tools::shell::WorkspaceBoundExecution {
             protected: rsia_core::tools::shell::PolicyPathSet::default(),
             workspace_generation: 7,
-            authorization_id: Some("grant-1".to_owned()),
         },
     );
     assert_eq!(
@@ -1333,7 +1332,6 @@ fn the_posture_survives_for_call_and_for_invocation() {
     let posture = rsia_core::tools::shell::WorkspaceBoundExecution {
         protected: rsia_core::tools::shell::PolicyPathSet::default(),
         workspace_generation: 42,
-        authorization_id: Some("grant-42".to_owned()),
     };
     let policy = rsia_core::tools::shell::CommandPolicy::new(
         vec![root.to_path_buf()],
@@ -1344,11 +1342,11 @@ fn the_posture_survives_for_call_and_for_invocation() {
 
     let call_id = ToolCallId::new();
     let after_call = policy.for_call(Some(&call_id));
-    assert_eq!(after_call.workspace_bound, Some(posture.clone()));
+    assert_eq!(after_call.workspace_bound.as_deref(), Some(&posture));
 
     let after_invocation =
         after_call.for_invocation(&rsia_core::permissions::EffectiveRoots::default());
-    assert_eq!(after_invocation.workspace_bound, Some(posture));
+    assert_eq!(after_invocation.workspace_bound.as_deref(), Some(&posture));
 }
 
 #[test]
@@ -1364,7 +1362,6 @@ fn a_bounded_call_records_the_posture_audit_fields() {
     config.policy = config.policy.with_workspace_bound(WorkspaceBoundExecution {
         protected: PolicyPathSet::default(),
         workspace_generation: 1,
-        authorization_id: Some("grant-1".to_owned()),
     });
 
     let limits = Limits::new(30_000, 64 * 1024);
@@ -1454,7 +1451,6 @@ fn the_audit_roots_fingerprint_matches_the_policy_snapshot() {
         .with_workspace_bound(WorkspaceBoundExecution {
             protected: PolicyPathSet::default(),
             workspace_generation: 1,
-            authorization_id: None,
         });
 
     let audit_a = Arc::new(RecordingAudit::default());
@@ -1514,7 +1510,6 @@ fn the_audit_roots_fingerprint_matches_the_policy_snapshot() {
         .with_workspace_bound(WorkspaceBoundExecution {
             protected: PolicyPathSet::default(),
             workspace_generation: 2,
-            authorization_id: None,
         });
     let audit_b = Arc::new(RecordingAudit::default());
     config.audit = Arc::clone(&audit_b) as Arc<dyn rsia_core::tools::shell::ShellAuditSink>;
@@ -1622,7 +1617,6 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
     let posture = rsia_core::tools::shell::WorkspaceBoundExecution {
         protected,
         workspace_generation: 7,
-        authorization_id: None,
     };
 
     let executor = Arc::new(RecordingExecutor::new(b"", b""));
@@ -1641,7 +1635,7 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
         policy_integrity: None,
     };
     config.policy.writable = writable;
-    config.policy.workspace_bound = Some(posture.clone());
+    config.policy.workspace_bound = Some(Arc::new(posture.clone()));
 
     let limits = Limits::new(30_000, 64 * 1024);
     let cancel = rsia_extension::CancelToken::new();
@@ -1766,7 +1760,6 @@ async fn a_freeze_failure_refuses_before_execution() {
     let posture = rsia_core::tools::shell::WorkspaceBoundExecution {
         protected,
         workspace_generation: 1,
-        authorization_id: None,
     };
 
     let executor = Arc::new(RecordingExecutor::new(b"", b""));
@@ -1786,7 +1779,7 @@ async fn a_freeze_failure_refuses_before_execution() {
         policy_integrity: None,
     };
     config.policy.writable = writable;
-    config.policy.workspace_bound = Some(posture);
+    config.policy.workspace_bound = Some(Arc::new(posture));
 
     let limits = Limits::new(30_000, 64 * 1024);
     let cancel = rsia_extension::CancelToken::new();

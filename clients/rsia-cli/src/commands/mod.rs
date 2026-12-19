@@ -43,7 +43,6 @@ pub mod trust;
 pub mod tui;
 mod user_input;
 pub mod workspace;
-pub mod write_auth;
 
 pub use client::{connect_one_shot, connect_options};
 pub use envelope::{CliError, Ndjson, failure_envelope, success_envelope, write_json};

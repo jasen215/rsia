@@ -279,7 +279,6 @@ pub(crate) fn validate(command: &Command) -> Result<(), UsageError> {
         // own refusals before this point.
         Command::Workspace(_)
         | Command::Trust(_)
-        | Command::WriteAuth(_)
         | Command::Agent(_)
         | Command::Channel { .. }
         | Command::Cron { .. }

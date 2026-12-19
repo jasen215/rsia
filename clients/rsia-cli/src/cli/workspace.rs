@@ -44,7 +44,7 @@ pub enum WorkspaceCommand {
 pub(crate) fn usage() -> UsageError {
     UsageError::new(
         "usage: rsia workspace <list|add|remove|reorder|rename> ...\n\
-         note: trust moved to `rsia trust`; write authorization moved to `rsia write-auth`",
+         note: trust moved to `rsia trust`",
     )
 }
 

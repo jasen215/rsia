@@ -73,7 +73,6 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Usa
 enum Deferred {
     Workspace,
     Trust,
-    WriteAuth,
     Agent,
     Channel,
     Cron,
@@ -85,7 +84,6 @@ impl Deferred {
         match name {
             "workspace" => Some(Self::Workspace),
             "trust" => Some(Self::Trust),
-            "write-auth" => Some(Self::WriteAuth),
             "agent" => Some(Self::Agent),
             "channel" => Some(Self::Channel),
             "cron" => Some(Self::Cron),
@@ -114,11 +112,6 @@ fn resolve_deferred(
             let args = tree::TrustArgs::from_arg_matches_mut(&mut sub)
                 .unwrap_or_else(|error| error.exit());
             super::trust::resolve(args, connection).map(Command::Trust)
-        }
-        Deferred::WriteAuth => {
-            let args = tree::WriteAuthArgs::from_arg_matches_mut(&mut sub)
-                .unwrap_or_else(|error| error.exit());
-            super::write_auth::resolve(args, connection).map(Command::WriteAuth)
         }
         Deferred::Agent => {
             let args = tree::AgentArgs::from_arg_matches_mut(&mut sub)
@@ -348,15 +341,6 @@ fn removed_workspace_hint(args: &[String]) -> Option<&'static str> {
             "workspace update was removed; use `rsia workspace rename <handle> <new-name>` to rename, \
              `rsia trust trusted|untrusted [<path|id>]` for trust, or edit config.toml for agent bindings",
         ),
-        "authorize" => Some(
-            "workspace authorize was removed; use `rsia write-auth grant [<path|id>] --for <session|workspace>`",
-        ),
-        "write-authorization" => Some(
-            "workspace write-authorization was removed; use `rsia write-auth status [<path|id>]`",
-        ),
-        "revoke-write" => {
-            Some("workspace revoke-write was removed; use `rsia write-auth revoke [<path|id>]`")
-        }
         "add" => {
             for token in &args[index + 2..] {
                 if token == "--to" || token.starts_with("--to=") {

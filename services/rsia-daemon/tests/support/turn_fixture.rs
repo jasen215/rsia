@@ -38,7 +38,6 @@ use rsia_core::turn::{AbortCell, Clock, IdSource, TurnMeter, TurnOutcome};
 use rsia_core::{EventStore, StorageError};
 use rsia_daemon::DaemonLog;
 use rsia_daemon::SessionEventWriter;
-use rsia_daemon::WriteAuthorizationService;
 use rsia_daemon::attachment::AttachmentBlobReader;
 use rsia_daemon::attachment::{AttachmentService, BlobAttachmentService};
 use rsia_daemon::turn::{
@@ -684,8 +683,6 @@ pub struct TurnFixture {
     blob_reader: Arc<AttachmentBlobReader>,
     /// The queued user input a turn boundary may inject.
     inputs: Arc<dyn TurnInputs>,
-    /// The process workspace write authorization store the turn evaluates.
-    pub write_authorizations: Arc<WriteAuthorizationService>,
 }
 
 enum ContextSeed {
@@ -801,13 +798,6 @@ impl TurnFixture {
         let session_id = input.session_id;
         let abort = AbortCell::new();
         let clock: Arc<dyn Clock> = Arc::new(FixedClock);
-        let registry =
-            Arc::new(RegistryService::open(paths.clone()).expect("the fixture registry opens"));
-        let write_authorizations = Arc::new(WriteAuthorizationService::open(
-            &paths,
-            registry,
-            Arc::clone(&clock),
-        ));
         let writer = Arc::new(SessionEventWriter::new(
             Arc::clone(&store),
             Arc::clone(&clock),
@@ -849,7 +839,6 @@ impl TurnFixture {
             tooling: None,
             compaction_port: None,
             inputs: Arc::new(rsia_runtime::NoTurnInputs),
-            write_authorizations,
         };
         let context_messages = match context_seed {
             ContextSeed::Messages(messages) => messages,

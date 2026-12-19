@@ -714,7 +714,6 @@ async fn protected_fixture_from(fixture: support::sandbox::Fixture) -> Protected
     let posture = rsia_core::tools::shell::WorkspaceBoundExecution {
         protected: protected.clone(),
         workspace_generation: 1,
-        authorization_id: Some("grant-p278".to_owned()),
     };
     let handle_protected = rsia_core::sandbox::HandleProtected {
         protected_fingerprint: protected.protected_fingerprint(),
@@ -1281,7 +1280,6 @@ fn approved_reopen_argv_is_accepted_by_real_bwrap() {
             workspace.path(),
         ),
         workspace_generation: 1,
-        authorization_id: None,
     };
     let writable = rsia_core::sandbox::writable::EffectiveWritableRoots::resolve(
         &[rsia_core::domain::WorkspaceRoot {

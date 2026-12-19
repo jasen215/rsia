@@ -5,7 +5,7 @@
 //! execution live in the sibling modules so a caller can construct a policy
 //! without touching the filesystem.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use rsia_protocol::{RootMode, SandboxMode};
 use serde::{Deserialize, Serialize};
@@ -584,8 +584,8 @@ pub struct CommandPolicy {
     pub policy_paths: super::policy_paths::PolicyPathSet,
     /// The effective writable-root snapshot this policy was built from.
     pub writable: EffectiveWritableRoots,
-    /// The workspace-bounded execution posture for this turn, when active.
-    pub workspace_bound: Option<super::posture::WorkspaceBoundExecution>,
+    /// The immutable workspace-bounded posture, shared by execution and snapshots.
+    pub workspace_bound: Option<Arc<super::posture::WorkspaceBoundExecution>>,
 }
 
 impl CommandPolicy {
@@ -705,7 +705,7 @@ impl CommandPolicy {
         mut self,
         posture: super::posture::WorkspaceBoundExecution,
     ) -> Self {
-        self.workspace_bound = Some(posture);
+        self.workspace_bound = Some(Arc::new(posture));
         self
     }
 
@@ -844,4 +844,33 @@ pub struct Plan {
     pub destructive_targets: Vec<String>,
     /// Write targets that fall on a policy-carrying path.
     pub policy_writes: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::CommandPolicy;
+    use crate::tools::shell::WorkspaceBoundExecution;
+
+    #[test]
+    fn command_policy_clones_share_the_frozen_workspace_bound_posture() {
+        let policy = CommandPolicy::new(Vec::new(), Vec::new(), Vec::new()).with_workspace_bound(
+            WorkspaceBoundExecution {
+                protected: Default::default(),
+                workspace_generation: 7,
+            },
+        );
+        let snapshot = policy
+            .workspace_bound
+            .clone()
+            .expect("the factory freezes a bounded posture");
+        assert!(Arc::ptr_eq(
+            policy
+                .workspace_bound
+                .as_ref()
+                .expect("the policy retains its bounded posture"),
+            &snapshot,
+        ));
+    }
 }
