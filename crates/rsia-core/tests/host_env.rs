@@ -62,7 +62,7 @@ fn an_explicit_override_cannot_bypass_the_deny_table() {
         ],
     );
     assert!(value_of(&env, "OPENAI_API_KEY").is_none());
-    assert_eq!(value_of(&env, "GIT_CONFIG_COUNT"), Some("1"));
+    assert_eq!(value_of(&env, "GIT_CONFIG_COUNT"), Some("2"));
     assert_eq!(value_of(&env, "PATH"), Some("/usr/bin"));
 }
 
@@ -86,9 +86,11 @@ fn the_non_interactive_required_values_are_exact() {
 fn the_host_git_neutralizes_only_the_retained_keys() {
     let env = host_env(&[], &[]);
     assert_eq!(value_of(&env, "GIT_CONFIG_NOSYSTEM"), Some("1"));
-    assert_eq!(value_of(&env, "GIT_CONFIG_COUNT"), Some("1"));
+    assert_eq!(value_of(&env, "GIT_CONFIG_COUNT"), Some("2"));
     assert_eq!(value_of(&env, "GIT_CONFIG_KEY_0"), Some("core.hooksPath"));
     assert_eq!(value_of(&env, "GIT_CONFIG_VALUE_0"), Some("/dev/null"));
+    assert_eq!(value_of(&env, "GIT_CONFIG_KEY_1"), Some("core.sshCommand"));
+    assert_eq!(value_of(&env, "GIT_CONFIG_VALUE_1"), Some("false"));
 }
 
 #[test]

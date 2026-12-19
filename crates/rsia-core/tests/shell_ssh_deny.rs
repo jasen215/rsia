@@ -1,10 +1,10 @@
 #![allow(dead_code, unused_imports)]
-//! The sandbox SSH hardline matrix (spec 259 §8).
+//! The sandbox SSH hardline matrix (spec 259.1 §2.1 and §4).
 
 mod support;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rsia_core::tools::shell::ssh_deny::{SANDBOX_GIT_SSH_RULE, SANDBOX_SSH_RULE};
 use rsia_core::tools::shell::{CommandPolicy, RiskLevel, ShellError, ShellRequest, evaluate};
@@ -32,9 +32,26 @@ fn assert_blocked(request: &ShellRequest, policy: &CommandPolicy, cwd: &Path, ru
     );
 }
 
-fn init_repo(root: &Path) {
+fn assert_allowed_by_ssh_deny(request: &ShellRequest, policy: &CommandPolicy, cwd: &Path) {
+    if let Err(ShellError::Blocked { verdict }) = evaluate(request, policy, cwd, None) {
+        assert!(
+            !verdict
+                .rule_ids()
+                .iter()
+                .any(|id| id == SANDBOX_SSH_RULE || id == SANDBOX_GIT_SSH_RULE),
+            "unexpected ssh denial: {verdict:?}"
+        );
+    }
+}
+
+fn init_ssh_repo(root: &Path) {
     fs::create_dir_all(root.join(".git")).expect(".git");
     fs::write(root.join(".git").join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    fs::write(
+        root.join(".git").join("config"),
+        "[remote \"origin\"]\n\turl = git@github.com:org/repo.git\n",
+    )
+    .expect("config");
 }
 
 #[test]
@@ -69,134 +86,6 @@ fn scp_sftp_and_rsync_are_denied() {
 }
 
 #[test]
-fn git_ssh_environment_assignments_are_denied() {
-    let fixture = fixture();
-    for command in [
-        "GIT_SSH_COMMAND=ssh git fetch",
-        "env GIT_SSH_COMMAND=ssh git fetch",
-    ] {
-        assert_blocked(
-            &command_request(command),
-            &fixture.policy,
-            &fixture.rw,
-            SANDBOX_GIT_SSH_RULE,
-        );
-    }
-}
-
-#[test]
-fn git_clone_with_an_ssh_remote_is_denied() {
-    let fixture = fixture();
-    for command in [
-        "git clone git@github.com:org/repo.git",
-        "git clone ssh://git@github.com/org/repo.git",
-    ] {
-        assert_blocked(
-            &command_request(command),
-            &fixture.policy,
-            &fixture.rw,
-            SANDBOX_GIT_SSH_RULE,
-        );
-    }
-}
-
-#[test]
-fn a_git_ssh_config_override_is_denied() {
-    let fixture = fixture();
-    for command in [
-        "git -c core.sshCommand=ssh fetch",
-        "git config url.ssh://x.invalid/.insteadOf https://github.com/",
-    ] {
-        assert_blocked(
-            &command_request(command),
-            &fixture.policy,
-            &fixture.rw,
-            SANDBOX_GIT_SSH_RULE,
-        );
-    }
-}
-
-#[test]
-fn an_ssh_remote_in_the_repository_config_denies_git_fetch_origin() {
-    let fixture = fixture();
-    init_repo(&fixture.rw);
-    fs::write(
-        fixture.rw.join(".git").join("config"),
-        "[remote \"origin\"]\n\turl = git@github.com:org/repo.git\n",
-    )
-    .expect("config");
-    assert_blocked(
-        &command_request("git fetch origin"),
-        &fixture.policy,
-        &fixture.rw,
-        SANDBOX_GIT_SSH_RULE,
-    );
-}
-
-#[test]
-fn an_https_remote_in_the_repository_config_is_not_denied_by_this_rule() {
-    let fixture = fixture();
-    init_repo(&fixture.rw);
-    fs::write(
-        fixture.rw.join(".git").join("config"),
-        "[remote \"origin\"]\n\turl = https://github.com/org/repo.git\n",
-    )
-    .expect("config");
-    if let Err(ShellError::Blocked { verdict }) = evaluate(
-        &command_request("git fetch origin"),
-        &fixture.policy,
-        &fixture.rw,
-        None,
-    ) {
-        assert!(
-            !verdict
-                .rule_ids()
-                .iter()
-                .any(|id| id == SANDBOX_GIT_SSH_RULE),
-            "{verdict:?}"
-        );
-    }
-}
-
-#[test]
-fn an_explicit_https_fetch_is_not_denied_by_this_rule() {
-    let fixture = fixture();
-    if let Err(ShellError::Blocked { verdict }) = evaluate(
-        &command_request("git fetch https://github.com/org/repo.git"),
-        &fixture.policy,
-        &fixture.rw,
-        None,
-    ) {
-        assert!(
-            !verdict
-                .rule_ids()
-                .iter()
-                .any(|id| id == SANDBOX_GIT_SSH_RULE),
-            "{verdict:?}"
-        );
-    }
-}
-
-#[test]
-fn a_refspec_is_not_mistaken_for_an_scp_like_remote() {
-    let fixture = fixture();
-    if let Err(ShellError::Blocked { verdict }) = evaluate(
-        &command_request("git fetch refs/heads/x:refs/heads/y"),
-        &fixture.policy,
-        &fixture.rw,
-        None,
-    ) {
-        assert!(
-            !verdict
-                .rule_ids()
-                .iter()
-                .any(|id| id == SANDBOX_GIT_SSH_RULE),
-            "{verdict:?}"
-        );
-    }
-}
-
-#[test]
 fn proxy_options_are_denied() {
     let fixture = fixture();
     for command in [
@@ -209,6 +98,169 @@ fn proxy_options_are_denied() {
             &fixture.rw,
             SANDBOX_SSH_RULE,
         );
+    }
+}
+
+#[test]
+fn the_hidden_sandbox_ssh_subcommands_are_denied() {
+    let fixture = fixture();
+    for argv in [
+        vec!["rsia", "__sandbox-ssh", "host"],
+        vec!["rsia", "__sandbox-connect", "host", "22"],
+    ] {
+        assert_blocked(
+            &request(&argv),
+            &fixture.policy,
+            &fixture.rw,
+            SANDBOX_SSH_RULE,
+        );
+    }
+}
+
+#[test]
+fn git_ssh_environment_assignments_are_denied() {
+    let fixture = fixture();
+    for command in [
+        "GIT_SSH_COMMAND=ssh git fetch",
+        "env GIT_SSH_COMMAND=ssh git fetch",
+        "git_ssh=ssh git fetch",
+    ] {
+        assert_blocked(
+            &command_request(command),
+            &fixture.policy,
+            &fixture.rw,
+            SANDBOX_GIT_SSH_RULE,
+        );
+    }
+}
+
+#[test]
+fn git_config_environment_assignments_are_denied() {
+    let fixture = fixture();
+    assert_blocked(
+        &command_request("GIT_CONFIG_KEY_0=core.sshCommand GIT_CONFIG_VALUE_0=ssh git fetch"),
+        &fixture.policy,
+        &fixture.rw,
+        SANDBOX_GIT_SSH_RULE,
+    );
+}
+
+#[test]
+fn git_clone_with_an_ssh_url_is_denied() {
+    let fixture = fixture();
+    assert_blocked(
+        &command_request("git clone ssh://git@github.com/org/repo.git"),
+        &fixture.policy,
+        &fixture.rw,
+        SANDBOX_GIT_SSH_RULE,
+    );
+}
+
+#[test]
+fn non_git_explicit_ssh_urls_are_denied() {
+    let fixture = fixture();
+    assert_blocked(
+        &command_request("curl ssh://example.com"),
+        &fixture.policy,
+        &fixture.rw,
+        SANDBOX_GIT_SSH_RULE,
+    );
+}
+
+#[test]
+fn a_git_ssh_config_override_is_denied() {
+    let fixture = fixture();
+    for command in [
+        "git -c core.sshCommand=ssh fetch",
+        "git -ccore.sshCommand=ssh fetch",
+        "git --config-env=core.sshCommand=X fetch",
+        "git config url.ssh://x.invalid/.insteadOf https://github.com/",
+    ] {
+        assert_blocked(
+            &command_request(command),
+            &fixture.policy,
+            &fixture.rw,
+            SANDBOX_GIT_SSH_RULE,
+        );
+    }
+}
+
+#[test]
+fn a_commit_message_containing_core_ssh_command_is_denied() {
+    let fixture = fixture();
+    assert_blocked(
+        &command_request("git commit -m \"docs: core.sshCommand\""),
+        &fixture.policy,
+        &fixture.rw,
+        SANDBOX_GIT_SSH_RULE,
+    );
+}
+
+#[test]
+fn git_commit_with_a_conventional_scope_is_allowed() {
+    let fixture = fixture();
+    assert_allowed_by_ssh_deny(
+        &command_request(
+            "git commit -m \"feat(daemon): default feishu bot skeleton secret_ref to store\"",
+        ),
+        &fixture.policy,
+        &fixture.rw,
+    );
+}
+
+#[test]
+fn git_show_and_log_with_colons_are_allowed() {
+    let fixture = fixture();
+    for command in [
+        "git show HEAD:clients/rsia-cli/src/main.rs",
+        "git log --pretty=format:%h",
+    ] {
+        assert_allowed_by_ssh_deny(&command_request(command), &fixture.policy, &fixture.rw);
+    }
+}
+
+#[test]
+fn git_branch_rename_with_a_colon_is_allowed() {
+    let fixture = fixture();
+    assert_allowed_by_ssh_deny(
+        &command_request("git branch -m \"feat(api):new-name\""),
+        &fixture.policy,
+        &fixture.rw,
+    );
+}
+
+#[test]
+fn a_refspec_is_not_mistaken_for_an_scp_like_remote() {
+    let fixture = fixture();
+    assert_allowed_by_ssh_deny(
+        &command_request("git fetch refs/heads/x:refs/heads/y"),
+        &fixture.policy,
+        &fixture.rw,
+    );
+}
+
+#[test]
+fn an_explicit_https_fetch_is_not_denied_by_this_rule() {
+    let fixture = fixture();
+    assert_allowed_by_ssh_deny(
+        &command_request("git fetch https://github.com/org/repo.git"),
+        &fixture.policy,
+        &fixture.rw,
+    );
+}
+
+#[test]
+fn an_ssh_repo_and_scp_like_clone_are_allowed_by_policy() {
+    let fixture = fixture();
+    init_ssh_repo(&fixture.rw);
+    for command in [
+        "git remote -v",
+        "git remote get-url origin",
+        "git fetch origin",
+        "git remote show origin",
+        "git clone git@github.com:org/repo.git",
+    ] {
+        assert_allowed_by_ssh_deny(&command_request(command), &fixture.policy, &fixture.rw);
     }
 }
 
@@ -231,67 +283,4 @@ fn a_denied_ssh_wrapper_never_creates_its_marker() {
         SANDBOX_SSH_RULE,
     );
     assert!(!marker.exists(), "the denied wrapper must not run");
-}
-
-#[test]
-fn a_repo_config_with_a_missing_include_denies_git_fetch_origin() {
-    let fixture = fixture();
-    init_repo(&fixture.rw);
-    fs::write(
-        fixture.rw.join(".git").join("config"),
-        "[include]\n\tpath = missing\n",
-    )
-    .expect("config");
-    assert_blocked(
-        &command_request("git fetch origin"),
-        &fixture.policy,
-        &fixture.rw,
-        SANDBOX_GIT_SSH_RULE,
-    );
-}
-
-#[test]
-fn a_git_dash_c_repository_with_an_ssh_remote_is_denied() {
-    let fixture = fixture();
-    let repo: PathBuf = fixture.temp.path().join("other");
-    init_repo(&repo);
-    fs::write(
-        repo.join(".git").join("config"),
-        "[remote \"origin\"]\n\turl = git@github.com:org/repo.git\n",
-    )
-    .expect("config");
-    let command = format!("git -C {} fetch origin", repo.display());
-    assert_blocked(
-        &command_request(&command),
-        &fixture.policy,
-        &fixture.rw,
-        SANDBOX_GIT_SSH_RULE,
-    );
-}
-
-#[test]
-fn the_hidden_sandbox_ssh_subcommands_are_denied() {
-    let fixture = fixture();
-    for argv in [
-        vec!["rsia", "__sandbox-ssh", "host"],
-        vec!["rsia", "__sandbox-connect", "host", "22"],
-    ] {
-        assert_blocked(
-            &request(&argv),
-            &fixture.policy,
-            &fixture.rw,
-            SANDBOX_SSH_RULE,
-        );
-    }
-}
-
-#[test]
-fn git_config_environment_assignments_are_denied() {
-    let fixture = fixture();
-    assert_blocked(
-        &command_request("GIT_CONFIG_KEY_0=core.sshCommand GIT_CONFIG_VALUE_0=ssh git fetch"),
-        &fixture.policy,
-        &fixture.rw,
-        SANDBOX_GIT_SSH_RULE,
-    );
 }
