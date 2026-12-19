@@ -163,13 +163,27 @@ impl OpenAiCompatibleProvider {
                 .await
             {
                 Ok(streamed) => {
+                    let should_replay = streamed.empty_stop
+                        && replay_budget_allows(
+                            streamed.emitted,
+                            replay,
+                            policy.stream_replays,
+                            deadline,
+                        );
+                    let outcome = if should_replay {
+                        DiagnosticOutcome::Failed {
+                            code: rsia_protocol::ErrorCode::ProviderEmptyCompletion,
+                        }
+                    } else {
+                        DiagnosticOutcome::Ok
+                    };
                     self.record_outcome(
                         ctx,
                         &request.model,
                         started,
                         Some(status),
                         attempt,
-                        DiagnosticOutcome::Ok,
+                        outcome,
                         streamed.saw_done,
                         Some(streamed.completion.finish_reason.as_str().to_owned()),
                         streamed.parse_failures,
@@ -177,6 +191,18 @@ impl OpenAiCompatibleProvider {
                         None,
                         Some(&shape),
                     );
+                    if should_replay {
+                        attempt_base = attempt_base.saturating_add(local_attempt).saturating_add(1);
+                        replay += 1;
+                        record_replay(
+                            ctx,
+                            &config.provider_id,
+                            &request.model,
+                            Some(status),
+                            rsia_protocol::ErrorCode::ProviderEmptyCompletion,
+                        );
+                        continue;
+                    }
                     return Ok(streamed.completion);
                 }
                 Err(failure) => {
@@ -201,24 +227,26 @@ impl OpenAiCompatibleProvider {
                         Some(&shape),
                     );
                     if replayable_stream_failure(&failure.error)
-                        && !failure.committed
-                        && replay < policy.stream_replays
-                        && Instant::now() < deadline
+                        && replay_budget_allows(
+                            failure.emitted,
+                            replay,
+                            policy.stream_replays,
+                            deadline,
+                        )
                     {
                         // The next round's diagnostics continue after the
                         // attempts this round spent: open_stream's own local
                         // index is zero-based, so add one past it.
                         attempt_base = attempt_base.saturating_add(local_attempt).saturating_add(1);
                         replay += 1;
-                        if let Some(recorder) = ctx.retries
-                            && let Some(code) = failure.error.error_code()
-                        {
-                            recorder.scheduled(&RetryFailure {
-                                provider_id: &config.provider_id,
-                                model: &request.model,
+                        if let Some(code) = failure.error.error_code() {
+                            record_replay(
+                                ctx,
+                                &config.provider_id,
+                                &request.model,
+                                Some(status),
                                 code,
-                                status: Some(status),
-                            });
+                            );
                         }
                         continue;
                     }
@@ -333,8 +361,14 @@ impl OpenAiCompatibleProvider {
                             Ingest::Ignored => {}
                             Ingest::Done => {
                                 saw_done = true;
-                                let (parse_failures, finish_reason, committed, excerpt) =
+                                let (parse_failures, finish_reason, excerpt) =
                                     Self::evidence(assembler.as_ref());
+                                let emitted = assembler
+                                    .as_ref()
+                                    .is_some_and(StreamAssembler::has_emitted_content);
+                                let empty_stop = assembler
+                                    .as_ref()
+                                    .is_some_and(StreamAssembler::is_empty_stop);
                                 let dropped = assembler
                                     .as_ref()
                                     .map_or(0, StreamAssembler::dropped_tool_calls);
@@ -347,7 +381,7 @@ impl OpenAiCompatibleProvider {
                                         saw_done,
                                         parse_failures,
                                         finish_reason,
-                                        committed,
+                                        emitted,
                                         dropped,
                                         excerpt,
                                     })?;
@@ -356,6 +390,8 @@ impl OpenAiCompatibleProvider {
                                     saw_done,
                                     parse_failures,
                                     dropped,
+                                    emitted,
+                                    empty_stop,
                                 });
                             }
                             Ingest::Deltas(deltas) => {
@@ -375,6 +411,8 @@ impl OpenAiCompatibleProvider {
                                                 saw_done,
                                                 parse_failures,
                                                 dropped,
+                                                emitted: true,
+                                                empty_stop: false,
                                             });
                                         }
                                         Ok(None) => {}
@@ -433,6 +471,8 @@ impl OpenAiCompatibleProvider {
                                     saw_done,
                                     parse_failures,
                                     dropped,
+                                    emitted: true,
+                                    empty_stop: false,
                                 });
                             }
                             Ok(None) => {}
@@ -448,8 +488,13 @@ impl OpenAiCompatibleProvider {
                 }
             }
         }
-        let (parse_failures, finish_reason, committed, excerpt) =
-            Self::evidence(assembler.as_ref());
+        let (parse_failures, finish_reason, excerpt) = Self::evidence(assembler.as_ref());
+        let emitted = assembler
+            .as_ref()
+            .is_some_and(StreamAssembler::has_emitted_content);
+        let empty_stop = assembler
+            .as_ref()
+            .is_some_and(StreamAssembler::is_empty_stop);
         let dropped = assembler
             .as_ref()
             .map_or(0, StreamAssembler::dropped_tool_calls);
@@ -462,7 +507,7 @@ impl OpenAiCompatibleProvider {
                 saw_done,
                 parse_failures,
                 finish_reason,
-                committed,
+                emitted,
                 dropped,
                 excerpt,
             })?;
@@ -471,6 +516,8 @@ impl OpenAiCompatibleProvider {
             saw_done,
             parse_failures,
             dropped,
+            emitted,
+            empty_stop,
         })
     }
 
@@ -479,28 +526,25 @@ impl OpenAiCompatibleProvider {
         assembler: Option<&StreamAssembler>,
         saw_done: bool,
     ) -> StreamFailure {
-        let (parse_failures, finish_reason, committed, excerpt) = Self::evidence(assembler);
+        let (parse_failures, finish_reason, excerpt) = Self::evidence(assembler);
         let dropped = assembler.map_or(0, StreamAssembler::dropped_tool_calls);
         StreamFailure {
             error,
             saw_done,
             parse_failures,
             finish_reason,
-            committed,
+            emitted: assembler.is_some_and(StreamAssembler::has_emitted_content),
             dropped,
             excerpt,
         }
     }
 
     /// The evidence a stream has accumulated at the moment it ends.
-    fn evidence(
-        assembler: Option<&StreamAssembler>,
-    ) -> (u32, Option<String>, bool, Option<String>) {
-        assembler.map_or((0, None, false, None), |assembler| {
+    fn evidence(assembler: Option<&StreamAssembler>) -> (u32, Option<String>, Option<String>) {
+        assembler.map_or((0, None, None), |assembler| {
             (
                 assembler.parse_failures(),
                 assembler.finish_reason().map(str::to_owned),
-                assembler.has_committed_content(),
                 assembler.last_relevant_frame().map(str::to_owned),
             )
         })
@@ -576,6 +620,8 @@ struct StreamedCompletion {
     parse_failures: u32,
     /// How many malformed tool calls assembly dropped.
     dropped: u32,
+    emitted: bool,
+    empty_stop: bool,
 }
 
 /// The evidence a failed stream attempt leaves behind.
@@ -584,11 +630,32 @@ struct StreamFailure {
     saw_done: bool,
     parse_failures: u32,
     finish_reason: Option<String>,
-    committed: bool,
+    emitted: bool,
     /// How many malformed tool calls assembly dropped.
     dropped: u32,
     /// The most recent failure-relevant frame, truncated but not yet redacted.
     excerpt: Option<String>,
+}
+
+fn replay_budget_allows(emitted: bool, replay: u32, budget: u32, deadline: Instant) -> bool {
+    !emitted && replay < budget && Instant::now() < deadline
+}
+
+fn record_replay(
+    ctx: &CallCtx<'_>,
+    provider_id: &str,
+    model: &str,
+    status: Option<u16>,
+    code: rsia_protocol::ErrorCode,
+) {
+    if let Some(recorder) = ctx.retries {
+        recorder.scheduled(&RetryFailure {
+            provider_id,
+            model,
+            code,
+            status,
+        });
+    }
 }
 
 fn push_delta(

@@ -70,6 +70,7 @@ fn turn_input_names_the_frozen_build_and_abort_cell() {
             abort,
             session_budget,
             max_tool_rounds: 0,
+            retry: rsia_core::config::RetryPolicy::default(),
         }
     }
 

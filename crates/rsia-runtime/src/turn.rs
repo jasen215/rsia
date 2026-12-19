@@ -12,7 +12,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::journal::Journal;
 use crate::notify::{
@@ -28,13 +28,14 @@ use crate::{
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rsia_core::StorageError;
-use rsia_core::config::ReasoningEffort;
+use rsia_core::config::{ReasoningEffort, RetryPolicy};
 use rsia_core::context::ContextBuildError;
 use rsia_core::context::active_todos::active_todos_changed;
 use rsia_core::context::attachment::expand_text_attachments;
 use rsia_core::context::budget::ContextBudgetError;
 use rsia_core::context::budget::{BuiltContext, HistoryPin, HistoryPolicy};
 use rsia_core::context::canonical_json;
+use rsia_core::context::compaction::CompactionError;
 use rsia_core::context::compaction::{Trigger, TriggerPoint, latest_summary};
 use rsia_core::context::estimate_tokens;
 use rsia_core::context::goal::{GoalAnchor, derive_goal, history_pin};
@@ -52,8 +53,8 @@ use rsia_core::turn::{
     ContinuationPrompt, DELTA_FLUSH_BYTES, DELTA_FLUSH_MS, DeltaFrame, IdSource,
     MAX_STREAM_OUTPUT_BYTES, Meter, SNAPSHOT_CLEAR_TEXT, SessionBudgetDimension, SessionMeter,
     SessionUsage, SnapshotDecision, SnapshotPlan, TurnOutcome, classify_completion,
-    exceeded_dimension, output_cap, plan_snapshot, provider_error_mapping, remaining_wall_ms,
-    session_limit_active, turn_usage,
+    exceeded_dimension, is_retryable_provider_error, output_cap, plan_snapshot,
+    provider_error_mapping, remaining_wall_ms, session_limit_active, turn_usage,
 };
 use rsia_extension::{
     CallCtx, CancelToken, Completion, CompletionRequest, FinishReason, Limits, Provider,
@@ -61,9 +62,9 @@ use rsia_extension::{
 };
 use rsia_protocol::attachment::is_text_mime;
 use rsia_protocol::{
-    AbortCauseView, Budget, ContentBlock, ErrorCode, Event, FinishReasonView, MessageId,
-    MessageRole, MessageSource, PROVIDER_RETRY_KIND, ProviderRetryPayload, SessionEvent, SessionId,
-    SessionMessage, Timestamp, ToolCallId, TurnEndReason, TurnId, TurnUsage,
+    AbortCauseView, Budget, ContentBlock, ContextForm, ErrorCode, Event, FinishReasonView,
+    MessageId, MessageRole, MessageSource, PROVIDER_RETRY_KIND, ProviderRetryPayload, SessionEvent,
+    SessionId, SessionMessage, Timestamp, ToolCallId, TurnEndReason, TurnId, TurnUsage,
 };
 
 /// The configured default for tool batches per turn (spec 44.3).
@@ -130,12 +131,214 @@ fn reload_log(
     Ok(())
 }
 
+fn retry_after_ms(error: &ProviderError) -> Option<u64> {
+    match error {
+        ProviderError::Classified { retry_after_ms, .. } => *retry_after_ms,
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_is_read_only_from_classified_errors() {
+        for hint in [None, Some(0), Some(120_000)] {
+            assert_eq!(
+                retry_after_ms(&ProviderError::Classified {
+                    failure: rsia_extension::ProviderFailure::RateLimited,
+                    retry_after_ms: hint,
+                }),
+                hint
+            );
+        }
+        for error in [
+            ProviderError::Aborted,
+            ProviderError::ProviderTimeout,
+            ProviderError::ProviderUnavailable,
+            ProviderError::StreamInterrupted,
+            ProviderError::StreamError,
+            ProviderError::ContextOverflow,
+            ProviderError::OutputCap,
+            ProviderError::DecodeError,
+            ProviderError::InternalError,
+            ProviderError::ProviderAuthError,
+            ProviderError::ProviderCapability,
+        ] {
+            assert_eq!(retry_after_ms(&error), None);
+        }
+    }
+
+    #[test]
+    fn empty_compaction_ratio_handles_zero_and_overflow() {
+        for (tokens, total, due) in [
+            (0, 0, false),
+            (1, 0, false),
+            (49, 100, false),
+            (50, 100, true),
+            (100, 100, true),
+            (31_999, 64_000, false),
+            (32_000, 64_000, true),
+            (u64::MAX, 0, false),
+            (u64::MAX, u64::MAX, true),
+            (u64::MAX, 1, true),
+        ] {
+            assert_eq!(empty_compaction_due(tokens, total), due);
+        }
+    }
+
+    #[test]
+    fn already_attempted_empty_compaction_is_not_due() {
+        assert!(!should_compact_empty(true, 64_000, 64_000));
+        assert!(should_compact_empty(false, 64_000, 64_000));
+        assert!(!should_compact_empty(true, 0, 0));
+    }
+}
+
 /// A failure while preparing the continuation compaction boundary.
 enum ContinuationCompactionError {
     /// The log could not be reloaded; the turn stays open for recovery.
     Storage(TurnError),
     /// The compaction service failed; the caller closes the turn failed.
     Compact(ErrorCode),
+}
+
+/// A missing threshold is distinct from a failed compaction attempt.
+#[derive(PartialEq)]
+enum ContinuationCompactionStatus {
+    NotNeeded,
+    Failed,
+    Compacted,
+}
+
+/// Only Length retains the original fatal provider-error behavior. Empty
+/// business failures are logged and continue, except for storage failures.
+enum ContinuationCompactionPolicy {
+    Fatal,
+    BestEffort,
+}
+
+fn finish_continuation_compaction(
+    outcome: Result<CompactionOutcome, CompactionError>,
+    build: &TurnBuild,
+    deps: &Host<'_>,
+    policy: ContinuationCompactionPolicy,
+) -> Result<ContinuationCompactionStatus, ContinuationCompactionError> {
+    let turn_id = build.context.turn_id();
+    match outcome {
+        Ok(CompactionOutcome::Written(_) | CompactionOutcome::AlreadyApplied(_)) => {
+            build.prefix_tracker.reset();
+            Ok(ContinuationCompactionStatus::Compacted)
+        }
+        Ok(CompactionOutcome::Skipped(CompactionError::WriteFailed))
+        | Err(CompactionError::WriteFailed) => Err(ContinuationCompactionError::Compact(
+            ErrorCode::InternalError,
+        )),
+        Ok(CompactionOutcome::Skipped(error)) => {
+            deps.log_line(format!(
+                "turn.compaction_skipped turn={turn_id} reason={error}"
+            ));
+            Ok(ContinuationCompactionStatus::Failed)
+        }
+        Err(error) => {
+            deps.log_line(format!(
+                "turn.compaction_failed turn={turn_id} error={error}"
+            ));
+            match policy {
+                ContinuationCompactionPolicy::Fatal => Err(ContinuationCompactionError::Compact(
+                    ErrorCode::InternalError,
+                )),
+                ContinuationCompactionPolicy::BestEffort => {
+                    Ok(ContinuationCompactionStatus::Failed)
+                }
+            }
+        }
+    }
+}
+
+const EMPTY_COMPACTION_RATIO_NUMERATOR: u64 = 1;
+const EMPTY_COMPACTION_RATIO_DENOMINATOR: u64 = 2;
+
+fn empty_compaction_due(tokens_estimated: u64, effective_total: u64) -> bool {
+    effective_total > 0
+        && tokens_estimated.saturating_mul(EMPTY_COMPACTION_RATIO_DENOMINATOR)
+            >= effective_total.saturating_mul(EMPTY_COMPACTION_RATIO_NUMERATOR)
+}
+
+fn should_compact_empty(
+    compaction_attempted: bool,
+    tokens_estimated: u64,
+    effective_total: u64,
+) -> bool {
+    !compaction_attempted && empty_compaction_due(tokens_estimated, effective_total)
+}
+
+fn continuation_compaction_request<'a>(
+    prepared: &PreparedCall,
+    tokens_before: u64,
+    build: &'a TurnBuild,
+    events: &'a [Event],
+    cap: u64,
+    goal: Option<&GoalAnchor>,
+) -> CompactionRequest<'a> {
+    CompactionRequest {
+        build,
+        events,
+        trigger: Trigger::Threshold,
+        trigger_point: TriggerPoint::TurnBoundary,
+        tokens_before,
+        effective_total: prepared.builder.effective_total as u64,
+        output_cap: u32::try_from(cap).unwrap_or(u32::MAX),
+        goal: goal.cloned(),
+        pin_goal_seq: goal.and_then(|anchor| anchor.pin_goal_seq),
+    }
+}
+
+/// Empty completions have no durable completed tokens. Business compaction
+/// failures are best-effort, but storage failures still close the turn.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the compaction seam needs the log, cursor, build, and budget together"
+)]
+async fn maybe_compact_empty(
+    prepared: &PreparedCall,
+    compaction_attempted: bool,
+    build: &TurnBuild,
+    deps: &Host<'_>,
+    events: &mut Vec<Event>,
+    journal: &mut Journal<'_>,
+    cap: u64,
+    goal: Option<&GoalAnchor>,
+) -> Result<ContinuationCompactionStatus, ContinuationCompactionError> {
+    let turn_id = build.context.turn_id();
+    if !should_compact_empty(
+        compaction_attempted,
+        prepared.builder.tokens_estimated as u64,
+        prepared.builder.effective_total as u64,
+    ) {
+        return Ok(ContinuationCompactionStatus::NotNeeded);
+    }
+    reload_log(deps, build.context.session_id(), turn_id, events, journal)
+        .map_err(ContinuationCompactionError::Storage)?;
+    finish_continuation_compaction(
+        deps.compaction
+            .compact(
+                continuation_compaction_request(
+                    prepared,
+                    prepared.builder.tokens_estimated as u64,
+                    build,
+                    events,
+                    cap,
+                    goal,
+                ),
+                deps.events,
+            )
+            .await,
+        build,
+        deps,
+        ContinuationCompactionPolicy::BestEffort,
+    )
 }
 
 /// Compacts at the continuation boundary when the truncated answer pushed the
@@ -160,7 +363,7 @@ async fn maybe_compact_continuation(
     journal: &mut Journal<'_>,
     cap: u64,
     goal: Option<&GoalAnchor>,
-) -> Result<bool, ContinuationCompactionError> {
+) -> Result<ContinuationCompactionStatus, ContinuationCompactionError> {
     let turn_id = build.context.turn_id();
     let effective_total = prepared.builder.effective_total as u64;
     // `prepared` is the call that just finished; `completed_tokens` is the full
@@ -168,56 +371,30 @@ async fn maybe_compact_continuation(
     let tokens_before = (prepared.builder.tokens_estimated as u64).saturating_add(completed_tokens);
     let threshold = match deps.compaction.threshold(effective_total) {
         Ok(Some(threshold)) => threshold,
-        Ok(None) => return Ok(false),
+        Ok(None) => return Ok(ContinuationCompactionStatus::NotNeeded),
         Err(error) => {
             deps.log_line(format!(
                 "turn.compaction_skipped turn={turn_id} reason={error}"
             ));
-            return Ok(false);
+            return Ok(ContinuationCompactionStatus::Failed);
         }
     };
     if tokens_before < threshold {
-        return Ok(false);
+        return Ok(ContinuationCompactionStatus::NotNeeded);
     }
     reload_log(deps, build.context.session_id(), turn_id, events, journal)
         .map_err(ContinuationCompactionError::Storage)?;
-    let outcome = deps
-        .compaction
-        .compact(
-            CompactionRequest {
-                build,
-                events: events.as_slice(),
-                trigger: Trigger::Threshold,
-                trigger_point: TriggerPoint::TurnBoundary,
-                tokens_before,
-                effective_total,
-                output_cap: u32::try_from(cap).unwrap_or(u32::MAX),
-                goal: goal.cloned(),
-                pin_goal_seq: goal.and_then(|anchor| anchor.pin_goal_seq),
-            },
-            deps.events,
-        )
-        .await;
-    match outcome {
-        Ok(CompactionOutcome::Written(_) | CompactionOutcome::AlreadyApplied(_)) => {
-            build.prefix_tracker.reset();
-            Ok(true)
-        }
-        Ok(CompactionOutcome::Skipped(error)) => {
-            deps.log_line(format!(
-                "turn.compaction_skipped turn={turn_id} reason={error}"
-            ));
-            Ok(false)
-        }
-        Err(error) => {
-            deps.log_line(format!(
-                "turn.compaction_failed turn={turn_id} error={error}"
-            ));
-            Err(ContinuationCompactionError::Compact(
-                ErrorCode::InternalError,
-            ))
-        }
-    }
+    finish_continuation_compaction(
+        deps.compaction
+            .compact(
+                continuation_compaction_request(prepared, tokens_before, build, events, cap, goal),
+                deps.events,
+            )
+            .await,
+        build,
+        deps,
+        ContinuationCompactionPolicy::Fatal,
+    )
 }
 
 /// The last assistant message this turn wrote, for the terminal tail.
@@ -331,6 +508,8 @@ pub struct Host<'a> {
     pub session_meter: &'a dyn SessionMeter,
     /// The Agent's Session-level limits; zero means no limit.
     pub session_budget: Budget,
+    /// The frozen retry policy borrowed from the turn input.
+    pub retry: &'a RetryPolicy,
     /// The provider adapter.
     pub provider: &'a dyn Provider,
     /// The transient notification port.
@@ -504,6 +683,7 @@ pub(crate) async fn run_turn(
         meter: ports.meter,
         session_meter: ports.session_meter,
         session_budget: input.session_budget,
+        retry: &input.retry,
         provider: ports.provider,
         notifier: Notifier::new(ports.notices),
         abort: input.abort,
@@ -564,6 +744,7 @@ pub(crate) async fn run_turn(
     let mut journal = Journal::resume_after(deps.events, session_id, turn_context_id, next_seq);
 
     let limits = build.context.budget_limits();
+    let retry_started = Instant::now();
     for dimension in SessionBudgetDimension::ALL {
         if !dimension.alertable() && dimension.limit(&deps.session_budget) != 0 {
             deps.log_line(format!(
@@ -745,11 +926,13 @@ pub(crate) async fn run_turn(
         SnapshotFlags::first()
     };
     let mut tool_rounds: u32 = 0;
+    let mut empty_compaction_attempted = compacted_this_turn;
     // The prompt a continuation owes the next call. It is consumed by the call
     // that carries it, so an overflow retry rebuilds and re-injects it, and a
     // boundary that reads queued user input after it sees the input last.
     let mut pending_prompt: Option<ContinuationPrompt> = None;
     'round: loop {
+        let mut call_retries = 0_u32;
         let (completion, sink, assistant_id, estimated_input_tokens, call_wall_ms) = 'call: loop {
             if let Some(prompt) = pending_prompt
                 && let Err(code) = inject_continuation(&mut prepared, deps, prompt)
@@ -866,7 +1049,13 @@ pub(crate) async fn run_turn(
             .await;
 
             if let Some(summary) = retry {
-                append_provider_retry(&mut journal, deps, turn_id, summary);
+                append_provider_retry(
+                    &mut journal,
+                    deps,
+                    turn_id,
+                    summary.attempts,
+                    crate::retry::notice_message(&summary),
+                );
             }
 
             let after_attempts = deps.meter.usage(turn_id);
@@ -1021,16 +1210,133 @@ pub(crate) async fn run_turn(
                             "turn.overflow_compaction_no_retry turn={turn_id} outcome={outcome:?}"
                         ));
                     }
-                    let (reason, error_code) = provider_error_mapping(&error);
-                    return close_interrupted(
+                    // Layer 2A retries only a failed call with no visible output.
+                    // The budget belongs to this round, not to overflow retries or
+                    // tool batches; Provider's own retries remain a separate layer.
+                    if !sink.visible_text().is_empty()
+                        || !is_retryable_provider_error(&error)
+                        || call_retries >= deps.retry.max_retries
+                    {
+                        if let Some((reason, error_code)) = abort_tail(deps.abort) {
+                            return close_interrupted(
+                                &mut journal,
+                                deps,
+                                session_id,
+                                turn_id,
+                                &sink,
+                                assistant_id,
+                                (reason, error_code),
+                            );
+                        }
+                        let (reason, error_code) = provider_error_mapping(&error);
+                        return close_interrupted(
+                            &mut journal,
+                            deps,
+                            session_id,
+                            turn_id,
+                            &sink,
+                            assistant_id,
+                            (reason, error_code),
+                        );
+                    }
+                    let policy = &deps.retry;
+                    let hint = retry_after_ms(&error);
+                    let delay_ms = match hint {
+                        Some(hint) if hint > policy.max_retry_after_ms => {
+                            let (reason, error_code) = provider_error_mapping(&error);
+                            return close_interrupted(
+                                &mut journal,
+                                deps,
+                                session_id,
+                                turn_id,
+                                &sink,
+                                assistant_id,
+                                (reason, error_code),
+                            );
+                        }
+                        Some(hint) => hint,
+                        None => policy
+                            .backoff_delay(call_retries, RetryPolicy::jitter_unit())
+                            .as_millis()
+                            .min(u128::from(u64::MAX)) as u64,
+                    };
+                    let turn_remaining = turn_remaining_wall_ms(
+                        limits.wall_time_ms,
+                        retry_started
+                            .elapsed()
+                            .as_millis()
+                            .min(u128::from(u64::MAX)) as u64,
+                    );
+                    let session_remaining = turn_remaining_wall_ms(
+                        deps.session_budget.wall_time_ms,
+                        view.budget.wall_time_ms,
+                    );
+                    let remaining_wall = turn_remaining.min(session_remaining);
+                    if delay_ms >= remaining_wall {
+                        return close_budget_checkpoint(
+                            &mut journal,
+                            deps,
+                            session_id,
+                            turn_id,
+                            BudgetClose {
+                                checkpoint: "b",
+                                dimension: "wall",
+                                cap: None,
+                                remaining_wall: Some(remaining_wall),
+                                interrupted: Assistant::None,
+                                exceeded: Assistant::None,
+                                finish_reason: None,
+                            },
+                        );
+                    }
+                    if let Some((reason, error_code)) = abort_tail(deps.abort) {
+                        return close_interrupted(
+                            &mut journal,
+                            deps,
+                            session_id,
+                            turn_id,
+                            &sink,
+                            assistant_id,
+                            (reason, error_code),
+                        );
+                    }
+                    call_retries = call_retries.saturating_add(1);
+                    let code = error.error_code().unwrap_or(ErrorCode::InternalError);
+                    let code = code.as_str();
+                    append_provider_retry(
                         &mut journal,
                         deps,
-                        session_id,
                         turn_id,
-                        &sink,
-                        assistant_id,
-                        (reason, error_code),
+                        call_retries,
+                        format!(
+                            "provider failed transiently ({code}); retrying ({call_retries}/{}) in {delay_ms}ms",
+                            policy.max_retries
+                        ),
                     );
+                    deps.log_line(format!(
+                        "turn.provider_retry turn={turn_id} attempt={call_retries} max_attempts={} delay_ms={delay_ms} code={code}",
+                        policy.max_retries
+                    ));
+                    tokio::select! {
+                        () = token.cancelled() => {}
+                        () = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                    }
+                    if let Some((reason, error_code)) = abort_tail(deps.abort) {
+                        return close_interrupted(
+                            &mut journal,
+                            deps,
+                            session_id,
+                            turn_id,
+                            &sink,
+                            assistant_id,
+                            (reason, error_code),
+                        );
+                    }
+                    round = round.saturating_add(1);
+                    prepared.model_call_index = round;
+                    prepared.snapshot_message = None;
+                    prepared.snapshot_decision = SnapshotDecision::None;
+                    continue 'call;
                 }
                 Termination::Cancelled => {
                     if deps.abort.cause() != Some(AbortCause::BudgetExceeded) {
@@ -1369,16 +1675,18 @@ pub(crate) async fn run_turn(
         {
             let pending = deps.inputs.take_pending();
             if !pending.is_empty() {
-                if let Err(code) = append_completed_assistant(
-                    &mut journal,
-                    deps,
-                    session_id,
-                    turn_id,
-                    completion.message,
-                    // The guard above matched `Stop`, whose mapping is `None`.
-                    None,
-                    Some(estimated_input_tokens),
-                ) {
+                if completed_visible_chars > 0
+                    && let Err(code) = append_completed_assistant(
+                        &mut journal,
+                        deps,
+                        session_id,
+                        turn_id,
+                        completion.message,
+                        // The guard above matched `Stop`, whose mapping is `None`.
+                        None,
+                        Some(estimated_input_tokens),
+                    )
+                {
                     // The answer is not durable, so the queue must not be
                     // consumed into a failed turn (spec 145 §5).
                     deps.inputs.restore(pending);
@@ -1527,28 +1835,31 @@ pub(crate) async fn run_turn(
                 },
             ),
             CompletionClass::Continue(continuation) => {
-                // A continuation round counts against the same cap as a tool
-                // round (spec 38.1 §3.6). The check precedes the continuation
-                // budget so an exhausted cap reports `budget_exceeded`, never
-                // the provider code.
-                tool_rounds = tool_rounds.saturating_add(1);
-                if tool_rounds_exhausted(tool_rounds, max_tool_rounds) {
-                    deps.abort.raise(AbortCause::BudgetExceeded);
-                    deps.log_line(format!(
-                        "turn.budget_exceeded dimension=tool_rounds limit={max_tool_rounds} rounds={tool_rounds} turn={turn_id}"
-                    ));
-                    return close_turn(
-                        &mut journal,
-                        deps,
-                        session_id,
-                        turn_id,
-                        Tail {
-                            reason: TurnEndReason::BudgetExceeded,
-                            error_code: Some(ErrorCode::BudgetExceeded),
-                            finish_reason: None,
-                            assistant: Assistant::Full(completion.message),
-                        },
-                    );
+                // Length continuations share the tool-round cap; Empty has
+                // its own limit. The Length cap precedes its own exhaustion
+                // so an exhausted cap reports `budget_exceeded`, never the
+                // provider code.
+                let is_empty = matches!(continuation.counter, ContinuationCounter::Empty);
+                if !is_empty {
+                    tool_rounds = tool_rounds.saturating_add(1);
+                    if tool_rounds_exhausted(tool_rounds, max_tool_rounds) {
+                        deps.abort.raise(AbortCause::BudgetExceeded);
+                        deps.log_line(format!(
+                            "turn.budget_exceeded dimension=tool_rounds limit={max_tool_rounds} rounds={tool_rounds} turn={turn_id}"
+                        ));
+                        return close_turn(
+                            &mut journal,
+                            deps,
+                            session_id,
+                            turn_id,
+                            Tail {
+                                reason: TurnEndReason::BudgetExceeded,
+                                error_code: Some(ErrorCode::BudgetExceeded),
+                                finish_reason: None,
+                                assistant: Assistant::Full(completion.message),
+                            },
+                        );
+                    }
                 }
                 if deps.progress.continuation_attempts(continuation.counter)
                     >= continuation.counter.limit()
@@ -1562,45 +1873,72 @@ pub(crate) async fn run_turn(
                             reason: TurnEndReason::Failed,
                             error_code: Some(continuation.counter.failure_code()),
                             finish_reason: None,
-                            assistant: Assistant::Full(completion.message),
+                            assistant: if is_empty {
+                                Assistant::None
+                            } else {
+                                Assistant::Full(completion.message)
+                            },
                         },
                     );
                 }
-                // Persist what the model produced before asking for more, so a
-                // later failure never loses an assistant message.
-                let completed_tokens = serde_json::to_string(&completion.message)
-                    .map_or(u64::MAX, |json| {
+                // Empty replies have no durable completed tokens; Length
+                // still charges the serialized partial answer's estimate.
+                let completed_tokens = if is_empty {
+                    0
+                } else {
+                    serde_json::to_string(&completion.message).map_or(u64::MAX, |json| {
                         u64::try_from(estimate_tokens(&json)).unwrap_or(u64::MAX)
-                    });
-                if let Err(code) = append_completed_assistant(
-                    &mut journal,
-                    deps,
-                    session_id,
-                    turn_id,
-                    completion.message,
-                    round_finish,
-                    Some(estimated_input_tokens),
-                ) {
+                    })
+                };
+                if !is_empty
+                    && let Err(code) = append_completed_assistant(
+                        &mut journal,
+                        deps,
+                        session_id,
+                        turn_id,
+                        completion.message,
+                        round_finish,
+                        Some(estimated_input_tokens),
+                    )
+                {
                     return close_failed(&mut journal, deps, session_id, turn_id, code);
                 }
-                let compacted = match maybe_compact_continuation(
-                    &prepared,
-                    completed_tokens,
-                    build,
-                    deps,
-                    &mut events,
-                    &mut journal,
-                    cap,
-                    goal.as_ref(),
-                )
-                .await
-                {
-                    Ok(compacted) => compacted,
+                let compaction = if is_empty {
+                    maybe_compact_empty(
+                        &prepared,
+                        empty_compaction_attempted,
+                        build,
+                        deps,
+                        &mut events,
+                        &mut journal,
+                        cap,
+                        goal.as_ref(),
+                    )
+                    .await
+                } else {
+                    maybe_compact_continuation(
+                        &prepared,
+                        completed_tokens,
+                        build,
+                        deps,
+                        &mut events,
+                        &mut journal,
+                        cap,
+                        goal.as_ref(),
+                    )
+                    .await
+                };
+                let status = match compaction {
+                    Ok(status) => status,
                     Err(ContinuationCompactionError::Storage(error)) => return Err(error),
                     Err(ContinuationCompactionError::Compact(code)) => {
                         return close_failed(&mut journal, deps, session_id, turn_id, code);
                     }
                 };
+                if is_empty && status != ContinuationCompactionStatus::NotNeeded {
+                    empty_compaction_attempted = true;
+                }
+                let compacted = status == ContinuationCompactionStatus::Compacted;
                 if compacted {
                     snapshot_flags = SnapshotFlags::after_compaction();
                     compacted_this_turn = true;
@@ -2214,7 +2552,7 @@ struct PreparedCall {
     snapshot_id: MessageId,
     /// The zero-based index of this model call within the turn.
     model_call_index: u32,
-    /// Whether the synthetic continuation prompt is already the last message.
+    /// Whether continuation guidance was already assembled into this request.
     /// A rebuilt `PreparedCall` starts `false` on purpose, so an overflow retry
     /// rebuilds and re-injects the prompt instead of losing it.
     continuation_injected: bool,
@@ -2533,18 +2871,49 @@ fn inject_continuation(
     if prepared.continuation_injected {
         return Ok(());
     }
-    let message =
-        request::continuation_message(deps.ids.message_id(), prompt.text(), deps.clock.now())
-            .map_err(|_| ErrorCode::InternalError)?;
-    prepared.model_request.messages.push(message);
-    // The prompt is the only new bytes; a full re-estimate would reserialize
-    // the tool table for a ~300-character suffix. The estimate is explicitly
-    // rough, so the delta is enough.
+    let merged = prepared
+        .model_request
+        .messages
+        .last_mut()
+        .is_some_and(|message| merge_continuation_text(message, prompt.text()));
+    if !merged {
+        let message =
+            request::continuation_message(deps.ids.message_id(), prompt.text(), deps.clock.now())
+                .map_err(|_| ErrorCode::InternalError)?;
+        prepared.model_request.messages.push(message);
+    }
+    // Only the newly added guidance is charged. In particular, merging into a
+    // User containing images must not serialize or estimate the whole message.
+    let added_text = if merged {
+        format!("\n\n{}", prompt.text())
+    } else {
+        prompt.text().to_owned()
+    };
     prepared.estimated_input_tokens = prepared
         .estimated_input_tokens
-        .saturating_add(u64::try_from(estimate_tokens(prompt.text())).unwrap_or(u64::MAX));
+        .saturating_add(u64::try_from(estimate_tokens(&added_text)).unwrap_or(u64::MAX));
     prepared.continuation_injected = true;
     Ok(())
+}
+
+fn merge_continuation_text(message: &mut SessionMessage, prompt: &str) -> bool {
+    if message.role != MessageRole::User || message.source.form == Some(ContextForm::Snapshot) {
+        return false;
+    }
+    let Some(text) = message
+        .content
+        .iter_mut()
+        .rev()
+        .find_map(|block| match block {
+            ContentBlock::Text { text } => Some(text),
+            _ => None,
+        })
+    else {
+        return false;
+    };
+    text.push_str("\n\n");
+    text.push_str(prompt);
+    true
 }
 
 /// The stage whose append failed while committing a prepared call.
@@ -2644,12 +3013,10 @@ fn append_provider_retry(
     journal: &mut Journal<'_>,
     deps: &Host<'_>,
     turn_id: TurnId,
-    summary: crate::retry::RetrySummary,
+    attempts: u32,
+    message: String,
 ) {
-    let payload = ProviderRetryPayload {
-        attempts: summary.attempts,
-        message: crate::retry::notice_message(&summary),
-    };
+    let payload = ProviderRetryPayload { attempts, message };
     let payload = match serde_json::to_value(payload) {
         Ok(value) => value,
         Err(error) => {

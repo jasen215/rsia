@@ -573,13 +573,15 @@ async fn a_stream_without_a_terminal_frame_is_interrupted() {
 
 #[tokio::test]
 async fn an_error_frame_is_a_stream_error() {
+    let mut config = config();
+    config.retry.stream_replays = 0;
     let response = ScriptedResponse::sse(
         200,
         vec![ScriptedChunk::Bytes(frame(
             r#"{"error":{"message":"boom"}}"#,
         ))],
     );
-    let (provider, _transport) = provider(config(), vec![response]);
+    let (provider, _transport) = provider(config, vec![response]);
     let error = call(provider.as_ref(), request(), &Sink::default(), 5_000)
         .await
         .unwrap_err();
@@ -681,7 +683,7 @@ async fn finish_reason_without_tools_ends_after_five_quiet_seconds() {
         200,
         vec![
             ScriptedChunk::Bytes(frame(
-                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":1}}"#,
             )),
             ScriptedChunk::Pending,
         ],
@@ -1290,6 +1292,293 @@ async fn a_deadline_exhausted_timeout_does_not_replay() {
     assert_eq!(events[0].attempt, 0);
 }
 
+fn empty_stop_response(output: u64) -> ScriptedResponse {
+    ScriptedResponse::sse(
+        200,
+        vec![
+            ScriptedChunk::Bytes(frame(&format!(
+                r#"{{"choices":[{{"delta":{{"role":"assistant","content":null}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":0,"completion_tokens":{output}}}}}"#
+            ))),
+            ScriptedChunk::Bytes(b"data: [DONE]\n\n".to_vec()),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn an_empty_stop_replays_with_consecutive_diagnostics() {
+    let recorder = Arc::new(Recorder::default());
+    let provider = recording_provider(
+        vec![empty_stop_response(0), success_response("ok")],
+        &recorder,
+    );
+    let sink = Sink::default();
+    let completion = call(&provider, request(), &sink, 5_000)
+        .await
+        .expect("empty stream replays");
+    assert_eq!(completion.finish_reason, rsia_extension::FinishReason::Stop);
+    assert_eq!(*sink.texts.lock().unwrap(), vec!["ok"]);
+    let events = recorder.events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events.iter().map(|event| event.attempt).collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    assert_eq!(
+        events[0].outcome,
+        DiagnosticOutcome::Failed {
+            code: ErrorCode::ProviderEmptyCompletion
+        }
+    );
+    assert_eq!(events[1].outcome, DiagnosticOutcome::Ok);
+}
+
+#[tokio::test]
+async fn an_empty_stop_budget_exhaustion_returns_stop() {
+    let recorder = Arc::new(Recorder::default());
+    let provider = recording_provider(
+        vec![empty_stop_response(0), empty_stop_response(0)],
+        &recorder,
+    );
+    let completion = call(&provider, request(), &Sink::default(), 5_000)
+        .await
+        .expect("budget exhaustion preserves Stop");
+    assert_eq!(completion.finish_reason, rsia_extension::FinishReason::Stop);
+    assert_eq!(recorder.events().len(), 2);
+    assert_eq!(recorder.events()[1].outcome, DiagnosticOutcome::Ok);
+}
+
+#[tokio::test]
+async fn a_zero_output_stop_with_reasoning_is_not_an_empty_transport_replay() {
+    let recorder = Arc::new(Recorder::default());
+    let empty = ScriptedResponse::sse(
+        200,
+        vec![
+            ScriptedChunk::Bytes(frame(
+                r#"{"choices":[{"delta":{"reasoning_content":"why"},"finish_reason":"stop"}]}"#,
+            )),
+            ScriptedChunk::Bytes(b"data: [DONE]\n\n".to_vec()),
+        ],
+    );
+    let provider = recording_provider(vec![empty, success_response("unused")], &recorder);
+    let completion = call(&provider, request(), &Sink::default(), 5_000)
+        .await
+        .expect("reasoning-only reaches runtime");
+    assert_eq!(completion.finish_reason, rsia_extension::FinishReason::Stop);
+    assert_eq!(recorder.events().len(), 1);
+}
+
+#[tokio::test]
+async fn an_output_token_bearing_stop_is_not_an_empty_transport_replay() {
+    let recorder = Arc::new(Recorder::default());
+    let provider = recording_provider(
+        vec![empty_stop_response(1), success_response("unused")],
+        &recorder,
+    );
+    let completion = call(&provider, request(), &Sink::default(), 5_000)
+        .await
+        .expect("nonzero output is retained");
+    assert_eq!(completion.finish_reason, rsia_extension::FinishReason::Stop);
+    assert_eq!(recorder.events().len(), 1);
+}
+
+#[tokio::test]
+async fn an_unemitted_stream_error_replays() {
+    let recorder = Arc::new(Recorder::default());
+    let failed = ScriptedResponse::sse(
+        200,
+        vec![
+            ScriptedChunk::Bytes(frame(r#"{"choices":[{"delta":{"content":""}}]}"#)),
+            ScriptedChunk::Bytes(frame(r#"{"error":{"message":"upstream failed"}}"#)),
+        ],
+    );
+    let provider = recording_provider(vec![failed, success_response("ok")], &recorder);
+    let sink = Sink::default();
+    call(&provider, request(), &sink, 5_000)
+        .await
+        .expect("unemitted stream error replays");
+    assert_eq!(*sink.texts.lock().unwrap(), vec!["ok"]);
+    assert_eq!(recorder.events().len(), 2);
+    assert_eq!(
+        recorder.events()[0].outcome,
+        DiagnosticOutcome::Failed {
+            code: ErrorCode::ProviderStreamError
+        }
+    );
+}
+
+#[tokio::test]
+async fn empty_string_deltas_preserve_commit_but_allow_unemitted_replay() {
+    let recorder = Arc::new(Recorder::default());
+    let failed = ScriptedResponse::sse(
+        200,
+        vec![
+            ScriptedChunk::Bytes(frame(r#"{"choices":[{"delta":{"content":""}}]}"#)),
+            ScriptedChunk::Error("reset".into()),
+        ],
+    );
+    let provider = recording_provider(vec![failed, success_response("ok")], &recorder);
+    let sink = Sink::default();
+    call(&provider, request(), &sink, 5_000)
+        .await
+        .expect("empty delta has no emitted output");
+    assert_eq!(*sink.texts.lock().unwrap(), vec!["ok"]);
+    assert_eq!(recorder.events().len(), 2);
+}
+
+#[tokio::test]
+async fn a_tool_delta_before_stream_error_never_replays() {
+    for arguments in [r#""{}""#, r#""not-json""#] {
+        let recorder = Arc::new(Recorder::default());
+        let failed = ScriptedResponse::sse(
+            200,
+            vec![
+                ScriptedChunk::Bytes(frame(&format!(
+                    r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"id":"a","function":{{"name":"read","arguments":{arguments}}}}}]}}}}]}}"#
+                ))),
+                ScriptedChunk::Bytes(frame(r#"{"error":{"message":"upstream failed"}}"#)),
+            ],
+        );
+        let provider = recording_provider(vec![failed, success_response("unused")], &recorder);
+        assert_eq!(
+            call(&provider, request(), &Sink::default(), 5_000)
+                .await
+                .unwrap_err(),
+            ProviderError::StreamError
+        );
+        assert_eq!(recorder.events().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deadline_exhausted_empty_stop_does_not_replay() {
+    let recorder = Arc::new(Recorder::default());
+    let empty = ScriptedResponse::sse(
+        200,
+        vec![
+            ScriptedChunk::Bytes(frame(
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            )),
+            ScriptedChunk::Delay(Duration::from_millis(20)),
+            ScriptedChunk::Bytes(b"data: [DONE]\n\n".to_vec()),
+        ],
+    );
+    let mut config = config();
+    config.timeouts.total_ms = 10;
+    let provider =
+        recording_provider_with(config, vec![empty, success_response("unused")], &recorder);
+    let completion = call(&provider, request(), &Sink::default(), 5_000)
+        .await
+        .expect("deadline does not fabricate an error");
+    assert_eq!(completion.finish_reason, rsia_extension::FinishReason::Stop);
+    assert_eq!(recorder.events().len(), 1);
+}
+
+#[tokio::test]
+async fn stream_replay_zero_disables_empty_stop_and_stream_error_replay() {
+    for failed in [
+        empty_stop_response(0),
+        ScriptedResponse::sse(
+            200,
+            vec![ScriptedChunk::Bytes(frame(
+                r#"{"error":{"message":"upstream failed"}}"#,
+            ))],
+        ),
+    ] {
+        let recorder = Arc::new(Recorder::default());
+        let mut config = config();
+        config.retry.stream_replays = 0;
+        let provider =
+            recording_provider_with(config, vec![failed, success_response("unused")], &recorder);
+        let result = call(&provider, request(), &Sink::default(), 5_000).await;
+        if let Ok(completion) = result {
+            assert_eq!(completion.finish_reason, rsia_extension::FinishReason::Stop);
+        } else {
+            assert_eq!(result.unwrap_err(), ProviderError::StreamError);
+        }
+        assert_eq!(recorder.events().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn empty_stop_requires_zero_output_and_no_assembled_content() {
+    for (reason, content, output, replay) in [
+        ("stop", "", Some(0), true),
+        ("end_turn", "", Some(0), true),
+        ("length", "", Some(0), false),
+        ("max_tokens", "", Some(0), false),
+        ("stop", "", Some(1), false),
+        ("stop", "answer", Some(0), false),
+        ("stop", "", None, true),
+    ] {
+        let recorder = Arc::new(Recorder::default());
+        let usage = output
+            .map(|output| format!(r#","usage":{{"completion_tokens":{output}}}"#))
+            .unwrap_or_default();
+        let empty = ScriptedResponse::sse(
+            200,
+            vec![
+                ScriptedChunk::Bytes(frame(&format!(
+                    r#"{{"choices":[{{"delta":{{"content":"{content}"}},"finish_reason":"{reason}"}}]{usage}}}"#
+                ))),
+                ScriptedChunk::Bytes(b"data: [DONE]\n\n".to_vec()),
+            ],
+        );
+        let provider = recording_provider(vec![empty, success_response("ok")], &recorder);
+        let completion = call(&provider, request(), &Sink::default(), 5_000)
+            .await
+            .expect("completion retains its finish reason");
+        assert_eq!(
+            completion.finish_reason,
+            if replay {
+                rsia_extension::FinishReason::Stop
+            } else if matches!(reason, "length" | "max_tokens") {
+                rsia_extension::FinishReason::Length
+            } else {
+                rsia_extension::FinishReason::Stop
+            }
+        );
+        assert_eq!(
+            recorder.events().len(),
+            if replay { 2 } else { 1 },
+            "{reason}/{content}/{output:?}"
+        );
+    }
+    let recorder = Arc::new(Recorder::default());
+    let empty = ScriptedResponse::sse(
+        200,
+        vec![
+            ScriptedChunk::Bytes(frame(r#"{"choices":[{"delta":{}}]}"#)),
+            ScriptedChunk::Bytes(b"data: [DONE]\n\n".to_vec()),
+        ],
+    );
+    let provider = recording_provider(vec![empty, success_response("ok")], &recorder);
+    call(&provider, request(), &Sink::default(), 5_000)
+        .await
+        .expect("missing finish reason remains Stop");
+    assert_eq!(recorder.events().len(), 2);
+    for (reason, expected, replay) in [
+        ("stop", rsia_extension::FinishReason::Stop, false),
+        ("tool_calls", rsia_extension::FinishReason::Length, false),
+    ] {
+        let recorder = Arc::new(Recorder::default());
+        let empty = ScriptedResponse::sse(
+            200,
+            vec![
+                ScriptedChunk::Bytes(frame(&format!(
+                    r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"id":"a","function":{{"name":"","arguments":""}}}}]}},"finish_reason":"{reason}"}}]}}"#
+                ))),
+                ScriptedChunk::Bytes(b"data: [DONE]\n\n".to_vec()),
+            ],
+        );
+        let provider = recording_provider(vec![empty, success_response("unused")], &recorder);
+        let completion = call(&provider, request(), &Sink::default(), 5_000)
+            .await
+            .expect("malformed call keeps its finish reason");
+        assert_eq!(completion.finish_reason, expected);
+        assert_eq!(recorder.events().len(), if replay { 2 } else { 1 });
+    }
+}
+
 #[tokio::test]
 async fn a_role_only_frame_before_a_reset_still_replays() {
     let recorder = Arc::new(Recorder::default());
@@ -1315,10 +1604,7 @@ async fn a_role_only_frame_before_a_reset_still_replays() {
 
 #[tokio::test]
 async fn ac2_any_text_delta_blocks_the_replay() {
-    for delta in [
-        r#"{"choices":[{"delta":{"content":""}}]}"#,
-        r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
-    ] {
+    for delta in [r#"{"choices":[{"delta":{"content":"hi"}}]}"#] {
         let recorder = Arc::new(Recorder::default());
         let provider = recording_provider(
             vec![
@@ -1391,7 +1677,7 @@ async fn ac4_a_decode_failure_never_replays() {
 }
 
 #[tokio::test]
-async fn ac4_an_upstream_error_frame_never_replays() {
+async fn ac4_an_unemitted_upstream_error_frame_replays() {
     let recorder = Arc::new(Recorder::default());
     let provider = recording_provider(
         vec![
@@ -1401,15 +1687,20 @@ async fn ac4_an_upstream_error_frame_never_replays() {
                     r#"{"error":{"message":"boom"}}"#,
                 ))],
             ),
-            success_response("unused"),
+            success_response("ok"),
         ],
         &recorder,
     );
-    let error = call(&provider, request(), &Sink::default(), 5_000)
+    call(&provider, request(), &Sink::default(), 5_000)
         .await
-        .unwrap_err();
-    assert_eq!(error, ProviderError::StreamError);
-    assert_eq!(recorder.events().len(), 1);
+        .expect("p286 permits replay before emitted content");
+    assert_eq!(recorder.events().len(), 2);
+    assert_eq!(
+        recorder.events()[0].outcome,
+        DiagnosticOutcome::Failed {
+            code: ErrorCode::ProviderStreamError
+        }
+    );
 }
 
 #[tokio::test]

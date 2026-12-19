@@ -166,6 +166,13 @@ impl StreamAssembler {
         self.committed
     }
 
+    /// Whether any non-empty text/reasoning or tool fragment was assembled.
+    /// Unlike the p172 commit boundary, empty delta fields leave no output.
+    #[must_use]
+    pub fn has_emitted_content(&self) -> bool {
+        !self.blocks.is_empty() || self.saw_tool_delta
+    }
+
     /// The consecutive parse failures still counted at the end of the call.
     #[must_use]
     pub fn parse_failures(&self) -> u32 {

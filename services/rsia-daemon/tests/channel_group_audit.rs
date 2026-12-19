@@ -326,6 +326,7 @@ impl Harness {
             abort: &fixture.abort,
             session_budget: Budget::default(),
             max_tool_rounds: 0,
+            retry: rsia_core::config::RetryPolicy::default(),
         };
         let ports = TurnPorts {
             provider: &provider,

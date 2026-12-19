@@ -380,6 +380,7 @@ pub async fn run_job(runtime: Arc<TurnRuntime>, plan: JobPlan) -> JobOutcome {
         abort: cell.as_ref(),
         session_budget: Budget::default(),
         max_tool_rounds: parts.max_tool_rounds,
+        retry: plan.provider_config.retry.clone(),
     };
     let notices = NullNoticeSink;
     let outcome = {

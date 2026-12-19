@@ -7,7 +7,7 @@ use std::sync::Arc;
 use rsia_core::config::Compat;
 use rsia_extension::{ProviderError, ProviderFailure};
 use rsia_protocol::ErrorCode;
-use rsia_provider::diagnostics::DiagnosticOutcome;
+use rsia_provider::diagnostics::{DiagnosticOutcome, ProviderDiagnostics};
 use rsia_provider::stream::{Delta, Ingest, StreamAssembler};
 use rsia_testkit::sse::{ScriptedChunk, ScriptedResponse};
 
@@ -272,6 +272,31 @@ fn reasoning_and_tool_deltas_commit_and_an_empty_tool_array_does_not() {
 }
 
 #[test]
+fn emitted_content_excludes_nulls_and_empty_fields() {
+    for (delta, committed, emitted) in [
+        (r#"{"role":"assistant"}"#, false, false),
+        (r#"{"content":null}"#, false, false),
+        (r#"{"content":""}"#, true, false),
+        (r#"{"reasoning":""}"#, true, false),
+        (r#"{"content":" \n"}"#, true, true),
+        (r#"{"reasoning":"why"}"#, true, true),
+        (r#"{"tool_calls":[]}"#, false, false),
+        (
+            r#"{"tool_calls":[{"index":0,"id":"a","function":{"name":"","arguments":""}}]}"#,
+            true,
+            true,
+        ),
+    ] {
+        let mut stream = assembler(1024);
+        stream
+            .ingest(&format!(r#"{{"choices":[{{"delta":{delta}}}]}}"#))
+            .unwrap();
+        assert_eq!(stream.has_committed_content(), committed, "{delta}");
+        assert_eq!(stream.has_emitted_content(), emitted, "{delta}");
+    }
+}
+
+#[test]
 fn a_frame_level_failure_keeps_its_evidence_after_dropping_landed() {
     let mut stream = assembler(1024);
     assert_eq!(stream.ingest("bad one").unwrap(), Ingest::Ignored);
@@ -445,7 +470,10 @@ async fn a_usage_violation_does_not_fail_a_finished_sse_call() {
         r#"{"choices":[{"usage":{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":20}}}]}"#,
     ] {
         let recorder = Arc::new(provider_harness::Recorder::default());
-        let provider = provider_harness::recording_provider(
+        let mut config = provider_harness::config();
+        config.retry.stream_replays = 0;
+        let provider = provider_harness::recording_provider_with(
+            config,
             vec![ScriptedResponse::sse(
                 200,
                 vec![ScriptedChunk::Bytes(
@@ -484,7 +512,10 @@ async fn ac4_an_error_frame_keeps_its_payload() {
         ),
     ] {
         let recorder = Arc::new(provider_harness::Recorder::default());
-        let provider = provider_harness::recording_provider(
+        let mut config = provider_harness::config();
+        config.retry.stream_replays = 0;
+        let provider = provider_harness::recording_provider_with(
+            config,
             vec![ScriptedResponse::sse(
                 200,
                 vec![ScriptedChunk::Bytes(

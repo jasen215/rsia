@@ -182,21 +182,20 @@ async fn the_first_delta_message_id_is_the_persisted_assistant_id() {
 }
 
 #[tokio::test]
-async fn an_empty_completion_still_persists_a_message() {
-    let fixture = TurnFixture::new(vec![text(&[])], "hello");
+async fn an_empty_completion_does_not_persist_a_message() {
+    let fixture = TurnFixture::new((0..4).map(|_| text(&[])).collect(), "hello");
     let outcome = fixture
         .run(fixture.input_message_id)
         .await
-        .expect("the turn completes");
+        .expect("the turn closes with its empty-completion code");
 
     let events = fixture.events();
-    let assistants = assistant_messages(&events);
-    assert_eq!(assistants.len(), 1);
+    assert!(assistant_messages(&events).is_empty());
+    assert_eq!(fixture.provider.calls().len(), 4);
+    assert_eq!(outcome.reason, TurnEndReason::Failed);
     assert_eq!(
-        assistants[0].content,
-        vec![ContentBlock::Text {
-            text: String::new()
-        }]
+        outcome.error_code,
+        Some(rsia_protocol::ErrorCode::ProviderEmptyCompletion)
     );
     let usage = events
         .iter()
@@ -206,7 +205,7 @@ async fn an_empty_completion_still_persists_a_message() {
         })
         .expect("turn.end records usage");
     assert!(usage.estimated, "an unreported usage is estimated");
-    assert_eq!(outcome.output_message_id, Some(assistants[0].id));
+    assert_eq!(outcome.output_message_id, None);
 }
 
 #[tokio::test]

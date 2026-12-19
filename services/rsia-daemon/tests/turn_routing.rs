@@ -75,6 +75,7 @@ model = "model-b"
 provider_id = "a"
 kind = "openai_compatible"
 base_url = "https://a.example.test/v1"
+retry = { max_retries = 0, stream_replays = 0 }
 # provider-a-extra
 
 [[providers.models]]
@@ -87,6 +88,7 @@ max_output_tokens = 8192
 provider_id = "b"
 kind = "openai_compatible"
 base_url = "https://b.example.test/v1"
+retry = { max_retries = 0, stream_replays = 0 }
 # provider-b-extra
 
 [[providers.models]]

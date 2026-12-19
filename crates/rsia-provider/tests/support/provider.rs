@@ -81,10 +81,19 @@ pub fn recording_provider(
     responses: Vec<ScriptedResponse>,
     recorder: &Arc<Recorder>,
 ) -> OpenAiCompatibleProvider {
+    recording_provider_with(config(), responses, recorder)
+}
+
+/// A recording provider with an explicit transport retry policy.
+pub fn recording_provider_with(
+    config: ProviderConfig,
+    responses: Vec<ScriptedResponse>,
+    recorder: &Arc<Recorder>,
+) -> OpenAiCompatibleProvider {
     OpenAiCompatibleProvider::new(
-        Arc::new(config()),
+        Arc::new(config),
         Arc::new(ScriptedTransport::new(responses)),
-        Arc::<Recorder>::clone(recorder) as Arc<dyn ProviderDiagnostics>,
+        Arc::clone(recorder) as Arc<dyn ProviderDiagnostics>,
     )
     .expect("known kind")
 }

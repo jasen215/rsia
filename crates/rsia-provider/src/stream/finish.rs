@@ -31,6 +31,15 @@ fn keep_valid_calls(calls: &[PartialCall]) -> Vec<ContentBlock> {
 }
 
 impl StreamAssembler {
+    /// Whether the stream finished normally without any answer and zero output.
+    /// Snapshot this before `finish` adds the mandatory empty-text placeholder.
+    pub(crate) fn is_empty_stop(&self) -> bool {
+        matches!(self.raw_finish.as_deref(), Some("stop" | "end_turn") | None)
+            && self.usage.output_tokens == 0
+            && self.blocks.is_empty()
+            && keep_valid_calls(&self.calls).is_empty()
+    }
+
     /// How many assembled tool calls fail validation and will be dropped.
     ///
     /// Read it before [`Self::finish`] consumes the assembler; it is the
@@ -174,5 +183,30 @@ impl StreamAssembler {
         let mut usage = self.usage;
         crate::usage::reconcile_usage(&mut usage);
         Completion::new(message, usage, FinishReason::Cancelled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsia_core::config::Compat;
+    use rsia_protocol::MessageId;
+
+    #[test]
+    fn malformed_empty_tool_stop_is_an_empty_completion() {
+        let mut stream = StreamAssembler::new(Compat::default(), 1024, MessageId::new());
+        stream.ingest(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"","arguments":""}}]},"finish_reason":"stop"}]}"#).unwrap();
+        assert!(
+            stream.has_emitted_content(),
+            "an empty tool fragment already reached the sink"
+        );
+        assert!(
+            stream.is_empty_stop(),
+            "raw={:?} output={} blocks={} valid_calls={}",
+            stream.raw_finish,
+            stream.usage.output_tokens,
+            stream.blocks.len(),
+            keep_valid_calls(&stream.calls).len()
+        );
     }
 }

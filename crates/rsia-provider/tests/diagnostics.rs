@@ -209,7 +209,10 @@ async fn ac7_a_secret_inside_a_stream_frame_never_reaches_the_excerpt() {
     let mut req = provider_harness::request();
     req.credential = Some(CredentialHandle::new(secret));
     let recorder = Arc::new(provider_harness::Recorder::default());
-    let provider = provider_harness::recording_provider(
+    let mut config = provider_harness::config();
+    config.retry.stream_replays = 0;
+    let provider = provider_harness::recording_provider_with(
+        config,
         vec![ScriptedResponse::sse(
             200,
             vec![ScriptedChunk::Bytes(

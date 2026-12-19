@@ -45,6 +45,8 @@ pub struct TurnInput<'a> {
     pub session_budget: Budget,
     /// The most tool batches this turn may execute. Zero means no limit.
     pub max_tool_rounds: u32,
+    /// The active provider's retry policy, frozen at turn start.
+    pub retry: rsia_core::config::RetryPolicy,
 }
 
 /// The injection points, aggregated without a global registry.

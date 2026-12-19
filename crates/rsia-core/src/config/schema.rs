@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -1630,6 +1631,30 @@ pub struct RetryPolicy {
     /// Zero-commit stream replays allowed after a transport failure. `0`
     /// restores the pre-172 behavior of never replaying a stream.
     pub stream_replays: u32,
+}
+
+impl RetryPolicy {
+    /// Compute the capped exponential delay scaled by a clamped jitter sample.
+    #[must_use]
+    pub fn backoff_delay(&self, attempt: u32, unit: f64) -> Duration {
+        let unit = unit.clamp(0.0, 1.0);
+        let exponential = u128::from(self.base_delay_ms)
+            .saturating_mul(1u128 << attempt.min(63))
+            .min(u128::from(self.max_delay_ms));
+        let factor = 1.0 - self.jitter_ratio + 2.0 * self.jitter_ratio * unit;
+        let millis = (exponential as f64 * factor).round() as u64;
+        Duration::from_millis(millis)
+    }
+
+    /// Sample jitter in `[0, 1)` using only the standard library.
+    #[must_use]
+    pub fn jitter_unit() -> f64 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.subsec_nanos())
+            .unwrap_or(0);
+        f64::from(nanos) / 1_000_000_000.0
+    }
 }
 
 impl Default for RetryPolicy {
