@@ -103,8 +103,11 @@ pub const NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
     ("TERM", "dumb"),
 ];
 
-/// Command-scope git configuration that keeps repository hooks from running.
-pub const HOST_GIT_CONFIG: &[(&str, &str)] = &[("core.hooksPath", "/dev/null")];
+/// Command-scope git configuration that neutralizes repository hooks and SSH.
+pub const HOST_GIT_CONFIG: &[(&str, &str)] = &[
+    ("core.hooksPath", "/dev/null"),
+    ("core.sshCommand", "false"),
+];
 
 /// Whether one key is in the sandbox sanitized set.
 #[must_use]
@@ -237,7 +240,7 @@ mod tests {
         );
         assert!(
             env.iter()
-                .any(|(key, value)| key == "GIT_CONFIG_COUNT" && value == "1")
+                .any(|(key, value)| key == "GIT_CONFIG_COUNT" && value == "2")
         );
         assert!(
             env.iter()
@@ -246,6 +249,14 @@ mod tests {
         assert!(
             env.iter()
                 .any(|(key, value)| key == "GIT_CONFIG_VALUE_0" && value == "/dev/null")
+        );
+        assert!(
+            env.iter()
+                .any(|(key, value)| key == "GIT_CONFIG_KEY_1" && value == "core.sshCommand")
+        );
+        assert!(
+            env.iter()
+                .any(|(key, value)| key == "GIT_CONFIG_VALUE_1" && value == "false")
         );
     }
 

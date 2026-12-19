@@ -713,6 +713,19 @@ async fn deny_egress_also_leaves_ssh_disabled() {
     assert_disabled(&text);
 }
 
+#[tokio::test]
+async fn allow_egress_also_leaves_ssh_disabled() {
+    let root = tempfile::tempdir().unwrap();
+    let (workspace, tool) = workspace_and_tool(root.path());
+    let handle = ssh_handle(
+        root.path(),
+        ssh_ruleset(workspace, Some(tool)),
+        NetworkEgress::Allow,
+    );
+    let text = probe_text(&execute_with_proxy(&handle).await.unwrap());
+    assert_disabled(&text);
+}
+
 fn gh_probe_launcher(root: &std::path::Path) -> Launcher {
     launcher_script(
         root,
