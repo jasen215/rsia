@@ -18,7 +18,7 @@ pub const EMPTY_VISIBLE_CONTINUATION: &str = "[System reminder: the previous res
 pub const MAX_LENGTH_CONTINUATIONS: u8 = 3;
 
 /// How many empty-visible continuations one turn may spend.
-pub const MAX_EMPTY_CONTINUATIONS: u8 = 2;
+pub const MAX_EMPTY_CONTINUATIONS: u8 = 3;
 
 /// Which continuation budget a completion charges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

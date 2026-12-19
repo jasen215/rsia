@@ -704,6 +704,7 @@ impl HarnessTurn {
             abort: &abort,
             session_budget: Budget::default(),
             max_tool_rounds: self.max_tool_rounds,
+            retry: rsia_core::config::RetryPolicy::default(),
         };
         let ports = TurnPorts {
             provider: &provider,

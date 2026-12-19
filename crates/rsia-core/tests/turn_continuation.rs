@@ -99,9 +99,9 @@ fn whitespace_only_text_has_zero_visible_chars() {
 #[test]
 fn counters_have_distinct_limits_and_codes() {
     assert_eq!(MAX_LENGTH_CONTINUATIONS, 3);
-    assert_eq!(MAX_EMPTY_CONTINUATIONS, 2);
+    assert_eq!(MAX_EMPTY_CONTINUATIONS, 3);
     assert_eq!(ContinuationCounter::Length.limit(), 3);
-    assert_eq!(ContinuationCounter::Empty.limit(), 2);
+    assert_eq!(ContinuationCounter::Empty.limit(), 3);
     assert_eq!(
         ContinuationCounter::Length.failure_code(),
         ErrorCode::ProviderOutputIncomplete

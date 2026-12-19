@@ -10,7 +10,9 @@ use rsia_extension::{ProviderError, ProviderFailure};
 pub fn replayable_stream_failure(error: &ProviderError) -> bool {
     matches!(
         error,
-        ProviderError::StreamInterrupted | ProviderError::ProviderTimeout
+        ProviderError::StreamInterrupted
+            | ProviderError::ProviderTimeout
+            | ProviderError::StreamError
     )
 }
 
@@ -44,23 +46,13 @@ pub fn provider_error_for_status(status: u16) -> Option<ProviderError> {
 /// `min(base * 2^attempt, max)` scaled by the jitter factor.
 #[must_use]
 pub fn backoff_delay(policy: &RetryPolicy, attempt: u32, unit: f64) -> Duration {
-    let unit = unit.clamp(0.0, 1.0);
-    let exponential = u128::from(policy.base_delay_ms)
-        .saturating_mul(1u128 << attempt.min(63))
-        .min(u128::from(policy.max_delay_ms));
-    let factor = 1.0 - policy.jitter_ratio + 2.0 * policy.jitter_ratio * unit;
-    let millis = (exponential as f64 * factor).round() as u64;
-    Duration::from_millis(millis)
+    policy.backoff_delay(attempt, unit)
 }
 
 /// A fresh jitter sample in `[0, 1)`.
 #[must_use]
 pub fn jitter_unit() -> f64 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.subsec_nanos())
-        .unwrap_or(0);
-    f64::from(nanos) / 1_000_000_000.0
+    RetryPolicy::jitter_unit()
 }
 
 /// Parse `retry-after-ms` first, then seconds, then an IMF-fixdate.

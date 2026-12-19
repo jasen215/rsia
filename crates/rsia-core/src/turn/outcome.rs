@@ -4,7 +4,7 @@
 //! one model call may reserve, how much wall time remains, and the exact
 //! `turn.end` attribution the spec tables require.
 
-use rsia_extension::{FinishReason, ProviderError, Usage};
+use rsia_extension::{FinishReason, ProviderError, ProviderFailure, Usage};
 use rsia_protocol::{
     Budget, ErrorCode, FinishReasonView, MessageId, TurnEndReason, TurnId, TurnUsage,
 };
@@ -160,4 +160,24 @@ pub fn provider_error_mapping(error: &ProviderError) -> (TurnEndReason, Option<E
         ProviderError::Aborted => (TurnEndReason::Cancelled, None),
         _ => (TurnEndReason::Failed, error.error_code()),
     }
+}
+
+/// Whether a provider failure is transient and eligible for in-turn backoff.
+/// Authentication, quota, policy, decoding, overflow and cancellation stay terminal.
+#[must_use]
+pub fn is_retryable_provider_error(error: &ProviderError) -> bool {
+    matches!(
+        error,
+        ProviderError::StreamInterrupted
+            | ProviderError::StreamError
+            | ProviderError::ProviderTimeout
+            | ProviderError::ProviderUnavailable
+            | ProviderError::Classified {
+                failure: ProviderFailure::Connect
+                    | ProviderFailure::RateLimited
+                    | ProviderFailure::ServerError
+                    | ProviderFailure::Timeout,
+                ..
+            }
+    )
 }

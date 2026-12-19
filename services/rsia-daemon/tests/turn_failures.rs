@@ -105,6 +105,7 @@ async fn a_provider_error_before_text_writes_turn_end_with_no_message() {
         vec![ScriptedTurn::Error(ProviderError::ProviderTimeout)],
         "hello",
     )
+    .with_retry(runtime_retry(0))
     .with_notifier(recorder.clone());
 
     let outcome = fixture
@@ -950,7 +951,8 @@ async fn a_failed_turn_writes_exactly_one_turn_end_line() {
     let fixture = TurnFixture::new(
         vec![ScriptedTurn::Error(ProviderError::StreamInterrupted)],
         "hello",
-    );
+    )
+    .with_retry(runtime_retry(0));
 
     let outcome = fixture
         .run(fixture.input_message_id)
@@ -1085,7 +1087,10 @@ async fn a_failed_call_writes_the_retry_summary_before_turn_end() {
     )
     .expect("the adapter builds")
     .with_retry_override(fast_retry());
-    let fixture = TurnFixture::new(Vec::new(), "hello").with_provider(Arc::new(provider));
+    // This p220 test isolates the adapter's own exhausted retry summary.
+    let fixture = TurnFixture::new(Vec::new(), "hello")
+        .with_provider(Arc::new(provider))
+        .with_retry(runtime_retry(0));
 
     let outcome = fixture
         .run(fixture.input_message_id)
@@ -1150,7 +1155,10 @@ async fn cancelling_during_backoff_still_writes_the_summary() {
         jitter_ratio: 0.0,
         ..RetryPolicy::default()
     });
-    let fixture = TurnFixture::new(Vec::new(), "hello").with_provider(Arc::new(provider));
+    // Cancellation is exercised inside Layer 1's backoff, not a second runtime layer.
+    let fixture = TurnFixture::new(Vec::new(), "hello")
+        .with_provider(Arc::new(provider))
+        .with_retry(runtime_retry(0));
 
     let cancel = fixture.cancel.clone();
     let watched = Arc::clone(&probe);
@@ -1198,4 +1206,591 @@ async fn a_retry_summary_append_failure_does_not_fail_the_turn() {
     fixture.log.flush();
     let log = std::fs::read_to_string(fixture.log.path()).expect("the daemon log reads");
     assert!(log.contains("provider.retry append failed"));
+}
+
+fn runtime_retry(max_retries: u32) -> RetryPolicy {
+    RetryPolicy {
+        max_retries,
+        base_delay_ms: 1,
+        max_delay_ms: 1,
+        jitter_ratio: 0.0,
+        ..RetryPolicy::default()
+    }
+}
+
+async fn run_bounded(fixture: &TurnFixture) -> rsia_core::turn::TurnOutcome {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.run(fixture.input_message_id),
+    )
+    .await
+    .expect("the bounded turn must not hang")
+    .expect("provider recovery is a turn outcome, not an engine error")
+}
+
+#[tokio::test]
+async fn configured_turn_retry_defaults_and_zero_disable() {
+    let fixture = TurnFixture::new(
+        vec![
+            ScriptedTurn::Error(ProviderError::ProviderUnavailable),
+            text(&["done"]),
+        ],
+        "hello",
+    );
+    let provider = Arc::clone(&fixture.provider);
+    let outcome = run_bounded(&fixture).await;
+    assert_eq!(outcome.reason, TurnEndReason::Completed);
+    assert_eq!(provider.calls().len(), 2);
+    assert_eq!(outcome.usage.attempts, 2);
+
+    let fixture = TurnFixture::new(
+        vec![
+            ScriptedTurn::Error(ProviderError::ProviderUnavailable),
+            text(&["unused"]),
+        ],
+        "hello",
+    )
+    .with_retry(runtime_retry(0));
+    let provider = Arc::clone(&fixture.provider);
+    let outcome = run_bounded(&fixture).await;
+    assert_eq!(outcome.reason, TurnEndReason::Failed);
+    assert_eq!(outcome.error_code, Some(ErrorCode::ProviderUnavailable));
+    assert_eq!(provider.calls().len(), 1);
+    assert!(retry_payloads(&fixture.events()).is_empty());
+}
+
+#[tokio::test]
+async fn transient_errors_recover_in_the_original_turn() {
+    let errors = [
+        ProviderError::StreamInterrupted,
+        ProviderError::StreamError,
+        ProviderError::ProviderTimeout,
+        ProviderError::ProviderUnavailable,
+        ProviderError::Classified {
+            failure: rsia_extension::ProviderFailure::Connect,
+            retry_after_ms: None,
+        },
+        ProviderError::Classified {
+            failure: rsia_extension::ProviderFailure::RateLimited,
+            retry_after_ms: Some(0),
+        },
+        ProviderError::Classified {
+            failure: rsia_extension::ProviderFailure::ServerError,
+            retry_after_ms: None,
+        },
+        ProviderError::Classified {
+            failure: rsia_extension::ProviderFailure::Timeout,
+            retry_after_ms: None,
+        },
+    ];
+    for error in errors {
+        let fixture = TurnFixture::new(
+            vec![ScriptedTurn::Error(error.clone()), text(&["done"])],
+            "hello",
+        )
+        .with_retry(runtime_retry(1));
+        let provider = Arc::clone(&fixture.provider);
+        let outcome = run_bounded(&fixture).await;
+        assert_eq!(outcome.reason, TurnEndReason::Completed, "{error:?}");
+        assert_eq!(provider.calls().len(), 2, "{error:?}");
+        assert!(
+            provider
+                .calls()
+                .iter()
+                .all(|call| call.turn_id == Some(outcome.turn_id))
+        );
+        assert_eq!(retry_payloads(&fixture.events()).len(), 1);
+        assert_eq!(fixture.turn_ends(), 1);
+    }
+}
+
+#[tokio::test]
+async fn visible_output_is_never_replayed_but_reasoning_is() {
+    for chunks in [vec!["par".into()], vec![" \n".into()]] {
+        let fixture = TurnFixture::new(
+            vec![
+                ScriptedTurn::TextThenError {
+                    chunks,
+                    error: ProviderError::StreamInterrupted,
+                },
+                text(&["unused"]),
+            ],
+            "hello",
+        )
+        .with_retry(runtime_retry(3));
+        let provider = Arc::clone(&fixture.provider);
+        let outcome = run_bounded(&fixture).await;
+        assert_eq!(outcome.reason, TurnEndReason::Failed);
+        assert_eq!(provider.calls().len(), 1);
+        assert!(retry_payloads(&fixture.events()).is_empty());
+        assert_eq!(assistant_messages(&fixture.events()).len(), 1);
+    }
+    let transport = Arc::new(ScriptedTransport::new(vec![
+        ScriptedResponse::sse(200, vec![ScriptedChunk::Bytes(b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"why\"}}]}\n\ndata: {\"error\":{\"message\":\"upstream\"}}\n\n".to_vec())]),
+        success_sse("done"),
+    ]));
+    let mut config = scripted_config();
+    config.retry.stream_replays = 0;
+    let provider = Arc::new(
+        OpenAiCompatibleProvider::new(Arc::new(config), transport, Arc::new(NoDiagnostics))
+            .unwrap(),
+    );
+    let fixture = TurnFixture::new(vec![], "hello")
+        .with_provider(provider)
+        .with_retry(runtime_retry(1));
+    let outcome = run_bounded(&fixture).await;
+    assert_eq!(outcome.reason, TurnEndReason::Completed);
+    assert_eq!(assistant_messages(&fixture.events()).len(), 1);
+    assert_eq!(text_of(&assistant_messages(&fixture.events())[0]), "done");
+    assert_eq!(retry_payloads(&fixture.events()).len(), 1);
+}
+
+#[tokio::test]
+async fn retry_after_zero_retries_and_an_excessive_hint_does_not() {
+    let error = |retry_after_ms| ProviderError::Classified {
+        failure: rsia_extension::ProviderFailure::RateLimited,
+        retry_after_ms,
+    };
+    let mut policy = runtime_retry(1);
+    policy.max_retry_after_ms = 10;
+    let fixture = TurnFixture::new(
+        vec![ScriptedTurn::Error(error(Some(0))), text(&["done"])],
+        "hello",
+    )
+    .with_retry(policy.clone());
+    assert_eq!(run_bounded(&fixture).await.reason, TurnEndReason::Completed);
+    let fixture = TurnFixture::new(
+        vec![ScriptedTurn::Error(error(Some(11))), text(&["unused"])],
+        "hello",
+    )
+    .with_retry(policy);
+    let provider = Arc::clone(&fixture.provider);
+    let outcome = run_bounded(&fixture).await;
+    assert_eq!(outcome.error_code, Some(ErrorCode::ProviderUnavailable));
+    assert_eq!(provider.calls().len(), 1);
+    assert!(retry_payloads(&fixture.events()).is_empty());
+}
+
+#[tokio::test]
+async fn transient_retry_budget_exhausts_on_one_call() {
+    let fixture = TurnFixture::new(
+        (0..4)
+            .map(|_| ScriptedTurn::Error(ProviderError::ProviderUnavailable))
+            .collect(),
+        "hello",
+    )
+    .with_retry(runtime_retry(3));
+    let provider = Arc::clone(&fixture.provider);
+    let outcome = run_bounded(&fixture).await;
+    assert_eq!(outcome.error_code, Some(ErrorCode::ProviderUnavailable));
+    assert_eq!(provider.calls().len(), 4);
+    assert_eq!(retry_payloads(&fixture.events()).len(), 3);
+    assert_eq!(
+        retry_payloads(&fixture.events()).last().unwrap().attempts,
+        3
+    );
+}
+
+#[tokio::test]
+async fn successful_rounds_reset_the_single_call_retry_counter() {
+    let call = ScriptedTurn::ToolCalls(vec![ToolCall::new(
+        ToolCallId::new(),
+        rsia_extension::ToolId::new("fs_read").unwrap(),
+        serde_json::json!({}),
+    )]);
+    let fixture = TurnFixture::new(
+        vec![
+            ScriptedTurn::Error(ProviderError::StreamInterrupted),
+            call,
+            ScriptedTurn::Error(ProviderError::StreamInterrupted),
+            text(&["done"]),
+        ],
+        "hello",
+    )
+    .with_retry(runtime_retry(1));
+    let spec = rsia_core::tools::builtin_tool_specs()
+        .into_iter()
+        .find(|spec| spec.id.as_str() == "fs.read")
+        .expect("the builtin read spec exists");
+    let tooling = Arc::new(rsia_testkit::harness::EchoToolExecutor::new(
+        spec,
+        false,
+        fixture.session_id,
+        fixture.build.context.turn_id(),
+    ));
+    let fixture = fixture.with_tool_executor(tooling);
+    let provider = Arc::clone(&fixture.provider);
+    assert_eq!(run_bounded(&fixture).await.reason, TurnEndReason::Completed);
+    assert_eq!(provider.calls().len(), 4);
+    assert_eq!(retry_payloads(&fixture.events()).len(), 2);
+    assert!(
+        retry_payloads(&fixture.events())
+            .iter()
+            .all(|payload| payload.attempts == 1)
+    );
+}
+
+#[tokio::test]
+async fn retries_advance_context_without_duplicate_snapshot() {
+    let fixture = TurnFixture::new(
+        vec![
+            ScriptedTurn::Error(ProviderError::StreamInterrupted),
+            ScriptedTurn::Error(ProviderError::ProviderTimeout),
+            text(&["done"]),
+        ],
+        "hello",
+    )
+    .with_retry(runtime_retry(2));
+    let provider = Arc::clone(&fixture.provider);
+    assert_eq!(run_bounded(&fixture).await.reason, TurnEndReason::Completed);
+    let events = fixture.events();
+    let indexes = events
+        .iter()
+        .filter_map(|event| match &event.event {
+            SessionEvent::ContextBuilt {
+                model_call_index, ..
+            } => Some(*model_call_index),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(indexes, vec![0, 1, 2]);
+    assert_eq!(
+        messages(&events)
+            .iter()
+            .filter(|message| message.source.form == Some(ContextForm::Snapshot))
+            .count(),
+        1
+    );
+    assert_eq!(
+        provider.calls()[0]
+            .messages
+            .iter()
+            .map(text_of)
+            .collect::<Vec<_>>(),
+        provider.calls()[2]
+            .messages
+            .iter()
+            .map(text_of)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        retry_payloads(&events)
+            .iter()
+            .map(|payload| payload.attempts)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+}
+
+struct CancelAfterRetryAppend {
+    inner: Arc<dyn rsia_core::EventStore>,
+    abort: rsia_core::turn::AbortCell,
+}
+
+impl rsia_core::EventStore for CancelAfterRetryAppend {
+    fn append(&self, event: Event) -> Result<u64, rsia_core::StorageError> {
+        let retry = matches!(&event.event, SessionEvent::Custom { kind, .. } if kind == PROVIDER_RETRY_KIND);
+        let seq = self.inner.append(event);
+        if retry && seq.is_ok() {
+            self.abort.raise(AbortCause::UserCancel);
+        }
+        seq
+    }
+
+    fn read_from(
+        &self,
+        session: rsia_protocol::SessionId,
+        seq: u64,
+        limit: usize,
+    ) -> Result<Vec<Event>, rsia_core::StorageError> {
+        self.inner.read_from(session, seq, limit)
+    }
+}
+
+#[tokio::test]
+async fn cancellation_during_runtime_backoff_prevents_the_next_call() {
+    let mut policy = runtime_retry(1);
+    policy.base_delay_ms = 10_000;
+    policy.max_delay_ms = 10_000;
+    let fixture = TurnFixture::new(
+        vec![
+            ScriptedTurn::Error(ProviderError::ProviderUnavailable),
+            text(&["unused"]),
+        ],
+        "hello",
+    )
+    .with_retry(policy);
+    let inner = Arc::clone(&fixture.store);
+    let abort = fixture.abort.clone();
+    let fixture = fixture.with_store(Arc::new(CancelAfterRetryAppend { inner, abort }));
+    let provider = Arc::clone(&fixture.provider);
+    let outcome = run_bounded(&fixture).await;
+    assert_eq!(outcome.reason, TurnEndReason::Cancelled);
+    assert_eq!(fixture.abort.cause(), Some(AbortCause::UserCancel));
+    assert_eq!(outcome.error_code, None);
+    assert_eq!(provider.calls().len(), 1);
+    assert_eq!(retry_payloads(&fixture.events()).len(), 1);
+}
+
+#[tokio::test]
+async fn terminal_errors_never_enter_runtime_retry() {
+    for error in [
+        ProviderError::Aborted,
+        ProviderError::ProviderAuthError,
+        ProviderError::ProviderCapability,
+        ProviderError::DecodeError,
+        ProviderError::OutputCap,
+        ProviderError::InternalError,
+        ProviderError::Classified {
+            failure: rsia_extension::ProviderFailure::Auth,
+            retry_after_ms: None,
+        },
+        ProviderError::Classified {
+            failure: rsia_extension::ProviderFailure::QuotaExceeded,
+            retry_after_ms: None,
+        },
+        ProviderError::Classified {
+            failure: rsia_extension::ProviderFailure::Rejected,
+            retry_after_ms: None,
+        },
+    ] {
+        let fixture = TurnFixture::new(
+            vec![ScriptedTurn::Error(error.clone()), text(&["unused"])],
+            "hello",
+        )
+        .with_retry(runtime_retry(3));
+        let provider = Arc::clone(&fixture.provider);
+        let outcome = run_bounded(&fixture).await;
+        let expected = if error == ProviderError::Aborted {
+            TurnEndReason::Cancelled
+        } else {
+            TurnEndReason::Failed
+        };
+        assert_eq!(outcome.reason, expected, "{error:?}");
+        assert_eq!(provider.calls().len(), 1, "{error:?}");
+        assert!(retry_payloads(&fixture.events()).is_empty());
+    }
+}
+
+struct DelayedProvider {
+    inner: Arc<rsia_testkit::ScriptedProvider>,
+}
+
+impl rsia_extension::Provider for DelayedProvider {
+    fn id(&self) -> rsia_extension::ProviderId {
+        self.inner.id()
+    }
+    fn complete<'a>(
+        &'a self,
+        request: rsia_extension::CompletionRequest,
+        sink: &'a dyn rsia_extension::DeltaSink,
+        ctx: &'a rsia_extension::CallCtx<'_>,
+    ) -> rsia_extension::SeamFuture<'a, Result<rsia_extension::Completion, ProviderError>> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            self.inner.complete(request, sink, ctx).await
+        })
+    }
+    fn meters_failed_attempts(&self) -> bool {
+        self.inner.meters_failed_attempts()
+    }
+}
+
+#[tokio::test]
+async fn runtime_backoff_does_not_cross_turn_or_session_wall_limits() {
+    for session_limit in [false, true] {
+        let mut input = default_input();
+        if !session_limit {
+            input.budget_limits.wall_time_ms = 1_000;
+        }
+        let mut retry = runtime_retry(1);
+        retry.base_delay_ms = 1_000;
+        retry.max_delay_ms = 1_000;
+        let fixture = TurnFixture::new_with_input(
+            input,
+            vec![
+                ScriptedTurn::Error(ProviderError::Classified {
+                    failure: rsia_extension::ProviderFailure::ServerError,
+                    retry_after_ms: None,
+                }),
+                text(&["unused"]),
+            ],
+            "hello",
+        )
+        .with_retry(retry)
+        .with_clock(Arc::new(AdvancingClock::new(CLOCK_MILLIS, 500)));
+        let fixture = if session_limit {
+            fixture.with_session_budget(Budget {
+                wall_time_ms: 1_000,
+                ..Budget::default()
+            })
+        } else {
+            fixture
+        };
+        let provider = Arc::new(DelayedProvider {
+            inner: Arc::clone(&fixture.provider),
+        });
+        let observed = provider.clone();
+        let fixture = fixture.with_provider(provider);
+        let outcome = run_bounded(&fixture).await;
+        assert_eq!(
+            outcome.reason,
+            TurnEndReason::BudgetExceeded,
+            "session_limit={session_limit}"
+        );
+        assert_eq!(observed.inner.calls().len(), 1);
+        assert!(retry_payloads(&fixture.events()).is_empty());
+    }
+}
+
+struct EstopAfterProviderFailure {
+    inner: Arc<rsia_testkit::ScriptedProvider>,
+    abort: rsia_core::turn::AbortCell,
+}
+
+impl rsia_extension::Provider for EstopAfterProviderFailure {
+    fn id(&self) -> rsia_extension::ProviderId {
+        self.inner.id()
+    }
+
+    fn complete<'a>(
+        &'a self,
+        request: rsia_extension::CompletionRequest,
+        sink: &'a dyn rsia_extension::DeltaSink,
+        ctx: &'a rsia_extension::CallCtx<'_>,
+    ) -> rsia_extension::SeamFuture<'a, Result<rsia_extension::Completion, ProviderError>> {
+        Box::pin(async move {
+            let result = self.inner.complete(request, sink, ctx).await;
+            if result.is_err() {
+                self.abort.raise(AbortCause::Estop);
+            }
+            result
+        })
+    }
+
+    fn meters_failed_attempts(&self) -> bool {
+        self.inner.meters_failed_attempts()
+    }
+}
+
+#[tokio::test]
+async fn estop_wins_over_an_excessive_retry_after_hint() {
+    let fixture = TurnFixture::new(
+        vec![
+            ScriptedTurn::Error(ProviderError::Classified {
+                failure: rsia_extension::ProviderFailure::RateLimited,
+                retry_after_ms: Some(120_000),
+            }),
+            text(&["unused"]),
+        ],
+        "hello",
+    )
+    .with_retry(runtime_retry(3));
+    let provider = Arc::new(EstopAfterProviderFailure {
+        inner: Arc::clone(&fixture.provider),
+        abort: fixture.abort.clone(),
+    });
+    let provider_for_turn = Arc::clone(&provider);
+    let fixture = fixture.with_provider(provider_for_turn);
+    let outcome = run_bounded(&fixture).await;
+    assert_eq!(outcome.reason, TurnEndReason::Cancelled);
+    assert_eq!(fixture.abort.cause(), Some(AbortCause::Estop));
+    assert_eq!(provider.inner.calls().len(), 1);
+    assert!(retry_payloads(&fixture.events()).is_empty());
+}
+
+#[tokio::test]
+async fn runtime_retry_append_failure_does_not_fail_the_turn() {
+    let fixture = TurnFixture::new(
+        vec![
+            ScriptedTurn::Error(ProviderError::ProviderUnavailable),
+            text(&["done"]),
+        ],
+        "hello",
+    )
+    .with_retry(runtime_retry(1));
+    let store = fixture.failing(FailOn::ProviderRetry);
+    let fixture = fixture.with_store(store);
+    assert_eq!(run_bounded(&fixture).await.reason, TurnEndReason::Completed);
+    assert!(retry_payloads(&fixture.events()).is_empty());
+    fixture.log.flush();
+    let log = std::fs::read_to_string(fixture.log.path()).unwrap();
+    assert!(log.contains("provider.retry append failed"));
+}
+
+#[tokio::test]
+async fn context_overflow_retry_does_not_spend_transient_retry_budget() {
+    let mut fixture = TurnFixture::new(
+        vec![
+            text(&["earlier answer"]),
+            text(&["second earlier answer"]),
+            ScriptedTurn::Error(ProviderError::Classified {
+                failure: rsia_extension::ProviderFailure::ServerError,
+                retry_after_ms: None,
+            }),
+            ScriptedTurn::Error(ProviderError::ContextOverflow),
+            ScriptedTurn::Error(ProviderError::Classified {
+                failure: rsia_extension::ProviderFailure::ServerError,
+                retry_after_ms: None,
+            }),
+            text(&["done"]),
+        ],
+        "hello",
+    )
+    // Two transient failures fit a budget of two. The overflow must not add a third.
+    .with_retry(runtime_retry(2))
+    .with_compaction_rule_only();
+    assert_eq!(
+        fixture
+            .run(fixture.input_message_id)
+            .await
+            .expect("the seed turn closes")
+            .reason,
+        TurnEndReason::Completed
+    );
+    // A completed prior turn supplies substantive history for the real rule summary.
+    fixture.input_message_id = fixture.advance(Vec::new(), "second prior request");
+    assert_eq!(
+        fixture
+            .run(fixture.input_message_id)
+            .await
+            .expect("the second seed turn closes")
+            .reason,
+        TurnEndReason::Completed
+    );
+    fixture.input_message_id = fixture.advance(Vec::new(), "hello");
+    let turn_context = fixture.build.context.id();
+    let provider = Arc::clone(&fixture.provider);
+    let outcome = run_bounded(&fixture).await;
+    assert_eq!(outcome.reason, TurnEndReason::Completed);
+    assert_eq!(
+        provider
+            .calls()
+            .iter()
+            .filter(|call| call.turn_id == Some(fixture.build.context.turn_id()))
+            .count(),
+        4
+    );
+    let events = fixture.events();
+    let current_events = events
+        .iter()
+        .filter(|event| event.turn_context_id == Some(turn_context))
+        .cloned()
+        .collect::<Vec<_>>();
+    let retries = retry_payloads(&current_events);
+    assert_eq!(retries.len(), 2);
+    assert_eq!(
+        retries
+            .iter()
+            .map(|payload| payload.attempts)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(
+        current_events
+            .iter()
+            .filter(|event| matches!(event.event, SessionEvent::Message(ref message) if message.source.producer == "kernel:snapshot"))
+            .count(),
+        1
+    );
 }

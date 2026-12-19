@@ -8,16 +8,35 @@
 pub mod support;
 
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rsia_core::config::{Compat, ModelSpec, ProviderConfig, RetryPolicy, Timeouts};
-use rsia_core::turn::{AbortCause, EMPTY_VISIBLE_CONTINUATION, LENGTH_CONTINUATION};
-use rsia_daemon::DaemonDiagnostics;
-use rsia_extension::{FinishReason, Provider, Usage};
+use rsia_core::context::compaction::{CompactionError, Trigger, TriggerPoint};
+use rsia_core::context::turn_context::TurnContextInput;
+use rsia_core::turn::{
+    AbortCause, AbortCell, Clock, EMPTY_VISIBLE_CONTINUATION, IdSource, LENGTH_CONTINUATION,
+    TurnMeter,
+};
+use rsia_core::{EventStore, StorageError};
+use rsia_daemon::attachment::{AttachmentBlobReader, BlobAttachmentService};
+use rsia_daemon::turn::{
+    CompactionDeps, CompactionService, DaemonCompaction, DaemonLogSink, DaemonProvider,
+    DaemonSessionStore, SessionMeterService, TurnError,
+};
+use rsia_daemon::{DaemonDiagnostics, DaemonLog};
+use rsia_extension::{
+    CallCtx, CancelToken, Completion, CompletionRequest, DeltaSink, FinishReason, Provider,
+    ProviderError, ProviderId, SeamFuture, Usage,
+};
 use rsia_protocol::{
-    ContentBlock, ErrorCode, MessageRole, SessionEvent, SessionMessage, Timestamp, TurnEndReason,
+    ContentBlock, ErrorCode, MessageRole, SessionEvent, SessionId, SessionMessage, Timestamp,
+    TurnEndReason,
 };
 use rsia_provider::OpenAiCompatibleProvider;
 use rsia_provider::transport::Transport;
+use rsia_runtime::{CompactionOutcome, CompactionRequest, TurnCompaction};
+use rsia_storage::SqliteIndex;
 use rsia_testkit::sse::{ScriptedChunk, ScriptedResponse, ScriptedTransport};
 use support::sequence::{SequenceInputs, SequenceProvider, SequenceResponse};
 use support::turn_fixture::{FailOn, TurnFixture, provider_usage};
@@ -157,6 +176,10 @@ fn last_request_message(provider: &SequenceProvider) -> SessionMessage {
         .clone()
 }
 
+fn merged_prompt(base: &str, prompt: &str) -> String {
+    format!("{base}\n\n{prompt}")
+}
+
 #[tokio::test]
 async fn an_empty_length_completion_continues_with_the_empty_prompt() {
     let (fixture, provider) =
@@ -259,7 +282,7 @@ async fn a_stop_with_no_visible_text_continues_then_completes() {
 }
 
 #[tokio::test]
-async fn pending_user_input_wins_over_the_empty_prompt() {
+async fn pending_user_input_wins_without_an_empty_assistant() {
     let (fixture, provider) = sequence_fixture(vec![
         SequenceResponse {
             streamed: String::new(),
@@ -298,6 +321,29 @@ async fn pending_user_input_wins_over_the_empty_prompt() {
         "the queued input replaces the empty continuation prompt"
     );
     assert_eq!(outcome.reason, TurnEndReason::Completed);
+    let assistants = assistant_messages(&fixture);
+    assert_eq!(
+        assistants.len(),
+        1,
+        "only the queued request's answer is saved"
+    );
+    assert_eq!(message_text(&assistants[0]), "answer");
+    let roles = fixture
+        .events()
+        .into_iter()
+        .filter_map(|event| match event.event {
+            SessionEvent::Message(message)
+                if message.source.form != Some(rsia_protocol::ContextForm::Snapshot) =>
+            {
+                Some(message.role)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        roles,
+        vec![MessageRole::User, MessageRole::User, MessageRole::Assistant]
+    );
     fixture.log.flush();
     let log = std::fs::read_to_string(fixture.log.path()).expect("log readable");
     assert!(log.contains("continuations_empty=0"), "{log}");
@@ -338,15 +384,20 @@ async fn three_length_continuations_then_provider_output_incomplete() {
 }
 
 #[tokio::test]
-async fn two_empty_continuations_then_provider_empty_completion() {
-    let (fixture, provider) = sequence_fixture(vec![empty_stop(), empty_stop(), empty_stop()]);
+async fn four_empty_stops_exhaust_the_independent_continuation_budget() {
+    let (fixture, provider) =
+        sequence_fixture(vec![empty_stop(), empty_stop(), empty_stop(), empty_stop()]);
 
     let _ = fixture
         .run(fixture.input_message_id)
         .await
         .expect("the turn closes failed, not with a TurnError");
 
-    assert_eq!(provider.calls(), 3, "the third attempt exhausts the budget");
+    assert_eq!(
+        provider.calls(),
+        4,
+        "the fourth attempt exhausts the budget"
+    );
     assert_eq!(
         turn_end_status(&fixture),
         (
@@ -356,7 +407,8 @@ async fn two_empty_continuations_then_provider_empty_completion() {
     );
     fixture.log.flush();
     let log = std::fs::read_to_string(fixture.log.path()).expect("log readable");
-    assert!(log.contains("continuations_empty=2"), "{log}");
+    assert!(log.contains("continuations_empty=3"), "{log}");
+    assert!(assistant_messages(&fixture).is_empty());
 }
 
 #[tokio::test]
@@ -777,4 +829,892 @@ async fn a_dropped_call_at_the_output_cap_fails_incomplete() {
         )
     );
     assert_eq!(outcome.reason, TurnEndReason::Failed);
+}
+
+fn with_fs_read_tool(fixture: TurnFixture) -> TurnFixture {
+    let spec = rsia_core::tools::builtin_tool_specs()
+        .into_iter()
+        .find(|spec| spec.id.as_str() == "fs.read")
+        .expect("the builtin read spec exists");
+    let tooling = Arc::new(rsia_testkit::harness::EchoToolExecutor::new(
+        spec,
+        false,
+        fixture.session_id,
+        fixture.build.context.turn_id(),
+    ));
+    fixture.with_tool_executor(tooling)
+}
+
+fn empty_scripted_stop() -> rsia_testkit::ScriptedTurn {
+    rsia_testkit::ScriptedTurn::TextWithFinish {
+        chunks: Vec::new(),
+        finish_reason: FinishReason::Stop,
+        usage: Usage::default(),
+    }
+}
+
+fn read_call() -> rsia_extension::ToolCall {
+    rsia_extension::ToolCall::new(
+        rsia_protocol::ToolCallId::new(),
+        rsia_extension::ToolId::new("fs_read").expect("a valid wire tool id"),
+        serde_json::json!({ "path": "hello.txt" }),
+    )
+}
+
+#[tokio::test]
+async fn empty_continuations_do_not_spend_tool_rounds() {
+    let fixture = TurnFixture::new(
+        vec![
+            rsia_testkit::ScriptedTurn::ToolCalls(vec![read_call()]),
+            empty_scripted_stop(),
+            empty_scripted_stop(),
+            empty_scripted_stop(),
+            rsia_testkit::ScriptedTurn::Text {
+                chunks: vec!["done".into()],
+                delay: None,
+            },
+        ],
+        "hello",
+    );
+    let mut fixture = with_fs_read_tool(fixture).with_retry(RetryPolicy {
+        stream_replays: 0,
+        ..RetryPolicy::default()
+    });
+    fixture.max_tool_rounds = 2;
+    let provider = Arc::clone(&fixture.provider);
+    let outcome = fixture
+        .run(fixture.input_message_id)
+        .await
+        .expect("the turn completes");
+    assert_eq!(outcome.reason, TurnEndReason::Completed);
+    assert_eq!(provider.calls().len(), 5);
+    assert_eq!(assistant_messages(&fixture).len(), 2);
+}
+
+#[tokio::test]
+async fn empty_completion_after_a_tool_keeps_tool_then_user_order() {
+    let fixture = TurnFixture::new(
+        vec![
+            rsia_testkit::ScriptedTurn::ToolCalls(vec![read_call()]),
+            empty_scripted_stop(),
+            rsia_testkit::ScriptedTurn::Text {
+                chunks: vec!["done".into()],
+                delay: None,
+            },
+        ],
+        "hello",
+    );
+    let fixture = with_fs_read_tool(fixture).with_retry(RetryPolicy {
+        stream_replays: 0,
+        ..RetryPolicy::default()
+    });
+    let provider = Arc::clone(&fixture.provider);
+    assert_eq!(
+        fixture
+            .run(fixture.input_message_id)
+            .await
+            .expect("the turn completes")
+            .reason,
+        TurnEndReason::Completed
+    );
+    let request = &provider.calls()[2].messages;
+    let conversation = request
+        .iter()
+        .filter(|message| message.source.form != Some(rsia_protocol::ContextForm::Snapshot))
+        .collect::<Vec<_>>();
+    let last = &conversation[conversation.len() - 2..];
+    assert_eq!(
+        last.iter().map(|message| message.role).collect::<Vec<_>>(),
+        vec![MessageRole::Tool, MessageRole::User]
+    );
+    assert_eq!(message_text(last[1]), EMPTY_VISIBLE_CONTINUATION);
+    assert_eq!(assistant_messages(&fixture).len(), 2);
+}
+
+#[tokio::test]
+async fn empty_completion_merges_the_last_non_snapshot_user_request_copy() {
+    let provider = Arc::new(SequenceProvider::new(vec![
+        empty_stop(),
+        empty_stop(),
+        SequenceResponse::text("done"),
+    ]));
+    let image = ContentBlock::Image {
+        mime: "image/png".into(),
+        blob: rsia_protocol::BlobRef::parse(&"0".repeat(64)).expect("a valid blob ref"),
+    };
+    let fixture = TurnFixture::new_with_materialized_snapshot(
+        support::turn_fixture::default_input(),
+        vec![],
+        vec![
+            ContentBlock::Text {
+                text: "request".into(),
+            },
+            image,
+        ],
+    )
+    .with_provider(Arc::clone(&provider) as Arc<dyn Provider>);
+    let id = fixture.input_message_id;
+    let before = fixture
+        .events()
+        .into_iter()
+        .find_map(|event| match event.event {
+            SessionEvent::Message(message) if message.id == id => Some(message),
+            _ => None,
+        })
+        .expect("the original user is durable");
+    assert_eq!(
+        fixture
+            .run(fixture.input_message_id)
+            .await
+            .expect("the turn completes")
+            .reason,
+        TurnEndReason::Completed
+    );
+    let merged = last_request_message(&provider);
+    assert_eq!(merged.id, before.id);
+    assert_eq!(merged.role, before.role);
+    assert_eq!(merged.source, before.source);
+    assert_eq!(merged.created_at, before.created_at);
+    assert_eq!(merged.tool_call_id, before.tool_call_id);
+    assert_eq!(merged.is_error, before.is_error);
+    assert_eq!(&merged.content[1..], &before.content[1..]);
+    assert_eq!(
+        message_text(&merged),
+        merged_prompt("request", EMPTY_VISIBLE_CONTINUATION)
+    );
+    assert_eq!(
+        message_text(&last_request_message(&provider)),
+        message_text(&merged)
+    );
+    assert_eq!(
+        provider
+            .requests()
+            .iter()
+            .filter(
+                |request| message_text(request.messages.last().expect("a final message"))
+                    == message_text(&merged)
+            )
+            .count(),
+        2
+    );
+    assert!(!fixture.events().iter().any(|event| matches!(&event.event, SessionEvent::Message(message) if message_text(message).contains(EMPTY_VISIBLE_CONTINUATION))));
+    assert_eq!(assistant_messages(&fixture).len(), 1);
+}
+
+#[tokio::test]
+async fn retrying_an_injected_continuation_does_not_repeat_the_guidance() {
+    let fixture = TurnFixture::new_with_materialized_snapshot(
+        support::turn_fixture::default_input(),
+        vec![
+            empty_scripted_stop(),
+            rsia_testkit::ScriptedTurn::Error(rsia_extension::ProviderError::Classified {
+                failure: rsia_extension::ProviderFailure::ServerError,
+                retry_after_ms: None,
+            }),
+            rsia_testkit::ScriptedTurn::Text {
+                chunks: vec!["done".into()],
+                delay: None,
+            },
+        ],
+        vec![ContentBlock::Text {
+            text: "hello".into(),
+        }],
+    )
+    .with_retry(RetryPolicy {
+        max_retries: 1,
+        base_delay_ms: 1,
+        max_delay_ms: 1,
+        jitter_ratio: 0.0,
+        stream_replays: 0,
+        ..RetryPolicy::default()
+    });
+    let input_id = fixture.input_message_id;
+    let provider = Arc::clone(&fixture.provider);
+    assert_eq!(
+        fixture
+            .run(input_id)
+            .await
+            .expect("the turn recovers")
+            .reason,
+        TurnEndReason::Completed
+    );
+    let calls = provider.calls();
+    assert_eq!(calls.len(), 3);
+    let injected = calls[1].messages.last().expect("the injected User");
+    let recovered = calls[2].messages.last().expect("the recovered User");
+    assert_eq!(injected.id, input_id);
+    assert_eq!(injected, recovered);
+    assert_eq!(
+        message_text(recovered),
+        merged_prompt("hello", EMPTY_VISIBLE_CONTINUATION)
+    );
+    assert_eq!(model_call_indexes(&fixture), vec![0, 1, 2]);
+}
+
+#[tokio::test]
+async fn empty_completion_appends_a_temporary_user_after_a_snapshot() {
+    let provider = Arc::new(SequenceProvider::new(vec![
+        empty_stop(),
+        SequenceResponse::text("done"),
+    ]));
+    let snapshot = SessionMessage::new(
+        rsia_protocol::MessageId::new(),
+        MessageRole::User,
+        vec![ContentBlock::Text {
+            text: "earlier context".into(),
+        }],
+        rsia_protocol::MessageSource {
+            producer: "kernel:snapshot".into(),
+            form: Some(rsia_protocol::ContextForm::Snapshot),
+        },
+        None,
+        false,
+        Timestamp::from_millis(0),
+    )
+    .expect("a valid snapshot message");
+    let snapshot_id = snapshot.id;
+    let fixture = TurnFixture::new_with_context(
+        support::turn_fixture::default_input(),
+        vec![],
+        vec![ContentBlock::Text {
+            text: "hello".into(),
+        }],
+        vec![snapshot],
+    )
+    .with_provider(Arc::clone(&provider) as Arc<dyn Provider>);
+    assert_eq!(
+        fixture
+            .run(fixture.input_message_id)
+            .await
+            .expect("the turn completes")
+            .reason,
+        TurnEndReason::Completed
+    );
+    let last = last_request_message(&provider);
+    assert_eq!(last.role, MessageRole::User);
+    assert_eq!(last.source.form, None);
+    assert_eq!(message_text(&last), EMPTY_VISIBLE_CONTINUATION);
+    let second = &provider.requests()[1].messages;
+    let preceding = &second[second.len() - 2];
+    assert_eq!(
+        preceding.source.form,
+        Some(rsia_protocol::ContextForm::Snapshot)
+    );
+    let original = fixture
+        .events()
+        .into_iter()
+        .find_map(|event| match event.event {
+            SessionEvent::Message(message) if message.id == snapshot_id => Some(message),
+            _ => None,
+        })
+        .expect("the snapshot remains durable");
+    assert_eq!(
+        original.source.form,
+        Some(rsia_protocol::ContextForm::Snapshot)
+    );
+    assert_eq!(message_text(&original), "earlier context");
+    assert_eq!(assistant_messages(&fixture).len(), 1);
+}
+
+#[derive(Clone, Copy)]
+enum CompactionScript {
+    ProviderFailure,
+    NoSafeBoundary,
+    Delegate,
+}
+
+#[derive(Clone, Debug)]
+struct CompactionRecord {
+    trigger: Trigger,
+    trigger_point: TriggerPoint,
+    tokens_before: u64,
+    effective_total: u64,
+}
+
+struct ScriptedCompaction {
+    service: Arc<CompactionService>,
+    provider: Arc<dyn Provider>,
+    store: Arc<dyn EventStore>,
+    index: Arc<SqliteIndex>,
+    meter: Arc<TurnMeter>,
+    session_meter: Arc<SessionMeterService>,
+    abort: AbortCell,
+    clock: Arc<dyn Clock>,
+    ids: Arc<support::turn_fixture::UlidIds>,
+    log: Arc<DaemonLog>,
+    blobs: Arc<AttachmentBlobReader>,
+    script: CompactionScript,
+    records: Mutex<Vec<CompactionRecord>>,
+    outcomes: Mutex<Vec<String>>,
+}
+
+impl ScriptedCompaction {
+    fn new(fixture: &TurnFixture, provider: Arc<dyn Provider>, script: CompactionScript) -> Self {
+        Self {
+            service: Arc::clone(&fixture.compaction),
+            provider,
+            store: Arc::clone(&fixture.store),
+            index: Arc::clone(&fixture.index),
+            meter: Arc::clone(&fixture.meter),
+            session_meter: Arc::clone(&fixture.session_meter),
+            abort: fixture.abort.clone(),
+            clock: Arc::clone(&fixture.clock),
+            ids: Arc::clone(&fixture.ids),
+            log: Arc::clone(&fixture.log),
+            blobs: Arc::new(AttachmentBlobReader::new(Arc::new(
+                BlobAttachmentService::new(fixture.paths.clone()),
+            ))),
+            script,
+            records: Mutex::new(Vec::new()),
+            outcomes: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.records
+            .lock()
+            .expect("compaction records are readable")
+            .len()
+    }
+
+    fn records(&self) -> Vec<CompactionRecord> {
+        self.records
+            .lock()
+            .expect("compaction records are readable")
+            .clone()
+    }
+    fn outcomes(&self) -> Vec<String> {
+        self.outcomes
+            .lock()
+            .expect("compaction outcomes are readable")
+            .clone()
+    }
+}
+
+impl TurnCompaction for ScriptedCompaction {
+    fn threshold(&self, effective_total: u64) -> Result<Option<u64>, CompactionError> {
+        self.service
+            .policy()
+            .trigger_threshold(effective_total, effective_total)
+            .map(Some)
+    }
+
+    fn claim_overflow(&self, turn: rsia_protocol::TurnId) -> bool {
+        self.service.claim_overflow(turn)
+    }
+
+    fn finish_turn(&self, turn: rsia_protocol::TurnId) {
+        self.service.finish_turn(turn);
+    }
+
+    fn compact<'a>(
+        &'a self,
+        request: CompactionRequest<'a>,
+        sink: &'a dyn rsia_runtime::TurnEventSink,
+    ) -> SeamFuture<'a, Result<CompactionOutcome, CompactionError>> {
+        self.records
+            .lock()
+            .expect("compaction records are writable")
+            .push(CompactionRecord {
+                trigger: request.trigger,
+                trigger_point: request.trigger_point,
+                tokens_before: request.tokens_before,
+                effective_total: request.effective_total,
+            });
+        Box::pin(async move {
+            match self.script {
+                CompactionScript::ProviderFailure => Err(CompactionError::Provider),
+                CompactionScript::NoSafeBoundary => {
+                    Ok(CompactionOutcome::Skipped(CompactionError::NoSafeBoundary))
+                }
+                CompactionScript::Delegate => {
+                    let scrubber = rsia_provider::secret::SecretScrubber::new();
+                    let provider = DaemonProvider::new(self.provider.as_ref(), None);
+                    let log = DaemonLogSink::new(&self.log, &scrubber);
+                    let session = DaemonSessionStore::new(
+                        self.store.as_ref(),
+                        self.index.as_ref(),
+                        &self.log,
+                    );
+                    let inner = DaemonCompaction::new(
+                        self.service.as_ref(),
+                        &session,
+                        self.meter.as_ref(),
+                        &provider,
+                        &self.abort,
+                        self.clock.as_ref(),
+                        self.ids.as_ref(),
+                        &log,
+                        self.blobs.as_ref(),
+                    );
+                    let result = inner.compact(request, sink).await;
+                    let outcome = match &result {
+                        Ok(CompactionOutcome::Written(_)) => "written".to_owned(),
+                        Ok(CompactionOutcome::AlreadyApplied(_)) => "already_applied".to_owned(),
+                        Ok(CompactionOutcome::Skipped(error)) => format!("skipped:{error:?}"),
+                        Err(error) => format!("error:{error:?}"),
+                    };
+                    self.outcomes
+                        .lock()
+                        .expect("compaction outcomes are writable")
+                        .push(outcome);
+                    result
+                }
+            }
+        })
+    }
+}
+
+struct FailReadsAfterEmptyProvider {
+    inner: Arc<SequenceProvider>,
+    fail_reads: Arc<AtomicBool>,
+}
+
+impl Provider for FailReadsAfterEmptyProvider {
+    fn id(&self) -> ProviderId {
+        self.inner.id()
+    }
+
+    fn complete<'a>(
+        &'a self,
+        request: CompletionRequest,
+        sink: &'a dyn DeltaSink,
+        context: &'a CallCtx<'_>,
+    ) -> SeamFuture<'a, Result<Completion, ProviderError>> {
+        Box::pin(async move {
+            let result = self.inner.complete(request, sink, context).await;
+            self.fail_reads.store(true, Ordering::Release);
+            result
+        })
+    }
+}
+
+struct FailReadsStore {
+    inner: Arc<dyn EventStore>,
+    fail: Arc<AtomicBool>,
+}
+
+impl EventStore for FailReadsStore {
+    fn append(&self, event: rsia_protocol::Event) -> Result<u64, StorageError> {
+        self.inner.append(event)
+    }
+
+    fn read_from(
+        &self,
+        session: SessionId,
+        seq: u64,
+        limit: usize,
+    ) -> Result<Vec<rsia_protocol::Event>, StorageError> {
+        if self.fail.load(Ordering::Acquire) {
+            return Err(StorageError::StorageFull {
+                path: std::path::PathBuf::from("failing-empty-reload"),
+            });
+        }
+        self.inner.read_from(session, seq, limit)
+    }
+}
+
+fn current_turn_events(fixture: &TurnFixture) -> Vec<rsia_protocol::Event> {
+    let events = fixture.events();
+    let start = events
+        .iter()
+        .rposition(|event| matches!(&event.event, SessionEvent::TurnStart { turn_id, .. } if *turn_id == fixture.build.context.turn_id()))
+        .expect("the current turn starts");
+    events.into_iter().skip(start).collect()
+}
+
+fn current_turn_assistants(fixture: &TurnFixture) -> Vec<SessionMessage> {
+    current_turn_events(fixture)
+        .into_iter()
+        .filter_map(|event| match event.event {
+            SessionEvent::Message(message) if message.role == MessageRole::Assistant => {
+                Some(message)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn compaction_events(fixture: &TurnFixture) -> usize {
+    current_turn_events(fixture)
+        .iter()
+        .filter(|event| matches!(event.event, SessionEvent::Compaction { .. }))
+        .count()
+}
+
+fn compaction_ids(fixture: &TurnFixture) -> Vec<rsia_protocol::EventId> {
+    current_turn_events(fixture)
+        .iter()
+        .filter_map(|event| {
+            matches!(event.event, SessionEvent::Compaction { .. }).then_some(event.id)
+        })
+        .collect()
+}
+
+fn budget_input() -> TurnContextInput {
+    let mut input = support::turn_fixture::default_input();
+    // This catalog input cap leaves exactly 64k after the default window's slack.
+    input.model_limits.max_input_tokens = Some(65_280);
+    input
+}
+
+fn high_context_fixture(history_tokens: u64, current_input: &str) -> TurnFixture {
+    let mut fixture = TurnFixture::new_with_input(budget_input(), vec![], "hello");
+    fixture.append_message(MessageRole::User, "earlier question");
+    let chars = usize::try_from(history_tokens).expect("history padding fits") * 4;
+    fixture.append_message(MessageRole::Assistant, &"y".repeat(chars));
+    let _ = fixture.advance(vec![], current_input);
+    fixture
+        .with_context_budget_total(64_000)
+        .with_turn_budget(0)
+        .with_compaction_rule_only()
+        .with_compaction_policy(support::turn_fixture::rule_policy_with_trigger(0.8))
+}
+
+fn high_context_empty_fixture(
+    responses: Vec<SequenceResponse>,
+    below_half: bool,
+) -> (TurnFixture, Arc<SequenceProvider>) {
+    let probe = TurnFixture::new_with_input(budget_input(), vec![], "hello")
+        .with_context_budget_total(64_000);
+    let (base, total) = probe.tokens_estimate();
+    let target = if below_half {
+        total / 2 - 1
+    } else {
+        total / 2 + 64
+    };
+    let history_tokens = target.saturating_sub(base).saturating_sub(64);
+    let provider = Arc::new(SequenceProvider::new(responses));
+    let fixture = high_context_fixture(history_tokens, "hello")
+        .with_provider(Arc::clone(&provider) as Arc<dyn Provider>);
+    let (tokens, measured_total) = fixture.tokens_estimate();
+    assert_eq!(measured_total, total);
+    if below_half {
+        assert!(tokens < total / 2, "the request is below half: {tokens}");
+    } else {
+        assert!(
+            tokens >= total / 2 && tokens < total * 4 / 5,
+            "the request must be between half and the existing trigger: {tokens}"
+        );
+    }
+    assert_eq!(
+        compaction_events(&fixture),
+        0,
+        "initial events: {:?}",
+        fixture
+            .events()
+            .iter()
+            .map(|event| event.event.kind())
+            .collect::<Vec<_>>()
+    );
+    (fixture, provider)
+}
+
+#[tokio::test]
+async fn empty_completion_compacts_at_half_the_effective_window() {
+    let (fixture, provider) =
+        high_context_empty_fixture(vec![empty_stop(), SequenceResponse::text("done")], false);
+    let port = Arc::new(ScriptedCompaction::new(
+        &fixture,
+        Arc::clone(&provider) as Arc<dyn Provider>,
+        CompactionScript::Delegate,
+    ));
+    let fixture = fixture.with_compaction_port(Arc::clone(&port) as Arc<dyn TurnCompaction>);
+    let input = fixture.input_message_id;
+    assert_eq!(
+        fixture.run(input).await.expect("the turn completes").reason,
+        TurnEndReason::Completed
+    );
+    assert_eq!(provider.calls(), 2);
+    assert_eq!(port.calls(), 1);
+    let record = &port.records()[0];
+    assert!(matches!(record.trigger, Trigger::Threshold));
+    assert!(matches!(record.trigger_point, TriggerPoint::TurnBoundary));
+    assert_eq!(record.effective_total, 64_000);
+    assert!(record.tokens_before >= 32_000 && record.tokens_before < 51_200);
+    assert_eq!(
+        compaction_events(&fixture),
+        1,
+        "ids={:?} kinds={:?}",
+        compaction_ids(&fixture),
+        fixture
+            .events()
+            .iter()
+            .map(|event| event.event.kind())
+            .collect::<Vec<_>>()
+    );
+    let events = current_turn_events(&fixture);
+    let compacted = events
+        .iter()
+        .rposition(|event| matches!(event.event, SessionEvent::Compaction { .. }))
+        .expect("one compaction is durable");
+    let second_build = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| matches!(event.event, SessionEvent::ContextBuilt { .. }))
+        .nth(1)
+        .map(|(index, _)| index)
+        .expect("the second call builds after compaction");
+    assert!(compacted < second_build);
+    let assistants = current_turn_assistants(&fixture);
+    assert_eq!(assistants.len(), 1);
+    assert_eq!(message_text(&assistants[0]), "done");
+    let last = last_request_message(&provider);
+    assert_eq!(last.source.form, None);
+    assert_eq!(message_text(&last), EMPTY_VISIBLE_CONTINUATION);
+}
+
+#[tokio::test]
+async fn empty_completion_below_half_does_not_compact_for_empty_reply() {
+    let (fixture, provider) =
+        high_context_empty_fixture(vec![empty_stop(), SequenceResponse::text("done")], true);
+    let port = Arc::new(ScriptedCompaction::new(
+        &fixture,
+        Arc::clone(&provider) as Arc<dyn Provider>,
+        CompactionScript::Delegate,
+    ));
+    let fixture = fixture.with_compaction_port(Arc::clone(&port) as Arc<dyn TurnCompaction>);
+    let input = fixture.input_message_id;
+    assert_eq!(
+        fixture.run(input).await.expect("the turn completes").reason,
+        TurnEndReason::Completed
+    );
+    assert_eq!(provider.calls(), 2);
+    assert_eq!(
+        port.calls(),
+        0,
+        "records={:?} outcomes={:?}",
+        port.records(),
+        port.outcomes()
+    );
+    assert_eq!(compaction_events(&fixture), 0);
+}
+
+#[tokio::test]
+async fn empty_reply_compaction_skip_or_failure_still_continues() {
+    for script in [
+        CompactionScript::ProviderFailure,
+        CompactionScript::NoSafeBoundary,
+    ] {
+        let (fixture, provider) =
+            high_context_empty_fixture(vec![empty_stop(), SequenceResponse::text("done")], false);
+        let port = Arc::new(ScriptedCompaction::new(
+            &fixture,
+            Arc::clone(&provider) as Arc<dyn Provider>,
+            script,
+        ));
+        let fixture = fixture.with_compaction_port(Arc::clone(&port) as Arc<dyn TurnCompaction>);
+        let input = fixture.input_message_id;
+        assert_eq!(
+            fixture
+                .run(input)
+                .await
+                .expect("the turn still completes")
+                .reason,
+            TurnEndReason::Completed
+        );
+        assert_eq!(provider.calls(), 2);
+        assert_eq!(
+            compaction_events(&fixture),
+            0,
+            "ids={:?} records={:?} outcomes={:?}",
+            compaction_ids(&fixture),
+            port.records(),
+            port.outcomes()
+        );
+        assert_eq!(port.calls(), 1);
+        assert_eq!(current_turn_assistants(&fixture).len(), 1);
+        fixture.log.flush();
+        let log = std::fs::read_to_string(fixture.log.path()).expect("log readable");
+        let marker = match script {
+            CompactionScript::ProviderFailure => "compaction_failed",
+            CompactionScript::NoSafeBoundary => "compaction_skipped",
+            CompactionScript::Delegate => unreachable!(),
+        };
+        assert!(log.contains(marker), "{log}");
+    }
+}
+
+#[tokio::test]
+async fn empty_compaction_business_failures_are_attempted_only_once() {
+    for script in [
+        CompactionScript::ProviderFailure,
+        CompactionScript::NoSafeBoundary,
+    ] {
+        let (fixture, provider) = high_context_empty_fixture(
+            vec![empty_stop(), empty_stop(), SequenceResponse::text("done")],
+            false,
+        );
+        let port = Arc::new(ScriptedCompaction::new(
+            &fixture,
+            Arc::clone(&provider) as Arc<dyn Provider>,
+            script,
+        ));
+        let fixture = fixture.with_compaction_port(Arc::clone(&port) as Arc<dyn TurnCompaction>);
+        let input = fixture.input_message_id;
+        assert_eq!(
+            fixture.run(input).await.expect("the turn completes").reason,
+            TurnEndReason::Completed
+        );
+        assert_eq!(provider.calls(), 3);
+        assert_eq!(
+            port.calls(),
+            1,
+            "records={:?} outcomes={:?}",
+            port.records(),
+            port.outcomes()
+        );
+        assert_eq!(compaction_events(&fixture), 0);
+        let assistants = current_turn_assistants(&fixture);
+        assert_eq!(assistants.len(), 1);
+        assert_eq!(message_text(&assistants[0]), "done");
+    }
+}
+
+#[tokio::test]
+async fn empty_reply_compaction_runs_at_most_once_per_turn() {
+    let (fixture, provider) = high_context_empty_fixture(
+        vec![empty_stop(), empty_stop(), SequenceResponse::text("done")],
+        false,
+    );
+    let (tokens, total) = fixture.tokens_estimate();
+    assert!(tokens >= total / 2 && tokens < total);
+    let port = Arc::new(ScriptedCompaction::new(
+        &fixture,
+        Arc::clone(&provider) as Arc<dyn Provider>,
+        CompactionScript::Delegate,
+    ));
+    let fixture = fixture.with_compaction_port(Arc::clone(&port) as Arc<dyn TurnCompaction>);
+    let input = fixture.input_message_id;
+    assert_eq!(
+        fixture.run(input).await.expect("the turn completes").reason,
+        TurnEndReason::Completed
+    );
+    assert_eq!(provider.calls(), 3);
+    assert_eq!(
+        port.calls(),
+        1,
+        "records={:?} outcomes={:?} events={}",
+        port.records(),
+        port.outcomes(),
+        compaction_events(&fixture)
+    );
+    assert_eq!(
+        compaction_events(&fixture),
+        1,
+        "ids={:?} kinds={:?}",
+        compaction_ids(&fixture),
+        fixture
+            .events()
+            .iter()
+            .map(|event| event.event.kind())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(port.outcomes(), vec!["written"]);
+    let assistants = current_turn_assistants(&fixture);
+    assert_eq!(assistants.len(), 1);
+    assert_eq!(message_text(&assistants[0]), "done");
+}
+
+#[tokio::test]
+async fn empty_reply_compaction_storage_failures_are_not_swallowed() {
+    let (fixture, provider) =
+        high_context_empty_fixture(vec![empty_stop(), SequenceResponse::text("done")], false);
+    let port = Arc::new(ScriptedCompaction::new(
+        &fixture,
+        Arc::clone(&provider) as Arc<dyn Provider>,
+        CompactionScript::Delegate,
+    ));
+    let failing = fixture.failing(FailOn::Compaction);
+    let fixture = fixture
+        .with_compaction_port(Arc::clone(&port) as Arc<dyn TurnCompaction>)
+        .with_store(failing);
+    let input = fixture.input_message_id;
+    let outcome = fixture
+        .run(input)
+        .await
+        .expect("storage failure closes the turn");
+    assert_eq!(outcome.reason, TurnEndReason::Failed);
+    assert_eq!(provider.calls(), 1);
+    assert_eq!(port.calls(), 1);
+    assert_eq!(compaction_events(&fixture), 0);
+
+    let (fixture, provider) =
+        high_context_empty_fixture(vec![empty_stop(), SequenceResponse::text("done")], false);
+    let fail = Arc::new(AtomicBool::new(false));
+    let failing = Arc::new(FailReadsAfterEmptyProvider {
+        inner: Arc::clone(&provider),
+        fail_reads: Arc::clone(&fail),
+    });
+    let port = Arc::new(ScriptedCompaction::new(
+        &fixture,
+        Arc::clone(&failing) as Arc<dyn Provider>,
+        CompactionScript::Delegate,
+    ));
+    let original_store = Arc::clone(&fixture.store);
+    let fixture = fixture
+        .with_provider(failing)
+        .with_compaction_port(Arc::clone(&port) as Arc<dyn TurnCompaction>)
+        .with_store(Arc::new(FailReadsStore {
+            inner: original_store,
+            fail,
+        }));
+    let input = fixture.input_message_id;
+    assert!(matches!(
+        fixture.run(input).await,
+        Err(TurnError::Storage(_))
+    ));
+    assert_eq!(provider.calls(), 1);
+    assert_eq!(port.calls(), 0);
+}
+
+#[tokio::test]
+async fn length_continuations_still_spend_tool_rounds() {
+    let fixture = TurnFixture::new(
+        vec![
+            rsia_testkit::ScriptedTurn::ToolCalls(vec![read_call()]),
+            rsia_testkit::ScriptedTurn::TextWithFinish {
+                chunks: vec!["partial".into()],
+                finish_reason: FinishReason::Length,
+                usage: Usage::default(),
+            },
+            rsia_testkit::ScriptedTurn::Text {
+                chunks: vec!["unused".into()],
+                delay: None,
+            },
+        ],
+        "hello",
+    );
+    let mut fixture = with_fs_read_tool(fixture);
+    fixture.max_tool_rounds = 2;
+    let provider = Arc::clone(&fixture.provider);
+    let outcome = fixture
+        .run(fixture.input_message_id)
+        .await
+        .expect("the turn closes");
+    assert_eq!(outcome.reason, TurnEndReason::BudgetExceeded);
+    assert_eq!(provider.calls().len(), 2);
+    assert_eq!(assistant_messages(&fixture).len(), 2);
+}
+
+#[tokio::test]
+async fn length_with_text_still_persists_before_continuing() {
+    let (fixture, provider) = sequence_fixture(vec![
+        length_text("partial", None),
+        SequenceResponse::text("done"),
+    ]);
+    assert_eq!(
+        fixture
+            .run(fixture.input_message_id)
+            .await
+            .expect("the turn completes")
+            .reason,
+        TurnEndReason::Completed
+    );
+    assert_eq!(provider.calls(), 2);
+    let assistants = assistant_messages(&fixture);
+    assert_eq!(
+        assistants.iter().map(message_text).collect::<Vec<_>>(),
+        vec!["partial", "done"]
+    );
 }

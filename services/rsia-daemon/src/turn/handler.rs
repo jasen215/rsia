@@ -13,7 +13,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use rsia_channel::ConversationKey;
-use rsia_core::config::SecurityProfile;
+use rsia_core::config::{RetryPolicy, SecurityProfile};
 use rsia_core::domain::{SessionBinding, SessionStatus};
 use rsia_core::goal::GOAL_ROUND_PRODUCER;
 use rsia_core::permissions::{OneShotRoot, RuleValidationError};
@@ -1237,10 +1237,11 @@ impl TurnStartHandler {
                 .usage(session)
                 .exceeded(&session_budget)
                 .is_some();
-        let (resolved, tooling) = if spent {
-            (None, None)
+        let (resolved, retry, tooling) = if spent {
+            (None, RetryPolicy::default(), None)
         } else {
-            let resolved = match self.resolve_provider(&build, &scrubber, credential).await {
+            let (resolved, retry) = match self.resolve_provider(&build, &scrubber, credential).await
+            {
                 Ok(resolved) => resolved,
                 Err(error_code) => {
                     return self.failed_receipt(
@@ -1422,7 +1423,7 @@ impl TurnStartHandler {
                     );
                 }
             };
-            (Some(resolved), Some(tooling))
+            (Some(resolved), retry, Some(tooling))
         };
 
         let runtime = Arc::clone(&self.runtime);
@@ -1497,6 +1498,7 @@ impl TurnStartHandler {
                 abort: cell.as_ref(),
                 session_budget,
                 max_tool_rounds,
+                retry,
             };
             // The ports borrow the built tooling and the sinks, so the block
             // ends those borrows before the follow-up decision runs.
@@ -1617,7 +1619,7 @@ impl TurnStartHandler {
         build: &rsia_core::context::turn_context::TurnBuild,
         scrubber: &Arc<SecretScrubber>,
         prefetched: Option<CredentialHandle>,
-    ) -> Result<ResolvedProvider, ErrorCode> {
+    ) -> Result<(ResolvedProvider, RetryPolicy), ErrorCode> {
         // One lock yields the generation and the provider set built from it,
         // so a publication landing between the frozen context and this call
         // cannot pair an old context with a new provider.
@@ -1687,11 +1689,18 @@ impl TurnStartHandler {
                 CredentialState::Present(handle) => Some(handle.clone()),
                 CredentialState::NotRequired | CredentialState::Missing => None,
             };
-            return Ok(ResolvedProvider {
-                primary,
-                primary_credential,
-                slots,
-            });
+            let primary_retry = providers
+                .get(&first.candidate.provider_id)
+                .map(|snapshot| snapshot.config.retry.clone())
+                .unwrap_or_default();
+            return Ok((
+                ResolvedProvider {
+                    primary,
+                    primary_credential,
+                    slots,
+                },
+                primary_retry,
+            ));
         }
         let Some(snapshot) = providers.get(build.context.provider()) else {
             self.runtime.log.line_scrubbed(
@@ -1707,11 +1716,14 @@ impl TurnStartHandler {
         // context was built from, so this turn reuses it instead of reading
         // the secret store again.
         if let Some(credential) = prefetched {
-            return Ok(ResolvedProvider {
-                primary: Arc::clone(&snapshot.provider),
-                primary_credential: Some(credential),
-                slots: Vec::new(),
-            });
+            return Ok((
+                ResolvedProvider {
+                    primary: Arc::clone(&snapshot.provider),
+                    primary_credential: Some(credential),
+                    slots: Vec::new(),
+                },
+                snapshot.config.retry.clone(),
+            ));
         }
         // A store read runs on the blocking pool inside `resolve_credential`;
         // an OAuth bundle is refreshed there with single-flight per provider.
@@ -1723,11 +1735,14 @@ impl TurnStartHandler {
         )
         .await;
         match resolved {
-            Ok(credential) => Ok(ResolvedProvider {
-                primary: Arc::clone(&snapshot.provider),
-                primary_credential: credential,
-                slots: Vec::new(),
-            }),
+            Ok(credential) => Ok((
+                ResolvedProvider {
+                    primary: Arc::clone(&snapshot.provider),
+                    primary_credential: credential,
+                    slots: Vec::new(),
+                },
+                snapshot.config.retry.clone(),
+            )),
             Err(error) => {
                 // Only the fixed variant name or the config field reaches the
                 // log; a backend message could name the entry.

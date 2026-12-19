@@ -5,10 +5,61 @@
 use rsia_core::turn::{
     DELTA_FLUSH_BYTES, DELTA_PENDING_MAX_BYTES, MAX_STREAM_OUTPUT_BYTES, Meter,
     SNAPSHOT_CLEAR_TEXT, SnapshotDecision, SnapshotPlan, TurnMeter, finish_reason_mapping,
-    output_cap, plan_snapshot, provider_error_mapping, remaining_wall_ms, turn_usage,
+    is_retryable_provider_error, output_cap, plan_snapshot, provider_error_mapping,
+    remaining_wall_ms, turn_usage,
 };
 use rsia_extension::{FinishReason, ProviderError, ProviderFailure, Usage};
 use rsia_protocol::{Budget, ErrorCode, TurnEndReason, TurnUsage};
+
+#[test]
+fn transient_provider_errors_use_an_exhaustive_allowlist() {
+    for error in [
+        ProviderError::StreamInterrupted,
+        ProviderError::StreamError,
+        ProviderError::ProviderTimeout,
+        ProviderError::ProviderUnavailable,
+    ] {
+        assert!(is_retryable_provider_error(&error), "{error:?}");
+    }
+    for failure in [
+        ProviderFailure::Connect,
+        ProviderFailure::RateLimited,
+        ProviderFailure::ServerError,
+        ProviderFailure::Timeout,
+    ] {
+        for retry_after_ms in [None, Some(0), Some(120_000)] {
+            let error = ProviderError::Classified {
+                failure,
+                retry_after_ms,
+            };
+            assert!(is_retryable_provider_error(&error), "{error:?}");
+        }
+    }
+    for error in [
+        ProviderError::Aborted,
+        ProviderError::ProviderAuthError,
+        ProviderError::ProviderCapability,
+        ProviderError::ContextOverflow,
+        ProviderError::DecodeError,
+        ProviderError::OutputCap,
+        ProviderError::InternalError,
+    ] {
+        assert!(!is_retryable_provider_error(&error), "{error:?}");
+    }
+    for failure in [
+        ProviderFailure::Auth,
+        ProviderFailure::QuotaExceeded,
+        ProviderFailure::Rejected,
+    ] {
+        for retry_after_ms in [None, Some(0), Some(120_000)] {
+            let error = ProviderError::Classified {
+                failure,
+                retry_after_ms,
+            };
+            assert!(!is_retryable_provider_error(&error), "{error:?}");
+        }
+    }
+}
 
 #[test]
 fn output_cap_uses_the_smallest_of_two_caps() {

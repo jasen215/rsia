@@ -3,8 +3,53 @@
 
 use rsia_core::config::{
     AgentConfig, BudgetOverride, DeploymentConfig, FEATURE_59_BUDGET_FIELDS, MaxTokensField,
-    ModelBinding, PromptUpdate, ProviderConfig, ReasoningConfig, ReasoningEffort, WorkspaceMode,
+    ModelBinding, PromptUpdate, ProviderConfig, ReasoningConfig, ReasoningEffort, RetryPolicy,
+    WorkspaceMode,
 };
+use std::time::Duration;
+
+#[test]
+fn shared_backoff_matches_the_existing_retry_formula() {
+    let policy = RetryPolicy {
+        base_delay_ms: 500,
+        max_delay_ms: 30_000,
+        jitter_ratio: 0.5,
+        ..RetryPolicy::default()
+    };
+    for (attempt, unit, expected_ms) in [
+        (0, 0.0, 250),
+        (0, 1.0, 750),
+        (1, 0.5, 1_000),
+        (20, 0.5, 30_000),
+        (20, -1.0, 15_000),
+        (20, 2.0, 45_000),
+    ] {
+        assert_eq!(
+            policy.backoff_delay(attempt, unit),
+            Duration::from_millis(expected_ms),
+            "attempt={attempt} unit={unit}"
+        );
+    }
+    let extreme = RetryPolicy {
+        base_delay_ms: u64::MAX,
+        max_delay_ms: 30_000,
+        ..RetryPolicy::default()
+    };
+    assert_eq!(
+        extreme.backoff_delay(u32::MAX, 0.5),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        RetryPolicy {
+            max_delay_ms: 0,
+            ..RetryPolicy::default()
+        }
+        .backoff_delay(0, 0.5),
+        Duration::ZERO
+    );
+    assert!(RetryPolicy::jitter_unit() >= 0.0);
+    assert!(RetryPolicy::jitter_unit() < 1.0);
+}
 
 #[test]
 fn an_agent_config_defaults_to_an_empty_name_and_follow_mode() {

@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use crate::diagnostics::{DiagnosticEvent, DiagnosticOutcome, ProviderDiagnostics};
 use crate::request::RequestShape;
 use crate::retry::{
-    backoff_delay, is_retryable_status, jitter_unit, parse_retry_after, provider_error_for_status,
+    is_retryable_status, jitter_unit, parse_retry_after, provider_error_for_status,
 };
 use crate::transport::{ByteStream, HttpRequest, HttpResponse, Transport};
 
@@ -342,7 +342,7 @@ async fn sleep_before_retry(
     retry_after: Option<Duration>,
     on_wait: impl FnOnce(),
 ) -> Result<bool, ProviderError> {
-    let delay = retry_after.unwrap_or_else(|| backoff_delay(policy, attempt, jitter_unit()));
+    let delay = retry_after.unwrap_or_else(|| policy.backoff_delay(attempt, jitter_unit()));
     let wake = Instant::now() + delay;
     if wake >= total {
         return Ok(false);

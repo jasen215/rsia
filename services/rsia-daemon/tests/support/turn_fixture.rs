@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use rsia_core::config::PromptUpdate;
+use rsia_core::config::{PromptUpdate, RetryPolicy};
 use rsia_core::context::blob_of;
 use rsia_core::context::budget::ContextBudget;
 use rsia_core::context::compaction::{CompactionPolicy, SummarizerKind};
@@ -59,7 +59,7 @@ use rsia_protocol::{
     MessageSource, PresetId, PromptMode, PromptRole, SandboxMode, SessionEvent, SessionId,
     SessionMessage, Timestamp, TurnContextId, TurnId, WorkspaceId,
 };
-use rsia_runtime::{TurnEventSink, TurnInputs};
+use rsia_runtime::{TurnCompaction, TurnEventSink, TurnInputs, TurnToolExecutor};
 use rsia_storage::paths::{Overrides, Platform, PlatformEnv, resolve_with};
 use rsia_storage::registry::RegistryService;
 use rsia_storage::registry::builtin_preset_id;
@@ -649,6 +649,10 @@ pub struct TurnFixture {
     pub session_budget: Budget,
     /// The most tool batches this turn may execute; zero means no limit.
     pub max_tool_rounds: u32,
+    /// The policy the runtime receives; provider overrides may use their own.
+    retry: RetryPolicy,
+    tooling: Option<Arc<dyn TurnToolExecutor>>,
+    compaction_port: Option<Arc<dyn TurnCompaction>>,
     /// The turn's time source.
     pub clock: Arc<dyn Clock>,
     /// The identifier source.
@@ -684,6 +688,11 @@ pub struct TurnFixture {
     pub write_authorizations: Arc<WriteAuthorizationService>,
 }
 
+enum ContextSeed {
+    Messages(Vec<SessionMessage>),
+    MaterializeKernelSnapshot,
+}
+
 impl TurnFixture {
     /// A fixture with the default frozen inputs.
     pub fn new(turns: Vec<ScriptedTurn>, history_text: &str) -> Self {
@@ -695,6 +704,52 @@ impl TurnFixture {
         input: TurnContextInput,
         turns: Vec<ScriptedTurn>,
         history_text: &str,
+    ) -> Self {
+        Self::new_with_context(
+            input,
+            turns,
+            vec![ContentBlock::Text {
+                text: history_text.to_owned(),
+            }],
+            Vec::new(),
+        )
+    }
+
+    /// Start a turn with current-input blocks and context seeded before turn.start.
+    pub fn new_with_context(
+        input: TurnContextInput,
+        turns: Vec<ScriptedTurn>,
+        content: Vec<ContentBlock>,
+        context_messages: Vec<SessionMessage>,
+    ) -> Self {
+        Self::new_with_seed(
+            input,
+            turns,
+            content,
+            ContextSeed::Messages(context_messages),
+        )
+    }
+
+    /// Materialize the kernel snapshot before the current User is seeded.
+    #[must_use]
+    pub fn new_with_materialized_snapshot(
+        input: TurnContextInput,
+        turns: Vec<ScriptedTurn>,
+        content: Vec<ContentBlock>,
+    ) -> Self {
+        Self::new_with_seed(
+            input,
+            turns,
+            content,
+            ContextSeed::MaterializeKernelSnapshot,
+        )
+    }
+
+    fn new_with_seed(
+        input: TurnContextInput,
+        turns: Vec<ScriptedTurn>,
+        content: Vec<ContentBlock>,
+        context_seed: ContextSeed,
     ) -> Self {
         let temp = Arc::new(TempDataDir::new("rsia-turn-"));
         let sessions = temp.root().join("sessions");
@@ -790,10 +845,38 @@ impl TurnFixture {
             invalidator,
             paths,
             blob_reader,
+            retry: RetryPolicy::default(),
+            tooling: None,
+            compaction_port: None,
             inputs: Arc::new(rsia_runtime::NoTurnInputs),
             write_authorizations,
         };
-        fixture.seed_turn(history_text);
+        let context_messages = match context_seed {
+            ContextSeed::Messages(messages) => messages,
+            ContextSeed::MaterializeKernelSnapshot => {
+                let rendered = fixture
+                    .build
+                    .render_candidates()
+                    .expect("the initial snapshot renders");
+                let snapshot = rsia_runtime::request::snapshot_message(
+                    fixture.ids.message_id(),
+                    &rendered.snapshot,
+                    fixture.clock.now(),
+                )
+                .expect("the snapshot message is valid");
+                let mut journal = TurnJournal::load_after(
+                    fixture.writer.as_ref(),
+                    fixture.session_id,
+                    Some(fixture.build.context.id()),
+                )
+                .expect("the fixture locates the log tail");
+                journal
+                    .append(SessionEvent::Message(snapshot))
+                    .expect("the fixture seeds the snapshot before current input");
+                Vec::new()
+            }
+        };
+        fixture.seed_turn(content, context_messages);
         fixture
     }
 
@@ -1188,7 +1271,27 @@ impl TurnFixture {
         self
     }
 
-    /// Replace the time source.
+    /// Override only the Turn runtime's transient retry policy.
+    #[must_use]
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    /// Replace the compaction port used by this fixture's runtime.
+    #[must_use]
+    pub fn with_compaction_port(mut self, port: Arc<dyn TurnCompaction>) -> Self {
+        self.compaction_port = Some(port);
+        self
+    }
+
+    /// Supply a test-only runtime tool executor; default fixtures have no tools.
+    #[must_use]
+    pub fn with_tool_executor(mut self, tooling: Arc<dyn TurnToolExecutor>) -> Self {
+        self.tooling = Some(tooling);
+        self
+    }
+
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.writer = Arc::new(SessionEventWriter::new(
@@ -1278,10 +1381,12 @@ impl TurnFixture {
             abort: &self.abort,
             session_budget: self.session_budget,
             max_tool_rounds: self.max_tool_rounds,
+            retry: self.retry.clone(),
         };
+        let compaction_port = self.compaction_port.as_deref().unwrap_or(&compaction);
         let ports = TurnPorts {
             provider: &provider,
-            tooling: None,
+            tooling: self.tooling.as_deref(),
             events: &events,
             notices: &notices,
             session: &session,
@@ -1290,7 +1395,7 @@ impl TurnFixture {
             clock: self.clock.as_ref(),
             ids: self.ids.as_ref(),
             log: &log,
-            compaction: &compaction,
+            compaction: compaction_port,
             blobs: self.blob_reader.as_ref(),
             inputs: self.inputs.as_ref(),
         };
@@ -1365,12 +1470,17 @@ impl TurnFixture {
             without_snapshot_channel(build)
         };
         self.input = input;
-        self.seed_turn(instructions);
+        self.seed_turn(
+            vec![ContentBlock::Text {
+                text: instructions.to_owned(),
+            }],
+            Vec::new(),
+        );
         self.input_message_id
     }
 
-    /// Append the user message and the `turn.start` of the current build.
-    fn seed_turn(&mut self, text: &str) {
+    /// Seed the input and caller-selected context before the turn opens.
+    fn seed_turn(&mut self, content: Vec<ContentBlock>, context_messages: Vec<SessionMessage>) {
         self.input_message_id = MessageId::new();
         let mut journal = TurnJournal::load_after(
             self.writer.as_ref(),
@@ -1381,9 +1491,7 @@ impl TurnFixture {
         let message = SessionMessage::new(
             self.input_message_id,
             MessageRole::User,
-            vec![ContentBlock::Text {
-                text: text.to_owned(),
-            }],
+            content,
             MessageSource {
                 producer: "cli".into(),
                 form: None,
@@ -1396,6 +1504,11 @@ impl TurnFixture {
         journal
             .append(SessionEvent::Message(message))
             .expect("the fixture appends the user message");
+        for message in context_messages {
+            journal
+                .append(SessionEvent::Message(message))
+                .expect("the fixture appends context before turn.start");
+        }
         journal
             .append(SessionEvent::TurnStart {
                 turn_id: self.build.context.turn_id(),

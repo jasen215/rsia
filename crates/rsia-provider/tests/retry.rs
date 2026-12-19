@@ -119,16 +119,16 @@ fn the_status_table_is_the_spec_table() {
 }
 
 #[test]
-fn only_transport_stream_failures_are_replayable() {
+fn transport_failures_and_stream_errors_are_replayable() {
     for error in [
         ProviderError::StreamInterrupted,
         ProviderError::ProviderTimeout,
+        ProviderError::StreamError,
     ] {
         assert!(replayable_stream_failure(&error), "{error:?}");
     }
     for error in [
         ProviderError::DecodeError,
-        ProviderError::StreamError,
         ProviderError::OutputCap,
         ProviderError::Aborted,
         ProviderError::Classified {
@@ -137,6 +137,24 @@ fn only_transport_stream_failures_are_replayable() {
         },
     ] {
         assert!(!replayable_stream_failure(&error), "{error:?}");
+    }
+}
+
+#[test]
+fn provider_backoff_delegates_to_the_shared_policy() {
+    let mut policy = policy();
+    for (base, max, jitter) in [(500, 30_000, 0.5), (100, 250, 0.0), (10, 1_000, 1.0)] {
+        policy.base_delay_ms = base;
+        policy.max_delay_ms = max;
+        policy.jitter_ratio = jitter;
+        for attempt in [0, 1, 20, u32::MAX] {
+            for unit in [0.0, 0.5, 1.0] {
+                assert_eq!(
+                    backoff_delay(&policy, attempt, unit),
+                    policy.backoff_delay(attempt, unit)
+                );
+            }
+        }
     }
 }
 
