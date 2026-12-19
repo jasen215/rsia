@@ -12,6 +12,7 @@ use rsia_protocol::ToolCallId;
 use serde::Serialize;
 
 use crate::domain::WorkspaceRoot;
+use crate::sandbox::classify::denied_path_hint;
 use crate::tools::output::{effective_max_bytes, process};
 
 use super::audit::{
@@ -79,6 +80,9 @@ to bypass the sandbox.";
 /// never a target.
 pub const ESCALATE_GUIDANCE: &str = "To retry with the narrowest wider access, resend this exact \
 command with escalate {\"root\": \"<abs path>\", \"access\": \"read|write\"}; otherwise stop and explain.";
+
+/// The stderr-derived path is a diagnostic hint, not verified authorization.
+pub(crate) const DENIED_PATH_HINT_PREFIX: &str = "Suspected denied path from stderr (unverified): ";
 
 /// The successful outcome rendered to the model.
 #[derive(Debug, Clone, Serialize)]
@@ -318,6 +322,14 @@ pub fn execute_shell<'a>(
             Err(error) => return Ok(error.into_tool_result(call_id)),
         };
 
+        let path_hint = if capture.denied
+            && bounded(&policy.capabilities)
+            && capture.denial_reason != Some(super::exec::DenialReason::ProxyDenied)
+        {
+            denied_path_hint(&capture.stderr.tail)
+        } else {
+            None
+        };
         let merged = merge_captures(capture.stdout, capture.stderr);
         let limits = OutputLimits {
             max_bytes: effective_max_bytes(SHELL_MAX_OUTPUT_BYTES, ctx.limits.max_output_bytes),
@@ -350,7 +362,15 @@ pub fn execute_shell<'a>(
                 if bounded(&policy.capabilities)
                     && capture.denial_reason != Some(super::exec::DenialReason::ProxyDenied)
                 {
-                    format!("{base} {ESCALATE_GUIDANCE}")
+                    let hint = path_hint
+                        .as_ref()
+                        .map(|path| format!("{DENIED_PATH_HINT_PREFIX}{path}"));
+                    let mut parts = vec![base.as_str()];
+                    if let Some(hint) = hint.as_deref() {
+                        parts.push(hint);
+                    }
+                    parts.push(ESCALATE_GUIDANCE);
+                    parts.join(" ")
                 } else {
                     base
                 }
