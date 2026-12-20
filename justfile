@@ -167,9 +167,12 @@ release version *args:
     RELEASE_VER="${ver}" perl -pi -e \
       'if (!$done && /^version = "/) { s/^version = "[^"]*"/version = "$ENV{RELEASE_VER}"/; $done = 1 }' \
       Cargo.toml
-    if [ -n "$(git status --porcelain -- Cargo.toml)" ]; then
-      git add Cargo.toml
-      git commit -m "chore: release v${ver}"
+    # msrv and windows-build run with --locked, so the workspace package versions
+    # in Cargo.lock must move with Cargo.toml.
+    cargo update --workspace
+    if [ -n "$(git status --porcelain -- Cargo.toml Cargo.lock)" ]; then
+      git add Cargo.toml Cargo.lock
+      git commit -m "chore(workspace): release v${ver}"
     else
       echo "Cargo.toml already stamped for ${ver}"
     fi
