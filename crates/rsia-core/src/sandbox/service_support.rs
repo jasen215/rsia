@@ -168,9 +168,59 @@ impl CandidateBuilder for SelfTestPassBuilder {
     }
 }
 
+/// A builder that records every ruleset it is handed and can fail on demand.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct SpyBuilder {
+    calls: std::sync::atomic::AtomicUsize,
+    fail: std::sync::atomic::AtomicBool,
+    writes: std::sync::Mutex<Vec<Vec<PathBuf>>>,
+}
+
+#[cfg(test)]
+impl SpyBuilder {
+    pub(super) fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(super) fn set_fail(&self, fail: bool) {
+        self.fail.store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) fn writes(&self) -> Vec<Vec<PathBuf>> {
+        self.writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+#[cfg(test)]
+impl CandidateBuilder for SpyBuilder {
+    fn build(
+        &self,
+        _backend: SandboxBackend,
+        ruleset: &RuleSet,
+        _config: &SandboxConfig,
+    ) -> Result<Arc<dyn Sandbox>, RejectReason> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(ruleset.write.clone());
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(RejectReason {
+                code: "spy_rejected",
+                detail: "injected builder failure".to_owned(),
+            });
+        }
+        Ok(Arc::new(SelfTestPassSandbox))
+    }
+}
+
 /// A sandbox that passes the self-test (including the spec 139 egress leg)
 /// without isolating anything.
-struct SelfTestPassSandbox;
+pub(super) struct SelfTestPassSandbox;
 
 impl Sandbox for SelfTestPassSandbox {
     fn execute(

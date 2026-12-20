@@ -5,6 +5,7 @@ use std::sync::Arc;
 use rsia_core::domain::WorkspaceRoot;
 use rsia_core::permissions::ExternalRoot;
 use rsia_core::sandbox::proxy::SessionProxy;
+use rsia_core::sandbox::writable::EffectiveWritableRoots;
 use rsia_core::sandbox::{
     HandleProtected, SandboxAuditSink, SandboxService, SandboxSession, diagnose,
 };
@@ -38,6 +39,7 @@ impl SandboxRebinder for DaemonSandboxRebinder {
         &'a self,
         workspace_roots: &'a [WorkspaceRoot],
         external: &'a [ExternalRoot],
+        writable: &'a EffectiveWritableRoots,
     ) -> SeamFuture<'a, Result<Option<Arc<dyn CommandExecutor>>, ShellError>> {
         Box::pin(async move {
             let Some(session) = &self.session else {
@@ -45,12 +47,13 @@ impl SandboxRebinder for DaemonSandboxRebinder {
                     diagnosis: diagnose(None, self.service.config(), self.mode),
                 });
             };
-            let rebound = match self.service.rebind_with_protected(
+            let rebound = match self.service.rebind_with_writable(
                 session,
                 workspace_roots,
                 external,
                 self.mode,
                 self.protected.clone(),
+                writable,
             ) {
                 Ok(rebound) => rebound,
                 Err(error) => {

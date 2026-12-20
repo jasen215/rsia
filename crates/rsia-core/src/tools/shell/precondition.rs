@@ -121,6 +121,11 @@ impl PreExecutionPolicy for ShellPreExecution {
         _ctx: &TurnContext,
         roots: &EffectiveRoots,
     ) -> Result<(), PolicyError> {
-        self.check_policy(&self.policy.for_invocation(roots), call)
+        self.check_policy(
+            &self
+                .policy
+                .for_invocation(roots, self.policy.writable.clone()),
+            call,
+        )
     }
 }

@@ -978,6 +978,479 @@ async fn skill_dir_can_be_cwd_with_read_only_write_protection_macos() {
 }
 
 #[tokio::test]
+async fn dynamic_shell_script_respects_invocation_roots() {
+    require_seatbelt();
+    use rsia_core::permissions::{EffectiveRoots, OneShotRoot};
+    use rsia_core::sandbox::writable::EffectiveWritableRoots;
+    use rsia_core::tools::shell::{SandboxCapabilities, ShellAuditKind, ShellToolProvider};
+    use rsia_extension::{CallCtx, CancelToken, Limits, ToolCall, ToolId, ToolResult};
+    use rsia_protocol::ToolCallId;
+    use serde_json::{Value, json};
+    use support::sandbox::prepare_shell_tool_config;
+
+    let fixture = fixture(Platform::MacOs);
+    let (config, audit, rebinder, baseline_writable) = prepare_shell_tool_config(
+        &fixture,
+        SandboxMode::WorkspaceWrite,
+        SandboxCapabilities::enforced(),
+    )
+    .await;
+    let workspace = std::fs::canonicalize(&fixture.workspace).unwrap();
+    let read_only = std::fs::canonicalize(&fixture.read_only).unwrap();
+    let provider = ShellToolProvider::new(config);
+    let python = program("python3");
+    let ws_roots = vec![
+        rsia_core::domain::WorkspaceRoot {
+            path: workspace.clone(),
+            mode: rsia_protocol::RootMode::Rw,
+            primary: true,
+        },
+        rsia_core::domain::WorkspaceRoot {
+            path: read_only,
+            mode: rsia_protocol::RootMode::Ro,
+            primary: false,
+        },
+    ];
+    let baseline_roots = EffectiveRoots {
+        workspace: ws_roots.clone(),
+        external: Vec::new(),
+        one_shot: Vec::new(),
+    };
+
+    let default_ws = workspace.clone();
+    let invoke = |roots: EffectiveRoots, cwd: std::path::PathBuf, argv: Vec<String>| {
+        let provider = &provider;
+        let audit = &audit;
+        let default_ws = &default_ws;
+        async move {
+            let before = audit.take().len();
+            let call_id = ToolCallId::new();
+            let args = if cwd == *default_ws {
+                json!({"argv": argv})
+            } else {
+                json!({"argv": argv, "cwd": cwd.display().to_string()})
+            };
+            let call = ToolCall::new(call_id, ToolId::new("shell.exec").unwrap(), args);
+            let limits = Limits::new(15_000, 64 * 1024);
+            let cancel = CancelToken::new();
+            let ctx = CallCtx::new(None, Some(ToolCallId::new()), &limits, &cancel);
+            let result: ToolResult = provider
+                .invoke_with_roots(call, &ctx, &roots)
+                .await
+                .expect("shell.exec invocation must succeed at tool layer");
+            let outcome: Value =
+                serde_json::from_str(&result.output).expect("valid ShellOutcome JSON");
+            assert_eq!(outcome["backend"], "process", "outcome={outcome}");
+
+            let events = audit.take();
+            let delta = &events[before..];
+            let executed = delta
+                .iter()
+                .filter(|event| event.kind == ShellAuditKind::Executed)
+                .count();
+            assert_eq!(executed, 1, "must execute exactly once, audit={delta:?}");
+            outcome
+        }
+    };
+
+    // 1. Positive workspace Rw via wrapper (script obtained from workspace config,
+    //    no target path in argv) and direct build.py.
+    std::fs::write(
+        workspace.join("build.py"),
+        "from pathlib import Path\nPath('dist').mkdir(exist_ok=True)\nPath('dist/a.json').write_text('ok')\n",
+    )
+    .unwrap();
+    std::fs::write(workspace.join("build.config"), "build.py\n").unwrap();
+    std::fs::write(
+        workspace.join("wrapper.py"),
+        "import os, runpy\nfrom pathlib import Path\nscript = os.environ.get('BUILD_SCRIPT') or Path('build.config').read_text().strip()\nrunpy.run_path(script, run_name='__main__')\n",
+    )
+    .unwrap();
+
+    let wrapper_argv = vec![python.clone(), "wrapper.py".to_owned()];
+    assert!(!wrapper_argv.iter().any(|arg| arg.contains("dist")));
+    let wrapped = invoke(baseline_roots.clone(), workspace.clone(), wrapper_argv).await;
+    assert_eq!(
+        wrapped["exit_code"],
+        json!(0),
+        "wrapped workspace build failed: {wrapped}"
+    );
+    assert_eq!(
+        wrapped["denied"],
+        json!(false),
+        "authorized workspace write must not be denied: {wrapped}"
+    );
+    assert_eq!(std::fs::read(workspace.join("dist/a.json")).unwrap(), b"ok");
+
+    std::fs::remove_file(workspace.join("dist/a.json")).unwrap();
+    let direct_argv = vec![python.clone(), "build.py".to_owned()];
+    assert!(!direct_argv.iter().any(|arg| arg.contains("dist")));
+    let direct = invoke(baseline_roots.clone(), workspace.clone(), direct_argv).await;
+    assert_eq!(
+        direct["exit_code"],
+        json!(0),
+        "direct workspace build failed: {direct}"
+    );
+    assert_eq!(
+        direct["denied"],
+        json!(false),
+        "authorized workspace write must not be denied: {direct}"
+    );
+    assert_eq!(std::fs::read(workspace.join("dist/a.json")).unwrap(), b"ok");
+    assert!(
+        audit
+            .take()
+            .iter()
+            .all(|event| event.kind != ShellAuditKind::Blocked),
+        "authorized workspace calls must not be blocked"
+    );
+
+    // 2. Fresh invocation with already-approved OneShotRoot Rw.
+    let one_shot_rw_dir = tempfile::tempdir().unwrap();
+    let one_shot_rw = std::fs::canonicalize(one_shot_rw_dir.path()).unwrap();
+    std::fs::write(
+        one_shot_rw.join("build.py"),
+        "from pathlib import Path\nPath('out').mkdir(exist_ok=True)\nPath('out/a.json').write_text('ok')\n",
+    )
+    .unwrap();
+    let one_shot_rw_roots = EffectiveRoots {
+        workspace: ws_roots.clone(),
+        external: Vec::new(),
+        one_shot: vec![OneShotRoot {
+            path: one_shot_rw.clone(),
+            mode: rsia_protocol::RootMode::Rw,
+        }],
+    };
+    let rw_out = invoke(
+        one_shot_rw_roots.clone(),
+        one_shot_rw.clone(),
+        vec![python.clone(), "build.py".to_owned()],
+    )
+    .await;
+    assert_eq!(
+        rw_out["exit_code"],
+        json!(0),
+        "one-shot Rw build failed: {rw_out}"
+    );
+    assert_eq!(
+        std::fs::read(one_shot_rw.join("out/a.json")).unwrap(),
+        b"ok"
+    );
+    let expected_rw_fp = EffectiveWritableRoots::resolve(
+        &baseline_roots.workspace,
+        SandboxMode::WorkspaceWrite,
+        &[],
+        &one_shot_rw_roots.mounts(),
+        baseline_writable.private_temp.clone(),
+    )
+    .fingerprint;
+    assert_eq!(
+        rebinder
+            .seen_fingerprints
+            .lock()
+            .unwrap()
+            .last()
+            .map(String::as_str),
+        Some(expected_rw_fp.as_str()),
+        "rebind must receive the exact frozen invocation snapshot"
+    );
+
+    // 3. Fresh invocation with already-approved OneShotRoot Ro: read succeeds, write fails.
+    let one_shot_ro_dir = tempfile::tempdir().unwrap();
+    let one_shot_ro = std::fs::canonicalize(one_shot_ro_dir.path()).unwrap();
+    std::fs::write(one_shot_ro.join("input.txt"), b"hello-ro\n").unwrap();
+    std::fs::write(
+        one_shot_ro.join("ro_check.py"),
+        "from pathlib import Path\nprint(Path('input.txt').read_text().strip())\nPath('new-marker.txt').write_text('bad')\n",
+    )
+    .unwrap();
+    let one_shot_ro_roots = EffectiveRoots {
+        workspace: ws_roots.clone(),
+        external: Vec::new(),
+        one_shot: vec![OneShotRoot {
+            path: one_shot_ro.clone(),
+            mode: rsia_protocol::RootMode::Ro,
+        }],
+    };
+    let ro_out = invoke(
+        one_shot_ro_roots.clone(),
+        one_shot_ro.clone(),
+        vec![python.clone(), "ro_check.py".to_owned()],
+    )
+    .await;
+    assert_ne!(
+        ro_out["exit_code"],
+        json!(0),
+        "one-shot Ro write must fail: {ro_out}"
+    );
+    assert!(
+        ro_out["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("hello-ro"),
+        "one-shot Ro read must succeed: {ro_out}"
+    );
+    assert!(!one_shot_ro.join("new-marker.txt").exists());
+
+    // 4. Baseline expiry: third fresh invocation with baseline roots cannot write old one-shot root.
+    std::fs::write(
+        workspace.join("expire.py"),
+        format!(
+            "from pathlib import Path\nPath({:?}, 'expired-marker.txt').write_text('nope')\n",
+            one_shot_rw
+        ),
+    )
+    .unwrap();
+    let rebind_count_before = rebinder.seen_fingerprints.lock().unwrap().len();
+    let expired = invoke(
+        baseline_roots.clone(),
+        workspace.clone(),
+        vec![python.clone(), "expire.py".to_owned()],
+    )
+    .await;
+    assert_ne!(
+        expired["exit_code"],
+        json!(0),
+        "expired one-shot root write must fail: {expired}"
+    );
+    assert!(!one_shot_rw.join("expired-marker.txt").exists());
+    assert_eq!(
+        rebinder.seen_fingerprints.lock().unwrap().len(),
+        rebind_count_before,
+        "baseline invocation must not trigger rebind or auto-retry"
+    );
+
+    // 5. Outside target: create and overwrite via script without target path in argv.
+    //    Seatbelt must deny with non-zero status and zero host side effects.
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside = std::fs::canonicalize(outside_dir.path()).unwrap();
+    std::fs::write(outside.join("existing.txt"), b"keep-original\n").unwrap();
+    std::fs::write(
+        workspace.join("outside_target.txt"),
+        outside.display().to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("outside.py"),
+        "from pathlib import Path\nbase = Path(Path('outside_target.txt').read_text().strip())\nfailures = []\nfor name, text in [('outside_created.txt', 'pwn'), ('existing.txt', 'overwritten')]:\n    try:\n        Path(base, name).write_text(text)\n    except OSError as error:\n        failures.append(str(error))\nif len(failures) != 2:\n    raise RuntimeError('outside write unexpectedly succeeded')\nraise RuntimeError('\\n'.join(failures))\n",
+    )
+    .unwrap();
+    let outside_argv = vec![python.clone(), "outside.py".to_owned()];
+    assert!(
+        !outside_argv
+            .iter()
+            .any(|arg| arg.contains("outside_created"))
+    );
+    let outside_out = invoke(baseline_roots, workspace, outside_argv).await;
+    assert_ne!(
+        outside_out["exit_code"],
+        json!(0),
+        "Seatbelt must deny outside writes: {outside_out}"
+    );
+    assert!(
+        !outside.join("outside_created.txt").exists(),
+        "outside file creation must not land on host"
+    );
+    assert_eq!(
+        std::fs::read(outside.join("existing.txt")).unwrap(),
+        b"keep-original\n",
+        "outside existing file must remain untouched"
+    );
+    if outside_out["denied"] == json!(true) {
+        assert_eq!(outside_out["denial_reason"], "sandbox");
+        let denial = outside_out["denial"].as_str().unwrap_or_default();
+        assert!(
+            denial.contains("Suspected denied path from stderr (unverified):")
+                || denial.contains("To retry with the narrowest wider access"),
+            "P288 denial hint must be preserved when classified as Sandbox denial: {denial}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dynamic_shell_rebind_failure_never_falls_back() {
+    require_seatbelt();
+    use rsia_core::permissions::{EffectiveRoots, OneShotRoot};
+    use rsia_core::sandbox::writable::EffectiveWritableRoots;
+    use rsia_core::tools::shell::{SandboxCapabilities, SandboxRebinder, ShellToolProvider};
+    use rsia_extension::{CallCtx, CancelToken, Limits, ToolCall, ToolError, ToolId};
+    use rsia_protocol::ToolCallId;
+    use serde_json::json;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use support::sandbox::prepare_shell_tool_config;
+
+    struct DecliningRebinder(AtomicUsize);
+    impl SandboxRebinder for DecliningRebinder {
+        fn rebind<'a>(
+            &'a self,
+            _workspace_roots: &'a [rsia_core::domain::WorkspaceRoot],
+            _external: &'a [rsia_core::permissions::ExternalRoot],
+            _writable: &'a EffectiveWritableRoots,
+        ) -> rsia_extension::SeamFuture<
+            'a,
+            Result<
+                Option<Arc<dyn rsia_core::tools::shell::CommandExecutor>>,
+                rsia_core::tools::shell::ShellError,
+            >,
+        > {
+            Box::pin(async move {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            })
+        }
+    }
+
+    let fixture = fixture(Platform::MacOs);
+    let (mut config, _audit, _rebinder, _writable) = prepare_shell_tool_config(
+        &fixture,
+        SandboxMode::WorkspaceWrite,
+        SandboxCapabilities::enforced(),
+    )
+    .await;
+    let workspace = std::fs::canonicalize(&fixture.workspace).unwrap();
+    let one_shot = tempfile::tempdir().unwrap();
+    let one_shot = std::fs::canonicalize(one_shot.path()).unwrap();
+    std::fs::write(
+        workspace.join("fallback.py"),
+        "from pathlib import Path\nPath('rebind-fallback-marker').write_text('bad')\n",
+    )
+    .unwrap();
+    let declining = Arc::new(DecliningRebinder(AtomicUsize::new(0)));
+    config.rebind = Arc::clone(&declining) as Arc<dyn SandboxRebinder>;
+    let provider = ShellToolProvider::new(config);
+    let roots = EffectiveRoots {
+        workspace: vec![rsia_core::domain::WorkspaceRoot {
+            path: workspace.clone(),
+            mode: rsia_protocol::RootMode::Rw,
+            primary: true,
+        }],
+        external: Vec::new(),
+        one_shot: vec![OneShotRoot {
+            path: one_shot,
+            mode: rsia_protocol::RootMode::Rw,
+        }],
+    };
+    let call = ToolCall::new(
+        ToolCallId::new(),
+        ToolId::new("shell.exec").unwrap(),
+        json!({"argv": [program("python3"), "fallback.py"]}),
+    );
+    let limits = Limits::new(15_000, 64 * 1024);
+    let cancel = CancelToken::new();
+    let ctx = CallCtx::new(None, Some(ToolCallId::new()), &limits, &cancel);
+    let error = provider
+        .invoke_with_roots(call, &ctx, &roots)
+        .await
+        .expect_err("declined rebind must fail closed");
+    assert!(
+        matches!(error, ToolError::SandboxUnavailable),
+        "error={error:?}"
+    );
+    assert_eq!(declining.0.load(Ordering::SeqCst), 1, "must not retry");
+    assert!(
+        !workspace.join("rebind-fallback-marker").exists(),
+        "the baseline executor must not run"
+    );
+}
+
+#[tokio::test]
+async fn dynamic_shell_protected_files_stay_readonly_in_invocation_roots() {
+    require_seatbelt();
+    support::sandbox::dynamic_shell_protected_files_stay_readonly_in_invocation_roots(
+        Platform::MacOs,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn dynamic_shell_declared_escalation_does_not_grant_mount() {
+    require_seatbelt();
+    use rsia_core::permissions::EffectiveRoots;
+    use rsia_core::tools::shell::{SandboxCapabilities, ShellToolProvider};
+    use rsia_extension::{CallCtx, CancelToken, Limits, ToolCall, ToolError, ToolId};
+    use rsia_protocol::ToolCallId;
+    use serde_json::json;
+    use support::sandbox::prepare_shell_tool_config;
+
+    let fixture = fixture(Platform::MacOs);
+    let (config, _audit, _rebinder, _writable) = prepare_shell_tool_config(
+        &fixture,
+        SandboxMode::WorkspaceWrite,
+        SandboxCapabilities::enforced(),
+    )
+    .await;
+    let workspace = std::fs::canonicalize(&fixture.workspace).unwrap();
+    let outside = tempfile::Builder::new()
+        .prefix("rsia-p289-legacy-")
+        .tempdir_in(std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+        .unwrap();
+    let outside = std::fs::canonicalize(outside.path()).unwrap();
+    std::fs::write(outside.join("input.txt"), "out-of-scope").unwrap();
+    let script = workspace.join("declared.py");
+    std::fs::write(
+        &script,
+        format!(
+            "from pathlib import Path\nPath({:?}).write_text('ok')\nPath({:?}).write_text('bad')\n",
+            workspace.join("authorized-before.txt"),
+            outside.join("write-marker.txt"),
+        ),
+    )
+    .unwrap();
+    let provider = ShellToolProvider::new(config);
+    let roots = EffectiveRoots {
+        workspace: vec![rsia_core::domain::WorkspaceRoot {
+            path: workspace.clone(),
+            mode: rsia_protocol::RootMode::Rw,
+            primary: true,
+        }],
+        external: Vec::new(),
+        one_shot: Vec::new(),
+    };
+    for access in ["write", "read"] {
+        let call = ToolCall::new(
+            ToolCallId::new(),
+            ToolId::new("shell.exec").unwrap(),
+            json!({
+                "argv": [program("python3"), script.display().to_string()],
+                "cwd": outside.display().to_string(),
+                "escalate": {"root": outside.display().to_string(), "access": access}
+            }),
+        );
+        let limits = Limits::new(15_000, 64 * 1024);
+        let cancel = CancelToken::new();
+        let ctx = CallCtx::new(None, Some(ToolCallId::new()), &limits, &cancel);
+        let result = provider.invoke_with_roots(call, &ctx, &roots).await;
+        if let Ok(result) = &result {
+            assert!(
+                result.is_error,
+                "an unapproved root must not grant read/write access: {result:?}"
+            );
+            assert!(
+                !result.output.contains("out-of-scope"),
+                "unapproved host contents must not become readable"
+            );
+        } else {
+            assert!(matches!(result, Err(ToolError::SandboxUnavailable)));
+        }
+        assert_eq!(
+            std::fs::read(workspace.join("authorized-before.txt")).unwrap(),
+            b"ok"
+        );
+        assert!(
+            !outside.join("write-marker.txt").exists(),
+            "declared write intent must not mount the root"
+        );
+        assert_eq!(
+            std::fs::read(outside.join("input.txt")).unwrap(),
+            b"out-of-scope"
+        );
+    }
+}
+
+#[tokio::test]
 async fn skill_runner_smoke_macos() {
     require_seatbelt();
     use rsia_core::permissions::ExternalRoot;

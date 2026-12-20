@@ -17,6 +17,7 @@ use rsia_core::permissions::{
     PermissionRule, PermissionScope, PermissionSnapshot, RuleAuthor, external_roots,
 };
 use rsia_core::process::lifecycle::GroupKill;
+use rsia_core::sandbox::writable::EffectiveWritableRoots;
 use rsia_core::tools::fs::{FsError, FsRoots};
 use rsia_core::tools::shell::{
     CapturedStream, CommandCapture, CommandExecutor, CommandPolicy, ExecRequest, ExecutionBackend,
@@ -26,7 +27,7 @@ use rsia_core::tools::shell::{
 use rsia_extension::{
     CallCtx, CancelToken, Limits, SeamFuture, ToolCall, ToolError, ToolId, ToolResult,
 };
-use rsia_protocol::{PermissionRuleId, RootMode, Timestamp, ToolCallId};
+use rsia_protocol::{PermissionRuleId, RootMode, SandboxMode, Timestamp, ToolCallId};
 use serde_json::json;
 use support::block_on_poll_once;
 use support::shell::redaction;
@@ -254,6 +255,106 @@ fn an_external_read_only_root_does_not_block_a_nested_writable_workspace_root() 
     );
 }
 
+#[test]
+fn invocation_policy_uses_the_supplied_snapshot_and_current_ro_mounts() {
+    let temp = tempfile::tempdir().expect("a temporary directory");
+    let workspace = ensure_dir(&temp.path().join("workspace"));
+    let workspace_ro = ensure_dir(&workspace.join("workspace-ro"));
+    let external_ro = ensure_dir(&temp.path().join("external-ro"));
+    let external_rw = ensure_dir(&temp.path().join("external-rw"));
+    let nested_ro = ensure_dir(&external_rw.join("nested-ro"));
+    let nested_file = ensure_file(&nested_ro.join("file"));
+    let external = vec![
+        ExternalRoot {
+            path: external_ro.clone(),
+            mode: RootMode::Ro,
+            rule_id: PermissionRuleId::new(),
+        },
+        ExternalRoot {
+            path: external_rw.clone(),
+            mode: RootMode::Rw,
+            rule_id: PermissionRuleId::new(),
+        },
+        ExternalRoot {
+            path: nested_ro.clone(),
+            mode: RootMode::Ro,
+            rule_id: PermissionRuleId::new(),
+        },
+    ];
+    let effective = EffectiveRoots {
+        workspace: vec![
+            WorkspaceRoot {
+                path: workspace.clone(),
+                mode: RootMode::Rw,
+                primary: true,
+            },
+            WorkspaceRoot {
+                path: workspace_ro.clone(),
+                mode: RootMode::Ro,
+                primary: false,
+            },
+        ],
+        external: external.clone(),
+        one_shot: Vec::new(),
+    };
+    let snapshot = EffectiveWritableRoots::resolve(
+        &effective.workspace,
+        SandboxMode::WorkspaceWrite,
+        &[],
+        &external,
+        None,
+    );
+    let policy = CommandPolicy::new(
+        vec![workspace.clone(), workspace_ro.clone()],
+        vec![workspace.clone()],
+        vec![workspace_ro.clone()],
+    )
+    .for_invocation(&effective, snapshot.clone());
+    assert_eq!(policy.writable, snapshot);
+    assert_eq!(policy.write_roots, snapshot.write_roots());
+    let checker = PathChecker::new(&policy);
+    assert!(
+        checker
+            .check_read(&workspace_ro.to_string_lossy(), &workspace)
+            .is_ok()
+    );
+    assert!(
+        checker
+            .check_write(&workspace_ro.to_string_lossy(), &workspace)
+            .is_err()
+    );
+    assert!(
+        checker
+            .check_read(&external_ro.to_string_lossy(), &workspace)
+            .is_ok()
+    );
+    assert!(
+        checker
+            .check_write(&external_ro.to_string_lossy(), &workspace)
+            .is_err()
+    );
+    assert!(
+        checker
+            .check_read(&external_rw.to_string_lossy(), &workspace)
+            .is_ok()
+    );
+    assert!(
+        checker
+            .check_write(&external_rw.to_string_lossy(), &workspace)
+            .is_ok()
+    );
+    assert!(
+        checker
+            .check_read(&nested_file.to_string_lossy(), &workspace)
+            .is_ok()
+    );
+    assert!(
+        checker
+            .check_write(&nested_file.to_string_lossy(), &workspace)
+            .is_err()
+    );
+}
+
 /// An executor that records every execution and reports the configured backend.
 struct CountingExecutor {
     calls: AtomicUsize,
@@ -311,6 +412,7 @@ impl SandboxRebinder for FailingRebinder {
         &'a self,
         _workspace_roots: &'a [WorkspaceRoot],
         _external: &'a [ExternalRoot],
+        _writable: &'a rsia_core::sandbox::writable::EffectiveWritableRoots,
     ) -> SeamFuture<'a, Result<Option<Arc<dyn CommandExecutor>>, ShellError>> {
         Box::pin(async {
             Err(ShellError::SandboxUnavailable {

@@ -204,7 +204,6 @@ pub fn execute_shell<'a>(
 
         let protected_write = if let Some(posture) = policy.workspace_bound.as_ref()
             && config.execution == ExecutionBackend::Process
-            && cfg!(target_os = "linux")
         {
             // An approval target that cannot resolve is dropped (fail closed:
             // the mask stays in force), but never silently — the operator

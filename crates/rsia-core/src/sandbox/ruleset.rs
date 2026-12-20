@@ -22,6 +22,7 @@ use super::config::SandboxConfig;
 use super::env::EnvView;
 use super::roots;
 use super::writable;
+use super::writable::EffectiveWritableRoots;
 use crate::domain::WorkspaceRoot;
 use crate::permissions::{CREDENTIAL_PATHS, DATA_DENY_DIRS, DATA_DENY_FILES, ExternalRoot};
 
@@ -54,7 +55,7 @@ pub struct DenyPath {
 
 impl DenyPath {
     /// Whether this entry denies `path`.
-    fn covers(&self, path: &Path) -> bool {
+    pub(super) fn covers(&self, path: &Path) -> bool {
         match self.kind {
             DenyKind::Dir => path.starts_with(&self.path),
             DenyKind::File => path == self.path,
@@ -165,11 +166,64 @@ impl RuleSet {
         env: &dyn EnvView,
         tool: Option<&Path>,
     ) -> Result<Self, ProbeError> {
+        let writable = EffectiveWritableRoots::resolve(
+            workspace_roots,
+            mode,
+            &config.extra_write_paths,
+            external,
+            None,
+        );
+        Self::build_with_writable(
+            config,
+            workspace_roots,
+            external,
+            mode,
+            paths,
+            env,
+            tool,
+            &writable,
+        )
+    }
+
+    /// Build the ruleset for one workspace, mode, external root set, and
+    /// pre-resolved writable-roots snapshot.
+    ///
+    /// The supplied snapshot is validated against the builder's mode,
+    /// `private_temp` host base, writable root sources, and fingerprint
+    /// without re-running the writable resolver, then materialized verbatim
+    /// into [`RuleSet::write`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProbeError::ConfigInvalid`] when a workspace, extra, or
+    /// external path is missing or cannot be canonicalized, or when `writable`
+    /// disagrees with the supplied mode, `private_temp` host base, writable
+    /// root sources, or fingerprint.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit writable snapshot entry point extends build_with_external with the frozen snapshot"
+    )]
+    pub fn build_with_writable(
+        config: &SandboxConfig,
+        workspace_roots: &[WorkspaceRoot],
+        external: &[ExternalRoot],
+        mode: SandboxMode,
+        paths: &SandboxPaths,
+        env: &dyn EnvView,
+        tool: Option<&Path>,
+        writable: &EffectiveWritableRoots,
+    ) -> Result<Self, ProbeError> {
         let mut read = Vec::new();
+        let mut expected_workspace = Vec::new();
+        let mut expected_extra = Vec::new();
+        let mut expected_external = Vec::new();
 
         for root in workspace_roots {
             let canonical = canonicalize(&root.path, "sandbox.roots")?;
             read.push(canonical.clone());
+            if root.mode == RootMode::Rw {
+                expected_workspace.push(canonical);
+            }
         }
         for path in &config.extra_read_paths {
             let canonical = canonicalize(path, "sandbox.extra_read_paths")?;
@@ -188,7 +242,8 @@ impl RuleSet {
         for path in &config.extra_write_paths {
             // Validated here even in `ReadOnly`, so a malformed operator root
             // is still a configuration error rather than a silent no-op.
-            let _ = canonicalize(path, "sandbox.extra_write_paths")?;
+            let canonical = canonicalize(path, "sandbox.extra_write_paths")?;
+            expected_extra.push(canonical);
         }
         for root in external {
             // The rule path is already canonical and is used verbatim: a
@@ -200,10 +255,22 @@ impl RuleSet {
                 continue;
             };
             match root.mode {
-                RootMode::Rw => read.push(path),
+                RootMode::Rw => {
+                    read.push(path.clone());
+                    expected_external.push(path);
+                }
                 RootMode::Ro => read.push(path),
             }
         }
+
+        validate_writable_snapshot(
+            writable,
+            mode,
+            &paths.data_root,
+            &expected_workspace,
+            &expected_extra,
+            &expected_external,
+        )?;
 
         let tool = tool.and_then(canonical_if_present);
         if let Some(path) = &tool {
@@ -213,8 +280,7 @@ impl RuleSet {
         read.extend(optional_canonical(roots::system_baseline()));
         read.extend(optional_canonical(roots::version_manager_roots(env)));
         dedupe(&mut read);
-        let write =
-            writable::write_roots(workspace_roots, &config.extra_write_paths, external, mode);
+        let write = writable.write_roots();
 
         Ok(Self {
             read,
@@ -299,6 +365,100 @@ impl RuleSet {
         // same-sandbox signal policy, never by a path deny.
         next
     }
+}
+
+/// Validate that an explicit writable-roots snapshot matches the builder's
+/// mode, private temp host base, writable root sources (order-independent,
+/// duplicate-preserving), and fingerprint, without re-running the writable
+/// resolver.
+fn validate_writable_snapshot(
+    writable: &EffectiveWritableRoots,
+    mode: SandboxMode,
+    data_root: &Path,
+    expected_workspace: &[PathBuf],
+    expected_extra: &[PathBuf],
+    expected_external: &[PathBuf],
+) -> Result<(), ProbeError> {
+    if writable.mode != mode {
+        return Err(ProbeError::ConfigInvalid {
+            field: "sandbox.writable".to_owned(),
+            message: format!(
+                "writable snapshot mode {:?} does not match builder mode {:?}",
+                writable.mode, mode
+            ),
+        });
+    }
+    let expected_fingerprint = writable::fingerprint(
+        &writable.workspace,
+        &writable.extra,
+        &writable.external,
+        writable.private_temp.as_ref(),
+        writable.mode,
+    );
+    if writable.fingerprint != expected_fingerprint {
+        return Err(ProbeError::ConfigInvalid {
+            field: "sandbox.writable".to_owned(),
+            message: "writable snapshot fingerprint does not match its writable sources".to_owned(),
+        });
+    }
+    if matches!(mode, SandboxMode::ReadOnly) {
+        if !writable.workspace.is_empty()
+            || !writable.extra.is_empty()
+            || !writable.external.is_empty()
+            || !writable.write_roots().is_empty()
+            || writable.private_temp.is_some()
+        {
+            return Err(ProbeError::ConfigInvalid {
+                field: "sandbox.writable".to_owned(),
+                message: "readonly writable snapshot must not contain write roots or private_temp"
+                    .to_owned(),
+            });
+        }
+        return Ok(());
+    }
+    if let Some(private_temp) = &writable.private_temp {
+        let expected_base = writable::exec_base(data_root);
+        if private_temp.host_base != expected_base {
+            return Err(ProbeError::ConfigInvalid {
+                field: "sandbox.writable".to_owned(),
+                message: format!(
+                    "writable snapshot private_temp host_base {} does not match data_root base {}",
+                    private_temp.host_base.display(),
+                    expected_base.display()
+                ),
+            });
+        }
+    }
+    if !paths_match_unordered(&writable.workspace, expected_workspace) {
+        return Err(ProbeError::ConfigInvalid {
+            field: "sandbox.writable".to_owned(),
+            message: "writable snapshot workspace roots do not match workspace roots".to_owned(),
+        });
+    }
+    if !paths_match_unordered(&writable.extra, expected_extra) {
+        return Err(ProbeError::ConfigInvalid {
+            field: "sandbox.writable".to_owned(),
+            message: "writable snapshot extra roots do not match extra_write_paths".to_owned(),
+        });
+    }
+    if !paths_match_unordered(&writable.external, expected_external) {
+        return Err(ProbeError::ConfigInvalid {
+            field: "sandbox.writable".to_owned(),
+            message: "writable snapshot external roots do not match external roots".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn paths_match_unordered(actual: &[PathBuf], expected: &[PathBuf]) -> bool {
+    if actual.len() != expected.len() {
+        return false;
+    }
+    let mut left: Vec<&Path> = actual.iter().map(PathBuf::as_path).collect();
+    let mut right: Vec<&Path> = expected.iter().map(PathBuf::as_path).collect();
+    left.sort_unstable();
+    right.sort_unstable();
+    left == right
 }
 
 /// The stored external path, when it is still safe to mount.

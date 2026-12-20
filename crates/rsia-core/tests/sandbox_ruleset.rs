@@ -1432,6 +1432,118 @@ fn a_missing_tool_path_leaves_the_tool_unset() {
 }
 
 #[test]
+fn stale_rw_external_roots_grant_nothing_in_legacy_or_explicit_snapshots() {
+    use rsia_core::permissions::ExternalRoot;
+    use rsia_core::sandbox::writable::EffectiveWritableRoots;
+    use rsia_protocol::PermissionRuleId;
+
+    let (root, rw, ro, env) = fixture();
+    let redirected = root.path().join("redirected");
+    std::fs::create_dir(&redirected).unwrap();
+    let stale = [root.path().join("gone"), root.path().join("stale-link")];
+    std::os::unix::fs::symlink(&redirected, &stale[1]).unwrap();
+    for path in &stale {
+        let external = vec![
+            ExternalRoot {
+                path: path.clone(),
+                mode: RootMode::Rw,
+                rule_id: PermissionRuleId::new(),
+            },
+            ExternalRoot {
+                path: std::fs::canonicalize(&ro).unwrap(),
+                mode: RootMode::Ro,
+                rule_id: PermissionRuleId::new(),
+            },
+        ];
+        let workspace = vec![WorkspaceRoot {
+            path: rw.clone(),
+            mode: RootMode::Rw,
+            primary: true,
+        }];
+        let paths = paths_for(&root);
+        let config = SandboxConfig::default();
+        let writable = EffectiveWritableRoots::resolve(
+            &workspace,
+            SandboxMode::WorkspaceWrite,
+            &[],
+            &external,
+            None,
+        );
+        assert_eq!(writable.external, Vec::<PathBuf>::new());
+        let explicit = RuleSet::build_with_writable(
+            &config,
+            &workspace,
+            &external,
+            SandboxMode::WorkspaceWrite,
+            &paths,
+            &env,
+            None,
+            &writable,
+        )
+        .expect("an unusable external root must not invalidate the invocation");
+        let legacy = RuleSet::build_with_external(
+            &config,
+            &workspace,
+            &external,
+            SandboxMode::WorkspaceWrite,
+            &paths,
+            &env,
+            None,
+        )
+        .expect("legacy stale rules must still grant nothing without rejecting the whole ruleset");
+        assert_eq!(explicit.write, writable.write_roots());
+        assert_eq!(legacy.write, explicit.write);
+        assert!(explicit.read.contains(&std::fs::canonicalize(&ro).unwrap()));
+        assert!(!explicit.write.contains(&redirected));
+    }
+}
+
+#[test]
+fn a_rw_source_missing_from_the_frozen_snapshot_is_rejected() {
+    use rsia_core::permissions::ExternalRoot;
+    use rsia_core::sandbox::writable::EffectiveWritableRoots;
+    use rsia_protocol::PermissionRuleId;
+    let (root, rw, _, env) = fixture();
+    let usable = root.path().join("usable");
+    std::fs::create_dir(&usable).unwrap();
+    let workspace = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let source = |mode| {
+        vec![ExternalRoot {
+            path: usable.clone(),
+            mode,
+            rule_id: PermissionRuleId::new(),
+        }]
+    };
+    let paths = paths_for(&root);
+    let config = SandboxConfig::default();
+    let wrong = EffectiveWritableRoots::resolve(
+        &workspace,
+        SandboxMode::WorkspaceWrite,
+        &[],
+        &source(RootMode::Ro),
+        None,
+    );
+    let result = RuleSet::build_with_writable(
+        &config,
+        &workspace,
+        &source(RootMode::Rw),
+        SandboxMode::WorkspaceWrite,
+        &paths,
+        &env,
+        None,
+        &wrong,
+    );
+    assert!(
+        result.is_err(),
+        "a valid fingerprint must not hide a missing Rw source in the caller's supplied snapshot"
+    );
+}
+
+#[test]
 fn sandbox_and_path_guard_share_data_deny_entries() {
     let (root, rw, _, env) = fixture();
     let data = root.path().join("data");

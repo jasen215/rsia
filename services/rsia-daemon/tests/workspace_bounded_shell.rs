@@ -29,7 +29,7 @@ use rsia_core::context::turn_context::{
 };
 use rsia_core::domain::{ResolvedWorkspace, SessionBinding, WorkspaceRoot};
 use rsia_core::sandbox::{
-    HostTools, NoopAudit, PlatformFacts, SandboxPaths, SandboxService, detect_platform,
+    BackendPreference, HostTools, NoopAudit, SandboxConfig, SandboxPaths, SandboxService,
 };
 use rsia_core::tools::fs::WriteLocks;
 use rsia_core::tools::policy::{
@@ -54,7 +54,7 @@ use rsia_protocol::{
 use rsia_storage::registry::Registry;
 use rsia_testkit::ScriptedTurn;
 use serde_json::{Value, json};
-use support::method_fixture::{Fixture, files_only_sandbox, user_message};
+use support::method_fixture::{Fixture, files_only_sandbox, native_platform, user_message};
 use tokio::time::timeout;
 
 struct QuietApprovalSender;
@@ -180,7 +180,10 @@ async fn next_method(fixture: &mut Fixture, method: &str) -> Notification {
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("no {method} notification within 20s"))
+    .unwrap_or_else(|_| {
+        eprintln!("no {method}; daemon logs: {:?}", log_lines(fixture));
+        panic!("no {method} notification within 20s");
+    })
 }
 
 async fn drain_until(fixture: &mut Fixture, method: &str) -> Vec<Notification> {
@@ -247,8 +250,21 @@ fn seatbelt_available() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+fn native_sandbox(mut config: SandboxConfig) -> SandboxConfig {
+    config.backend = if cfg!(target_os = "linux") {
+        BackendPreference::Bubblewrap
+    } else {
+        BackendPreference::Seatbelt
+    };
+    config
+}
+
+fn native_files_only_sandbox() -> SandboxConfig {
+    native_sandbox(files_only_sandbox())
+}
+
 async fn assert_contained_call(call: ToolCall) {
-    let mut fixture = Fixture::new_with_real_sandbox(tool_turn(call), files_only_sandbox());
+    let mut fixture = Fixture::new_with_real_sandbox(tool_turn(call), native_files_only_sandbox());
     fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
     let target = workspace_root(&fixture).join("probe.txt");
     let conn = fixture.conn_for(fixture.session).with_local_operator();
@@ -399,7 +415,8 @@ async fn private_temp_write_and_delete_are_contained() {
 #[tokio::test]
 async fn a_protected_delete_still_prompts() {
     let call = tool_call("shell_exec", json!({ "argv": ["rm", ".git/HEAD"] }));
-    let mut fixture = Fixture::new_with_sandbox_config(tool_turn(call), files_only_sandbox());
+    let mut fixture =
+        Fixture::new_with_sandbox_config(tool_turn(call), native_files_only_sandbox());
     fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
     let cwd = workspace_root(&fixture);
     let init = std::process::Command::new("git")
@@ -440,10 +457,8 @@ async fn an_external_write_still_prompts_and_mounts_only_the_grant() {
             "escalate": {"root": outside.display().to_string(), "access": "write"}
         }),
     );
-    let mut fixture = Fixture::new_with_sandbox_config(
-        tool_turn(call),
-        rsia_core::sandbox::SandboxConfig::default(),
-    );
+    let mut fixture =
+        Fixture::new_with_sandbox_config(tool_turn(call), native_sandbox(SandboxConfig::default()));
     fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
     let conn = accepting_conn(&fixture).await;
 
@@ -493,7 +508,7 @@ async fn successive_turns_keep_process_containment_without_persistent_grants() {
     );
     let mut turns = tool_turn(call.clone());
     turns.extend(tool_turn(call));
-    let mut fixture = Fixture::new_with_real_sandbox(turns, files_only_sandbox());
+    let mut fixture = Fixture::new_with_real_sandbox(turns, native_files_only_sandbox());
     fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
     let conn = fixture.conn_for(fixture.session).with_local_operator();
     let (params, _) = user_message("turn one");
@@ -539,7 +554,7 @@ async fn a_generation_change_uses_the_new_frozen_generation() {
     let call = tool_call("shell_exec", json!({ "argv": ["python3", "-c", script] }));
     let mut turns = tool_turn(call.clone());
     turns.extend(tool_turn(call));
-    let mut fixture = Fixture::new_with_sandbox_config(turns, files_only_sandbox());
+    let mut fixture = Fixture::new_with_sandbox_config(turns, native_files_only_sandbox());
     fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
     let conn = fixture.conn_for(fixture.session).with_local_operator();
 
@@ -657,7 +672,7 @@ impl BoundaryHarness {
         std::fs::create_dir_all(&data_root).expect("data root");
         std::fs::create_dir_all(&home).expect("home root");
 
-        let fixture = Fixture::new_with_sandbox_config(vec![], files_only_sandbox());
+        let fixture = Fixture::new_with_sandbox_config(vec![], native_files_only_sandbox());
 
         let workspace_record = fixture
             .registry
@@ -775,12 +790,12 @@ impl BoundaryHarness {
         let sandbox_data = temp.path().join("sandbox");
         std::fs::create_dir_all(&sandbox_data).expect("sandbox data root");
         let sandbox = Arc::new(SandboxService::new(
-            files_only_sandbox(),
+            native_files_only_sandbox(),
             SandboxPaths {
                 data_root: sandbox_data.clone(),
                 socket: sandbox_data.join("run/rsia.sock"),
             },
-            detect_platform(&PlatformFacts::system()),
+            native_platform(),
             Arc::new(NoopAudit),
             HostTools::default(),
         ));
@@ -1051,7 +1066,8 @@ async fn a_protected_write_prompts_and_the_approved_target_runs() {
         "shell_exec",
         json!({ "argv": ["cp", "notes.txt", "AGENTS.md"] }),
     );
-    let mut fixture = Fixture::new_with_sandbox_config(tool_turn(call), files_only_sandbox());
+    let mut fixture =
+        Fixture::new_with_sandbox_config(tool_turn(call), native_files_only_sandbox());
     fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
     let cwd = workspace_root(&fixture);
     std::fs::write(cwd.join("notes.txt"), "updated\n").expect("write notes.txt");
@@ -1106,7 +1122,7 @@ async fn an_unapproved_protected_target_stays_kernel_denied_on_linux() {
         json!({ "argv": [python, "-c", second_script] }),
     );
     let turns = vec![ScriptedTurn::ToolCalls(vec![call1, call2]), text_turn()];
-    let mut fixture = Fixture::new_with_real_sandbox(turns, files_only_sandbox());
+    let mut fixture = Fixture::new_with_real_sandbox(turns, native_files_only_sandbox());
     fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
     let cwd = workspace_root(&fixture);
     let init = std::process::Command::new("git")
@@ -1180,10 +1196,8 @@ async fn a_generic_approval_does_not_open_the_protected_boundary() {
             "escalate": {"root": outside.display().to_string(), "access": "write"}
         }),
     );
-    let mut fixture = Fixture::new_with_sandbox_config(
-        tool_turn(call),
-        rsia_core::sandbox::SandboxConfig::default(),
-    );
+    let mut fixture =
+        Fixture::new_with_sandbox_config(tool_turn(call), native_sandbox(SandboxConfig::default()));
     fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
     let agents = workspace_root(&fixture).join(agents_name);
     std::fs::write(&agents, "policy-v1\n").expect("write AGENTS.md");
@@ -1221,4 +1235,190 @@ async fn a_generic_approval_does_not_open_the_protected_boundary() {
             "a generic approval without protected targets must not open the protected boundary"
         );
     }
+}
+
+#[tokio::test]
+async fn a_one_shot_dynamic_script_writes_once_and_expires_on_the_next_turn() {
+    if !seatbelt_available() {
+        return;
+    }
+    let outside_dir = tempfile::Builder::new()
+        .prefix("rsia-p289-oneshot-")
+        .tempdir_in("/tmp")
+        .expect("an external directory");
+    let outside = std::fs::canonicalize(outside_dir.path()).expect("canonical");
+    std::fs::write(
+        outside.join("build.py"),
+        "from pathlib import Path\nPath('dist').mkdir(exist_ok=True)\nPath('dist/a.json').write_text('ok')\n",
+    )
+    .expect("write build.py");
+    std::fs::write(outside.join("build.config"), "build.py\n").expect("write build.config");
+    std::fs::write(
+        outside.join("wrapper.py"),
+        "import os, runpy\nfrom pathlib import Path\nscript = os.environ.get('BUILD_SCRIPT') or Path('build.config').read_text().strip()\nrunpy.run_path(script, run_name='__main__')\n",
+    )
+    .expect("write wrapper.py");
+    std::fs::write(
+        outside.join("expire.py"),
+        "from pathlib import Path\nPath('expired-marker.txt').write_text('nope')\n",
+    )
+    .expect("write expire.py");
+
+    let python = sandbox_python3();
+    let outside_str = outside.display().to_string();
+    let turn1_call = tool_call(
+        "shell_exec",
+        json!({
+            "argv": [python, "wrapper.py"],
+            "cwd": outside_str,
+            "escalate": {"root": outside_str, "access": "write"}
+        }),
+    );
+    let turn2_call = tool_call(
+        "shell_exec",
+        json!({
+            "argv": [python, "expire.py"],
+            "cwd": outside_str
+        }),
+    );
+    let mut turns = tool_turn(turn1_call);
+    turns.extend(tool_turn(turn2_call));
+    let mut fixture =
+        Fixture::new_with_real_sandbox(turns, native_sandbox(SandboxConfig::default()));
+    fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
+    let conn = accepting_conn(&fixture).await;
+
+    // Turn 1: approved one-shot Rw runs the dynamic script once and lands the file.
+    let (params, _) = user_message("one-shot dynamic build");
+    fixture
+        .handler()
+        .handle(params, &local_meta(), &conn)
+        .await
+        .expect("turn 1 starts");
+    let requested = next_method(&mut fixture, "approval.requested").await;
+    let approval_id: ApprovalId =
+        serde_json::from_value(requested.params["payload"]["approval_id"].clone())
+            .expect("an approval id");
+    respond_body(&fixture, &conn, approval_id, json!({"grant": "once"})).await;
+    let _ = next_method(&mut fixture, "turn.finished").await;
+
+    assert_eq!(
+        std::fs::read(outside.join("dist/a.json")).expect("one-shot build output exists"),
+        b"ok",
+        "approved one-shot dynamic script must write its output"
+    );
+
+    // Turn 2: without a new grant, the old one-shot root has expired.
+    let (params, _) = user_message("expired one-shot attempt");
+    fixture
+        .handler()
+        .handle(params, &local_meta(), &conn)
+        .await
+        .expect("turn 2 starts");
+    let notices = drain_until(&mut fixture, "turn.finished").await;
+    assert!(
+        !notices
+            .iter()
+            .any(|notice| notice.method == "approval.decided"),
+        "turn 2 must not auto-grant the expired one-shot root: {notices:?}"
+    );
+    assert!(
+        !outside.join("expired-marker.txt").exists(),
+        "expired one-shot root write must not land on host"
+    );
+
+    let lines = log_lines(&fixture);
+    let log = lines.join("\n");
+    let decided = lines
+        .iter()
+        .find(|line| line.contains("approval.audit event=decided"))
+        .unwrap_or_else(|| panic!("a decided line; log:\n{log}"));
+    assert!(
+        decided.contains(&format!("one_shot={outside_str}:rw")),
+        "allow-once must mount the declared external write root: {decided}"
+    );
+    // With no new escalation, the expired external CWD is refused by policy
+    // before spawn. Expiry is not a reason to grant it again or force a second
+    // execution merely to obtain a sandbox denial.
+    let blocked = lines
+        .iter()
+        .filter(|line| line.contains("shell.audit kind=Blocked"))
+        .collect::<Vec<_>>();
+    assert_eq!(blocked.len(), 1, "one refused second turn: {log}");
+    assert!(
+        blocked[0].contains("rule_ids=shell.path.cwd_outside_roots")
+            && blocked[0].contains("started=false"),
+        "the expired external CWD must be refused before spawn: {log}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("shell.audit kind=Executed"))
+            .count(),
+        1,
+        "the approved first turn executes once; the expired turn must not execute or auto-retry: {log}"
+    );
+}
+
+#[tokio::test]
+async fn a_protected_write_inside_one_shot_rw_stays_refused() {
+    if !seatbelt_available() {
+        return;
+    }
+    let outside_dir = tempfile::Builder::new()
+        .prefix("rsia-p289-protected-")
+        .tempdir_in("/tmp")
+        .expect("an external directory");
+    let outside = std::fs::canonicalize(outside_dir.path()).expect("canonical");
+    let agents = outside.join("AGENTS.md");
+    std::fs::write(&agents, "policy-v1\n").expect("write AGENTS.md");
+    std::fs::write(
+        outside.join("build_protected.py"),
+        "from pathlib import Path\nPath('AGENTS.md').write_text('pwned\\n')\n",
+    )
+    .expect("write build_protected.py");
+
+    let python = sandbox_python3();
+    let outside_str = outside.display().to_string();
+    let call = tool_call(
+        "shell_exec",
+        json!({
+            "argv": [python, "build_protected.py"],
+            "cwd": outside_str,
+            "escalate": {"root": outside_str, "access": "write"}
+        }),
+    );
+    let mut fixture =
+        Fixture::new_with_real_sandbox(tool_turn(call), native_sandbox(SandboxConfig::default()));
+    fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
+    let conn = accepting_conn(&fixture).await;
+
+    let (params, _) = user_message("try protected write inside one-shot rw");
+    fixture
+        .handler()
+        .handle(params, &local_meta(), &conn)
+        .await
+        .expect("turn starts");
+    let requested = next_method(&mut fixture, "approval.requested").await;
+    let approval_id: ApprovalId =
+        serde_json::from_value(requested.params["payload"]["approval_id"].clone())
+            .expect("an approval id");
+    respond_body(&fixture, &conn, approval_id, json!({"grant": "once"})).await;
+    let _ = next_method(&mut fixture, "turn.finished").await;
+
+    let lines = log_lines(&fixture);
+    let log = lines.join("\n");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("shell.audit kind=Executed"))
+            .count(),
+        1,
+        "protected write inside one-shot Rw must execute once with no retry: {log}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&agents).expect("read AGENTS.md"),
+        "policy-v1\n",
+        "one-shot Rw must not unlock protected AGENTS.md"
+    );
 }

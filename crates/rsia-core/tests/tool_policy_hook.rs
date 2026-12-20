@@ -152,7 +152,7 @@ fn a_hook_with_only_roots_sees_the_mounts() {
         one_shot: vec![],
     };
     let policy = CommandPolicy::new(vec!["/ws".into()], vec!["/ws".into()], vec![]);
-    let scoped = policy.for_invocation(&roots);
+    let scoped = policy.for_invocation(&roots, policy.writable.clone());
     assert_eq!(
         scoped.read_roots,
         vec![PathBuf::from("/ws"), PathBuf::from("/tmp/r")]

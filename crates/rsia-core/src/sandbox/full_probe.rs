@@ -27,6 +27,7 @@ use super::platform::PlatformInfo;
 use super::probe::{PROXY_BRIDGE_UNAVAILABLE, cheap_report};
 use super::ruleset::{ProbeCanaries, ProbeError, RuleSet, SandboxPaths};
 use super::selftest::{self, SelfTestFailure};
+use super::writable::EffectiveWritableRoots;
 use super::{
     AttemptOutcome, BackendPreference, DimensionState, ProbeAttempt, ProbeReport, SandboxBackend,
     SandboxConfig, SandboxDimensions,
@@ -91,6 +92,34 @@ pub async fn full_probe(
     paths: &SandboxPaths,
     context: &ProbeContext<'_>,
 ) -> Result<ProbeResult, ProbeError> {
+    let writable = EffectiveWritableRoots::resolve(
+        workspace_roots,
+        mode,
+        &config.extra_write_paths,
+        &[],
+        None,
+    );
+    full_probe_with_writable(config, workspace_roots, mode, paths, context, &writable).await
+}
+
+/// [`full_probe`] against a caller-supplied baseline writable snapshot.
+///
+/// The snapshot is used for both the probe candidates and the final
+/// selected-backend sandbox, so a service that resolved the turn's writable
+/// roots once never re-resolves them inside the probe.
+///
+/// # Errors
+///
+/// Returns [`ProbeError`] when the base ruleset cannot be built or the canary
+/// set cannot be written.
+pub async fn full_probe_with_writable(
+    config: &SandboxConfig,
+    workspace_roots: &[WorkspaceRoot],
+    mode: SandboxMode,
+    paths: &SandboxPaths,
+    context: &ProbeContext<'_>,
+    writable: &EffectiveWritableRoots,
+) -> Result<ProbeResult, ProbeError> {
     let ProbeContext {
         env,
         info,
@@ -132,7 +161,16 @@ pub async fn full_probe(
         });
     }
 
-    let base = RuleSet::build_with_external(config, workspace_roots, &[], mode, paths, env, tool)?;
+    let base = RuleSet::build_with_writable(
+        config,
+        workspace_roots,
+        &[],
+        mode,
+        paths,
+        env,
+        tool,
+        writable,
+    )?;
     let (_canary_dir, canaries) = write_canaries(paths)?;
     let probe_ruleset = base.with_probe_canaries(&canaries);
 

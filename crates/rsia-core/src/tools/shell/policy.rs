@@ -56,8 +56,25 @@ pub fn evaluate(
             }
         },
     );
+    // A declared escalation is a proposed scope, not a mount. Let the
+    // approval classifier recognize its CWD without changing the frozen
+    // policy or the writable snapshot used by the executor.
+    let cwd_policy = request.escalate.as_ref().map(|escalation| {
+        let declared = Path::new(&escalation.root);
+        let declared = if declared.is_absolute() {
+            declared.to_path_buf()
+        } else {
+            raw_cwd.join(declared)
+        };
+        let mut policy = policy.clone();
+        policy.read_roots.push(declared);
+        policy
+    });
     let checker = PathChecker::new(policy);
-    let cwd = checker
+    let cwd_checker = cwd_policy.as_ref().map(PathChecker::new);
+    let cwd = cwd_checker
+        .as_ref()
+        .unwrap_or(&checker)
         .check_cwd(&raw_cwd)
         .map_err(|finding| ShellError::Blocked {
             verdict: RiskVerdict::new(RiskLevel::Deny).with(

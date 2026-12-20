@@ -135,13 +135,25 @@ impl ShellToolProvider {
             return Ok(self.config.clone());
         }
         let mut config = self.config.clone();
-        config.policy = self.config.policy.for_invocation(roots);
+        let writable = crate::sandbox::writable::EffectiveWritableRoots::resolve(
+            &roots.workspace,
+            self.config.policy.sandbox_mode,
+            &self.config.policy.writable.extra,
+            &mounts,
+            self.config.policy.writable.private_temp.clone(),
+        );
+        config.policy = self.config.policy.for_invocation(roots, writable.clone());
         match self.config.execution {
             // The host backend has no sandbox to rebuild. It keeps the
             // executor the turn built and runs under the rebuilt policy.
             ExecutionBackend::Host => {}
             ExecutionBackend::Process => {
-                config.executor = match self.config.rebind.rebind(&roots.workspace, &mounts).await {
+                config.executor = match self
+                    .config
+                    .rebind
+                    .rebind(&roots.workspace, &mounts, &writable)
+                    .await
+                {
                     Ok(Some(executor)) => executor,
                     Ok(None) | Err(_) => return Err(ToolError::SandboxUnavailable),
                 };
@@ -188,39 +200,79 @@ impl ToolProvider for ShellToolProvider {
 
 #[cfg(test)]
 mod tests {
+    mod shell_support {
+        use std::sync::Mutex;
+
+        use rsia_extension::{CancelToken, SeamFuture};
+
+        use crate::process::lifecycle::GroupKill;
+        use crate::tools::shell::{
+            CapturedStream, CommandCapture, CommandExecutor, DenialReason, ExecRequest,
+            ExecutionBackend, ShellError, StreamCapture,
+        };
+
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/recording_shell.rs"
+        ));
+    }
+
     use std::fs;
     use std::path::Path;
-    use std::sync::Arc;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
-    use rsia_extension::ToolError;
+    use rsia_extension::{CancelToken, ToolCall, ToolError};
     use rsia_protocol::RootMode;
 
+    use self::shell_support::RecordingExecutor;
+    use super::dispatch;
     use crate::domain::WorkspaceRoot;
     use crate::permissions::{EffectiveRoots, ExternalRoot, OneShotRoot};
     use crate::tools::shell::{
-        CommandExecutor, CommandPolicy, ExecutionBackend, HostExecutor, NoopAudit, PathChecker,
-        PolicyPathSet, SIGTERM_GRACE_MS, SandboxRebinder, ShellError, ShellOrigin, ShellToolConfig,
-        ShellToolProvider,
+        CommandExecutor, CommandPolicy, ExecutionBackend, NoopAudit, PathChecker, PolicyPathSet,
+        SandboxRebinder, ShellError, ShellOrigin, ShellToolConfig, ShellToolProvider,
     };
+
+    type RecordedRebind = (
+        crate::sandbox::writable::EffectiveWritableRoots,
+        Vec<WorkspaceRoot>,
+        Vec<ExternalRoot>,
+    );
 
     struct RebindStub {
         outcome: RebindOutcome,
+        calls: AtomicUsize,
+        recorded: std::sync::Mutex<Vec<RecordedRebind>>,
+        executor: Arc<RecordingExecutor>,
     }
 
     enum RebindOutcome {
         None,
         Error,
+        Success,
     }
 
     impl SandboxRebinder for RebindStub {
         fn rebind<'a>(
             &'a self,
-            _roots: &'a [WorkspaceRoot],
-            _mounts: &'a [ExternalRoot],
+            roots: &'a [WorkspaceRoot],
+            mounts: &'a [ExternalRoot],
+            writable: &'a crate::sandbox::writable::EffectiveWritableRoots,
         ) -> rsia_extension::SeamFuture<'a, Result<Option<Arc<dyn CommandExecutor>>, ShellError>>
         {
-            let outcome = match self.outcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.recorded.lock().expect("recorded lock").push((
+                writable.clone(),
+                roots.to_vec(),
+                mounts.to_vec(),
+            ));
+            let outcome: Result<Option<Arc<dyn CommandExecutor>>, ShellError> = match &self.outcome
+            {
                 RebindOutcome::None => Ok(None),
+                RebindOutcome::Success => Ok(Some(self.executor.clone())),
                 RebindOutcome::Error => Err(ShellError::SandboxUnavailable {
                     diagnosis: crate::sandbox::SandboxUnavailableDiagnosis {
                         class: crate::sandbox::DiagnosisClass::ProbeFailed,
@@ -230,6 +282,62 @@ mod tests {
                 }),
             };
             Box::pin(async move { outcome })
+        }
+    }
+
+    fn recording_executor() -> Arc<RecordingExecutor> {
+        Arc::new(RecordingExecutor::new(b"ok", b""))
+    }
+
+    fn stub(outcome: RebindOutcome) -> Arc<RebindStub> {
+        Arc::new(RebindStub {
+            outcome,
+            calls: AtomicUsize::new(0),
+            recorded: std::sync::Mutex::new(Vec::new()),
+            executor: recording_executor(),
+        })
+    }
+
+    impl RebindStub {
+        fn executor_calls(&self) -> usize {
+            self.executor.call_count()
+        }
+    }
+
+    fn provider(
+        ws: &Path,
+        execution: ExecutionBackend,
+        rebind: Arc<dyn SandboxRebinder>,
+    ) -> ShellToolProvider {
+        let roots = vec![WorkspaceRoot {
+            path: ws.to_path_buf(),
+            mode: RootMode::Rw,
+            primary: true,
+        }];
+        ShellToolProvider::new(ShellToolConfig {
+            policy: CommandPolicy::new(vec![ws.to_path_buf()], vec![ws.to_path_buf()], Vec::new()),
+            cwd: ws.to_path_buf(),
+            executor: recording_executor(),
+            audit: Arc::new(NoopAudit),
+            redaction: crate::tools::output::default_policy(
+                rsia_extension::tool::output::SourceKind::Terminal,
+                rsia_extension::tool::output::RedactionMode::Sentinel,
+            ),
+            roots,
+            rebind,
+            git_author: None,
+            client_env: None,
+            origin: ShellOrigin::Agent,
+            execution,
+            policy_integrity: None,
+        })
+    }
+
+    fn external(path: &Path, mode: RootMode) -> ExternalRoot {
+        ExternalRoot {
+            path: path.to_path_buf(),
+            mode,
+            rule_id: rsia_protocol::PermissionRuleId::new(),
         }
     }
 
@@ -259,7 +367,8 @@ mod tests {
             mode: RootMode::Ro,
         }]);
 
-        let rebuilt = base_policy.for_invocation(&effective);
+        let writable = base_policy.writable.clone();
+        let rebuilt = base_policy.for_invocation(&effective, writable);
         assert!(
             rebuilt.read_only_roots.contains(&skill),
             "for_invocation must mount RO one-shot skill root in read_only_roots"
@@ -292,6 +401,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fresh_invocation_drops_previous_one_shot_mounts() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let base = fs::canonicalize(temp.path()).expect("canonical base");
+        let ws = base.join("workspace");
+        let first = base.join("first-ro");
+        let second = base.join("second-ro");
+        let external_rw = base.join("external-rw");
+        fs::create_dir_all(&ws).expect("workspace");
+        fs::create_dir_all(&first).expect("first");
+        fs::create_dir_all(&second).expect("second");
+        fs::create_dir_all(&external_rw).expect("external");
+        let baseline = CommandPolicy::new(vec![ws.clone()], vec![ws.clone()], Vec::new());
+        let first_roots = EffectiveRoots {
+            workspace: vec![WorkspaceRoot {
+                path: ws.clone(),
+                mode: RootMode::Rw,
+                primary: true,
+            }],
+            external: vec![external(&external_rw, RootMode::Rw)],
+            one_shot: vec![OneShotRoot {
+                path: first.clone(),
+                mode: RootMode::Ro,
+            }],
+        };
+        let second_roots = EffectiveRoots {
+            workspace: first_roots.workspace.clone(),
+            external: Vec::new(),
+            one_shot: vec![OneShotRoot {
+                path: second.clone(),
+                mode: RootMode::Ro,
+            }],
+        };
+        let first_snapshot = crate::sandbox::writable::EffectiveWritableRoots::resolve(
+            &first_roots.workspace,
+            rsia_protocol::SandboxMode::WorkspaceWrite,
+            &[],
+            &first_roots.mounts(),
+            None,
+        );
+        let second_snapshot = crate::sandbox::writable::EffectiveWritableRoots::resolve(
+            &second_roots.workspace,
+            rsia_protocol::SandboxMode::WorkspaceWrite,
+            &[],
+            &second_roots.mounts(),
+            None,
+        );
+        let first_policy = baseline.for_invocation(&first_roots, first_snapshot.clone());
+        let second_policy = baseline.for_invocation(&second_roots, second_snapshot.clone());
+        assert!(first_policy.read_only_roots.contains(&first));
+        assert!(!second_policy.read_only_roots.contains(&first));
+        assert!(second_policy.read_only_roots.contains(&second));
+        assert_eq!(second_policy.writable, second_snapshot);
+        assert!(!second_policy.write_roots.contains(&first));
+        assert!(!second_policy.write_roots.contains(&external_rw));
+        assert!(
+            PathChecker::new(&second_policy)
+                .check_read(&second.to_string_lossy(), Path::new(&ws))
+                .is_ok()
+        );
+        assert!(
+            PathChecker::new(&second_policy)
+                .check_write(&second.to_string_lossy(), Path::new(&ws))
+                .is_err()
+        );
+        let rebind = stub(RebindOutcome::Success);
+        let provider = provider(&ws, ExecutionBackend::Process, rebind.clone());
+        let first_config = provider.config_for(&first_roots).await.expect("first");
+        let second_config = provider.config_for(&second_roots).await.expect("second");
+        let recorded = rebind.recorded.lock().unwrap();
+        assert_eq!(recorded[0].0, first_config.policy.writable);
+        assert_eq!(recorded[1].0, second_config.policy.writable);
+        assert!(first_config.policy.write_roots.contains(&external_rw));
+        assert!(first_config.policy.read_only_roots.contains(&first));
+        assert!(!second_config.policy.write_roots.contains(&external_rw));
+        assert!(!second_config.policy.read_only_roots.contains(&first));
+        assert!(second_config.policy.read_only_roots.contains(&second));
+    }
+
+    #[tokio::test]
     async fn shell_provider_fails_closed_when_rebind_returns_none_or_error() {
         let dir = tempfile::tempdir().expect("tempdir");
         let base = fs::canonicalize(dir.path()).expect("canonical base");
@@ -315,33 +503,309 @@ mod tests {
         }]);
 
         for outcome in [RebindOutcome::None, RebindOutcome::Error] {
-            let policy = CommandPolicy::new(vec![ws.clone()], vec![ws.clone()], Vec::new());
-            let provider = ShellToolProvider::new(ShellToolConfig {
-                policy,
-                cwd: ws.clone(),
-                executor: Arc::new(HostExecutor::new(SIGTERM_GRACE_MS, None)),
-                audit: Arc::new(NoopAudit),
-                redaction: crate::tools::output::default_policy(
-                    rsia_extension::tool::output::SourceKind::Terminal,
-                    rsia_extension::tool::output::RedactionMode::Sentinel,
-                ),
-                roots: vec![WorkspaceRoot {
-                    path: ws.clone(),
-                    mode: RootMode::Rw,
-                    primary: true,
-                }],
-                rebind: Arc::new(RebindStub { outcome }),
-                git_author: None,
-                client_env: None,
-                origin: ShellOrigin::Agent,
-                execution: ExecutionBackend::Process,
-                policy_integrity: None,
-            });
+            let rebind = stub(outcome);
+            let provider = provider(&ws, ExecutionBackend::Process, rebind.clone());
             match provider.config_for(&effective).await {
                 Err(ToolError::SandboxUnavailable) => {}
                 Err(other) => panic!("expected SandboxUnavailable, got {other:?}"),
                 Ok(_) => panic!("rebind failure must fail closed"),
             }
+            assert_eq!(rebind.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(rebind.executor_calls(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn provider_passes_one_frozen_snapshot_to_policy_and_rebind() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ws = temp.path().join("ws");
+        let external_rw = temp.path().join("external-rw");
+        let one_shot_ro = temp.path().join("one-shot-ro");
+        for path in [&ws, &external_rw, &one_shot_ro] {
+            fs::create_dir_all(path).expect("root");
+        }
+        let rebind = stub(RebindOutcome::Success);
+        let provider = provider(&ws, ExecutionBackend::Process, rebind.clone());
+        let original_policy = provider.config.policy.clone();
+        let roots = EffectiveRoots {
+            workspace: provider.config.roots.clone(),
+            external: vec![external(&external_rw, RootMode::Rw)],
+            one_shot: vec![OneShotRoot {
+                path: one_shot_ro.clone(),
+                mode: RootMode::Ro,
+            }],
+        };
+        let expected_mounts = roots.mounts();
+        let config = provider.config_for(&roots).await.expect("config");
+        let expected = crate::sandbox::writable::EffectiveWritableRoots::resolve(
+            &roots.workspace,
+            rsia_protocol::SandboxMode::WorkspaceWrite,
+            &[],
+            &roots.mounts(),
+            None,
+        );
+        let recorded = rebind.recorded.lock().unwrap();
+        assert_eq!(rebind.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, expected);
+        assert_eq!(config.policy.writable, expected);
+        assert_eq!(config.policy.write_roots, expected.write_roots());
+        assert!(config.policy.write_roots.contains(&external_rw));
+        assert!(!config.policy.write_roots.contains(&one_shot_ro));
+        assert!(config.policy.read_only_roots.contains(&one_shot_ro));
+        assert!(recorded[0].1.contains(&roots.workspace[0]));
+        assert_eq!(recorded[0].2.len(), 2);
+        for (actual, expected) in recorded[0].2.iter().zip(&expected_mounts) {
+            assert_eq!(actual.path, expected.path);
+            assert_eq!(actual.mode, expected.mode);
+        }
+        assert_eq!(provider.config.policy, original_policy);
+        assert_eq!(
+            provider.config.policy.writable,
+            crate::sandbox::writable::EffectiveWritableRoots::resolve(
+                &roots.workspace,
+                rsia_protocol::SandboxMode::WorkspaceWrite,
+                &[],
+                &[],
+                None
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn host_invocation_keeps_executor_without_rebinding() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ws = temp.path().join("ws");
+        let ro = temp.path().join("ro");
+        fs::create_dir_all(&ws).expect("ws");
+        fs::create_dir_all(&ro).expect("ro");
+        let rebind = stub(RebindOutcome::None);
+        let mut provider = provider(&ws, ExecutionBackend::Host, rebind.clone());
+        let executor = recording_executor();
+        provider.config.executor = executor.clone();
+        let roots = EffectiveRoots {
+            workspace: provider.config.roots.clone(),
+            external: Vec::new(),
+            one_shot: vec![OneShotRoot {
+                path: ro.clone(),
+                mode: RootMode::Ro,
+            }],
+        };
+        let config = provider.config_for(&roots).await.expect("host config");
+        assert_eq!(rebind.calls.load(Ordering::SeqCst), 0);
+        assert!(Arc::ptr_eq(
+            &config.executor,
+            &(executor.clone() as Arc<dyn CommandExecutor>)
+        ));
+        assert!(config.policy.read_only_roots.contains(&ro));
+        assert_eq!(
+            config.policy.writable,
+            crate::sandbox::writable::EffectiveWritableRoots::resolve(
+                &roots.workspace,
+                rsia_protocol::SandboxMode::WorkspaceWrite,
+                &[],
+                &roots.mounts(),
+                None
+            )
+        );
+        let limits = rsia_extension::Limits::new(1000, 1024);
+        let cancel = CancelToken::new();
+        let ctx = rsia_extension::CallCtx::new(
+            Some(rsia_protocol::TurnId::new()),
+            Some(rsia_protocol::ToolCallId::new()),
+            &limits,
+            &cancel,
+        );
+        dispatch(
+            &config,
+            ToolCall::new(
+                rsia_protocol::ToolCallId::new(),
+                rsia_extension::ToolId::new(super::SHELL_EXEC_ID).unwrap(),
+                serde_json::json!({"argv": ["true"]}),
+            ),
+            &ctx,
+        )
+        .await
+        .expect("execute");
+        assert_eq!(executor.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn invocations_are_independent_and_do_not_retry() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ws = temp.path().join("ws");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        for path in [&ws, &first, &second] {
+            fs::create_dir_all(path).expect("root");
+        }
+        let rebind = stub(RebindOutcome::Success);
+        let provider = provider(&ws, ExecutionBackend::Process, rebind.clone());
+        let workspace = provider.config.roots.clone();
+        let a = EffectiveRoots {
+            workspace: workspace.clone(),
+            external: Vec::new(),
+            one_shot: vec![OneShotRoot {
+                path: first.clone(),
+                mode: RootMode::Ro,
+            }],
+        };
+        let b = EffectiveRoots {
+            workspace: workspace.clone(),
+            external: Vec::new(),
+            one_shot: vec![OneShotRoot {
+                path: second.clone(),
+                mode: RootMode::Rw,
+            }],
+        };
+        let config_a = provider.config_for(&a).await.expect("a");
+        let config_b = provider.config_for(&b).await.expect("b");
+        assert!(!config_a.policy.write_roots.contains(&first));
+        assert!(config_b.policy.write_roots.contains(&second));
+        {
+            let recorded = rebind.recorded.lock().unwrap();
+            assert_eq!(recorded[0].0, config_a.policy.writable);
+            assert_eq!(recorded[1].0, config_b.policy.writable);
+            assert!(config_a.policy.read_only_roots.contains(&first));
+            assert!(!config_b.policy.read_only_roots.contains(&first));
+            assert_eq!(rebind.calls.load(Ordering::SeqCst), 2);
+        }
+        let failing = stub(RebindOutcome::Error);
+        let failing_provider = self::provider(&ws, ExecutionBackend::Process, failing.clone());
+        assert!(matches!(
+            failing_provider.config_for(&a).await,
+            Err(ToolError::SandboxUnavailable)
+        ));
+        assert_eq!(failing.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(failing.executor_calls(), 0);
+    }
+
+    struct TestServiceRebinder {
+        service: crate::sandbox::SandboxService,
+        session: crate::sandbox::SandboxSession,
+        calls: Arc<AtomicUsize>,
+    }
+    impl SandboxRebinder for TestServiceRebinder {
+        fn rebind<'a>(
+            &'a self,
+            roots: &'a [WorkspaceRoot],
+            external: &'a [ExternalRoot],
+            writable: &'a crate::sandbox::writable::EffectiveWritableRoots,
+        ) -> rsia_extension::SeamFuture<'a, Result<Option<Arc<dyn CommandExecutor>>, ShellError>>
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let result = self.service.rebind_with_writable(
+                &self.session,
+                roots,
+                external,
+                rsia_protocol::SandboxMode::WorkspaceWrite,
+                None,
+                writable,
+            );
+            Box::pin(async move {
+                result
+                    .map(|session| {
+                        session
+                            .sandbox
+                            .map(|_| recording_executor() as Arc<dyn CommandExecutor>)
+                    })
+                    .map_err(|_| ShellError::SandboxUnavailable {
+                        diagnosis: crate::sandbox::SandboxUnavailableDiagnosis {
+                            class: crate::sandbox::DiagnosisClass::ProbeFailed,
+                            reasons: vec!["builder_failed".into()],
+                            missing: Vec::new(),
+                        },
+                    })
+            })
+        }
+    }
+
+    struct FailingBuilder {
+        calls: Arc<AtomicUsize>,
+    }
+    impl crate::sandbox::backend::CandidateBuilder for FailingBuilder {
+        fn build(
+            &self,
+            _: crate::sandbox::SandboxBackend,
+            ruleset: &crate::sandbox::RuleSet,
+            _: &crate::sandbox::config::SandboxConfig,
+        ) -> Result<Arc<dyn rsia_extension::Sandbox>, crate::sandbox::RejectReason> {
+            assert!(!ruleset.write.is_empty());
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(crate::sandbox::RejectReason {
+                code: "builder_failed",
+                detail: "injected candidate builder failure".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_does_not_execute_on_snapshot_builder_failure() {
+        use crate::sandbox::{
+            Platform, PlatformInfo, SandboxPaths, SandboxService, config::SandboxConfig,
+        };
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ws = temp.path().join("ws");
+        let external_rw = temp.path().join("rw");
+        fs::create_dir_all(&ws).expect("ws");
+        fs::create_dir_all(&external_rw).expect("rw");
+        let config = SandboxConfig::default();
+        let paths = SandboxPaths {
+            data_root: temp.path().join("data"),
+            socket: temp.path().join("s"),
+        };
+        let platform = PlatformInfo {
+            platform: Platform::Linux,
+            kernel: Some("test".into()),
+            os: "linux".into(),
+            container: None,
+        };
+        let service = SandboxService::for_test(config.clone(), paths, platform);
+        let workspace = vec![WorkspaceRoot {
+            path: ws.clone(),
+            mode: RootMode::Rw,
+            primary: true,
+        }];
+        let snapshot = crate::sandbox::writable::EffectiveWritableRoots::resolve(
+            &workspace,
+            rsia_protocol::SandboxMode::WorkspaceWrite,
+            &[],
+            &[],
+            None,
+        );
+        let (session, _) = service
+            .prepare_with_writable(
+                &workspace,
+                rsia_protocol::SandboxMode::WorkspaceWrite,
+                None,
+                None,
+                &snapshot,
+            )
+            .await
+            .unwrap();
+        assert!(session.sandbox.is_some());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let service = service.with_test_builder(Arc::new(FailingBuilder {
+            calls: calls.clone(),
+        }));
+        let provider = provider(
+            &ws,
+            ExecutionBackend::Process,
+            Arc::new(TestServiceRebinder {
+                service,
+                session,
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+        let roots = EffectiveRoots {
+            workspace: workspace.clone(),
+            external: vec![external(&external_rw, RootMode::Rw)],
+            one_shot: Vec::new(),
+        };
+        assert!(matches!(
+            provider.config_for(&roots).await,
+            Err(ToolError::SandboxUnavailable)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

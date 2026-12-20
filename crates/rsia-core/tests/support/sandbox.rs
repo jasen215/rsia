@@ -213,6 +213,310 @@ pub fn roots(fixture: &Fixture) -> Vec<WorkspaceRoot> {
     ]
 }
 
+/// A real `SandboxRebinder` backed by `SandboxService` that records the
+/// frozen `EffectiveWritableRoots` fingerprints it receives.
+#[allow(dead_code)]
+pub struct ServiceSandboxRebinder {
+    service: SandboxService,
+    base: rsia_core::sandbox::SandboxSession,
+    mode: SandboxMode,
+    protected: Option<rsia_core::sandbox::HandleProtected>,
+    pub seen_fingerprints: std::sync::Mutex<Vec<String>>,
+}
+
+impl rsia_core::tools::shell::SandboxRebinder for ServiceSandboxRebinder {
+    fn rebind<'a>(
+        &'a self,
+        workspace_roots: &'a [WorkspaceRoot],
+        external: &'a [rsia_core::permissions::ExternalRoot],
+        writable: &'a rsia_core::sandbox::writable::EffectiveWritableRoots,
+    ) -> SeamFuture<
+        'a,
+        Result<
+            Option<Arc<dyn rsia_core::tools::shell::CommandExecutor>>,
+            rsia_core::tools::shell::ShellError,
+        >,
+    > {
+        use rsia_core::sandbox::{NoopAudit, SandboxConfig};
+        use rsia_core::tools::shell::{CommandExecutor, ExecutorAudit, SandboxExecutor};
+        use rsia_protocol::{SessionId, TurnId};
+        use std::sync::atomic::AtomicBool;
+
+        let mode = self.mode;
+        Box::pin(async move {
+            self.seen_fingerprints
+                .lock()
+                .unwrap()
+                .push(writable.fingerprint.clone());
+            let protected = self.protected.clone();
+            let bound = self
+                .service
+                .rebind_with_writable(
+                    &self.base,
+                    workspace_roots,
+                    external,
+                    mode,
+                    protected,
+                    writable,
+                )
+                .expect("the real rebinder must build the supplied snapshot");
+            let config = self.service.config();
+            let executor = SandboxExecutor::new(
+                Arc::clone(&bound.report),
+                config,
+                mode,
+                bound.sandbox.clone(),
+                Arc::new(NoopAudit),
+                ExecutorAudit {
+                    turn_id: Some(TurnId::new()),
+                    session_id: SessionId::new(),
+                    profile: None,
+                    network_egress_notified: Arc::new(AtomicBool::new(false)),
+                    proxy_denied_notified: Arc::new(AtomicBool::new(false)),
+                },
+            )
+            .expect("the real sandbox executor must pass the fixture gate");
+            let executor: Arc<dyn CommandExecutor> = Arc::new(executor);
+            Ok(Some(executor))
+        })
+    }
+}
+
+/// Build a real `ShellToolConfig` from `fixture.service.prepare_with_writable`
+/// using the actual selected backend and returned baseline snapshot.
+#[allow(dead_code)]
+pub async fn prepare_shell_tool_config(
+    fixture: &Fixture,
+    mode: SandboxMode,
+    capabilities: rsia_core::tools::shell::SandboxCapabilities,
+) -> (
+    rsia_core::tools::shell::ShellToolConfig,
+    Arc<super::shell::RecordingAudit>,
+    Arc<ServiceSandboxRebinder>,
+    rsia_core::sandbox::writable::EffectiveWritableRoots,
+) {
+    use rsia_core::sandbox::writable::EffectiveWritableRoots;
+    use rsia_core::sandbox::{NoopAudit, SandboxConfig};
+    use rsia_core::tools::shell::{
+        CommandPolicy, ExecutionBackend, ExecutorAudit, SandboxExecutor, ShellOrigin,
+        ShellToolConfig, WorkspaceBoundExecution,
+    };
+    use rsia_protocol::{SessionId, TurnId};
+    use std::sync::atomic::AtomicBool;
+
+    let mut ws_roots = roots(fixture);
+    for root in &mut ws_roots {
+        root.path = std::fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
+    }
+    let initial = EffectiveWritableRoots::resolve(&ws_roots, mode, &[], &[], None);
+    let home = fixture.root.path().join("home");
+    std::fs::create_dir_all(&home).expect("bounded fixture home");
+    let posture = rsia_core::tools::shell::WorkspaceBoundExecution {
+        protected: rsia_core::tools::shell::PolicyPathSet::from_environment(&fixture.data, &home),
+        workspace_generation: 1,
+    };
+    let protected = Some(rsia_core::sandbox::HandleProtected {
+        protected_fingerprint: posture.protected.protected_fingerprint(),
+        roots_fingerprint: initial.fingerprint.clone(),
+        workspace_generation: posture.workspace_generation,
+    });
+    let (session, actual_baseline) = fixture
+        .service
+        .prepare_with_writable(&ws_roots, mode, None, protected, &initial)
+        .await
+        .expect("prepare_with_writable");
+    assert!(
+        session.sandbox.is_some(),
+        "no backend selected; attempts: {:?}",
+        session.report.attempts
+    );
+    let sandbox_config = fixture.service.config();
+    let executor = SandboxExecutor::new(
+        Arc::clone(&session.report),
+        sandbox_config,
+        mode,
+        session.sandbox.clone(),
+        Arc::new(NoopAudit),
+        ExecutorAudit {
+            turn_id: Some(TurnId::new()),
+            session_id: SessionId::new(),
+            profile: None,
+            network_egress_notified: Arc::new(AtomicBool::new(false)),
+            proxy_denied_notified: Arc::new(AtomicBool::new(false)),
+        },
+    )
+    .expect("real sandbox executor");
+    let read_roots: Vec<PathBuf> = ws_roots.iter().map(|r| r.path.clone()).collect();
+    let read_only_roots: Vec<PathBuf> = ws_roots
+        .iter()
+        .filter(|r| r.mode == RootMode::Ro)
+        .map(|r| r.path.clone())
+        .collect();
+    let write_roots = actual_baseline.write_roots();
+    let mut policy = CommandPolicy::new(read_roots, write_roots, read_only_roots)
+        .with_writable(actual_baseline.clone());
+    policy.capabilities = capabilities;
+    policy.private_temp = actual_baseline
+        .private_temp
+        .as_ref()
+        .map(|temp| temp.host_base.clone());
+    policy.sandbox_mode = mode;
+    policy.execution = ExecutionBackend::Process;
+    policy.origin = ShellOrigin::Agent;
+
+    if mode != SandboxMode::DangerFullAccess {
+        policy = policy.with_workspace_bound(posture.clone());
+    }
+
+    let rebind_service = SandboxService::new(
+        sandbox_config.clone(),
+        SandboxPaths {
+            data_root: fixture.data.clone(),
+            socket: fixture.data.join("run/daemon.sock"),
+        },
+        PlatformInfo {
+            platform: platform(),
+            kernel: None,
+            os: std::env::consts::OS.to_owned(),
+            container: None,
+        },
+        Arc::new(NoopAudit),
+        HostTools::default(),
+    );
+    let rebinder = Arc::new(ServiceSandboxRebinder {
+        service: rebind_service,
+        base: session,
+        mode,
+        protected: Some(rsia_core::sandbox::HandleProtected {
+            protected_fingerprint: posture.protected.protected_fingerprint(),
+            roots_fingerprint: actual_baseline.fingerprint.clone(),
+            workspace_generation: posture.workspace_generation,
+        }),
+        seen_fingerprints: std::sync::Mutex::new(Vec::new()),
+    });
+    let audit = Arc::new(super::shell::RecordingAudit::default());
+    let config = ShellToolConfig {
+        policy,
+        cwd: std::fs::canonicalize(&fixture.workspace)
+            .unwrap_or_else(|_| fixture.workspace.clone()),
+        executor: Arc::new(executor),
+        audit: Arc::clone(&audit) as Arc<dyn rsia_core::tools::shell::ShellAuditSink>,
+        redaction: super::shell::redaction(),
+        roots: ws_roots,
+        rebind: Arc::clone(&rebinder) as Arc<dyn rsia_core::tools::shell::SandboxRebinder>,
+        git_author: None,
+        client_env: None,
+        origin: ShellOrigin::Agent,
+        execution: ExecutionBackend::Process,
+        policy_integrity: None,
+    };
+    (config, audit, rebinder, actual_baseline)
+}
+
+/// Exercise the real bounded shell path for baseline and newly granted Rw roots.
+/// The test supplies preapproved EffectiveRoots; it does not claim a gate prompt
+/// occurred. The script obtains its target root from a file, not from argv.
+#[allow(dead_code)]
+pub async fn dynamic_shell_protected_files_stay_readonly_in_invocation_roots(platform: Platform) {
+    use rsia_core::permissions::{EffectiveRoots, OneShotRoot};
+    use rsia_core::tools::shell::{SandboxCapabilities, ShellToolProvider};
+    use rsia_extension::{CallCtx, CancelToken, Limits, ToolCall, ToolId};
+    use rsia_protocol::ToolCallId;
+    use serde_json::json;
+
+    let fixture = fixture(platform);
+    let (config, _audit, _rebinder, _writable) = prepare_shell_tool_config(
+        &fixture,
+        rsia_protocol::SandboxMode::WorkspaceWrite,
+        SandboxCapabilities::enforced(),
+    )
+    .await;
+    let workspace = std::fs::canonicalize(&fixture.workspace).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside = std::fs::canonicalize(outside.path()).unwrap();
+    let script = workspace.join("protected.py");
+    std::fs::write(
+        &script,
+        r#"from pathlib import Path
+root = Path(Path('root_path.txt').read_text().strip())
+try:
+    Path(root, 'AGENTS.md').write_text('bad')
+except OSError as error:
+    from errno import EACCES, EPERM, EROFS
+    if error.errno not in (EACCES, EPERM, EROFS):
+        raise
+    print('protected_write_failed=True')
+else:
+    raise RuntimeError('protected write unexpectedly succeeded')
+Path(root, 'ordinary.txt').write_text('allowed')
+from tempfile import TemporaryDirectory
+with TemporaryDirectory() as scratch:
+    Path(scratch, 'owned.txt').write_text('scratch-ok')
+"#,
+    )
+    .unwrap();
+    let provider = ShellToolProvider::new(config);
+    let roots = EffectiveRoots {
+        workspace: roots(&fixture),
+        external: Vec::new(),
+        one_shot: vec![OneShotRoot {
+            path: outside.clone(),
+            mode: RootMode::Rw,
+        }],
+    };
+    for (root, one_shot) in [(workspace.clone(), false), (outside.clone(), true)] {
+        let agents = root.join("AGENTS.md");
+        std::fs::write(&agents, "initial-policy\n").unwrap();
+        std::fs::write(workspace.join("root_path.txt"), root.display().to_string()).unwrap();
+        let roots = EffectiveRoots {
+            one_shot: if one_shot {
+                roots.one_shot.clone()
+            } else {
+                Vec::new()
+            },
+            ..roots.clone()
+        };
+        let argv = [program("python3"), "protected.py".to_owned()];
+        assert!(
+            argv.iter()
+                .all(|arg| !arg.contains("AGENTS.md") && !arg.contains("root_path.txt"))
+        );
+        let limits = Limits::new(15_000, 64 * 1024);
+        let cancel = CancelToken::new();
+        let ctx = CallCtx::new(None, Some(ToolCallId::new()), &limits, &cancel);
+        let result = provider
+            .invoke_with_roots(
+                ToolCall::new(
+                    ToolCallId::new(),
+                    ToolId::new("shell.exec").unwrap(),
+                    json!({"argv": argv}),
+                ),
+                &ctx,
+                &roots,
+            )
+            .await
+            .expect("real bounded invocation");
+        let outcome: serde_json::Value =
+            serde_json::from_str(&result.output).expect("shell outcome");
+        assert_eq!(
+            outcome["exit_code"],
+            json!(0),
+            "root={root:?}, outcome={outcome}"
+        );
+        assert!(
+            outcome["output"]
+                .as_str()
+                .unwrap()
+                .contains("protected_write_failed=True")
+        );
+        assert_eq!(std::fs::read(&agents).unwrap(), b"initial-policy\n");
+        assert_eq!(
+            std::fs::read(root.join("ordinary.txt")).unwrap(),
+            b"allowed"
+        );
+    }
+}
+
 /// Probe the fixture and return the selected session.
 pub async fn session(fixture: &Fixture, mode: SandboxMode) -> rsia_core::sandbox::SandboxSession {
     let session = fixture
