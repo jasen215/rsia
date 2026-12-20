@@ -1299,7 +1299,7 @@ fn format_text(groups: &[(&str, &[Check])]) -> String {
             counts[check.status as usize] += 1;
             writeln!(
                 output,
-                "  {:<11} {:<28} {}",
+                "  [{}] {}: {}",
                 check.status.as_str(),
                 check.name,
                 check.detail
@@ -1448,8 +1448,8 @@ mod tests {
         ]);
         assert_eq!(
             text,
-            "Storage\n  ok          disk                         12345 MiB free\n\n\
-             Daemon & Runtime\n  warn        socket                       reachable with warning\n\n\
+            "Storage\n  [ok] disk: 12345 MiB free\n\n\
+             Daemon & Runtime\n  [warn] socket: reachable with warning\n\n\
              Summary: 1 ok, 1 warn, 0 fail, 0 unavailable\n"
         );
         assert!(!text.contains("Security & Credentials"));
@@ -1476,7 +1476,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "Daemon & Runtime\n  {:<11} {:<28} {}\n\nSummary: 0 ok, 0 warn, 0 fail, 1 unavailable\n",
+                "Daemon & Runtime\n  [{}] {}: {}\n\nSummary: 0 ok, 0 warn, 0 fail, 1 unavailable\n",
                 "unavailable", long_name, detail
             )
         );
@@ -1508,10 +1508,9 @@ mod tests {
             statuses.len(),
             "{text:?}"
         );
-        let expected_first_line = format!("  {:<11} {:<28} ", "ok", "test");
         assert_eq!(
             text.lines().find(|line| line.starts_with("  ")),
-            Some(expected_first_line.as_str())
+            Some("  [ok] test: ")
         );
         assert_eq!(
             text.lines().last(),

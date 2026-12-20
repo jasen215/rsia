@@ -775,17 +775,16 @@ fn text_rows(stdout: &str, plain: bool) -> Vec<(String, String, String)> {
                 fields[2].to_owned(),
             ));
         } else {
-            assert!(line.starts_with("  "), "unexpected report line: {line:?}");
+            assert!(line.starts_with("  ["), "unexpected report line: {line:?}");
             assert!(group_index.is_some(), "{stdout}");
-            assert_eq!(line.as_bytes()[13], b' ', "{line:?}");
-            assert_eq!(line.as_bytes()[42], b' ', "{line:?}");
-            let status = line[2..13].trim_end();
-            let name = line[14..43].trim_end();
+            let rest = &line[3..];
+            let (status, rest) = rest.split_once("] ").expect("missing status separator");
             assert!(
                 ["ok", "warn", "fail", "unavailable"].contains(&status),
                 "{line:?}"
             );
-            rows.push((status.to_owned(), name.to_owned(), line[43..].to_owned()));
+            let (name, detail) = rest.split_once(": ").expect("missing detail separator");
+            rows.push((status.to_owned(), name.to_owned(), detail.to_owned()));
         }
     }
     if !plain && !rows.is_empty() {
@@ -885,9 +884,9 @@ fn mode_comparison_allows_only_dynamic_disk_free_space() {
         {"name": "config", "status": "ok", "detail": "readable"},
         {"name": "socket", "status": "ok", "detail": "reachable"}
     ]);
-    let default = "Storage\n  ok          disk                         1 MiB free\n\n\
-        Security & Credentials\n  ok          config                       readable\n\n\
-        Daemon & Runtime\n  ok          socket                       reachable\n\n\
+    let default = "Storage\n  [ok] disk: 1 MiB free\n\n\
+        Security & Credentials\n  [ok] config: readable\n\n\
+        Daemon & Runtime\n  [ok] socket: reachable\n\n\
         Summary: 3 ok, 0 warn, 0 fail, 0 unavailable\n";
     let verbose = default.replace("1 MiB free", "2 MiB free");
     assert_mode_rows(&checks, default, false);
@@ -902,9 +901,9 @@ fn mode_comparison_rejects_changed_non_disk_detail() {
         {"name": "config", "status": "ok", "detail": "readable"},
         {"name": "socket", "status": "ok", "detail": "reachable"}
     ]);
-    let report = "Storage\n  ok          disk                         1 MiB free\n\n\
-        Security & Credentials\n  ok          config                       not readable\n\n\
-        Daemon & Runtime\n  ok          socket                       reachable\n\n\
+    let report = "Storage\n  [ok] disk: 1 MiB free\n\n\
+        Security & Credentials\n  [ok] config: not readable\n\n\
+        Daemon & Runtime\n  [ok] socket: reachable\n\n\
         Summary: 3 ok, 0 warn, 0 fail, 0 unavailable\n";
     assert_mode_rows(&checks, report, false);
 }
