@@ -54,6 +54,14 @@ pub struct HandleProtected {
     pub workspace_generation: u64,
 }
 
+impl HandleProtected {
+    #[must_use]
+    pub(crate) fn with_roots_fingerprint(mut self, fingerprint: String) -> Self {
+        self.roots_fingerprint = fingerprint;
+        self
+    }
+}
+
 /// Build the [`Sandbox`] a selected backend executes through.
 ///
 /// The builder receives the launcher-independent ruleset a candidate must
@@ -600,8 +608,8 @@ impl SandboxHandle {
     /// frozen view, a call without a carrier on a handle that froze one, a
     /// call-id or fingerprint mismatch, a launch-time symlink crossing, and
     /// a mount-plan or guard registration failure all refuse the call before
-    /// spawn (spec 278 §9). Non-Bubblewrap backends ignore the carrier, so
-    /// macOS Seatbelt and Host execution are byte-for-byte unchanged.
+    /// spawn (spec 278 §9). Seatbelt enforces the same view with write-only
+    /// profile denies rather than a mount plan. Host execution is unchanged.
     fn protected_mounts_for(
         &self,
         request: &SandboxRequest,
@@ -614,7 +622,10 @@ impl SandboxHandle {
         ),
         SandboxError,
     > {
-        if self.backend != SandboxBackend::Bubblewrap {
+        if !matches!(
+            &self.backend,
+            SandboxBackend::Bubblewrap | SandboxBackend::Seatbelt
+        ) {
             return Ok((None, None));
         }
         let Some(carrier) = request.protected_write.as_ref() else {
@@ -678,6 +689,11 @@ impl SandboxHandle {
                 );
                 return Err(SandboxError::SandboxUnavailable);
             }
+        }
+        if self.backend != SandboxBackend::Bubblewrap {
+            // Seatbelt projects the validated carrier as write-only profile
+            // rules; only Bubblewrap needs mounts and placeholders.
+            return Ok((None, None));
         }
         let plan = super::protected_fs::mount_plan::build(carrier, &self.ruleset.write).map_err(
             |error| {
@@ -854,16 +870,31 @@ impl SandboxHandle {
                     return Err(SandboxError::SandboxUnavailable);
                 }
                 let host_tmp = exec_dir.to_string_lossy();
-                let profile = seatbelt::write_profile(
-                    exec_dir,
-                    &self.ruleset,
-                    &host_tmp,
-                    egress,
-                    request.proxy,
-                    self.allow_local_bind,
-                    self.scratch_tmp,
-                )
-                .map_err(|error| {
+                let rendered = if let Some(plan) = request.protected_write.as_ref() {
+                    seatbelt::write_protected_profile(
+                        exec_dir,
+                        &self.ruleset,
+                        &host_tmp,
+                        &seatbelt::ProfilePolicy {
+                            egress,
+                            proxy: request.proxy.as_ref(),
+                            allow_local_bind: self.allow_local_bind,
+                            scratch: self.scratch_tmp,
+                        },
+                        plan,
+                    )
+                } else {
+                    seatbelt::write_profile(
+                        exec_dir,
+                        &self.ruleset,
+                        &host_tmp,
+                        egress,
+                        request.proxy,
+                        self.allow_local_bind,
+                        self.scratch_tmp,
+                    )
+                };
+                let profile = rendered.map_err(|error| {
                     tracing::warn!(
                         path = %exec_dir.display(),
                         %error,

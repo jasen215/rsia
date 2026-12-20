@@ -140,6 +140,46 @@ fn an_escalation_root_becomes_a_path_with_the_declared_access() {
 }
 
 #[test]
+fn same_declared_root_cwd_does_not_authorize_a_read_argument() {
+    let fixture = fixture();
+    let outside = tempfile::tempdir().expect("an external directory");
+    let outside = std::fs::canonicalize(outside.path()).expect("canonical external directory");
+    let secret = outside.join("secret.txt");
+    std::fs::write(&secret, "outside contents").expect("outside file");
+    let mut policy = fixture.policy.clone();
+    policy.capabilities = SandboxCapabilities::enforced();
+
+    let secret_text = secret.to_str().expect("utf8");
+    let mut ordinary = request_argv(&["cat", secret_text]);
+    ordinary.cwd = Some(fixture.rw.display().to_string());
+    let ordinary = evaluate(&ordinary, &policy, &fixture.rw, None)
+        .expect("outside reads are published to the rule layer");
+    let mut escalated = request_argv(&["cat", "secret.txt"]);
+    escalated.cwd = Some(outside.display().to_string());
+    escalated.escalate = Some(rsia_core::tools::shell::ShellEscalation {
+        root: outside.display().to_string(),
+        access: Access::Read,
+    });
+    let escalated = evaluate(&escalated, &policy, &fixture.rw, None)
+        .expect("the declared root permits classifying the CWD");
+
+    assert_eq!(escalated.verdict.level, ordinary.verdict.level);
+    for plan in [&ordinary, &escalated] {
+        let targets: Vec<_> = plan
+            .paths
+            .iter()
+            .filter(|arg| arg.value == secret_text)
+            .collect();
+        assert_eq!(targets.len(), 1, "{:?}", plan.paths);
+        assert_eq!(targets[0].access, Access::Read);
+        assert!(
+            !targets[0].escalated,
+            "only the declared root carries escalation"
+        );
+    }
+}
+
+#[test]
 fn a_relative_escalation_root_resolves_against_the_request_cwd() {
     let fixture = fixture();
     std::fs::create_dir_all(fixture.rw.join("notes")).expect("a cwd child");

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use rsia_core::config::DeploymentConfig;
 use rsia_core::domain::WorkspaceRoot;
 use rsia_core::sandbox::proxy::SessionProxy;
+use rsia_core::sandbox::writable::EffectiveWritableRoots;
 use rsia_core::sandbox::{
     HandleProtected, NetworkEgress, ProbeReport, ProxySession, SandboxAuditSink, SandboxService,
     SandboxSession, SandboxUnavailableDiagnosis, diagnose,
@@ -23,6 +24,8 @@ pub(super) struct SandboxPrep<'a> {
     pub(super) service: &'a SandboxService,
     pub(super) roots: &'a [WorkspaceRoot],
     pub(super) mode: SandboxMode,
+    /// The turn's writable roots, resolved once by the shell builder.
+    pub(super) writable: EffectiveWritableRoots,
     pub(super) audit: Arc<dyn SandboxAuditSink>,
     pub(super) log: Arc<DaemonLog>,
     pub(super) context: ExecutorAudit,
@@ -45,7 +48,9 @@ pub(super) async fn prepare_sandbox(
     Option<SandboxSession>,
     Arc<dyn CommandExecutor>,
     Option<Arc<ProxyHandle>>,
+    EffectiveWritableRoots,
 ) {
+    let baseline = prep.writable.clone();
     let config = prep.service.config();
     // `prep.context` moves into the executor on the success path, so the scope
     // every failure record needs is copied first.
@@ -72,6 +77,7 @@ pub(super) async fn prepare_sandbox(
                     diagnose(None, config, prep.mode),
                 ),
                 None,
+                baseline,
             );
         };
         let effective = effective_policy(policy, prep.deployment);
@@ -94,6 +100,7 @@ pub(super) async fn prepare_sandbox(
                         diagnose(None, config, prep.mode),
                     ),
                     None,
+                    baseline,
                 );
             }
         }
@@ -102,7 +109,7 @@ pub(super) async fn prepare_sandbox(
     };
     let prepared = prep
         .service
-        .prepare_with_protected(
+        .prepare_with_writable(
             prep.roots,
             prep.mode,
             handle.as_ref().map(|handle| ProxySession {
@@ -110,10 +117,11 @@ pub(super) async fn prepare_sandbox(
                 bridge_socket: handle.bridge_socket(),
             }),
             prep.protected,
+            &prep.writable,
         )
         .await;
     match prepared {
-        Ok(session) => {
+        Ok((session, writable)) => {
             let report: Arc<ProbeReport> = Arc::clone(&session.report);
             let built = SandboxExecutor::new(
                 report,
@@ -135,6 +143,7 @@ pub(super) async fn prepare_sandbox(
                     Some(session),
                     Arc::new(executor) as Arc<dyn CommandExecutor>,
                     handle,
+                    writable,
                 ),
                 Err(error) => {
                     // The probe report is the only place the self-test's
@@ -158,6 +167,7 @@ pub(super) async fn prepare_sandbox(
                             diagnose(Some(session.report.as_ref()), config, prep.mode),
                         ),
                         handle,
+                        writable,
                     )
                 }
             }
@@ -179,6 +189,7 @@ pub(super) async fn prepare_sandbox(
                     diagnose(None, config, prep.mode),
                 ),
                 handle,
+                baseline,
             )
         }
     }

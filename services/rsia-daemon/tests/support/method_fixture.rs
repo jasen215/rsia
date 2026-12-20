@@ -17,8 +17,8 @@ use rsia_core::config::ProviderConfig;
 use rsia_core::context::turn_context::TurnContextStore;
 use rsia_core::domain::WorkspaceMode;
 use rsia_core::sandbox::{
-    NetworkEgress, NetworkPolicy, PlatformFacts, SandboxConfig, SandboxPaths, SandboxService,
-    detect_platform,
+    NetworkEgress, NetworkPolicy, Platform, PlatformFacts, PlatformInfo, SandboxConfig,
+    SandboxPaths, SandboxService, detect_platform,
 };
 use rsia_core::tools::policy::{
     ApprovalHistoryFacts, ApprovalNotice, ApprovalRequest, ApprovalRouter, ApprovalSender,
@@ -246,6 +246,22 @@ pub fn files_only_sandbox() -> SandboxConfig {
     SandboxConfig {
         network_egress: NetworkEgress::Allow,
         ..SandboxConfig::default()
+    }
+}
+
+/// A declared-native OS context for real backend fixtures, even inside Docker.
+/// The production probe still runs every native self-test and fails closed.
+#[must_use]
+pub fn native_platform() -> PlatformInfo {
+    PlatformInfo {
+        platform: if cfg!(target_os = "macos") {
+            Platform::MacOs
+        } else {
+            Platform::Linux
+        },
+        kernel: None,
+        os: std::env::consts::OS.to_owned(),
+        container: None,
     }
 }
 
@@ -753,6 +769,7 @@ impl Fixture {
             Arc::clone(&index),
             Arc::new(SystemClock),
         ));
+        let platform = native_platform();
         let sandbox = if real_sandbox {
             Arc::new(SandboxService::new(
                 sandbox_config.clone(),
@@ -760,7 +777,7 @@ impl Fixture {
                     data_root: paths.root.clone(),
                     socket: paths.socket.clone(),
                 },
-                detect_platform(&PlatformFacts::system()),
+                platform,
                 Arc::new(rsia_core::sandbox::NoopAudit),
                 rsia_core::sandbox::HostTools::default(),
             ))
@@ -771,7 +788,7 @@ impl Fixture {
                     data_root: paths.root.clone(),
                     socket: paths.socket.clone(),
                 },
-                detect_platform(&PlatformFacts::system()),
+                platform,
             ))
         };
         let store = Arc::new(

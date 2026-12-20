@@ -78,7 +78,10 @@ impl ShellPolicyHook {
             return None;
         }
         let request = serde_json::from_value::<ShellRequest>(call.args.clone()).ok()?;
-        let policy = self.policy.for_invocation(roots).for_call(Some(&call.id));
+        let policy = self
+            .policy
+            .for_invocation(roots, self.policy.writable.clone())
+            .for_call(Some(&call.id));
         let plan = evaluate(&request, &policy, &self.cwd, None).ok()?;
         let paths = plan
             .paths

@@ -1344,8 +1344,10 @@ fn the_posture_survives_for_call_and_for_invocation() {
     let after_call = policy.for_call(Some(&call_id));
     assert_eq!(after_call.workspace_bound.as_deref(), Some(&posture));
 
-    let after_invocation =
-        after_call.for_invocation(&rsia_core::permissions::EffectiveRoots::default());
+    let after_invocation = after_call.for_invocation(
+        &rsia_core::permissions::EffectiveRoots::default(),
+        policy.writable.clone(),
+    );
     assert_eq!(after_invocation.workspace_bound.as_deref(), Some(&posture));
 }
 

@@ -647,29 +647,7 @@ impl CommandPolicy {
     /// `/data/ws`, while a nested `Rw` child keeps its grant. Workspace `Ro`
     /// roots are untouched: they stay a hard upper bound.
     #[must_use]
-    pub fn with_external(mut self, external: &[ExternalRoot]) -> Self {
-        let writable: Vec<PathBuf> = self
-            .write_roots
-            .iter()
-            .cloned()
-            .chain(
-                external
-                    .iter()
-                    .filter(|root| root.mode == RootMode::Rw)
-                    .map(|root| root.path.clone()),
-            )
-            .collect();
-        for root in external {
-            self.read_roots.push(root.path.clone());
-            match root.mode {
-                RootMode::Rw => self.write_roots.push(root.path.clone()),
-                RootMode::Ro => {
-                    if !writable.iter().any(|write| write.starts_with(&root.path)) {
-                        self.read_only_roots.push(root.path.clone());
-                    }
-                }
-            }
-        }
+    pub fn with_external(self, external: &[ExternalRoot]) -> Self {
         let workspace: Vec<WorkspaceRoot> = self
             .writable
             .workspace
@@ -680,15 +658,44 @@ impl CommandPolicy {
                 primary: false,
             })
             .collect();
-        self.writable = EffectiveWritableRoots::resolve(
+        let writable = EffectiveWritableRoots::resolve(
             &workspace,
             self.sandbox_mode,
             &self.writable.extra,
             external,
             self.writable.private_temp.clone(),
         );
-        self.write_roots = self.writable.write_roots();
-        self
+        self.with_mount_roots(external, writable)
+    }
+
+    // Add read mounts and nested Ro masks without resolving writable roots.
+    fn with_mount_roots(
+        mut self,
+        external: &[ExternalRoot],
+        writable: EffectiveWritableRoots,
+    ) -> Self {
+        for root in external {
+            self.read_roots.push(root.path.clone());
+            match root.mode {
+                RootMode::Rw => {}
+                RootMode::Ro => {
+                    let mounted_writes = external
+                        .iter()
+                        .filter(|root| root.mode == RootMode::Rw)
+                        .map(|root| root.path.as_path());
+                    if !self
+                        .write_roots
+                        .iter()
+                        .map(PathBuf::as_path)
+                        .chain(mounted_writes)
+                        .any(|write| write.starts_with(&root.path))
+                    {
+                        self.read_only_roots.push(root.path.clone());
+                    }
+                }
+            }
+        }
+        self.with_writable(writable)
     }
 
     /// Apply the turn's effective writable-root snapshot.
@@ -751,8 +758,8 @@ impl CommandPolicy {
 
     /// This invocation's view: workspace roots plus the rule mounts.
     #[must_use]
-    pub fn for_invocation(&self, roots: &EffectiveRoots) -> Self {
-        self.clone().with_external(&roots.mounts())
+    pub fn for_invocation(&self, roots: &EffectiveRoots, writable: EffectiveWritableRoots) -> Self {
+        self.clone().with_mount_roots(&roots.mounts(), writable)
     }
 }
 

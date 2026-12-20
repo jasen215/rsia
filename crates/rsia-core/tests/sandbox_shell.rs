@@ -1465,7 +1465,7 @@ async fn a_carrier_for_another_call_id_is_refused() {
 }
 
 #[tokio::test]
-async fn seatbelt_executor_ignores_protected_write_carrier() {
+async fn seatbelt_executor_forwards_protected_write_carrier() {
     let sandbox = Arc::new(CapturingRequestSandbox::default());
     let executor = SandboxExecutor::new(
         report(&SandboxConfig::default(), SandboxBackend::Seatbelt, full()),
@@ -1495,9 +1495,14 @@ async fn seatbelt_executor_ignores_protected_write_carrier() {
         .unwrap();
     let seen = sandbox.0.lock().unwrap();
     assert_eq!(seen.len(), 1);
-    assert!(
-        seen[0].protected_write.is_none(),
-        "Seatbelt must not receive the Bubblewrap protected_write carrier"
+    // This request-capture test checks forwarding, not backend validation.
+    assert_eq!(
+        seen[0]
+            .protected_write
+            .as_ref()
+            .map(|plan| plan.call_id.as_str()),
+        Some("c1"),
+        "Seatbelt must receive the protected_write carrier for backend validation",
     );
 }
 

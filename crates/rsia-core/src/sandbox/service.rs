@@ -10,8 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rsia_extension::ProxyEndpoint;
-use rsia_extension::{Sandbox, SandboxEnforcement};
+use rsia_extension::{ProxyEndpoint, Sandbox, SandboxEnforcement};
 use rsia_protocol::BlobRef;
 use rsia_protocol::SandboxMode;
 use rsia_protocol::methods::views::SandboxStatusView;
@@ -22,7 +21,7 @@ use super::cache::{ProbeCache, ProbeKey};
 use super::clock::{Clock, SystemClock};
 use super::config::{NetworkPolicy, SandboxConfig};
 use super::env::{EnvView, SystemEnv};
-use super::full_probe::{ProbeContext, ProbeResult, full_probe};
+use super::full_probe::{ProbeContext, ProbeResult, full_probe_with_writable};
 use super::git::{HostAuthorProbe, NoHostAuthorProbe, SystemHostAuthorProbe};
 use super::launcher::{Locator, SystemLocator};
 use super::platform::{Platform, PlatformInfo};
@@ -34,6 +33,7 @@ use super::service_support::{
     SystemBuilders,
 };
 use super::status::{unprobed_view, view_of};
+use super::writable::EffectiveWritableRoots;
 use super::{HostTools, NoopAudit, ProbeReport, SandboxAuditSink, SandboxBackend, SandboxFacts};
 use crate::domain::WorkspaceRoot;
 use crate::permissions::ExternalRoot;
@@ -443,6 +443,33 @@ impl SandboxService {
         proxy: Option<ProxySession>,
         protected: Option<HandleProtected>,
     ) -> Result<SandboxSession, ProbeError> {
+        let writable =
+            EffectiveWritableRoots::resolve(roots, mode, &self.config.extra_write_paths, &[], None);
+        let (session, _writable) = self
+            .prepare_with_writable(roots, mode, proxy, protected, &writable)
+            .await?;
+        Ok(session)
+    }
+
+    /// Prepare one turn from a caller-supplied writable snapshot.
+    ///
+    /// The baseline snapshot drives the probe and is cached unchanged; the
+    /// returned snapshot carries the selected backend's private temp, and the
+    /// returned sandbox is rebuilt from that same snapshot whenever a private
+    /// temp or protected attach applies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProbeError`] when the ruleset cannot be built, the probe fails,
+    /// or the handle cannot be rebuilt from the actual snapshot.
+    pub async fn prepare_with_writable(
+        &self,
+        roots: &[WorkspaceRoot],
+        mode: SandboxMode,
+        proxy: Option<ProxySession>,
+        protected: Option<HandleProtected>,
+        baseline: &EffectiveWritableRoots,
+    ) -> Result<(SandboxSession, EffectiveWritableRoots), ProbeError> {
         // Warn-only crash sweep of orphaned synthetic placeholders from dead sessions.
         // Only relevant when protected writes are active (Bubblewrap with a carrier).
         if protected.is_some() {
@@ -477,7 +504,8 @@ impl SandboxService {
         );
         let probe = || async {
             self.probe_count.fetch_add(1, Ordering::Relaxed);
-            self.run_full_probe(roots, mode, proxy.clone()).await
+            self.run_full_probe(roots, mode, proxy.clone(), baseline)
+                .await
         };
         let session = self.cache.get_or_probe(key.clone(), probe).await?;
         let session = if egress_matches(&session.report, &self.config) {
@@ -496,39 +524,18 @@ impl SandboxService {
                 });
             }
         };
-        self.attach_protected(session, roots, mode, protected)
-    }
-
-    fn attach_protected(
-        &self,
-        session: SandboxSession,
-        roots: &[WorkspaceRoot],
-        mode: SandboxMode,
-        protected: Option<HandleProtected>,
-    ) -> Result<SandboxSession, ProbeError> {
-        let Some(protected) = protected else {
-            return Ok(session);
+        let actual = baseline
+            .clone()
+            .for_backend(session.report.selected, &self.paths.data_root);
+        let protected =
+            protected.map(|handle| handle.with_roots_fingerprint(actual.fingerprint.clone()));
+        let needs_rebind = actual.private_temp.is_some() || protected.is_some();
+        let session = if needs_rebind {
+            self.rebind_with_writable(&session, roots, &[], mode, protected, &actual)?
+        } else {
+            session
         };
-        if mode == SandboxMode::DangerFullAccess || session.sandbox.is_none() {
-            return Ok(session);
-        }
-        let ruleset = RuleSet::build(&self.config, roots, mode, &self.paths, self.env.as_ref())?;
-        let builder = self.builder.build(
-            &self.config,
-            Arc::clone(&self.host_author),
-            self.cli.as_deref(),
-            self.credential_gh.as_deref(),
-            Some(protected),
-        );
-        let sandbox = builder
-            .build(session.report.selected, &ruleset, &self.config)
-            .map_err(|reason| ProbeError::Io {
-                detail: format!("{}: {}", reason.code, reason.detail),
-            })?;
-        Ok(SandboxSession {
-            report: session.report,
-            sandbox: Some(sandbox),
-        })
+        Ok((session, actual))
     }
 
     /// The cached full report, or the cheap report before the first prepare.
@@ -599,26 +606,34 @@ impl SandboxService {
         self.rebind_with_protected(session, roots, external, mode, None)
     }
 
-    /// Rebuilds the sandbox for the same report with `external` roots mounted
-    /// and an optional frozen protected-write view carried onto the new handle
-    /// (spec 278 §4.1).
+    /// Rebuilds the sandbox for the same report from an explicit writable
+    /// snapshot, without re-resolving any path.
+    ///
+    /// This reuses the probed backend and its report; it never self-tests
+    /// again. `DangerFullAccess` and a session without a sandbox are returned
+    /// unchanged, because no sandbox means the rules decide only whether to
+    /// ask. The caller-supplied snapshot is the only source of write roots and
+    /// private temp, so the builder sees exactly what was passed in.
     ///
     /// # Errors
     ///
     /// Returns [`ProbeError`] when the ruleset cannot be built or the selected
     /// backend cannot be rebuilt.
-    pub fn rebind_with_protected(
+    pub fn rebind_with_writable(
         &self,
         session: &SandboxSession,
         roots: &[WorkspaceRoot],
         external: &[ExternalRoot],
         mode: SandboxMode,
         protected: Option<HandleProtected>,
+        writable: &EffectiveWritableRoots,
     ) -> Result<SandboxSession, ProbeError> {
         if mode == SandboxMode::DangerFullAccess || session.sandbox.is_none() {
             return Ok(session.clone());
         }
-        let ruleset = RuleSet::build_with_external(
+        let protected =
+            protected.map(|handle| handle.with_roots_fingerprint(writable.fingerprint.clone()));
+        let ruleset = RuleSet::build_with_writable(
             &self.config,
             roots,
             external,
@@ -626,6 +641,7 @@ impl SandboxService {
             &self.paths,
             self.env.as_ref(),
             self.cli.as_deref(),
+            writable,
         )?;
         let builder = self.builder.build(
             &self.config,
@@ -643,6 +659,33 @@ impl SandboxService {
             report: Arc::clone(&session.report),
             sandbox: Some(sandbox),
         })
+    }
+
+    /// Rebuilds the sandbox for the same report with `external` roots mounted
+    /// and an optional frozen protected-write view carried onto the new handle
+    /// (spec 278 §4.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProbeError`] when the ruleset cannot be built or the selected
+    /// backend cannot be rebuilt.
+    pub fn rebind_with_protected(
+        &self,
+        session: &SandboxSession,
+        roots: &[WorkspaceRoot],
+        external: &[ExternalRoot],
+        mode: SandboxMode,
+        protected: Option<HandleProtected>,
+    ) -> Result<SandboxSession, ProbeError> {
+        let writable = EffectiveWritableRoots::resolve(
+            roots,
+            mode,
+            &self.config.extra_write_paths,
+            external,
+            None,
+        )
+        .for_backend(session.report.selected, &self.paths.data_root);
+        self.rebind_with_writable(session, roots, external, mode, protected, &writable)
     }
 
     /// A runtime runner fault was observed; the next prepare probes again.
@@ -678,6 +721,7 @@ impl SandboxService {
         roots: &[WorkspaceRoot],
         mode: SandboxMode,
         proxy: Option<ProxySession>,
+        writable: &EffectiveWritableRoots,
     ) -> Result<SandboxSession, ProbeError> {
         let (endpoint, bridge_socket) = match proxy {
             Some(proxy) => (Some(proxy.endpoint), proxy.bridge_socket),
@@ -690,7 +734,7 @@ impl SandboxService {
             self.credential_gh.as_deref(),
             None,
         );
-        let result = full_probe(
+        let result = full_probe_with_writable(
             &self.config,
             roots,
             mode,
@@ -707,6 +751,7 @@ impl SandboxService {
                 bridge_socket,
                 tool: self.cli.as_deref(),
             },
+            writable,
         )
         .await?;
         Ok(SandboxSession::from_result(result))
@@ -786,7 +831,7 @@ mod tests {
         assert_eq!(service.credential_gh, Some(PathBuf::from("/opt/gh")));
     }
 
-    fn probe_report(config: &SandboxConfig) -> ProbeReport {
+    pub(super) fn probe_report(config: &SandboxConfig) -> ProbeReport {
         ProbeReport {
             requested: BackendPreference::Auto,
             selected: SandboxBackend::Seatbelt,
@@ -834,5 +879,592 @@ mod tests {
         assert!(egress_matches(&report, &config));
         report.config_hash = SandboxConfig::default().hash();
         assert!(!egress_matches(&report, &config));
+    }
+}
+
+#[cfg(test)]
+mod writable_snapshot_tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    use super::tests::probe_report;
+    use super::*;
+    use crate::domain::WorkspaceRoot;
+    use crate::permissions::ExternalRoot;
+    use crate::sandbox::backend::CandidateBuilder;
+    use crate::sandbox::git::HostAuthorProbe;
+    use crate::sandbox::service_support::{BuilderFactory, SelfTestPassSandbox, SpyBuilder};
+    use crate::sandbox::writable::{EffectiveWritableRoots, PrivateTempRoot};
+    use crate::sandbox::{
+        BackendPreference, NetworkEgress, Platform, ProbeReport, SandboxBackend, SandboxConfig,
+        SandboxDimensions,
+    };
+    use rsia_protocol::PermissionRuleId;
+    use rsia_protocol::RootMode;
+
+    struct CapturingBuilderFactory {
+        inner: Arc<SpyBuilder>,
+        protected_calls: Mutex<Vec<Option<HandleProtected>>>,
+    }
+
+    impl CapturingBuilderFactory {
+        fn new(inner: Arc<SpyBuilder>) -> Self {
+            Self {
+                inner,
+                protected_calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn protected_calls(&self) -> Vec<Option<HandleProtected>> {
+            self.protected_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl BuilderFactory for CapturingBuilderFactory {
+        fn build(
+            &self,
+            _config: &SandboxConfig,
+            _host_author: Arc<dyn HostAuthorProbe>,
+            _cli: Option<&Path>,
+            _credential_gh: Option<&Path>,
+            protected: Option<HandleProtected>,
+        ) -> Arc<dyn CandidateBuilder> {
+            self.protected_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(protected);
+            Arc::clone(&self.inner) as Arc<dyn CandidateBuilder>
+        }
+    }
+
+    async fn seed_cache(
+        service: &SandboxService,
+        roots: &[WorkspaceRoot],
+        mode: SandboxMode,
+        selected: SandboxBackend,
+        config: &SandboxConfig,
+    ) -> (Arc<ProbeReport>, SandboxSession) {
+        let key = ProbeKey::new(
+            service.info.platform,
+            config,
+            roots,
+            mode,
+            &service.paths.data_root,
+        );
+        let report = Arc::new(ProbeReport {
+            selected,
+            ..probe_report(config)
+        });
+        let sandbox = match selected {
+            // A Host (None) backend builds no sandbox; mirror the real probe.
+            SandboxBackend::None => None,
+            _ => Some(Arc::new(SelfTestPassSandbox) as Arc<dyn rsia_extension::Sandbox>),
+        };
+        let session = SandboxSession {
+            report: Arc::clone(&report),
+            sandbox,
+        };
+        service
+            .cache
+            .get_or_probe(key, || async { Ok(session.clone()) })
+            .await
+            .expect("seed cache");
+        (report, session)
+    }
+
+    fn workspace(path: &str) -> Vec<WorkspaceRoot> {
+        vec![WorkspaceRoot {
+            path: PathBuf::from(path),
+            mode: RootMode::Rw,
+            primary: true,
+        }]
+    }
+
+    fn linux_info() -> PlatformInfo {
+        PlatformInfo {
+            platform: Platform::Linux,
+            kernel: None,
+            os: "linux".into(),
+            container: None,
+        }
+    }
+
+    fn session_for(selected: SandboxBackend, config: &SandboxConfig) -> SandboxSession {
+        SandboxSession {
+            report: Arc::new(ProbeReport {
+                selected,
+                ..probe_report(config)
+            }),
+            sandbox: Some(Arc::new(SelfTestPassSandbox)),
+        }
+    }
+
+    fn expected_write(
+        paths: &SandboxPaths,
+        env: &dyn EnvView,
+        writable: &EffectiveWritableRoots,
+        roots: &[WorkspaceRoot],
+        external: &[ExternalRoot],
+    ) -> Vec<PathBuf> {
+        RuleSet::build_with_writable(
+            &SandboxConfig::default(),
+            roots,
+            external,
+            SandboxMode::WorkspaceWrite,
+            paths,
+            env,
+            None,
+            writable,
+        )
+        .expect("ruleset builds")
+        .write
+    }
+
+    #[test]
+    fn for_backend_preserves_the_frozen_roots() {
+        let data_root = PathBuf::from("/t/data");
+        let roots = workspace("/t/ws");
+        let extra = vec![PathBuf::from("/t/extra")];
+        let external = vec![ExternalRoot {
+            path: PathBuf::from("/t/ext"),
+            mode: RootMode::Rw,
+            rule_id: PermissionRuleId::new(),
+        }];
+        let baseline = EffectiveWritableRoots::resolve(
+            &roots,
+            SandboxMode::WorkspaceWrite,
+            &extra,
+            &external,
+            None,
+        );
+        let bwrap = baseline
+            .clone()
+            .for_backend(SandboxBackend::Bubblewrap, &data_root);
+        let seatbelt = bwrap
+            .clone()
+            .for_backend(SandboxBackend::Seatbelt, &data_root);
+
+        assert_eq!(baseline.workspace, bwrap.workspace);
+        assert_eq!(baseline.extra, bwrap.extra);
+        assert_eq!(baseline.external, bwrap.external);
+        assert_eq!(bwrap.workspace, seatbelt.workspace);
+        assert_eq!(bwrap.extra, seatbelt.extra);
+        assert_eq!(bwrap.external, seatbelt.external);
+        assert_ne!(baseline.fingerprint, bwrap.fingerprint);
+        assert_ne!(bwrap.fingerprint, seatbelt.fingerprint);
+        assert_eq!(
+            bwrap.private_temp,
+            PrivateTempRoot::for_backend(SandboxBackend::Bubblewrap, &data_root)
+        );
+
+        let readonly = EffectiveWritableRoots::resolve(
+            &roots,
+            SandboxMode::ReadOnly,
+            &extra,
+            &external,
+            PrivateTempRoot::for_backend(SandboxBackend::Bubblewrap, &data_root),
+        );
+        assert_eq!(readonly.private_temp, None);
+        let readonly = readonly.for_backend(SandboxBackend::Bubblewrap, &data_root);
+        assert_eq!(readonly.private_temp, None);
+        let host = baseline
+            .clone()
+            .for_backend(SandboxBackend::None, &data_root);
+        assert_eq!(host.private_temp, None);
+        assert_eq!(host.workspace, baseline.workspace);
+    }
+
+    #[test]
+    fn rebind_builds_exactly_the_supplied_writable_snapshot() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ws = temp.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let roots = vec![WorkspaceRoot {
+            path: ws.clone(),
+            mode: RootMode::Rw,
+            primary: true,
+        }];
+        let paths = SandboxPaths {
+            data_root: temp.path().join("data"),
+            socket: temp.path().join("s.sock"),
+        };
+        let config = SandboxConfig::default();
+        let spy = Arc::new(SpyBuilder::default());
+        let service = SandboxService::for_test(config.clone(), paths.clone(), linux_info())
+            .with_test_builder(spy.clone());
+        let session = session_for(SandboxBackend::Bubblewrap, &config);
+
+        let a = EffectiveWritableRoots::resolve(
+            &roots,
+            SandboxMode::WorkspaceWrite,
+            &[],
+            &[],
+            PrivateTempRoot::for_backend(SandboxBackend::Bubblewrap, &paths.data_root),
+        )
+        .for_backend(SandboxBackend::Bubblewrap, &paths.data_root);
+        let b =
+            EffectiveWritableRoots::resolve(&roots, SandboxMode::WorkspaceWrite, &[], &[], None)
+                .for_backend(SandboxBackend::Seatbelt, &paths.data_root);
+
+        let external = Vec::new();
+        service
+            .rebind_with_writable(
+                &session,
+                &roots,
+                &external,
+                SandboxMode::WorkspaceWrite,
+                None,
+                &a,
+            )
+            .expect("rebind a");
+        service
+            .rebind_with_writable(
+                &session,
+                &roots,
+                &external,
+                SandboxMode::WorkspaceWrite,
+                None,
+                &b,
+            )
+            .expect("rebind b");
+
+        let writes = spy.writes();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(
+            writes[0],
+            expected_write(&paths, service.env.as_ref(), &a, &roots, &external)
+        );
+        assert_eq!(
+            writes[1],
+            expected_write(&paths, service.env.as_ref(), &b, &roots, &external)
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_builder_failures_are_not_retried_or_cached_as_grants() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ws = temp.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let roots = vec![WorkspaceRoot {
+            path: ws,
+            mode: RootMode::Rw,
+            primary: true,
+        }];
+        let paths = SandboxPaths {
+            data_root: temp.path().join("data"),
+            socket: temp.path().join("s.sock"),
+        };
+        let config = SandboxConfig::default();
+        let spy = Arc::new(SpyBuilder::default());
+        let service = SandboxService::for_test(config.clone(), paths.clone(), linux_info())
+            .with_test_builder(spy.clone());
+        let (seeded_report, _seeded_session) = seed_cache(
+            &service,
+            &roots,
+            SandboxMode::WorkspaceWrite,
+            SandboxBackend::Bubblewrap,
+            &config,
+        )
+        .await;
+        let baseline =
+            EffectiveWritableRoots::resolve(&roots, SandboxMode::WorkspaceWrite, &[], &[], None);
+        let writable = baseline
+            .clone()
+            .for_backend(SandboxBackend::Bubblewrap, &paths.data_root);
+        let seed = HandleProtected {
+            protected_fingerprint: "protected".to_owned(),
+            roots_fingerprint: String::new(),
+            workspace_generation: 5,
+        };
+
+        // Fail the rebind against the seeded cached baseline report/session.
+        spy.set_fail(true);
+        assert!(
+            service
+                .prepare_with_writable(
+                    &roots,
+                    SandboxMode::WorkspaceWrite,
+                    None,
+                    Some(seed),
+                    &baseline,
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(spy.calls(), 1);
+        assert_eq!(service.probe_count(), 0);
+        let latest = service.cache.latest().expect("seeded report retained");
+        assert!(
+            Arc::ptr_eq(&latest, &seeded_report),
+            "failed builder rebind must keep original cached report identity"
+        );
+
+        // Next call succeeds reusing the same cached report without a new probe.
+        spy.set_fail(false);
+        let (session, actual) = service
+            .prepare_with_writable(&roots, SandboxMode::WorkspaceWrite, None, None, &baseline)
+            .await
+            .expect("prepare succeeds reusing cached report");
+        assert_eq!(service.probe_count(), 0);
+        assert_eq!(spy.calls(), 2);
+        assert!(Arc::ptr_eq(&session.report, &seeded_report));
+        assert_eq!(actual.private_temp, writable.private_temp);
+    }
+
+    #[tokio::test]
+    async fn initial_sandbox_and_protected_handle_share_the_selected_backend_snapshot() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ws = temp.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let roots = vec![WorkspaceRoot {
+            path: ws,
+            mode: RootMode::Rw,
+            primary: true,
+        }];
+        let paths = SandboxPaths {
+            data_root: temp.path().join("data"),
+            socket: temp.path().join("s.sock"),
+        };
+        let config = SandboxConfig::default();
+        let spy = Arc::new(SpyBuilder::default());
+        let service = SandboxService::for_test(config.clone(), paths.clone(), linux_info())
+            .with_test_builder(spy.clone());
+        let baseline =
+            EffectiveWritableRoots::resolve(&roots, SandboxMode::WorkspaceWrite, &[], &[], None);
+
+        let (session, actual) = service
+            .prepare_with_writable(&roots, SandboxMode::WorkspaceWrite, None, None, &baseline)
+            .await
+            .expect("prepare");
+
+        let expected_temp = PrivateTempRoot::for_backend(session.report.selected, &paths.data_root);
+        assert_eq!(actual.private_temp, expected_temp);
+        let writes = spy.writes();
+        assert_eq!(
+            writes.last().expect("builder called").clone(),
+            expected_write(&paths, service.env.as_ref(), &actual, &roots, &[])
+        );
+    }
+
+    #[tokio::test]
+    async fn seatbelt_protected_fingerprint_matches_the_turn_policy() {
+        for selected in [SandboxBackend::Seatbelt, SandboxBackend::Bubblewrap] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let ws = temp.path().join("ws");
+            std::fs::create_dir_all(&ws).expect("ws");
+            let roots = vec![WorkspaceRoot {
+                path: ws,
+                mode: RootMode::Rw,
+                primary: true,
+            }];
+            let paths = SandboxPaths {
+                data_root: temp.path().join("data"),
+                socket: temp.path().join("s.sock"),
+            };
+            let config = SandboxConfig::default();
+            let spy = Arc::new(SpyBuilder::default());
+            let factory = Arc::new(CapturingBuilderFactory::new(Arc::clone(&spy)));
+            let mut service = SandboxService::for_test(config.clone(), paths.clone(), linux_info());
+            service.builder = factory.clone();
+            let (_seeded_report, _seeded_session) = seed_cache(
+                &service,
+                &roots,
+                SandboxMode::WorkspaceWrite,
+                selected,
+                &config,
+            )
+            .await;
+            let baseline = EffectiveWritableRoots::resolve(
+                &roots,
+                SandboxMode::WorkspaceWrite,
+                &[],
+                &[],
+                None,
+            );
+            let seed = HandleProtected {
+                protected_fingerprint: "protected".to_owned(),
+                roots_fingerprint: String::new(),
+                workspace_generation: 7,
+            };
+
+            let (session, actual) = service
+                .prepare_with_writable(
+                    &roots,
+                    SandboxMode::WorkspaceWrite,
+                    None,
+                    Some(seed.clone()),
+                    &baseline,
+                )
+                .await
+                .expect("prepare");
+
+            assert_eq!(service.probe_count(), 0);
+            assert_eq!(session.report.selected, selected);
+            assert_eq!(
+                actual.private_temp,
+                PrivateTempRoot::for_backend(selected, &paths.data_root)
+            );
+            assert_ne!(actual.fingerprint, baseline.fingerprint);
+            let captured = factory
+                .protected_calls()
+                .last()
+                .expect("builder factory called")
+                .clone()
+                .expect("protected handle passed to builder");
+            assert_eq!(captured.roots_fingerprint, actual.fingerprint);
+            assert_eq!(captured.protected_fingerprint, seed.protected_fingerprint);
+            assert_eq!(captured.workspace_generation, seed.workspace_generation);
+            let invocation_ws = temp.path().join("invocation-ws");
+            std::fs::create_dir_all(&invocation_ws).expect("invocation workspace");
+            let mut invocation_roots = roots.clone();
+            invocation_roots.push(WorkspaceRoot {
+                path: invocation_ws,
+                mode: RootMode::Rw,
+                primary: false,
+            });
+            let invocation = EffectiveWritableRoots::resolve(
+                &invocation_roots,
+                SandboxMode::WorkspaceWrite,
+                &[],
+                &[],
+                actual.private_temp.clone(),
+            );
+            service
+                .rebind_with_writable(
+                    &session,
+                    &invocation_roots,
+                    &[],
+                    SandboxMode::WorkspaceWrite,
+                    Some(captured),
+                    &invocation,
+                )
+                .expect("rebind with another writable workspace");
+            let rebound = factory
+                .protected_calls()
+                .last()
+                .expect("rebind builder called")
+                .clone()
+                .expect("protected rebound handle");
+            assert_eq!(
+                rebound.roots_fingerprint, invocation.fingerprint,
+                "protected carrier validation must receive the invocation snapshot, not the turn fingerprint"
+            );
+            assert_ne!(rebound.roots_fingerprint, actual.fingerprint);
+            let writes = spy.writes();
+            assert_eq!(
+                writes.last().expect("builder called").clone(),
+                expected_write(
+                    &paths,
+                    service.env.as_ref(),
+                    &invocation,
+                    &invocation_roots,
+                    &[]
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn host_and_readonly_snapshots_keep_no_private_temp() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ws = temp.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let roots = vec![WorkspaceRoot {
+            path: ws,
+            mode: RootMode::Rw,
+            primary: true,
+        }];
+        let paths = SandboxPaths {
+            data_root: temp.path().join("data"),
+            socket: temp.path().join("s.sock"),
+        };
+        let config = SandboxConfig::default();
+        let seed = HandleProtected {
+            protected_fingerprint: "protected".to_owned(),
+            roots_fingerprint: String::new(),
+            workspace_generation: 3,
+        };
+
+        // Explicit Host/None backend: no private temp and unchanged workspace roots.
+        let host_spy = Arc::new(SpyBuilder::default());
+        let host_factory = Arc::new(CapturingBuilderFactory::new(Arc::clone(&host_spy)));
+        let mut host_service =
+            SandboxService::for_test(config.clone(), paths.clone(), linux_info());
+        host_service.builder = host_factory.clone();
+        let _ = seed_cache(
+            &host_service,
+            &roots,
+            SandboxMode::WorkspaceWrite,
+            SandboxBackend::None,
+            &config,
+        )
+        .await;
+        let baseline =
+            EffectiveWritableRoots::resolve(&roots, SandboxMode::WorkspaceWrite, &[], &[], None);
+        let (host_session, host_actual) = host_service
+            .prepare_with_writable(
+                &roots,
+                SandboxMode::WorkspaceWrite,
+                None,
+                Some(seed.clone()),
+                &baseline,
+            )
+            .await
+            .expect("host prepare");
+        assert_eq!(host_service.probe_count(), 0);
+        assert_eq!(host_session.report.selected, SandboxBackend::None);
+        assert_eq!(host_actual.private_temp, None);
+        assert_eq!(host_actual.workspace, baseline.workspace);
+        assert_eq!(host_actual.write_roots(), baseline.write_roots());
+        assert!(
+            host_session.sandbox.is_none(),
+            "a Host (None) backend must not build a sandbox"
+        );
+        assert!(
+            host_factory.protected_calls().is_empty(),
+            "a Host (None) backend must not invoke the candidate builder"
+        );
+
+        // Explicit ReadOnly mode: no private temp and no writable roots.
+        let ro_spy = Arc::new(SpyBuilder::default());
+        let ro_factory = Arc::new(CapturingBuilderFactory::new(Arc::clone(&ro_spy)));
+        let mut ro_service = SandboxService::for_test(config.clone(), paths.clone(), linux_info());
+        ro_service.builder = ro_factory.clone();
+        let _ = seed_cache(
+            &ro_service,
+            &roots,
+            SandboxMode::ReadOnly,
+            SandboxBackend::Bubblewrap,
+            &config,
+        )
+        .await;
+        let readonly =
+            EffectiveWritableRoots::resolve(&roots, SandboxMode::ReadOnly, &[], &[], None);
+        let (ro_session, ro_actual) = ro_service
+            .prepare_with_writable(&roots, SandboxMode::ReadOnly, None, Some(seed), &readonly)
+            .await
+            .expect("readonly prepare");
+        assert_eq!(ro_service.probe_count(), 0);
+        assert_eq!(ro_session.report.selected, SandboxBackend::Bubblewrap);
+        assert_eq!(ro_actual.private_temp, None);
+        assert!(ro_actual.workspace.is_empty());
+        assert!(ro_actual.extra.is_empty());
+        assert!(ro_actual.external.is_empty());
+        assert!(ro_actual.write_roots().is_empty());
+        let ro_captured = ro_factory
+            .protected_calls()
+            .last()
+            .expect("builder factory called")
+            .clone()
+            .expect("protected handle passed to builder");
+        assert_eq!(ro_captured.roots_fingerprint, ro_actual.fingerprint);
+        assert!(ro_spy.writes().last().expect("builder called").is_empty());
+        let _ = SandboxDimensions::full();
+        let _ = SandboxEnforcement::Full;
+        let _ = BackendPreference::Auto;
+        let _ = NetworkEgress::Deny;
     }
 }

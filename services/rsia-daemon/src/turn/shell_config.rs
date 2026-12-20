@@ -12,10 +12,8 @@ use std::sync::atomic::AtomicBool;
 
 use rsia_core::config::SecurityProfile;
 use rsia_core::domain::WorkspaceRoot;
-use rsia_core::sandbox::writable::{EffectiveWritableRoots, PrivateTempRoot};
-use rsia_core::sandbox::{
-    HandleProtected, NetworkOnDenied, SandboxAuditSink, SandboxBackend, diagnose,
-};
+use rsia_core::sandbox::writable::EffectiveWritableRoots;
+use rsia_core::sandbox::{HandleProtected, NetworkOnDenied, SandboxAuditSink, diagnose};
 use rsia_core::tools::output::default_policy;
 use rsia_core::tools::policy::ApprovalRoute;
 use rsia_core::tools::shell::{
@@ -95,46 +93,50 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
     let policy_integrity: Option<Arc<dyn rsia_core::tools::shell::PolicyIntegrity>> = Some(
         super::policy_integrity::DaemonPolicyIntegrity::shared(deps.permissions.data_root(), home),
     );
-    let protected = if execution == ExecutionBackend::Process {
-        workspace_bound.as_ref().map(|posture| {
-            let bwrap_private_temp =
-                PrivateTempRoot::for_backend(SandboxBackend::Bubblewrap, deps.sandbox.data_root());
-            let writable = EffectiveWritableRoots::resolve(
-                roots,
-                mode,
-                &deps.sandbox.config().extra_write_paths,
-                &[],
-                bwrap_private_temp,
-            );
-            HandleProtected {
-                protected_fingerprint: posture.protected.protected_fingerprint(),
-                roots_fingerprint: writable.fingerprint,
-                workspace_generation: posture.workspace_generation,
-            }
+    let protected_seed = if execution == ExecutionBackend::Process {
+        workspace_bound.as_ref().map(|posture| HandleProtected {
+            protected_fingerprint: posture.protected.protected_fingerprint(),
+            // Replaced below with the fingerprint of the snapshot the selected
+            // backend actually froze; the seed only carries the posture identity.
+            roots_fingerprint: String::new(),
+            workspace_generation: posture.workspace_generation,
         })
     } else {
         None
     };
-    let (session, executor, handle) = if execution == ExecutionBackend::Host {
+    let baseline = EffectiveWritableRoots::resolve(
+        roots,
+        mode,
+        &deps.sandbox.config().extra_write_paths,
+        &[],
+        None,
+    );
+    let (session, executor, handle, writable) = if execution == ExecutionBackend::Host {
         let executor: Arc<dyn CommandExecutor> = Arc::new(HostExecutor::new(
             SIGTERM_GRACE_MS,
             deps.host_processes.map(Arc::clone),
         ));
-        (None, executor, None)
+        (None, executor, None, baseline)
     } else {
         prepare_sandbox(SandboxPrep {
             service: deps.sandbox,
             roots,
             mode,
+            writable: baseline,
             audit: sandbox_audit,
             log: Arc::clone(deps.log),
             context: executor_audit.clone(),
             registry: deps.sandbox_proxy,
             deployment: deps.deployment,
-            protected: protected.clone(),
+            protected: protected_seed,
         })
         .await
     };
+    let protected = workspace_bound.as_ref().map(|posture| HandleProtected {
+        protected_fingerprint: posture.protected.protected_fingerprint(),
+        roots_fingerprint: writable.fingerprint.clone(),
+        workspace_generation: posture.workspace_generation,
+    });
     // A proxy turn that asks on a denied host keeps one approver for the whole
     // turn; the guard clears it when this tooling is dropped, so a later turn
     // never sees a stale one (spec 45.5 §3.4).
@@ -188,21 +190,8 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
         sandbox_capabilities(mode, report)
     };
     let promise = capabilities.summary();
-    let private_temp =
-        if execution == ExecutionBackend::Process && mode == SandboxMode::WorkspaceWrite {
-            report.and_then(|report| {
-                PrivateTempRoot::for_backend(report.selected, deps.sandbox.data_root())
-            })
-        } else {
-            None
-        };
-    let writable = EffectiveWritableRoots::resolve(
-        roots,
-        mode,
-        &deps.sandbox.config().extra_write_paths,
-        &[],
-        private_temp,
-    );
+    // `writable` is the snapshot the selected backend actually froze, so the
+    // command policy and the protected handle read the same fingerprint.
     // A promise of `Unavailable` must mean execution fails closed. A
     // non-default `require_full_for` can permit a partial backend, so replace
     // that executor here instead of letting it run behind a silent hook.
@@ -271,5 +260,337 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
         workspace_bound: config.policy.workspace_bound.clone(),
         provider: Arc::new(ShellToolProvider::new(config)),
         network_approver,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{ShellSetup, build};
+    use crate::approval::ApprovalHub;
+    use crate::goal::GoalStore;
+    use crate::log::DaemonLog;
+    use crate::mcp::McpHost;
+    use crate::memory::MemoryStore;
+    use crate::permissions::PermissionService;
+    use crate::sandbox_proxy::SandboxProxyRegistry;
+    use crate::session_events::SessionEventWriter;
+    use crate::todo::TodoWriteStore;
+    use crate::turn::tooling::ToolingDeps;
+    use rsia_core::config::{DeploymentConfig, PromptUpdate, ReasoningFormat};
+    use rsia_core::context::budget::ContextBudget;
+    use rsia_core::context::model_limits::{
+        CatalogStatus, ModelCalibration, ModelCalibrationCell, ModelLimits,
+    };
+    use rsia_core::context::prefix::PrefixTracker;
+    use rsia_core::context::turn_context::{
+        ProviderConfigDigest, RuntimeFacts, TurnContext, TurnContextInput, build_turn_context,
+    };
+    use rsia_core::domain::{SessionBinding, WorkspaceRoot};
+    use rsia_core::permissions::EffectiveRoots;
+    use rsia_core::sandbox::writable::EffectiveWritableRoots;
+    use rsia_core::sandbox::{
+        NoopAudit, Platform, PlatformInfo, SandboxBackend, SandboxConfig, SandboxPaths,
+        SandboxService,
+    };
+    use rsia_core::tools::policy::{ApprovalNotice, ApprovalRouter, ApprovalSender};
+    use rsia_core::tools::shell::{
+        ExecutionBackend, PolicyPathSet, RULESET_V2, ShellOrigin, ShellRequest, audit,
+    };
+    use rsia_core::turn::Meter;
+    use rsia_extension::{
+        CallCtx, CancelToken, InstructionSnapshot, Limits, MemorySnapshot, SkillSnapshot, ToolCall,
+        ToolId,
+    };
+    use rsia_protocol::{
+        AgentId, ApprovalPolicy, BlobRef, Budget, PresetId, PromptMode, PromptRole, RootMode,
+        SandboxMode, SessionId, Timestamp, ToolCallId, TurnContextId, TurnId, WorkspaceId,
+        WorkspaceTrust,
+    };
+
+    struct NoopSender;
+
+    impl ApprovalSender for NoopSender {
+        fn send_requested(
+            &self,
+            _notice: ApprovalNotice,
+            _route: &rsia_core::tools::policy::ApprovalRoute,
+            _payload: &rsia_protocol::methods::approval::ApprovalRequestedPayload,
+        ) -> Result<(), rsia_core::tools::policy::RouteError> {
+            Ok(())
+        }
+
+        fn send_decided(
+            &self,
+            _notice: ApprovalNotice,
+            _route: &rsia_core::tools::policy::ApprovalRoute,
+            _payload: &rsia_protocol::methods::approval::ApprovalDecidedPayload,
+        ) {
+        }
+    }
+
+    struct TestClock;
+
+    impl rsia_core::turn::Clock for TestClock {
+        fn now(&self) -> Timestamp {
+            Timestamp::from_millis(1_793_232_000_000)
+        }
+    }
+
+    fn context(cwd: &str) -> Arc<TurnContext> {
+        let digest =
+            BlobRef::parse("0000000000000000000000000000000000000000000000000000000000000000")
+                .expect("digest");
+        let input = TurnContextInput {
+            id: TurnContextId::new(),
+            session_id: SessionId::new(),
+            turn_id: TurnId::new(),
+            session: SessionBinding {
+                agent_id: AgentId::parse("agent-a").expect("agent"),
+                workspace_id: WorkspaceId::parse("workspace-a").expect("workspace"),
+                workspace_generation: 0,
+                preset_id: PresetId::new(),
+                preset_generation: 0,
+                preset_prompt_hash: digest.clone(),
+                security_profile: None,
+            },
+            cwd: cwd.to_owned(),
+            provider: "openai".into(),
+            model: "gpt-test".into(),
+            reasoning_effort: None,
+            model_limits: ModelLimits::from_config(128_000, 4_096),
+            effective_capabilities: rsia_core::config::EffectiveCapabilities::default(),
+            model_calibration: Arc::new(
+                ModelCalibrationCell::detached(ModelCalibration::default()),
+            ),
+            catalog_status: CatalogStatus::NotConfigured,
+            prefix_tracker: Arc::new(PrefixTracker::detached()),
+            prefix_route: "test|model".into(),
+            wire_format: ReasoningFormat::OpenRouter,
+            sandbox_mode: SandboxMode::WorkspaceWrite,
+            workspace_trust: WorkspaceTrust::Untrusted,
+            local_operator: false,
+            sandbox_facts: None,
+            approval_policy: ApprovalPolicy::Ask,
+            permission_preset: "workspace_write".into(),
+            config_generation: 1,
+            prompt_update: PromptUpdate::InPlace,
+            prompt_mode: PromptMode::Composed,
+            prompt_role: PromptRole::Parent,
+            tools: Vec::new(),
+            provider_config_digest: ProviderConfigDigest {
+                compat: digest.clone(),
+                reasoning: digest.clone(),
+                timeouts: digest.clone(),
+                retry: digest,
+            },
+            instructions: Arc::new(InstructionSnapshot::default()),
+            skills: Arc::new(SkillSnapshot::default()),
+            memory: Arc::new(MemorySnapshot::default()),
+            user: None,
+            memory_scope: None,
+            group_backlog: Vec::new(),
+            group_paths: None,
+            group_scope: None,
+            runtime: RuntimeFacts::capture().expect("runtime"),
+            context_budget: ContextBudget::default(),
+            budget_limits: Budget::default(),
+            plan_mode: false,
+            route: None,
+            created_at: Timestamp::from_millis(0),
+        };
+        build_turn_context(input).expect("context builds").context
+    }
+
+    #[tokio::test]
+    async fn turn_setup_uses_the_same_snapshot_for_policy_and_initial_executor() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ws = temp.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let data_root = temp.path().join("data");
+        std::fs::create_dir_all(&data_root).expect("data");
+        let config = SandboxConfig::default();
+        let service = Arc::new(SandboxService::for_test(
+            config.clone(),
+            SandboxPaths {
+                data_root: data_root.clone(),
+                socket: temp.path().join("s.sock"),
+            },
+            PlatformInfo {
+                platform: Platform::Linux,
+                kernel: None,
+                os: "linux".into(),
+                container: None,
+            },
+        ));
+        let roots = vec![WorkspaceRoot {
+            path: ws.clone(),
+            mode: RootMode::Rw,
+            primary: true,
+        }];
+        let ctx = context(ws.to_str().expect("utf8"));
+        let log = Arc::new(DaemonLog::open(&temp.path().join("logs")).expect("log"));
+        let index = Arc::new(rsia_storage::SqliteIndex::open_in_memory().expect("index"));
+        let events = Arc::new(rsia_storage::JsonlEventStore::open(
+            temp.path().join("sessions"),
+        ));
+        let writer = Arc::new(SessionEventWriter::with_announcer(
+            Arc::clone(&events) as Arc<dyn rsia_core::EventStore>,
+            Arc::new(TestClock),
+            None,
+        ));
+        let todo = Arc::new(TodoWriteStore::new(
+            Arc::clone(&events) as Arc<dyn rsia_core::EventStore>,
+            Arc::clone(&writer),
+        ));
+        let goal = Arc::new(GoalStore::new(
+            Arc::clone(&events) as Arc<dyn rsia_core::EventStore>,
+            Arc::clone(&writer),
+            Arc::new(TestClock),
+            None,
+        ));
+        let memory = Arc::new(MemoryStore::new(temp.path().join("workspaces")));
+        let proxy = Arc::new(SandboxProxyRegistry::new(Arc::new(NoopAudit)));
+        let deployment: DeploymentConfig = toml::from_str("schema = \"1\"").expect("deployment");
+        let leases = Arc::new(crate::workspace_lease::WorkspaceLeases::new(
+            Arc::clone(&index),
+            Arc::new(TestClock),
+        ));
+        let approvals = Arc::new(ApprovalHub::new(
+            Arc::new(ApprovalRouter::new()),
+            Arc::new(NoopSender) as Arc<dyn ApprovalSender>,
+        ));
+        let meter: Arc<dyn Meter> = Arc::new(rsia_core::turn::TurnMeter::default());
+        let mcp = McpHost::inactive(Arc::clone(&log));
+        let permissions = Arc::new(PermissionService::for_test(
+            data_root.clone(),
+            data_root.join("workspaces"),
+        ));
+        let capabilities: Vec<rsia_core::Capability> = Vec::new();
+        let excluded: Vec<rsia_extension::ToolId> = Vec::new();
+        let excluded_prefixes: Vec<String> = Vec::new();
+        let mcp_specs: Vec<rsia_extension::tool::ToolSpec> = Vec::new();
+        let add_dirs: Vec<rsia_core::permissions::OneShotRoot> = Vec::new();
+        let write_locks = Arc::new(rsia_core::tools::fs::WriteLocks::default());
+        let deps = ToolingDeps {
+            index: &index,
+            writer: &writer,
+            todo_store: &todo,
+            goal_store: &goal,
+            goal_turn: rsia_core::tools::goal::GoalToolFacts::default(),
+            memory: &memory,
+            sandbox: &service,
+            sandbox_proxy: &proxy,
+            deployment: &deployment,
+            leases: &leases,
+            lease_holder: ctx.session_id(),
+            approval_root: ctx.session_id(),
+            host_processes: None,
+            approval_anchor: None,
+            parent_tool_policy_hash: ctx.tool_policy_hash().clone(),
+            write_locks: &write_locks,
+            allowed_tool_ids: None,
+            cron_origin: false,
+            excluded_tool_ids: &excluded,
+            excluded_tool_prefixes: &excluded_prefixes,
+            approvals: &approvals,
+            meter,
+            clock: Arc::new(TestClock),
+            log: &log,
+            capabilities: &capabilities[..],
+            task: None,
+            mcp: &mcp,
+            cron: None,
+            mcp_specs: &mcp_specs,
+            add_dirs: &add_dirs,
+            permissions: &permissions,
+            approval_denied: None,
+            approval_timeout_ms: 0,
+            group_scope: None,
+            group_audit: None,
+            approval_key: None,
+            client_env: None,
+        };
+        let policy_paths = PolicyPathSet::from_environment(&data_root, &data_root);
+        let shell = build(ShellSetup {
+            deps: &deps,
+            context: &ctx,
+            roots: &roots,
+            cwd: &ws,
+            mode: SandboxMode::WorkspaceWrite,
+            execution: ExecutionBackend::Process,
+            workspace_bound: None,
+            policy_paths,
+        })
+        .await;
+        // The policy and the initial executor must read the snapshot the
+        // selected backend actually froze, including its private temp.
+        let baseline =
+            EffectiveWritableRoots::resolve(&roots, SandboxMode::WorkspaceWrite, &[], &[], None);
+        let expected = baseline
+            .clone()
+            .for_backend(SandboxBackend::Bubblewrap, &data_root);
+        assert_ne!(expected.fingerprint, baseline.fingerprint);
+        assert!(expected.private_temp.is_some());
+
+        // Observe the frozen policy through a real shell invocation's emitted
+        // audit fingerprint, without any production test accessor. `touch` is a
+        // harmless LowWrite command that runs the writable-roots path.
+        let call_id = ToolCallId::new();
+        let call = ToolCall::new(
+            call_id,
+            ToolId::new("shell.exec").expect("tool id"),
+            serde_json::json!({ "argv": ["touch", "ok.txt"] }),
+        );
+        let limits = Limits::new(5_000, 64 * 1024);
+        let cancel = CancelToken::new();
+        let call_ctx = CallCtx::new(Some(ctx.turn_id()), Some(call_id), &limits, &cancel);
+        let effective_roots = EffectiveRoots::default();
+        let _ = shell
+            .provider
+            .invoke_with_roots(call, &call_ctx, &effective_roots)
+            .await;
+        log.flush();
+        let log_text = std::fs::read_to_string(log.path()).expect("read daemon log");
+        let emitted_fp = log_text
+            .lines()
+            .find(|line| line.contains("shell.audit "))
+            .and_then(|line| {
+                line.split_whitespace()
+                    .find_map(|part| part.strip_prefix("fingerprint="))
+            })
+            .expect("shell.audit fingerprint in daemon log");
+
+        let expected_policy = crate::turn::sandbox_policy::command_policy(
+            &roots,
+            SandboxMode::WorkspaceWrite,
+            rsia_core::tools::shell::SandboxCapabilities::unavailable(),
+            deps.permissions.defaults().workspace_write,
+            ExecutionBackend::Process,
+            ShellOrigin::Agent,
+            PolicyPathSet::from_environment(&data_root, &data_root),
+            expected.clone(),
+            None,
+        );
+        let request = ShellRequest {
+            argv: Some(vec!["touch".to_owned(), "ok.txt".to_owned()]),
+            command: None,
+            cwd: None,
+            timeout_ms: None,
+            escalate: None,
+        };
+        let call_fp = audit::fingerprint(
+            &request,
+            &ws,
+            RULESET_V2,
+            &expected_policy
+                .for_call(Some(&call_id))
+                .writable_fingerprint(),
+        );
+        assert_eq!(emitted_fp, call_fp);
+        assert_eq!(expected_policy.writable.fingerprint, expected.fingerprint);
+        assert_eq!(expected_policy.writable.private_temp, expected.private_temp);
+        let _ = shell.hook;
     }
 }

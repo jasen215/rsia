@@ -37,6 +37,7 @@ use crate::sandbox::config::{NetworkEgress, SandboxConfig};
 use crate::sandbox::env::validate_passthrough;
 use crate::sandbox::proxy::{ProxyDenial, SessionProxy};
 use crate::sandbox::types::{BackendPreference, ProbeReport, SandboxBackend};
+use crate::sandbox::writable::EffectiveWritableRoots;
 use crate::sandbox::{GateOutcome, SandboxUnavailableDiagnosis, diagnose, gate};
 
 pub use crate::process::exec::SIGTERM_GRACE_MS;
@@ -60,8 +61,7 @@ pub struct ExecRequest {
     /// The tool call this execution belongs to, used for the private exec
     /// directory. `None` for a run outside `shell.exec`.
     pub call_id: Option<ToolCallId>,
-    /// The frozen protected-write plan for Bubblewrap calls under an active
-    /// workspace-bounded posture (spec 278 §4.1).
+    /// The frozen protected-write plan for bounded Process calls (spec 278 §4.1).
     pub protected_write: Option<ProtectedWritePlan>,
 }
 
@@ -138,6 +138,7 @@ pub trait SandboxRebinder: Send + Sync {
         &'a self,
         workspace_roots: &'a [WorkspaceRoot],
         external: &'a [ExternalRoot],
+        writable: &'a EffectiveWritableRoots,
     ) -> SeamFuture<'a, Result<Option<Arc<dyn CommandExecutor>>, ShellError>>;
 }
 
@@ -152,6 +153,7 @@ impl SandboxRebinder for UnavailableRebinder {
         &'a self,
         _workspace_roots: &'a [WorkspaceRoot],
         _external: &'a [ExternalRoot],
+        _writable: &'a EffectiveWritableRoots,
     ) -> SeamFuture<'a, Result<Option<Arc<dyn CommandExecutor>>, ShellError>> {
         Box::pin(async { Ok(None) })
     }
@@ -395,8 +397,10 @@ impl SandboxExecutor {
         sandbox_request.env = plan.env;
         sandbox_request.git_author = git_author;
         sandbox_request.client_env = client_env;
-        if self.backend == SandboxBackend::Bubblewrap
-            && let Some(protected_write) = protected_write
+        if matches!(
+            self.backend,
+            SandboxBackend::Bubblewrap | SandboxBackend::Seatbelt
+        ) && let Some(protected_write) = protected_write
         {
             sandbox_request = sandbox_request.with_protected_write(protected_write);
         }

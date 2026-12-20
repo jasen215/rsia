@@ -11,9 +11,12 @@ use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use rsia_extension::{ProxyEndpoint, SandboxRequest};
+use rsia_extension::{
+    ProtectedKind, ProtectedWritePlan, ProxyEndpoint, SandboxError, SandboxRequest,
+};
 use rsia_protocol::SandboxMode;
 
+use crate::sandbox::protected_fs::policy::resolve_target;
 use crate::sandbox::ruleset::{
     TRUSTED_SCRATCH_ROOTS, deepest_first, maskable_parent, shallowest_first,
 };
@@ -134,19 +137,23 @@ pub fn write_profile(
     allow_local_bind: bool,
     scratch: ScratchTmp,
 ) -> std::io::Result<PathBuf> {
-    let path = exec_dir.join(PROFILE_FILE);
-    let mut file = super::open_private_file(&path, false)?;
-    file.write_all(
-        profile(
+    write_rendered_profile(
+        exec_dir,
+        &profile(
             ruleset,
             sandbox_tmp,
             egress,
             proxy,
             allow_local_bind,
             scratch,
-        )
-        .as_bytes(),
-    )?;
+        ),
+    )
+}
+
+fn write_rendered_profile(exec_dir: &Path, rendered: &str) -> std::io::Result<PathBuf> {
+    let path = exec_dir.join(PROFILE_FILE);
+    let mut file = super::open_private_file(&path, false)?;
+    file.write_all(rendered.as_bytes())?;
     file.flush()?;
     Ok(path)
 }
@@ -161,6 +168,39 @@ pub fn profile(
     allow_local_bind: bool,
     scratch: ScratchTmp,
 ) -> String {
+    let mut out = profile_body(
+        ruleset,
+        sandbox_tmp,
+        &ProfilePolicy {
+            egress,
+            proxy: proxy.as_ref(),
+            allow_local_bind,
+            scratch,
+        },
+    );
+    private_execution_write_rules(&mut out, Path::new(sandbox_tmp));
+    emit_denies(&mut out, ruleset);
+    out
+}
+
+pub(super) struct ProfilePolicy<'a> {
+    /// Configured IP egress boundary.
+    pub(super) egress: NetworkEgress,
+    /// The loopback proxy endpoint, when egress uses a proxy.
+    pub(super) proxy: Option<&'a ProxyEndpoint>,
+    /// Whether loopback binding is configured.
+    pub(super) allow_local_bind: bool,
+    /// Configured host scratch-root access.
+    pub(super) scratch: ScratchTmp,
+}
+
+fn profile_body(ruleset: &RuleSet, sandbox_tmp: &str, policy: &ProfilePolicy<'_>) -> String {
+    let ProfilePolicy {
+        egress,
+        proxy,
+        allow_local_bind,
+        scratch,
+    } = *policy;
     let mut out = String::new();
     push_line(&mut out, "(version 1)");
     push_line(&mut out, "(deny default)");
@@ -296,7 +336,6 @@ pub fn profile(
 
     let sandbox_tmp = PathBuf::from(sandbox_tmp);
     allow_pair(&mut out, "allow file-read*", &sandbox_tmp, &mut allowed);
-    allow_pair(&mut out, "allow file-write*", &sandbox_tmp, &mut allowed);
 
     // Private tmp IPC (spec 179). All three rules are scoped to the
     // per-execution directory, and to its canonical path: `subpath` matches
@@ -340,21 +379,128 @@ pub fn profile(
         }
     }
 
+    out
+}
+
+fn emit_denies(out: &mut String, ruleset: &RuleSet) {
     for deny in &ruleset.deny {
         let kind = match deny.kind {
             DenyKind::Dir => "subpath",
             DenyKind::File => "literal",
         };
         push_line(
-            &mut out,
+            out,
             &format!(
                 "(deny file-read* file-write* ({kind} \"{}\"))",
                 quoted(&deny.path)
             ),
         );
     }
+}
 
-    out
+pub(super) fn write_protected_profile(
+    exec_dir: &Path,
+    ruleset: &RuleSet,
+    scratch: &str,
+    policy: &ProfilePolicy<'_>,
+    plan: &ProtectedWritePlan,
+) -> std::io::Result<PathBuf> {
+    let mut out = profile_body(ruleset, scratch, policy);
+    project_protected_write_rules(&mut out, ruleset, plan, None).map_err(std::io::Error::other)?;
+    let execution_dir = private_execution_write_rules(&mut out, Path::new(scratch));
+    project_protected_write_rules(&mut out, ruleset, plan, Some(&execution_dir))
+        .map_err(std::io::Error::other)?;
+    emit_denies(&mut out, ruleset);
+    write_rendered_profile(exec_dir, &out)
+}
+
+struct ProtectedWriteRule {
+    path: PathBuf,
+    kind: ProtectedKind,
+    allow: bool,
+}
+
+/// More specific protected/approved targets win over the broad mount allow.
+/// Every allow is confined to the supplied writable snapshot; default denies
+/// are restored by the caller after this projection.
+fn project_protected_write_rules(
+    out: &mut String,
+    ruleset: &RuleSet,
+    plan: &ProtectedWritePlan,
+    execution_scope: Option<&Path>,
+) -> Result<(), SandboxError> {
+    if ruleset
+        .write
+        .iter()
+        .chain(ruleset.deny.iter().map(|deny| &deny.path))
+        .any(|path| path.to_str().is_none())
+    {
+        return Err(SandboxError::SandboxUnavailable);
+    }
+    let mut rules: Vec<ProtectedWriteRule> = plan
+        .entries
+        .iter()
+        .filter(|entry| {
+            execution_scope.is_none_or(|dir| {
+                let path = Path::new(&entry.path);
+                path != dir && path.starts_with(dir)
+            })
+        })
+        .map(|entry| ProtectedWriteRule {
+            path: PathBuf::from(&entry.path),
+            kind: entry.kind,
+            allow: false,
+        })
+        .collect();
+    for approved in plan.approved.iter().filter(|approved| {
+        execution_scope.is_none_or(|dir| Path::new(&approved.path).starts_with(dir))
+    }) {
+        let Ok(path) = resolve_target(Path::new(&approved.path)) else {
+            tracing::warn!("protected approval target became unresolvable; keeping its mask");
+            continue;
+        };
+        if path.as_os_str() != approved.path.as_str()
+            || !ruleset.is_writable(&path, &ruleset.write)
+            || ruleset.deny.iter().any(|deny| deny.covers(&path))
+        {
+            continue;
+        }
+        let exact = plan
+            .entries
+            .iter()
+            .find(|entry| Path::new(&entry.path) == path);
+        if !approved.subtree && exact.is_some_and(|entry| entry.kind != ProtectedKind::File) {
+            continue;
+        }
+        rules.push(ProtectedWriteRule {
+            path,
+            kind: if approved.subtree {
+                ProtectedKind::Subtree
+            } else {
+                ProtectedKind::File
+            },
+            allow: true,
+        });
+    }
+    rules.sort_by_key(|rule| (rule.path.components().count(), rule.allow));
+    for rule in rules {
+        let permission = if rule.allow {
+            "allow file-write*"
+        } else {
+            "deny file-write*"
+        };
+        if rule.kind != ProtectedKind::File {
+            push_line(
+                out,
+                &format!("({permission} (subpath \"{}\"))", quoted(&rule.path)),
+            );
+        }
+        push_line(
+            out,
+            &format!("({permission} (literal \"{}\"))", quoted(&rule.path)),
+        );
+    }
+    Ok(())
 }
 
 /// Every root one profile pass emits, in declaration order, without duplicates.
@@ -383,13 +529,26 @@ pub fn arguments(profile_path: &str, request: &SandboxRequest) -> Vec<String> {
 /// Emit one read or write allow for a path and its realpath, recording both so
 /// their ancestors receive `file-read-metadata`.
 fn allow_pair(out: &mut String, permission: &str, path: &Path, allowed: &mut Vec<PathBuf>) {
-    push_allow(out, permission, path);
+    let real = push_permission_paths(out, permission, path);
     allowed.push(path.to_path_buf());
+    if real != path {
+        allowed.push(real);
+    }
+}
+
+/// Restore owned execution writes after readonly ancestor masks.
+/// Return the canonical path for nested protected target matching.
+fn private_execution_write_rules(out: &mut String, execution_dir: &Path) -> PathBuf {
+    push_permission_paths(out, "allow file-write*", execution_dir)
+}
+
+fn push_permission_paths(out: &mut String, permission: &str, path: &Path) -> PathBuf {
+    push_allow(out, permission, path);
     let real = realpath(path);
     if real != path {
         push_allow(out, permission, &real);
-        allowed.push(real);
     }
+    real
 }
 
 /// Append one subpath allow.
@@ -429,9 +588,11 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
 
-    use super::{PROFILE_FILE, write_profile};
-    use crate::sandbox::{RuleSet, ScratchTmp};
-    use rsia_protocol::SandboxMode;
+    use super::{
+        PROFILE_FILE, ProfilePolicy, ProtectedWritePlan, write_profile, write_protected_profile,
+    };
+    use crate::sandbox::{DenyKind, DenyPath, RuleSet, ScratchTmp};
+    use rsia_protocol::{SandboxMode, ToolCallId};
 
     fn ruleset() -> RuleSet {
         RuleSet {
@@ -484,6 +645,34 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("(version 1)\n(deny default)\n"));
         assert!(text.contains("(subpath \"/tmp/rsia-exec\")"));
+    }
+
+    #[test]
+    fn protected_profile_write_keeps_the_io_cause() {
+        let root = tempfile::tempdir().unwrap();
+        let exec_dir = root.path().join("not-a-directory");
+        std::fs::write(&exec_dir, b"occupied").unwrap();
+        let scratch = root.path().join("scratch");
+        let set = ruleset();
+        let plan = ProtectedWritePlan::new(
+            0,
+            "roots",
+            "protected",
+            "write-failure",
+            Vec::new(),
+            Vec::new(),
+        );
+        let policy = ProfilePolicy {
+            egress: crate::sandbox::NetworkEgress::Deny,
+            proxy: None,
+            allow_local_bind: false,
+            scratch: ScratchTmp::Deny,
+        };
+
+        let error =
+            write_protected_profile(&exec_dir, &set, scratch.to_str().unwrap(), &policy, &plan)
+                .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory, "{error}");
     }
 
     #[test]
@@ -826,6 +1015,197 @@ mod tests {
                 exec.display()
             )),
             "{profile}"
+        );
+    }
+
+    #[test]
+    fn protected_projection_preserves_approved_exceptions_and_deny_boundaries() {
+        use rsia_extension::{ApprovedPath, ProtectedEntry, ProtectedKind, ProtectedWritePlan};
+        let root = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(root.path()).unwrap();
+        let git = ws.join(".git");
+        std::fs::create_dir_all(git.join("secret")).unwrap();
+        let head = git.join("HEAD");
+        std::fs::write(&head, "ref: refs/heads/main\n").unwrap();
+        let config = git.join("config");
+        std::fs::write(&config, "original\n").unwrap();
+        let outside = ws.parent().unwrap().join("outside-approved");
+        let mut set = ruleset();
+        set.read = vec![ws.clone()];
+        set.write = vec![ws.clone()];
+        set.deny.push(DenyPath {
+            path: git.join("secret"),
+            kind: DenyKind::Dir,
+        });
+        let plan = ProtectedWritePlan::new(
+            1,
+            "roots",
+            "protected",
+            ToolCallId::new().to_string(),
+            vec![
+                ProtectedEntry {
+                    path: ws.join("AGENTS.md").to_string_lossy().into_owned(),
+                    kind: ProtectedKind::File,
+                },
+                ProtectedEntry {
+                    path: git.to_string_lossy().into_owned(),
+                    kind: ProtectedKind::Subtree,
+                },
+                ProtectedEntry {
+                    path: config.to_string_lossy().into_owned(),
+                    kind: ProtectedKind::File,
+                },
+            ],
+            vec![
+                ApprovedPath {
+                    path: head.to_string_lossy().into_owned(),
+                    subtree: false,
+                },
+                ApprovedPath {
+                    path: git.join("secret/approved").to_string_lossy().into_owned(),
+                    subtree: false,
+                },
+                ApprovedPath {
+                    path: outside.to_string_lossy().into_owned(),
+                    subtree: true,
+                },
+            ],
+        );
+        let policy = super::ProfilePolicy {
+            egress: crate::sandbox::NetworkEgress::Deny,
+            proxy: None,
+            allow_local_bind: false,
+            scratch: ScratchTmp::Deny,
+        };
+        let mut rendered = super::profile_body(&set, "/tmp/rsia-protected-test", &policy);
+        super::project_protected_write_rules(&mut rendered, &set, &plan, None).unwrap();
+        super::emit_denies(&mut rendered, &set);
+        let head_allow = format!("(allow file-write* (literal \"{}\"))", head.display());
+        let config_deny = format!("(deny file-write* (literal \"{}\"))", config.display());
+        let secret_deny = format!(
+            "(deny file-read* file-write* (subpath \"{}\"))",
+            git.join("secret").display()
+        );
+        assert!(rendered.contains(&format!(
+            "(deny file-write* (literal \"{}\"))",
+            ws.join("AGENTS.md").display()
+        )));
+        assert!(rendered.contains(&config_deny));
+        assert!(!rendered.contains(&format!(
+            "(allow file-write* (literal \"{}\"))",
+            config.display()
+        )));
+        assert!(rendered.rfind(&secret_deny).unwrap() > rendered.find(&head_allow).unwrap());
+        assert!(!rendered.contains(&format!(
+            "(allow file-write* (literal \"{}\"))",
+            outside.display()
+        )));
+        assert!(!rendered.contains(&format!(
+            "(deny file-read* file-write* (literal \"{}\"))",
+            ws.join("AGENTS.md").display()
+        )));
+        let mut read_only = set;
+        read_only.mode = SandboxMode::ReadOnly;
+        read_only.write.clear();
+        let mut denied = String::new();
+        super::project_protected_write_rules(&mut denied, &read_only, &plan, None).unwrap();
+        assert!(
+            !denied.contains("allow file-write*"),
+            "approval must not reopen a Ro root"
+        );
+    }
+
+    #[test]
+    fn private_tmp_write_grant_survives_readonly_parent_but_not_protected_denies() {
+        use rsia_extension::{ProtectedEntry, ProtectedKind, ProtectedWritePlan};
+
+        let root = tempfile::tempdir().unwrap();
+        let parent = std::fs::canonicalize(root.path()).unwrap();
+        let base = parent.join("tmp/exec");
+        let exec = base.join("01MA7AGW6A9FKCHT77X1NBGCTG");
+        std::fs::create_dir_all(&exec).unwrap();
+        let protected_file = parent.join("AGENTS.md");
+        let nested_protected_file = exec.join("AGENTS.md");
+        let default_deny = parent.join("sessions");
+        let mut set = ruleset();
+        set.temp_root = base;
+        set.deny.push(DenyPath {
+            path: default_deny.clone(),
+            kind: DenyKind::Dir,
+        });
+        let plan = ProtectedWritePlan::new(
+            1,
+            "roots",
+            "protected",
+            ToolCallId::new().to_string(),
+            vec![
+                ProtectedEntry {
+                    path: parent.to_string_lossy().into_owned(),
+                    kind: ProtectedKind::Subtree,
+                },
+                ProtectedEntry {
+                    path: protected_file.to_string_lossy().into_owned(),
+                    kind: ProtectedKind::File,
+                },
+                ProtectedEntry {
+                    path: nested_protected_file.to_string_lossy().into_owned(),
+                    kind: ProtectedKind::File,
+                },
+            ],
+            Vec::new(),
+        );
+        let policy = super::ProfilePolicy {
+            egress: crate::sandbox::NetworkEgress::Deny,
+            proxy: None,
+            allow_local_bind: false,
+            scratch: ScratchTmp::Deny,
+        };
+        let path =
+            super::write_protected_profile(&exec, &set, exec.to_str().unwrap(), &policy, &plan)
+                .unwrap();
+        let profile = std::fs::read_to_string(path).unwrap();
+        let parent_deny = profile
+            .find(&format!(
+                "(deny file-write* (subpath \"{}\"))",
+                super::quoted(&parent)
+            ))
+            .unwrap();
+        let private_write = profile
+            .rfind(&format!(
+                "(allow file-write* (subpath \"{}\"))",
+                super::quoted(&exec)
+            ))
+            .unwrap();
+        profile
+            .find(&format!(
+                "(deny file-write* (literal \"{}\"))",
+                super::quoted(&protected_file)
+            ))
+            .unwrap();
+        let default_deny = profile
+            .rfind(&format!(
+                "(deny file-read* file-write* (subpath \"{}\"))",
+                super::quoted(&default_deny)
+            ))
+            .unwrap();
+        assert!(
+            private_write > parent_deny,
+            "the owned execution write grant must follow the readonly parent mask: {profile}"
+        );
+        assert!(private_write < default_deny, "{profile}");
+        let nested_deny = profile
+            .rfind(&format!(
+                "(deny file-write* (literal \"{}\"))",
+                super::quoted(&nested_protected_file)
+            ))
+            .unwrap();
+        assert!(nested_deny > private_write, "{profile}");
+        assert!(
+            !profile.contains(&format!(
+                "(allow file-write* (subpath \"{}\"))",
+                super::quoted(&parent)
+            )),
+            "private temp must not widen the protected parent"
         );
     }
 }

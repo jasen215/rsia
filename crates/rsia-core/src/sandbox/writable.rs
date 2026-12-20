@@ -183,6 +183,31 @@ impl EffectiveWritableRoots {
         }
     }
 
+    /// Attach the selected backend's private temp to a frozen snapshot.
+    ///
+    /// The workspace, extra, and external roots are copied as-is; no path
+    /// resolver runs again. Host and `ReadOnly` snapshots keep no private temp.
+    #[must_use]
+    pub fn for_backend(self, backend: SandboxBackend, data_root: &Path) -> Self {
+        let private_temp = if self.mode == SandboxMode::ReadOnly {
+            None
+        } else {
+            PrivateTempRoot::for_backend(backend, data_root)
+        };
+        let fingerprint = fingerprint(
+            &self.workspace,
+            &self.extra,
+            &self.external,
+            private_temp.as_ref(),
+            self.mode,
+        );
+        Self {
+            private_temp,
+            fingerprint,
+            ..self
+        }
+    }
+
     /// Every writable root except the per-call private temp directory.
     #[must_use]
     pub fn write_roots(&self) -> Vec<PathBuf> {
@@ -219,7 +244,7 @@ fn resolve_root(path: &Path) -> PathBuf {
     canonical_if_present(path).unwrap_or_else(|| path.to_path_buf())
 }
 
-fn fingerprint(
+pub(crate) fn fingerprint(
     workspace: &[PathBuf],
     extra: &[PathBuf],
     external: &[PathBuf],

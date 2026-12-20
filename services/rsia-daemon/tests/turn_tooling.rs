@@ -38,6 +38,7 @@ use rsia_protocol::{
     ConversationKey, ErrorCode, PeerId, SessionEvent, TargetKind, Timestamp, ToolCallId,
 };
 use serde_json::{Value, json};
+use support::method_fixture::native_platform;
 use support::turn_fixture::{TurnFixture, default_input, empty_deployment};
 
 /// An approval sender that accepts every request and counts them.
@@ -324,11 +325,6 @@ impl Harness {
     async fn with_real_sandbox(mut self) -> Self {
         let data_root = self.fixture.temp.root().join("sandbox");
         std::fs::create_dir_all(data_root.join("run")).expect("sandbox run dir");
-        let platform = if cfg!(target_os = "macos") {
-            Platform::MacOs
-        } else {
-            Platform::Linux
-        };
         let config = SandboxConfig {
             probe_timeout_ms: 30_000,
             ..SandboxConfig::default()
@@ -339,12 +335,7 @@ impl Harness {
                 data_root: data_root.clone(),
                 socket: data_root.join("run/rsia.sock"),
             },
-            PlatformInfo {
-                platform,
-                kernel: None,
-                os: std::env::consts::OS.to_owned(),
-                container: None,
-            },
+            native_platform(),
             Arc::new(rsia_core::sandbox::NoopAudit),
             rsia_core::sandbox::HostTools::default(),
         ));
@@ -364,6 +355,11 @@ impl Harness {
         assert_eq!(
             initial_session.report.selected,
             rsia_core::sandbox::SandboxBackend::Seatbelt
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            initial_session.report.selected,
+            rsia_core::sandbox::SandboxBackend::Bubblewrap
         );
         self.sandbox = service;
         self
