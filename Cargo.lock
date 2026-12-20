@@ -2905,7 +2905,7 @@ dependencies = [
 
 [[package]]
 name = "rsia-channel"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "futures-util",
  "lark-websocket-protobuf",
@@ -2926,7 +2926,7 @@ dependencies = [
 
 [[package]]
 name = "rsia-cli"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "clap",
  "jiff",
@@ -2949,7 +2949,7 @@ dependencies = [
 
 [[package]]
 name = "rsia-client"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "base64 0.22.1",
  "rsia-protocol",
@@ -2962,14 +2962,14 @@ dependencies = [
 
 [[package]]
 name = "rsia-command"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "rsia-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "cap-std",
  "futures-util",
@@ -2996,7 +2996,7 @@ dependencies = [
 
 [[package]]
 name = "rsia-daemon"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "base64 0.22.1",
  "jiff",
@@ -3027,7 +3027,7 @@ dependencies = [
 
 [[package]]
 name = "rsia-extension"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "rsia-protocol",
  "serde",
@@ -3038,11 +3038,11 @@ dependencies = [
 
 [[package]]
 name = "rsia-keymap"
-version = "0.1.7"
+version = "0.1.8"
 
 [[package]]
 name = "rsia-protocol"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -3053,7 +3053,7 @@ dependencies = [
 
 [[package]]
 name = "rsia-provider"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3079,7 +3079,7 @@ dependencies = [
 
 [[package]]
 name = "rsia-runtime"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -3093,7 +3093,7 @@ dependencies = [
 
 [[package]]
 name = "rsia-storage"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "fs4",
  "rsia-core",
@@ -3112,7 +3112,7 @@ dependencies = [
 
 [[package]]
 name = "rsia-testkit"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "bytes",
  "futures-util",
@@ -3129,7 +3129,7 @@ dependencies = [
 
 [[package]]
 name = "rsia-tui"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "arboard",
  "crossterm",
@@ -3153,7 +3153,7 @@ dependencies = [
 
 [[package]]
 name = "rsia-ui-model"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "rsia-protocol",
  "serde",
@@ -4792,7 +4792,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde_json",
  "tempfile",
