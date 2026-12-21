@@ -117,6 +117,9 @@ function checkHtml() {
     'clarity.ms',
   ]
   const placeholders = ['<date>', '&lt;date&gt;', 'TODO', 'TBD', 'FIXME', 'Lorem ipsum']
+  // Google Search Console ownership files are copied verbatim from public/
+  // and cannot carry the site template, so the analytics checks skip them.
+  const verificationFilePattern = /^google[a-z0-9]+\.html$/
 
   for (const file of files) {
     const rel = relative(distDir, file).split(sep).join('/')
@@ -136,12 +139,14 @@ function checkHtml() {
         fail('third-party-script', `dist/${rel}`, `contains ${pattern}`)
       }
     }
-    if (!text.includes(approvedAnalyticsUrl)) {
-      fail('analytics', `dist/${rel}`, `missing approved analytics loader ${approvedAnalyticsUrl}`)
-    }
-    const idCount = text.split(approvedAnalyticsId).length - 1
-    if (idCount < 2) {
-      fail('analytics', `dist/${rel}`, `expected loader and config for ${approvedAnalyticsId}`)
+    if (!verificationFilePattern.test(rel)) {
+      if (!text.includes(approvedAnalyticsUrl)) {
+        fail('analytics', `dist/${rel}`, `missing approved analytics loader ${approvedAnalyticsUrl}`)
+      }
+      const idCount = text.split(approvedAnalyticsId).length - 1
+      if (idCount < 2) {
+        fail('analytics', `dist/${rel}`, `expected loader and config for ${approvedAnalyticsId}`)
+      }
     }
     for (const match of text.matchAll(measurementUrlPattern)) {
       if (match[1] !== approvedAnalyticsId) {
