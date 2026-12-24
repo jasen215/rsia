@@ -984,3 +984,58 @@ fn a_session_path_grant_mounts_the_directory_and_skips_approval() {
         "the fs read carries the grant's mount"
     );
 }
+
+fn shell_text_invocation(command: &str) -> rsia_core::tools::policy::ToolInvocation<'static> {
+    fs_invocation(
+        "shell.exec",
+        vec![Capability::CodeExecute],
+        vec![Capability::CodeExecute],
+        json!({ "command": command }),
+    )
+}
+
+#[test]
+fn git_ssh_url_mutations_fail_closed_and_clone_stays_rule_only() {
+    let (hook, _temp) = shell_hook();
+    let deps = base_deps().with_hook(Box::new(hook));
+    let abort = AbortCell::new();
+    for command in [
+        "git remote add x ssh://host/org/repo.git",
+        "git config core.sshCommand \"ssh -i /tmp/id_rsa\"",
+        "git fetch ssh://host/org/repo.git",
+    ] {
+        let pre = deps
+            .pre_approval(&shell_text_invocation(command), &abort)
+            .unwrap();
+        assert!(
+            matches!(
+                pre.requirement,
+                ApprovalRequirement::Required {
+                    rememberable: false,
+                    ..
+                }
+            ),
+            "{command}"
+        );
+        assert!(!pre.rule_resolvable, "{command}");
+    }
+    for command in [
+        "git clone ssh://git@github.com/org/repo.git",
+        "git clone -c core.sshCommand=ssh ssh://git@github.com/org/repo.git",
+    ] {
+        let pre = deps
+            .pre_approval(&shell_text_invocation(command), &abort)
+            .unwrap();
+        assert!(
+            matches!(
+                pre.requirement,
+                ApprovalRequirement::Required {
+                    rememberable: false,
+                    ..
+                }
+            ),
+            "{command}"
+        );
+        assert!(pre.rule_resolvable, "{command}");
+    }
+}

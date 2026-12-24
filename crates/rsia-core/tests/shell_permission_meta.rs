@@ -477,3 +477,32 @@ fn runner_suggestions_require_named_payloads_and_never_blanket_run_or_eval() {
         assert!(meta.suggestions.is_empty(), "{argv}");
     }
 }
+
+#[test]
+fn git_ssh_url_mutations_fail_closed_while_clone_stays_rule_only() {
+    for command in [
+        "git remote add x ssh://host/org/repo.git",
+        "git config core.sshCommand \"ssh -i /tmp/id_rsa\"",
+        "git fetch ssh://host/org/repo.git",
+    ] {
+        let meta = meta_for(json!({"command": command}));
+        assert_eq!(
+            (meta.rememberable, meta.rule_resolvable),
+            (false, false),
+            "{command}"
+        );
+        assert!(meta.suggestions.is_empty(), "{command}");
+    }
+    for command in [
+        "git clone ssh://git@github.com/org/repo.git",
+        "git clone -c core.sshCommand=ssh ssh://git@github.com/org/repo.git",
+    ] {
+        let meta = meta_for(json!({"command": command}));
+        assert_eq!(
+            (meta.rememberable, meta.rule_resolvable),
+            (false, true),
+            "{command}"
+        );
+        assert!(meta.suggestions.is_empty(), "{command}");
+    }
+}

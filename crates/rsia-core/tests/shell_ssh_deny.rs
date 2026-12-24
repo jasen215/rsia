@@ -1,13 +1,16 @@
 #![allow(dead_code, unused_imports)]
-//! The sandbox SSH hardline matrix (spec 259.1 §2.1 and §4).
+//! The sandbox SSH hardline matrix (spec 259.1 §2.1 and spec 313.2 §3.2).
 
 mod support;
 
 use std::fs;
 use std::path::Path;
 
+use rsia_core::permissions::RiskKind;
 use rsia_core::tools::shell::ssh_deny::{SANDBOX_GIT_SSH_RULE, SANDBOX_SSH_RULE};
-use rsia_core::tools::shell::{CommandPolicy, RiskLevel, ShellError, ShellRequest, evaluate};
+use rsia_core::tools::shell::{
+    CommandPolicy, RiskLevel, RiskVerdict, ShellError, ShellRequest, evaluate,
+};
 use support::shell::{fixture, request};
 
 fn command_request(command: &str) -> ShellRequest {
@@ -42,6 +45,39 @@ fn assert_allowed_by_ssh_deny(request: &ShellRequest, policy: &CommandPolicy, cw
             "unexpected ssh denial: {verdict:?}"
         );
     }
+}
+
+fn verdict_of(command: &str, policy: &CommandPolicy, cwd: &Path) -> RiskVerdict {
+    match evaluate(&command_request(command), policy, cwd, None) {
+        Ok(plan) => plan.verdict,
+        Err(ShellError::Blocked { verdict }) => verdict,
+        Err(other) => panic!("unexpected shell error: {other:?}"),
+    }
+}
+
+fn assert_graded_as(
+    command: &str,
+    fixture: &support::shell::Fixture,
+    level: RiskLevel,
+    rule: &str,
+) -> RiskVerdict {
+    let verdict = verdict_of(command, &fixture.policy, &fixture.rw);
+    assert_eq!(verdict.level, level, "{command}: {verdict:?}");
+    assert!(
+        verdict
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id == rule),
+        "{command}: {verdict:?}"
+    );
+    assert!(
+        !verdict
+            .rule_ids()
+            .iter()
+            .any(|id| id == SANDBOX_SSH_RULE || id == SANDBOX_GIT_SSH_RULE),
+        "{command}: unexpected ssh denial: {verdict:?}"
+    );
+    verdict
 }
 
 fn init_ssh_repo(root: &Path) {
@@ -146,24 +182,39 @@ fn git_config_environment_assignments_are_denied() {
 }
 
 #[test]
-fn git_clone_with_an_ssh_url_is_denied() {
+fn git_clone_with_an_ssh_url_is_confirm_unknown() {
     let fixture = fixture();
-    assert_blocked(
-        &command_request("git clone ssh://git@github.com/org/repo.git"),
-        &fixture.policy,
-        &fixture.rw,
-        SANDBOX_GIT_SSH_RULE,
-    );
+    for command in [
+        "git clone ssh://git@github.com/org/repo.git",
+        "git clone -c core.sshCommand=ssh ssh://git@github.com/org/repo.git",
+        "git clone --config core.sshCommand=ssh ssh://git@github.com/org/repo.git",
+    ] {
+        let verdict = assert_graded_as(command, &fixture, RiskLevel::Confirm, "shell.risk.unknown");
+        assert!(
+            verdict
+                .findings
+                .iter()
+                .any(|finding| finding.kind == RiskKind::Unknown),
+            "{command}: {verdict:?}"
+        );
+    }
 }
 
 #[test]
-fn non_git_explicit_ssh_urls_are_denied() {
+fn curl_with_an_ssh_url_is_safe_network() {
     let fixture = fixture();
-    assert_blocked(
-        &command_request("curl ssh://example.com"),
-        &fixture.policy,
-        &fixture.rw,
-        SANDBOX_GIT_SSH_RULE,
+    let verdict = assert_graded_as(
+        "curl ssh://example.com",
+        &fixture,
+        RiskLevel::Safe,
+        "shell.risk.read_only",
+    );
+    assert!(
+        verdict
+            .findings
+            .iter()
+            .any(|finding| finding.kind == RiskKind::Network),
+        "{verdict:?}"
     );
 }
 
@@ -172,9 +223,20 @@ fn a_git_ssh_config_override_is_denied() {
     let fixture = fixture();
     for command in [
         "git -c core.sshCommand=ssh fetch",
+        "git -c core.sshCommand fetch",
         "git -ccore.sshCommand=ssh fetch",
+        "git -C . -c core.sshCommand=ssh fetch",
+        "git -c core.sshCommand=ssh -C . fetch",
+        "git --git-dir=/tmp/g -c core.sshCommand=ssh fetch",
+        "git --exec-path /x -c core.sshCommand=ssh fetch",
+        "git --attr-source=HEAD -c core.sshCommand=ssh fetch",
+        "git --no-pager -c core.sshCommand=ssh fetch",
+        "git -c CORE.SSHCommand=ssh fetch",
+        "git -c core.sshcommand=ssh fetch",
         "git --config-env=core.sshCommand=X fetch",
-        "git config url.ssh://x.invalid/.insteadOf https://github.com/",
+        "git --config-env core.sshCommand=X fetch",
+        "env git -c core.sshCommand=ssh fetch",
+        "sh -c 'git -c core.sshCommand=ssh fetch'",
     ] {
         assert_blocked(
             &command_request(command),
@@ -186,14 +248,96 @@ fn a_git_ssh_config_override_is_denied() {
 }
 
 #[test]
-fn a_commit_message_containing_core_ssh_command_is_denied() {
+fn a_commit_message_containing_core_ssh_command_is_low() {
     let fixture = fixture();
-    assert_blocked(
-        &command_request("git commit -m \"docs: core.sshCommand\""),
-        &fixture.policy,
-        &fixture.rw,
-        SANDBOX_GIT_SSH_RULE,
+    assert_graded_as(
+        "git commit -m \"docs: core.sshCommand\"",
+        &fixture,
+        RiskLevel::Low,
+        "shell.risk.bounded_write",
     );
+}
+
+#[test]
+fn ssh_url_text_in_read_only_commands_is_safe() {
+    let fixture = fixture();
+    fs::create_dir_all(fixture.rw.join("src")).expect("src");
+    fs::create_dir_all(fixture.rw.join("docs")).expect("docs");
+    for command in [
+        "grep \"ssh://\" src/",
+        "rg \"core.sshCommand\" docs/",
+        "grep -c core.sshCommand src/",
+    ] {
+        assert_graded_as(command, &fixture, RiskLevel::Safe, "shell.risk.read_only");
+    }
+}
+
+#[test]
+fn git_diff_dash_c_is_safe() {
+    let fixture = fixture();
+    assert_graded_as(
+        "git diff -c",
+        &fixture,
+        RiskLevel::Safe,
+        "shell.risk.read_only",
+    );
+}
+
+#[test]
+fn git_mutations_naming_ssh_are_confirm_destructive() {
+    let fixture = fixture();
+    for command in [
+        "git remote add x ssh://host/org/repo.git",
+        "git config core.sshCommand \"ssh -i /tmp/id_rsa\"",
+        "git config url.ssh://x.invalid/.insteadOf https://github.com/",
+        "git fetch ssh://host/org/repo.git",
+    ] {
+        let verdict = assert_graded_as(
+            command,
+            &fixture,
+            RiskLevel::Confirm,
+            "shell.risk.destructive",
+        );
+        assert!(
+            verdict
+                .findings
+                .iter()
+                .any(|finding| finding.kind == RiskKind::Destructive),
+            "{command}: {verdict:?}"
+        );
+    }
+}
+
+#[test]
+fn config_env_abbreviations_and_later_dash_c_are_not_overrides() {
+    let fixture = fixture();
+    for command in [
+        "git --config-e=core.sshCommand=ssh fetch",
+        "git --config-e core.sshCommand=ssh fetch",
+        "git status -c core.sshCommand=ssh",
+    ] {
+        assert_allowed_by_ssh_deny(&command_request(command), &fixture.policy, &fixture.rw);
+    }
+}
+
+// Temporary until 302.2 lands (spec 313.2 §8 D2): any global `-c` /
+// `--config-env` stays a hard deny. Replace this with `Confirm` + `Unknown`
+// assertions when 302.2's rule rejection is merged.
+#[test]
+fn other_git_config_overrides_are_denied_until_pairing_lands() {
+    let fixture = fixture();
+    for command in [
+        "git -c core.pager=cat status",
+        "git --config-env=core.pager=VAR status",
+        "sh -c 'git -c core.pager=cat status'",
+    ] {
+        assert_blocked(
+            &command_request(command),
+            &fixture.policy,
+            &fixture.rw,
+            SANDBOX_GIT_SSH_RULE,
+        );
+    }
 }
 
 #[test]

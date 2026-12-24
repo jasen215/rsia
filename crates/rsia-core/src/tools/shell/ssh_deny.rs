@@ -7,12 +7,16 @@
 //! 2. Hidden sandbox SSH helpers (`rsia __sandbox-ssh` / `__sandbox-connect`).
 //! 3. Git SSH / config environment assignments (`GIT_SSH`, `GIT_SSH_COMMAND`,
 //!    `GIT_CONFIG_*`).
-//! 4. Explicit SSH URLs (`ssh://`) and `core.sshCommand` overrides.
+//! 4. `git` global `-c` / `--config-env` overrides of `core.sshCommand`.
+//!
+//! Text that merely contains `ssh://` or `core.sshCommand` (`grep`,
+//! `git commit -m`, `curl`) is graded by the command itself.
 //!
 //! Repository `.git/config` remotes and scp-like Git remotes are enforced at
 //! the execution layer (Process sandbox `232` `core.sshCommand=false` plus
 //! `139`/`139.1`/`139.2` egress, and Host `HOST_GIT_CONFIG`).
 
+use super::git_args;
 use super::parse::Segment;
 use super::types::RiskFinding;
 use super::unwrap::{Unwrapped, basename};
@@ -41,10 +45,7 @@ pub(super) fn check(segment: &Segment, unwrapped: &Unwrapped) -> Option<RiskFind
     if segment.words.iter().any(|word| is_git_env_assignment(word)) {
         return Some(finding(SANDBOX_GIT_SSH_RULE, "Git SSH environment"));
     }
-    if segment.words.iter().any(|word| {
-        let lowered = word.to_ascii_lowercase();
-        lowered.contains("ssh://") || lowered.contains("core.sshcommand")
-    }) {
+    if program == "git" && git_args::overrides_any_config(&unwrapped.args) {
         return Some(finding(SANDBOX_GIT_SSH_RULE, "Git SSH configuration"));
     }
     None
