@@ -1039,3 +1039,95 @@ fn git_ssh_url_mutations_fail_closed_and_clone_stays_rule_only() {
         assert!(pre.rule_resolvable, "{command}");
     }
 }
+
+#[test]
+fn a_stored_allow_rule_does_not_unlock_a_dangerous_payload_flag() {
+    let abort = AbortCell::new();
+
+    // A stored `git diff` allow still reaches a benign diff.
+    let (hook, _temp) = shell_hook();
+    let deps = deps_with_rule(&allow_command(&["git", "diff"])).with_hook(Box::new(hook));
+    let pre = deps
+        .pre_approval(
+            &shell_low_invocation(&["git", "diff", "--output=/tmp/x"]),
+            &abort,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            pre.requirement,
+            ApprovalRequirement::Required {
+                rememberable: false,
+                ..
+            }
+        ),
+        "--output writes a file behind a stored `git diff` allow: {:?}",
+        pre.requirement
+    );
+    let pre = deps
+        .pre_approval(&shell_low_invocation(&["git", "diff"]), &abort)
+        .unwrap();
+    assert!(
+        matches!(pre.requirement, ApprovalRequirement::NotRequired { .. }),
+        "a plain diff stays allowed: {:?}",
+        pre.requirement
+    );
+
+    // A stored `git branch` allow still reaches a listing branch.
+    let (hook, _temp) = shell_hook();
+    let deps = deps_with_rule(&allow_command(&["git", "branch"])).with_hook(Box::new(hook));
+    let pre = deps
+        .pre_approval(
+            &shell_low_invocation(&["git", "branch", "-D", "main"]),
+            &abort,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            pre.requirement,
+            ApprovalRequirement::Required {
+                rememberable: false,
+                ..
+            }
+        ),
+        "branch -D deletes behind a stored `git branch` allow: {:?}",
+        pre.requirement
+    );
+    let pre = deps
+        .pre_approval(&shell_low_invocation(&["git", "branch", "-a"]), &abort)
+        .unwrap();
+    assert!(
+        matches!(pre.requirement, ApprovalRequirement::NotRequired { .. }),
+        "listing branches stays allowed: {:?}",
+        pre.requirement
+    );
+
+    // A stored `tree` allow still reaches a plain listing.
+    let (hook, _temp) = shell_hook();
+    let deps = deps_with_rule(&allow_command(&["tree"])).with_hook(Box::new(hook));
+    let pre = deps
+        .pre_approval(
+            &shell_low_invocation(&["tree", "-o", "out.txt", "."]),
+            &abort,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            pre.requirement,
+            ApprovalRequirement::Required {
+                rememberable: false,
+                ..
+            }
+        ),
+        "tree -o writes a file behind a stored `tree` allow: {:?}",
+        pre.requirement
+    );
+    let pre = deps
+        .pre_approval(&shell_low_invocation(&["tree", "."]), &abort)
+        .unwrap();
+    assert!(
+        matches!(pre.requirement, ApprovalRequirement::NotRequired { .. }),
+        "listing a tree stays allowed: {:?}",
+        pre.requirement
+    );
+}

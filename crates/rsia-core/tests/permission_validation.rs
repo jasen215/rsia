@@ -156,13 +156,130 @@ fn a_payload_runner_prefix_needs_a_payload() {
 #[test]
 fn a_payload_runner_with_a_named_payload_is_storable() {
     assert!(validate_command(&["python3", "scripts/x.py"]).is_ok());
-    assert!(validate_command(&["npm", "run", "build"]).is_ok());
     assert!(validate_command(&["rtk", "grep", "-rn", "x", "."]).is_ok());
     // A program that merely takes ordinary arguments is not a payload runner:
     // its flags must not be mistaken for a missing payload.
     assert!(validate_command(&["rm", "-rf", "build"]).is_ok());
     assert!(validate_command(&["git", "-C", "repo", "status"]).is_ok());
-    assert!(validate_command(&["git", "-c", "k=v", "diff"]).is_ok());
+}
+
+#[test]
+fn payload_flags_and_script_runners_are_forbidden_for_allow_rules() {
+    for argv in [
+        &["git", "-c", "core.sshCommand=x", "fetch"][..],
+        &["git", "-c", "k=v", "diff"][..],
+        &["git", "--config-env=core.pager=ENV", "log"][..],
+        &["git", "--config-env", "core.pager=ENV", "log"][..],
+        &["git", "diff", "--output=/tmp/x"][..],
+        &["git", "diff", "--ext-diff"][..],
+        &["git", "diff", "--no-index", "a", "b"][..],
+        &["git", "branch", "-D", "main"][..],
+        &["git", "worktree", "remove", "--force", "../w"][..],
+        &["git", "--exec-path=/tmp/evil", "foo"][..],
+        &["git", "-p", "log"][..],
+        &["git", "--paginate", "log"][..],
+        &["git", "ls-remote", "--upload-pack=sh"][..],
+        &["tree", "-o", "out.txt"][..],
+        &["rg", "--pre", "sh", "p", "."][..],
+        &["rg", "-z", "p"][..],
+        &["find", ".", "-fls", "out"][..],
+        &["sed", "-i", "s/a/b/", "f"][..],
+        &["npm", "test"][..],
+        &["npm", "test", "foo"][..],
+        &["pnpm", "start", "x"][..],
+        &["yarn", "exec", "foo"][..],
+        &["cargo", "run", "--bin", "x"][..],
+        &["bun", "run", "test"][..],
+        &["deno", "run", "scripts/run.ts"][..],
+        &["uv", "run", "python", "scripts/x.py"][..],
+        &["rtk", "npm", "test"][..],
+        &["/opt/homebrew/bin/rtk", "git", "diff", "--output=/tmp/x"][..],
+    ] {
+        let error = validate_command(argv).expect_err("a forbidden payload flag or runner");
+        assert!(
+            matches!(&error, RuleValidationError::Forbidden { field, .. } if field == "argv"),
+            "{argv:?}: {error:?}"
+        );
+    }
+
+    for argv in [
+        &["git", "status"][..],
+        &["git", "rev-parse", "HEAD"][..],
+        &["git", "diff"][..],
+        &["git", "branch"][..],
+        &["git", "diff", "-c"][..],
+        &["git", "commit", "-c", "HEAD"][..],
+        &["git", "-C", "repo", "status"][..],
+        &["rg", "-c", "pattern"][..],
+        &["rg", "pattern"][..],
+        &["sort", "-c", "file"][..],
+        &["cargo", "test"][..],
+        &["tree", "src"][..],
+        &["npm", "install"][..],
+        &["pytest", "tests/a.py"][..],
+        &["python3", "scripts/x.py"][..],
+        &["rtk", "grep", "-rn", "x", "."][..],
+    ] {
+        assert!(
+            validate_command(argv).is_ok(),
+            "{argv:?} must stay storable"
+        );
+    }
+}
+
+#[test]
+fn deny_and_ask_rules_may_carry_payload_flags_and_script_runners() {
+    let env = environment();
+    for argv in [
+        &["git", "-c", "core.pager=cat", "status"][..],
+        &["git", "diff", "--output=/tmp/x"][..],
+        &["git", "branch", "-D", "x"][..],
+        &["npm", "test"][..],
+        &["cargo", "run", "--bin", "x"][..],
+    ] {
+        for effect in [PermissionEffect::Deny, PermissionEffect::Ask] {
+            let rule = command_rule(effect, argv);
+            assert!(
+                validate_rule(&rule, &env).is_ok(),
+                "{effect:?} {argv:?} must stay storable"
+            );
+            assert!(
+                loaded_rule_rejection(&rule).is_none(),
+                "{effect:?} {argv:?} must stay loadable"
+            );
+        }
+    }
+}
+
+#[test]
+fn loaded_legacy_allow_rules_with_payload_flags_are_dropped() {
+    for argv in [
+        &["npm", "test"][..],
+        &["npm", "run", "build"][..],
+        &["cargo", "run", "--bin", "x"][..],
+        &["git", "-c", "core.sshCommand=x", "fetch"][..],
+        &["git", "diff", "--output=/tmp/x"][..],
+        &["git", "branch", "-D", "x"][..],
+    ] {
+        assert!(
+            loaded_rule_rejection(&command_rule(PermissionEffect::Allow, argv)).is_some(),
+            "{argv:?} must be dropped"
+        );
+    }
+
+    for argv in [
+        &["git", "status"][..],
+        &["cargo", "test"][..],
+        &["rg", "pattern"][..],
+        &["git", "diff", "-c"][..],
+        &["git", "branch", "-a"][..],
+        &["npm", "install"][..],
+    ] {
+        assert!(
+            loaded_rule_rejection(&command_rule(PermissionEffect::Allow, argv)).is_none(),
+            "{argv:?} must load"
+        );
+    }
 }
 
 #[test]
@@ -190,7 +307,28 @@ fn a_passthrough_suggests_its_grant_even_with_a_read_only_class() {
 
 fn suggest(argv: &[&str]) -> Option<Vec<String>> {
     let argv: Vec<String> = argv.iter().map(|token| (*token).to_owned()).collect();
-    suggest_command_prefix(&argv, &[], Path::new("/"))
+    let root = suggest_root();
+    suggest_command_prefix(&argv, std::slice::from_ref(root), root)
+}
+
+/// A shared workspace with a `scripts/x.py` fixture so path-shaped arguments
+/// can be canonicalized as inside an allowed root. The directory is leaked on
+/// purpose so it can be returned as `&'static`: the process is a test binary
+/// whose lifetime is the fixture's.
+fn suggest_root() -> &'static PathBuf {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let directory = tempfile::Builder::new()
+            .prefix("rsia-permission-")
+            .rand_bytes(6)
+            .tempdir_in("/tmp")
+            .expect("a workspace");
+        let root = fs::canonicalize(directory.path()).expect("a canonical workspace");
+        std::mem::forget(directory);
+        fs::create_dir_all(root.join("scripts")).expect("a scripts directory");
+        fs::write(root.join("scripts/x.py"), b"print(1)").expect("a script fixture");
+        root
+    })
 }
 
 fn canonical(path: &str) -> PathBuf {
@@ -660,7 +798,7 @@ fn loaded_legacy_rules_are_dropped_but_not_fatal() {
             PermissionEffect::Allow,
             &["npm", "run", "build"]
         ))
-        .is_none()
+        .is_some()
     );
 }
 
@@ -846,17 +984,14 @@ fn new_runners_cannot_create_broad_allow_rules() {
         );
     }
 
-    for argv in [
-        &["pytest", "tests/test_a.py"][..],
-        &["bun", "run", "test"][..],
-        &["deno", "run", "scripts/run.ts"][..],
-        &["uv", "run", "python", "scripts/x.py"][..],
-    ] {
-        assert!(
-            validate_rule(&command_rule(PermissionEffect::Allow, argv), &environment()).is_ok(),
-            "{argv:?} with a named payload must be storable"
-        );
-    }
+    assert!(
+        validate_rule(
+            &command_rule(PermissionEffect::Allow, &["pytest", "tests/test_a.py"]),
+            &environment()
+        )
+        .is_ok(),
+        "a named pytest payload must be storable"
+    );
 
     assert!(prefix_ends_with_payload_runner(&[
         "bun".into(),
@@ -896,9 +1031,43 @@ fn new_runners_cannot_create_broad_allow_rules() {
         "test".into()
     ]));
 
-    assert_eq!(
-        suggest(&["bun", "run", "test"]),
-        Some(vec!["bun".to_owned(), "run".to_owned(), "test".to_owned()])
-    );
+    assert_eq!(suggest(&["bun", "run", "test"]), None);
     assert_eq!(suggest(&["uv", "run", "--with", "pkg", "python"]), None);
+}
+
+#[test]
+fn package_script_prefixes_have_no_suggestion() {
+    for argv in [
+        &["npm", "test"][..],
+        &["npm", "test", "foo"][..],
+        &["pnpm", "start", "x"][..],
+        &["yarn", "exec", "foo"][..],
+        &["yarn", "dlx", "pkg"][..],
+        &["npm", "restart"][..],
+        &["npm", "stop"][..],
+        &["npm", "run", "build"][..],
+        &["cargo", "run", "--bin", "x"][..],
+        &["bun", "run", "test"][..],
+        &["deno", "run", "scripts/run.ts"][..],
+        &["uv", "run", "python", "scripts/x.py"][..],
+    ] {
+        assert_eq!(suggest(argv), None, "{argv:?}");
+    }
+
+    assert_eq!(
+        suggest(&["npm", "install"]),
+        Some(vec!["npm".to_owned(), "install".to_owned()])
+    );
+    assert_eq!(
+        suggest(&["cargo", "test", "12"]),
+        Some(vec!["cargo".to_owned(), "test".to_owned()])
+    );
+    assert_eq!(
+        suggest(&["pytest", "scripts/x.py"]),
+        Some(vec!["pytest".to_owned(), "scripts/x.py".to_owned()])
+    );
+    assert_eq!(
+        suggest(&["git", "status"]),
+        Some(vec!["git".to_owned(), "status".to_owned()])
+    );
 }

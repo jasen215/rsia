@@ -323,6 +323,74 @@ fn a_read_only_external_root_forbids_a_write() {
 }
 
 #[test]
+fn payload_flag_risk_beats_a_stored_allow_prefix() {
+    let cases: &[(&[&str], &[&str], RiskKind)] = &[
+        (
+            &["git", "diff", "--output=/tmp/x"],
+            &["git", "diff"],
+            RiskKind::Destructive,
+        ),
+        (
+            &["git", "branch", "-D", "main"],
+            &["git", "branch"],
+            RiskKind::Destructive,
+        ),
+        (&["tree", "-o", "/tmp/x"], &["tree"], RiskKind::Destructive),
+        (
+            &["git", "diff", "--ext-diff"],
+            &["git", "diff"],
+            RiskKind::ExecVehicle,
+        ),
+        (
+            &["git", "--exec-path=/tmp/evil", "foo"],
+            &["git", "--exec-path=/tmp/evil", "foo"],
+            RiskKind::ExecVehicle,
+        ),
+    ];
+    for (command, prefix, kind) in cases {
+        let argv: Vec<String> = command.iter().map(|token| (*token).to_owned()).collect();
+        let (mut facts, snapshot) = facts_with(&[allow_command(prefix)]);
+        facts.command = Some(&argv);
+        facts.risk_kinds = std::slice::from_ref(kind);
+        let decision = evaluate(&facts, &snapshot, defaults());
+        assert!(
+            matches!(
+                &decision,
+                PermissionDecision::Ask(ask)
+                    if !ask.rememberable && !ask.rule_resolvable && ask.suggestions.is_empty()
+            ),
+            "{command:?} with stored prefix {prefix:?} must ask fail-closed, got {decision:?}"
+        );
+    }
+
+    // Without the risk finding the same stored prefixes still match, proving
+    // the verdict (not rule lookup) is what refuses the call.
+    // `git diff --output=/tmp/x` carries no risk kind here on purpose: the
+    // resolver trusts `facts.risk_kinds` and never re-classifies argv itself.
+    for (command, prefix) in [
+        (&["git", "diff"][..], &["git", "diff"][..]),
+        (&["git", "branch", "-a"][..], &["git", "branch"][..]),
+        (&["git", "diff", "-c"][..], &["git", "diff"][..]),
+        (&["tree"][..], &["tree"][..]),
+        (
+            &["git", "diff", "--output=/tmp/x"][..],
+            &["git", "diff"][..],
+        ),
+    ] {
+        let argv: Vec<String> = command.iter().map(|token| (*token).to_owned()).collect();
+        let (mut facts, snapshot) = facts_with(&[allow_command(prefix)]);
+        facts.command = Some(&argv);
+        assert!(
+            matches!(
+                evaluate(&facts, &snapshot, defaults()),
+                PermissionDecision::AllowRule(_)
+            ),
+            "{command:?} with stored prefix {prefix:?} and no risk must allow"
+        );
+    }
+}
+
+#[test]
 fn exec_vehicle_risk_kinds_skip_allow_rules() {
     let mut facts = facts();
     facts.risk_kinds = &[RiskKind::ExecVehicle];

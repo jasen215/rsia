@@ -1957,8 +1957,7 @@ fn dynamic_or_non_single_shell_payload_falls_back() {
         "find . -ok echo {} +",
         "find . -okdir echo {} +",
         "tree -o out.txt",
-        // `git -c core.pager=cat status` is temporarily hard-denied by 313.2
-        // §8 D2 until 302.2's rule rejection lands; restore this fallback then.
+        "git -c core.pager=cat status",
         "echo '$HOME'",
         "echo '`id`'",
     ];
@@ -2360,4 +2359,66 @@ fn inner_paths_and_policy_targets_are_preserved() {
         RiskLevel::Confirm,
         "wrapped policy path write must stay Confirm and not downgrade to Safe"
     );
+}
+
+#[test]
+fn payload_flag_verdicts_survive_the_policy_layer() {
+    let (_temp, cwd, _ro, policy) = setup();
+
+    let confirmations: &[(&[&str], &[&str])] = &[
+        (
+            &["git", "diff", "--output=/tmp/x"],
+            &["shell.risk.destructive"],
+        ),
+        (
+            &["git", "branch", "-D", "main"],
+            &["shell.risk.destructive"],
+        ),
+        (&["tree", "-o", "out.txt", "."], &["shell.risk.destructive"]),
+        (
+            &["rg", "--pre", "sh", "p", "."],
+            &["shell.risk.exec_vehicle"],
+        ),
+        (&["find", ".", "-fls", "out"], &["shell.risk.destructive"]),
+        (&["npm", "test"], &["shell.risk.package"]),
+        (
+            &["git", "-c", "core.pager=cat", "status"],
+            &["shell.risk.unknown"],
+        ),
+        (
+            &["git", "--config-env=core.pager=ENV", "log"],
+            &["shell.risk.unknown"],
+        ),
+    ];
+    for (argv, rule_ids) in confirmations {
+        let verdict = verdict_for_argv(argv, &policy, &cwd);
+        assert_eq!(
+            verdict.level,
+            RiskLevel::Confirm,
+            "{argv:?} must stay Confirm: {verdict:?}"
+        );
+        for rule_id in *rule_ids {
+            assert!(
+                verdict.rule_ids().iter().any(|id| id == rule_id),
+                "{argv:?} must report {rule_id}: {:?}",
+                verdict.rule_ids()
+            );
+        }
+    }
+
+    for argv in [
+        &["git", "diff"][..],
+        &["git", "branch", "-a"][..],
+        &["git", "diff", "-c"][..],
+        &["rg", "-c", "pattern"][..],
+        &["sort", "-c", "file"][..],
+        &["git", "worktree", "list"][..],
+    ] {
+        let verdict = verdict_for_argv(argv, &policy, &cwd);
+        assert_eq!(
+            verdict.level,
+            RiskLevel::Safe,
+            "{argv:?} must stay Safe: {verdict:?}"
+        );
+    }
 }

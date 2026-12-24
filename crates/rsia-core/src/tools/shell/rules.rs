@@ -98,53 +98,12 @@ pub fn classify_program_at(
             if program == "git" {
                 return classify_git(args, cwd);
             }
-            if program == "rg" && has_prefix(args, &["--pre"]) {
-                findings.push(finding_kind(
-                    RiskKind::ExecVehicle,
-                    "shell.risk.exec_vehicle",
-                    "rg preprocessor execution",
-                ));
+            if let Some((kind, rule_id, reason)) = payload_flag_risk(&program, args) {
+                findings.push(finding_kind(kind, rule_id, reason));
                 level = RiskLevel::Confirm;
                 return (level, findings);
             }
-            if program == "sort" && has_prefix(args, &["--compress-program"]) {
-                findings.push(finding_kind(
-                    RiskKind::ExecVehicle,
-                    "shell.risk.exec_vehicle",
-                    "sort compress-program execution",
-                ));
-                level = RiskLevel::Confirm;
-                return (level, findings);
-            }
-            if program == "find"
-                && has_flag(args, &["-delete", "-exec", "-execdir", "-ok", "-okdir"])
-            {
-                findings.push(finding_kind(
-                    RiskKind::Destructive,
-                    "shell.risk.destructive",
-                    "find deleting files or executing commands",
-                ));
-                level = RiskLevel::Confirm;
-                return (level, findings);
-            }
-            if program == "tree"
-                && (has_prefix(args, &["-o", "--output"])
-                    || attached_value(args, &["-o"]).is_some())
-            {
-                findings.push(finding("shell.risk.read_only", "tree output file write"));
-                level = RiskLevel::Confirm;
-                return (level, findings);
-            }
-            if program == "sed" && has_prefix(args, &["-i", "--in-place"]) {
-                findings.push(finding_kind(
-                    RiskKind::Destructive,
-                    "shell.risk.in_place_edit",
-                    "in-place edit",
-                ));
-                level = RiskLevel::Confirm;
-            } else {
-                findings.push(finding("shell.risk.read_only", "read-only command"));
-            }
+            findings.push(finding("shell.risk.read_only", "read-only command"));
         }
         CommandClass::LowWrite => {
             findings.push(finding("shell.risk.bounded_write", "bounded write"));
@@ -203,6 +162,165 @@ pub fn classify_program_at(
         }
     }
     (level, findings)
+}
+
+/// A dangerous payload flag on an otherwise read-only command: the risk kind,
+/// finding rule id, and classifier reason. Shared by the classifier and rule
+/// validation (spec 302.2 §3.1).
+#[must_use]
+pub fn payload_flag_risk(
+    program: &str,
+    args: &[String],
+) -> Option<(RiskKind, &'static str, &'static str)> {
+    match basename(program).as_str() {
+        "git" => git_payload_flag_risk(args),
+        "rg" => {
+            if has_prefix(args, &["--pre", "--hostname-bin", "--search-zip"])
+                || has_flag(args, &["-z"])
+            {
+                Some((
+                    RiskKind::ExecVehicle,
+                    "shell.risk.exec_vehicle",
+                    "rg preprocessor or compressor execution",
+                ))
+            } else {
+                None
+            }
+        }
+        "sort" => {
+            if has_prefix(args, &["--compress-program"]) {
+                Some((
+                    RiskKind::ExecVehicle,
+                    "shell.risk.exec_vehicle",
+                    "sort compress-program execution",
+                ))
+            } else {
+                None
+            }
+        }
+        "find" => {
+            if has_flag(
+                args,
+                &[
+                    "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fls", "-fprint", "-fprint0",
+                    "-fprintf",
+                ],
+            ) {
+                Some((
+                    RiskKind::Destructive,
+                    "shell.risk.destructive",
+                    "find deletes, writes, or executes",
+                ))
+            } else {
+                None
+            }
+        }
+        "sed" => {
+            if has_prefix(args, &["-i", "--in-place"]) {
+                Some((
+                    RiskKind::Destructive,
+                    "shell.risk.in_place_edit",
+                    "in-place edit",
+                ))
+            } else {
+                None
+            }
+        }
+        "tree" => {
+            if has_prefix(args, &["-o", "--output"]) || attached_value(args, &["-o"]).is_some() {
+                Some((
+                    RiskKind::Destructive,
+                    "shell.risk.destructive",
+                    "tree output file write",
+                ))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn git_payload_flag_risk(args: &[String]) -> Option<(RiskKind, &'static str, &'static str)> {
+    if super::git_args::config_override_present(args) {
+        return Some((
+            RiskKind::Unknown,
+            "shell.risk.unknown",
+            "git global configuration override",
+        ));
+    }
+    if super::git_args::exec_vehicle_global(args) {
+        return Some((
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+            "git global option runs a helper",
+        ));
+    }
+    if has_prefix(args, &["--upload-pack", "--receive-pack"]) {
+        return Some((
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+            "git remote helper override",
+        ));
+    }
+    let (subcommand, options) = git_subcommand(args);
+    match subcommand {
+        "status" | "diff" | "log" | "show" | "rev-parse" => {
+            if has_prefix(options, &["--output"]) {
+                return Some((
+                    RiskKind::Destructive,
+                    "shell.risk.destructive",
+                    "git output file write",
+                ));
+            }
+            if has_flag(options, &["--ext-diff", "--textconv"]) {
+                return Some((
+                    RiskKind::ExecVehicle,
+                    "shell.risk.exec_vehicle",
+                    "git external diff execution",
+                ));
+            }
+            if has_flag(options, &["--no-index"]) {
+                return Some((
+                    RiskKind::Unknown,
+                    "shell.risk.unknown",
+                    "git no-index outside the repository",
+                ));
+            }
+            None
+        }
+        "branch" => {
+            if has_flag(
+                options,
+                &[
+                    "-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy",
+                ],
+            ) {
+                Some((
+                    RiskKind::Destructive,
+                    "shell.risk.destructive",
+                    "git branch mutation",
+                ))
+            } else {
+                None
+            }
+        }
+        "worktree" => {
+            if options
+                .first()
+                .is_some_and(|arg| matches!(arg.as_str(), "add" | "remove" | "move" | "prune"))
+            {
+                Some((
+                    RiskKind::Destructive,
+                    "shell.risk.destructive",
+                    "git worktree mutation",
+                ))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// The path arguments a command uses.
@@ -634,75 +752,32 @@ fn hardline_program(unwrapped: &Unwrapped, findings: &mut Vec<(RiskLevel, RiskFi
     }
 }
 
-/// The subcommand and remaining arguments after `git` global options.
-fn git_after_globals(args: &[String]) -> &[String] {
-    let mut index = 0;
-    while index < args.len() {
-        let arg = args[index].as_str();
-        if matches!(
-            arg,
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path"
-        ) {
-            index += 2;
-            continue;
-        }
-        if arg.starts_with("--git-dir=")
-            || arg.starts_with("--work-tree=")
-            || arg.starts_with("--namespace=")
-            || arg.starts_with("--exec-path=")
-        {
-            index += 1;
-            continue;
-        }
-        if matches!(
-            arg,
-            "--no-pager"
-                | "--paginate"
-                | "-p"
-                | "-P"
-                | "--bare"
-                | "--literal-pathspecs"
-                | "--no-replace-objects"
-                | "--version"
-                | "-h"
-                | "--help"
-        ) {
-            index += 1;
-            continue;
-        }
-        break;
-    }
-    &args[index.min(args.len())..]
+/// The `git` subcommand and the options that follow it, after the
+/// global-option zone.
+fn git_subcommand(args: &[String]) -> (&str, &[String]) {
+    let index = super::git_args::subcommand_index(args);
+    let rest = &args[index..];
+    (
+        rest.first().map(String::as_str).unwrap_or(""),
+        rest.get(1..).unwrap_or(&[]),
+    )
 }
 
 fn classify_git(args: &[String], cwd: Option<&Path>) -> (RiskLevel, Vec<RiskFinding>) {
-    let rest = git_after_globals(args);
-    let global_len = args.len() - rest.len();
-    if has_flag(&args[..global_len], &["-c"]) {
+    if let Some((kind, rule_id, reason)) = payload_flag_risk("git", args) {
         return (
             RiskLevel::Confirm,
-            vec![finding_kind(
-                RiskKind::Unknown,
-                "shell.risk.unknown",
-                "git global -c configuration override",
-            )],
+            vec![finding_kind(kind, rule_id, reason)],
         );
     }
-    let subcommand = rest.first().map(String::as_str).unwrap_or("");
-    let destructive_flag = rest.iter().any(|arg| {
-        matches!(
-            arg.as_str(),
-            "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "--delete" | "--move" | "--copy"
-        )
-    });
+    let (subcommand, options) = git_subcommand(args);
     let read_only = match subcommand {
-        "" | "status" | "diff" | "log" | "show" | "rev-parse" => true,
-        "branch" => !destructive_flag,
-        "worktree" => rest.get(1).is_none_or(|arg| arg == "list"),
-        "remote" => rest
-            .get(1)
+        "" | "status" | "diff" | "log" | "show" | "rev-parse" | "branch" => true,
+        "worktree" => options.first().is_none_or(|arg| arg == "list"),
+        "remote" => options
+            .first()
             .is_none_or(|arg| matches!(arg.as_str(), "-v" | "--verbose" | "show" | "get-url")),
-        "config" => rest.iter().any(|arg| {
+        "config" => options.iter().any(|arg| {
             matches!(
                 arg.as_str(),
                 "--get" | "--get-all" | "--list" | "-l" | "--show-origin"
@@ -716,17 +791,16 @@ fn classify_git(args: &[String], cwd: Option<&Path>) -> (RiskLevel, Vec<RiskFind
             vec![finding("shell.risk.read_only", "read-only git")],
         );
     }
-    // Worktree and branch changes lose at most one linked worktree's
-    // uncommitted state, and git refuses to overwrite a registered path; the
-    // object database is untouched (spec 45.7 §3.5).
-    if matches!(subcommand, "add" | "commit" | "branch" | "worktree") {
+    // Worktree changes lose at most one linked worktree's uncommitted state,
+    // and git refuses to overwrite a registered path; the object database is
+    // untouched (spec 45.7 §3.5).
+    if matches!(subcommand, "add" | "commit" | "worktree") {
         return (
             RiskLevel::Low,
             vec![finding("shell.risk.bounded_write", "git write")],
         );
     }
     if subcommand == "reset" {
-        let options = &rest[1..];
         let hard = options.iter().any(|arg| arg == "--hard");
         let soft = options
             .iter()
