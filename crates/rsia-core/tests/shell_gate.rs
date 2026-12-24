@@ -1825,3 +1825,40 @@ async fn a_freeze_failure_refuses_before_execution() {
             .any(|id| id == "shell.protected.freeze" || id == "shell.path.protected")
     );
 }
+
+#[test]
+fn a_git_config_override_is_blocked_before_dispatch_in_both_backends() {
+    for backend in [
+        rsia_core::tools::shell::ExecutionBackend::Process,
+        rsia_core::tools::shell::ExecutionBackend::Host,
+    ] {
+        let (mut config, _temp) = config();
+        config.execution = backend;
+        config.policy.execution = backend;
+        let precondition = ShellPreExecution::from_config(&config);
+        for command in [
+            "git -c core.sshCommand=ssh fetch",
+            "git --config-env=core.sshCommand=VAR fetch",
+            "git --config-env core.sshCommand=VAR fetch",
+            "git -C . -c core.sshCommand=ssh fetch",
+        ] {
+            let error = precondition
+                .check(&call(json!({"command": command})), &spec(), &turn_context())
+                .expect_err("the override must be blocked");
+            assert_eq!(
+                error.code(),
+                ErrorCode::CommandBlocked,
+                "{backend:?}: {command}"
+            );
+        }
+        for command in [
+            "git commit -m \"docs: core.sshCommand\"",
+            "grep \"ssh://\" src/",
+            "git clone ssh://git@github.com/org/repo.git",
+        ] {
+            precondition
+                .check(&call(json!({"command": command})), &spec(), &turn_context())
+                .unwrap_or_else(|error| panic!("{backend:?}: {command}: {error:?}"));
+        }
+    }
+}

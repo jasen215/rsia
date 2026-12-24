@@ -8,6 +8,7 @@ pub mod containment;
 pub mod env;
 pub mod error;
 pub mod exec;
+mod git_args;
 pub mod gitignore;
 pub mod hook;
 pub mod host;

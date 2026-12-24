@@ -1957,7 +1957,8 @@ fn dynamic_or_non_single_shell_payload_falls_back() {
         "find . -ok echo {} +",
         "find . -okdir echo {} +",
         "tree -o out.txt",
-        "git -c core.pager=cat status",
+        // `git -c core.pager=cat status` is temporarily hard-denied by 313.2
+        // §8 D2 until 302.2's rule rejection lands; restore this fallback then.
         "echo '$HOME'",
         "echo '`id`'",
     ];
