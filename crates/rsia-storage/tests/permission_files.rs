@@ -693,3 +693,52 @@ fn rules_covering_login_token_paths_are_dropped_and_the_rest_loads() {
     let home = fs::canonicalize(&home).unwrap();
     assert_two_rules_dropped(&fixture, &home.join(".config/git"), &home.join(".kube"));
 }
+
+#[test]
+fn a_loaded_allow_rule_with_a_payload_flag_or_script_prefix_is_dropped() {
+    let fixture = fixture();
+    let path = fixture.store.user_path();
+    write_file(
+        &path,
+        "schema = \"rsia.permissions/v1\"\nrevision = 1\nupdated_at = 1\n\n\
+         [[rules]]\nid = \"prm_01JB7Y8Z0K9V3Q2M4N6P8R0T2W\"\neffect = \"allow\"\n\
+         scope = \"user\"\ncreated_at = 1\ncreated_by = \"user\"\n\n\
+         [rules.matcher]\ntype = \"command_prefix\"\nargv = [\"git\", \"-c\", \"core.pager=cat\", \"status\"]\n\n\
+         [[rules]]\nid = \"prm_01JB7Y8Z0K9V3Q2M4N6P8R0T2X\"\neffect = \"allow\"\n\
+         scope = \"user\"\ncreated_at = 1\ncreated_by = \"user\"\n\n\
+         [rules.matcher]\ntype = \"command_prefix\"\nargv = [\"npm\", \"test\"]\n\n\
+         [[rules]]\nid = \"prm_01JB7Y8Z0K9V3Q2M4N6P8R0T2Y\"\neffect = \"deny\"\n\
+         scope = \"user\"\ncreated_at = 1\ncreated_by = \"user\"\n\n\
+         [rules.matcher]\ntype = \"command_prefix\"\nargv = [\"git\", \"-c\", \"core.pager=cat\", \"status\"]\n\n\
+         [[rules]]\nid = \"prm_01JB7Y8Z0K9V3Q2M4N6P8R0T2Z\"\neffect = \"ask\"\n\
+         scope = \"user\"\ncreated_at = 1\ncreated_by = \"user\"\n\n\
+         [rules.matcher]\ntype = \"command_prefix\"\nargv = [\"git\", \"branch\", \"-D\", \"x\"]\n\n\
+         [[rules]]\nid = \"prm_01JB7Y8Z0K9V3Q2M4N6P8R0T30\"\neffect = \"allow\"\n\
+         scope = \"user\"\ncreated_at = 1\ncreated_by = \"user\"\n\n\
+         [rules.matcher]\ntype = \"command_prefix\"\nargv = [\"cargo\", \"test\"]\n",
+    );
+
+    let snapshot = fixture.store.load(None);
+    assert!(snapshot.errors.is_empty(), "{:?}", snapshot.errors);
+    assert_eq!(snapshot.warnings.len(), 2, "{:?}", snapshot.warnings);
+    assert!(
+        snapshot
+            .warnings
+            .iter()
+            .all(|warning| warning.code == "validation")
+    );
+    let surviving: Vec<String> = snapshot
+        .user
+        .iter()
+        .map(|rule| rule.id.to_string())
+        .collect();
+    assert_eq!(
+        surviving,
+        [
+            "prm_01JB7Y8Z0K9V3Q2M4N6P8R0T2Y",
+            "prm_01JB7Y8Z0K9V3Q2M4N6P8R0T2Z",
+            "prm_01JB7Y8Z0K9V3Q2M4N6P8R0T30",
+        ],
+        "the deny, ask, and cargo rules must survive"
+    );
+}

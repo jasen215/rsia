@@ -26,11 +26,16 @@ const MAX_PREFIX_TOKENS: usize = 8;
 /// The longest single token a suggested prefix may carry.
 const MAX_TOKEN_BYTES: usize = 64;
 
+/// Node package-manager subcommands that execute an arbitrary script.
+const NODE_SCRIPT_SUBCOMMANDS: &[&str] = &[
+    "run", "exec", "x", "dlx", "test", "start", "restart", "stop",
+];
+
 /// Package managers whose payload subcommands execute an arbitrary payload.
 const RUNNER_PAIRS: &[(&str, &[&str])] = &[
-    ("npm", &["run"]),
-    ("pnpm", &["run"]),
-    ("yarn", &["run"]),
+    ("npm", NODE_SCRIPT_SUBCOMMANDS),
+    ("pnpm", NODE_SCRIPT_SUBCOMMANDS),
+    ("yarn", NODE_SCRIPT_SUBCOMMANDS),
     ("bun", &["run", "test"]),
     ("cargo", &["run"]),
     ("uv", &["run"]),
@@ -41,6 +46,13 @@ const RUNNER_PAIRS: &[(&str, &[&str])] = &[
 
 /// Programs that execute a payload argument on their own.
 const RUNNER_SINGLES: &[&str] = &["make", "just", "npx", "bunx", "go"];
+
+/// Whether `program` runs one of the runner pairs in [`RUNNER_PAIRS`].
+fn is_runner_pair(program: &str, subcommand: &str) -> bool {
+    RUNNER_PAIRS
+        .iter()
+        .any(|(runner, subcommands)| *runner == program && subcommands.contains(&subcommand))
+}
 
 /// One segment's unwrap projection, the only thing the suggester reads.
 pub struct SuggestInput<'a> {
@@ -74,9 +86,21 @@ pub fn payload_runner(program: &str, args: &[String]) -> bool {
     let Some(subcommand) = args.first().map(String::as_str) else {
         return false;
     };
-    RUNNER_PAIRS
-        .iter()
-        .any(|(runner, subcommands)| *runner == program && subcommands.contains(&subcommand))
+    is_runner_pair(program, subcommand)
+}
+
+/// Whether `argv` is a runner program followed by a payload subcommand pair.
+/// Later tokens are ignored: any of them can change which payload runs.
+#[must_use]
+pub fn payload_command_prefix(argv: &[String]) -> bool {
+    let Some((program, args)) = argv.split_first() else {
+        return false;
+    };
+    let program = basename(program);
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return false;
+    };
+    is_runner_pair(program, subcommand)
 }
 
 /// Whether `program` is invoked without the payload argument it needs.
@@ -99,10 +123,8 @@ pub fn payload_takes_argument(program: &str, args: &[String]) -> bool {
     let Some((subcommand, rest)) = args.split_first() else {
         return false;
     };
-    let pair = RUNNER_PAIRS.iter().any(|(runner, subcommands)| {
-        *runner == program && subcommands.contains(&subcommand.as_str())
-    });
-    pair && rest.first().is_none_or(|arg| arg.starts_with('-'))
+    is_runner_pair(program, subcommand.as_str())
+        && rest.first().is_none_or(|arg| arg.starts_with('-'))
 }
 
 /// Whether a grant prefix ends at a payload runner with no named payload.
@@ -114,13 +136,10 @@ pub fn prefix_ends_with_payload_runner(argv: &[String]) -> bool {
     let Some((last, rest)) = argv.split_last() else {
         return false;
     };
-    if let Some(previous) = rest.last() {
-        let pair = RUNNER_PAIRS.iter().any(|(runner, subcommands)| {
-            *runner == previous.as_str() && subcommands.contains(&last.as_str())
-        });
-        if pair {
-            return true;
-        }
+    if let Some(previous) = rest.last()
+        && is_runner_pair(previous.as_str(), last.as_str())
+    {
+        return true;
     }
     payload_runner(last, &[])
 }
@@ -160,6 +179,9 @@ pub fn suggest_command_prefix(
 ) -> Option<Vec<String>> {
     let first = argv.first()?;
     if is_wrapper_token(first) {
+        return None;
+    }
+    if payload_command_prefix(argv) {
         return None;
     }
     let args = argv.get(1..).unwrap_or_default();

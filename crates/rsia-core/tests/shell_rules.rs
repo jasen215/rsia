@@ -9,7 +9,7 @@ use rsia_core::permissions::RiskKind;
 use rsia_core::tools::shell::{
     Access, CommandClass, PathArg, Redirect, RedirectKind, RiskLevel, class_of, classify_program,
     classify_program_at, classify_redirect, hardline_script, parse_command, path_args,
-    pipeline_findings, unwrap_segment,
+    payload_flag_risk, pipeline_findings, unwrap_segment,
 };
 use support::shell::classify_policy;
 
@@ -166,7 +166,7 @@ fn sed_is_confirm_only_with_an_in_place_flag() {
 fn git_config_and_remote_writes_are_confirm() {
     assert_eq!(
         classify_program("git", &["branch".into(), "-D".into(), "x".into()]).0,
-        RiskLevel::Low
+        RiskLevel::Confirm
     );
     assert_eq!(
         classify_program(
@@ -220,7 +220,7 @@ fn a_git_global_option_does_not_hide_a_destructive_subcommand() {
 }
 
 #[test]
-fn a_branch_change_is_low_after_a_global_option() {
+fn a_branch_change_is_confirm_after_a_global_option() {
     assert_eq!(
         classify_program(
             "git",
@@ -233,12 +233,12 @@ fn a_branch_change_is_low_after_a_global_option() {
             ],
         )
         .0,
-        RiskLevel::Low
+        RiskLevel::Confirm
     );
 }
 
 #[test]
-fn git_worktree_and_branch_are_exempt() {
+fn git_worktree_and_branch_changes_are_confirm() {
     let none = None;
     assert_eq!(
         classify_program_at("git", &["worktree".into(), "list".into()], none).0,
@@ -251,7 +251,7 @@ fn git_worktree_and_branch_are_exempt() {
             none
         )
         .0,
-        RiskLevel::Low
+        RiskLevel::Confirm
     );
     assert_eq!(
         classify_program_at(
@@ -265,11 +265,11 @@ fn git_worktree_and_branch_are_exempt() {
             none
         )
         .0,
-        RiskLevel::Low
+        RiskLevel::Confirm
     );
     assert_eq!(
         classify_program_at("git", &["branch".into(), "-D".into(), "x".into()], none).0,
-        RiskLevel::Low
+        RiskLevel::Confirm
     );
 }
 
@@ -643,26 +643,26 @@ fn read_only_commands_refuse_execution_and_output_side_effects() {
         (
             "tree",
             &["-o", "out.txt", "src"],
-            RiskKind::Other,
-            "shell.risk.read_only",
+            RiskKind::Destructive,
+            "shell.risk.destructive",
         ),
         (
             "tree",
             &["-oout.txt", "src"],
-            RiskKind::Other,
-            "shell.risk.read_only",
+            RiskKind::Destructive,
+            "shell.risk.destructive",
         ),
         (
             "tree",
             &["--output", "out.txt", "src"],
-            RiskKind::Other,
-            "shell.risk.read_only",
+            RiskKind::Destructive,
+            "shell.risk.destructive",
         ),
         (
             "tree",
             &["--output=out.txt", "src"],
-            RiskKind::Other,
-            "shell.risk.read_only",
+            RiskKind::Destructive,
+            "shell.risk.destructive",
         ),
         (
             "git",
@@ -702,6 +702,12 @@ fn read_only_commands_refuse_execution_and_output_side_effects() {
         ("rg", vec!["pattern", "src"]),
         ("sort", vec!["input"]),
         ("git", vec!["status"]),
+        ("git", vec!["rev-parse", "HEAD"]),
+        ("git", vec!["worktree", "list"]),
+        ("git", vec!["branch", "-a"]),
+        ("git", vec!["diff", "-c"]),
+        ("rg", vec!["-c", "pattern"]),
+        ("sort", vec!["-c", "file"]),
     ] {
         let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
         let (level, findings) = classify_program(program, &args);
@@ -718,7 +724,293 @@ fn read_only_commands_refuse_execution_and_output_side_effects() {
             &["branch".into(), "-c".into(), "old".into(), "new".into()]
         )
         .0,
+        RiskLevel::Confirm
+    );
+    assert_eq!(
+        classify_program("git", &["commit".into(), "-c".into(), "HEAD".into()]).0,
         RiskLevel::Low
+    );
+}
+
+#[test]
+fn payload_flag_risk_matrix_covers_git_and_read_only_shapes() {
+    let cases: &[(&str, &[&str], RiskKind, &str)] = &[
+        (
+            "git",
+            &["-c", "core.pager=helper", "status"],
+            RiskKind::Unknown,
+            "shell.risk.unknown",
+        ),
+        (
+            "git",
+            &["--config-env=core.pager=ENV", "log"],
+            RiskKind::Unknown,
+            "shell.risk.unknown",
+        ),
+        (
+            "git",
+            &["--config-env", "core.pager=ENV", "log"],
+            RiskKind::Unknown,
+            "shell.risk.unknown",
+        ),
+        (
+            "git",
+            &["--exec-path=/tmp/evil", "foo"],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "git",
+            &["--exec-path", "/tmp/evil", "foo"],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "git",
+            &["--attr-source=HEAD", "status"],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "git",
+            &["--attr-source", "HEAD", "status"],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "git",
+            &["-p", "log"],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "git",
+            &["--paginate", "log"],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "git",
+            &["ls-remote", "--upload-pack=sh", "origin"],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "git",
+            &["push", "--receive-pack=helper", "origin"],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "git",
+            &["diff", "--output=/tmp/x"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["diff", "--output", "/tmp/x"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["log", "--ext-diff"],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "git",
+            &["show", "--textconv"],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "git",
+            &["diff", "--no-index", "a", "b"],
+            RiskKind::Unknown,
+            "shell.risk.unknown",
+        ),
+        (
+            "git",
+            &["branch", "-D", "main"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["branch", "-c", "old", "new"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["worktree", "add", "../w"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["worktree", "remove", "--force", "../w"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["worktree", "move", "a", "b"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["worktree", "prune"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "rg",
+            &["--pre", "sh", "p", "."],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "rg",
+            &["--hostname-bin", "sh", "p"],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "rg",
+            &["--search-zip", "p"],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "rg",
+            &["-z", "p"],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "sort",
+            &["--compress-program", "sh", "f"],
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "find",
+            &[".", "-fls", "out"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "find",
+            &[".", "-fprint", "out"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "find",
+            &[".", "-fprint0", "out"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "find",
+            &[".", "-fprintf", "out", "%p"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "sed",
+            &["-i", "s/a/b/", "f"],
+            RiskKind::Destructive,
+            "shell.risk.in_place_edit",
+        ),
+        (
+            "sed",
+            &["--in-place", "s/a/b/", "f"],
+            RiskKind::Destructive,
+            "shell.risk.in_place_edit",
+        ),
+        (
+            "tree",
+            &["-o", "out.txt", "src"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "tree",
+            &["-oout.txt", "src"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "tree",
+            &["--output=out.txt", "src"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+    ];
+
+    for (program, args, kind, rule_id) in cases {
+        let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        let risk = payload_flag_risk(program, &args);
+        assert_eq!(
+            risk.map(|(kind, rule_id, _)| (kind, rule_id)),
+            Some((*kind, *rule_id)),
+            "{program} {args:?}"
+        );
+        assert!(
+            risk.is_some_and(|(_, _, reason)| !reason.is_empty()),
+            "{program} {args:?}: empty reason"
+        );
+        let (level, findings) = classify_program(program, &args);
+        assert_eq!(level, RiskLevel::Confirm, "{program} {args:?}");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.kind == *kind && f.rule_id == *rule_id),
+            "{program} {args:?}: expected ({kind:?}, {rule_id}), got {findings:?}"
+        );
+    }
+}
+
+#[test]
+fn package_script_subcommands_keep_their_classification() {
+    for (program, args) in [
+        ("npm", vec!["test"]),
+        ("pnpm", vec!["start"]),
+        ("yarn", vec!["exec", "foo"]),
+        ("npm", vec!["run", "build"]),
+        ("cargo", vec!["run", "--bin", "x"]),
+    ] {
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        let (level, findings) = classify_program(program, &args);
+        assert_eq!(level, RiskLevel::Confirm, "{program} {args:?}");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.kind == RiskKind::Package && f.rule_id == "shell.risk.package"),
+            "{program} {args:?}: {findings:?}"
+        );
+    }
+    let args: Vec<String> = ["run", "python", "script.py"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let (level, findings) = classify_program("uv", &args);
+    assert_eq!(level, RiskLevel::Confirm);
+    assert!(
+        findings.iter().any(|f| f.kind == RiskKind::Interpreter),
+        "uv run python script.py: {findings:?}"
+    );
+    let args: Vec<String> = ["test"].into_iter().map(str::to_owned).collect();
+    let (level, findings) = classify_program("bun", &args);
+    assert_eq!(level, RiskLevel::Confirm);
+    assert!(
+        findings.iter().any(|f| f.kind == RiskKind::Interpreter),
+        "bun test: {findings:?}"
     );
 }
 

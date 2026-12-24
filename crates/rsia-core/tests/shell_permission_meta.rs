@@ -170,11 +170,19 @@ fn inline_payload_and_payload_runners_have_no_suggestion() {
 }
 
 #[test]
-fn a_named_script_package_runner_suggests_the_full_prefix() {
-    assert_eq!(
-        suggested_argv(&meta_for(json!({"argv": ["npm", "run", "build"]}))),
-        vec!["npm", "run", "build"]
-    );
+fn package_script_commands_have_no_suggestion() {
+    for command in [
+        json!({"argv": ["npm", "run", "build"]}),
+        json!({"argv": ["npm", "test"]}),
+        json!({"argv": ["pnpm", "start"]}),
+        json!({"argv": ["yarn", "exec", "foo"]}),
+        json!({"argv": ["cargo", "run", "--bin", "x"]}),
+    ] {
+        let meta = meta_for(command.clone());
+        assert!(meta.suggestions.is_empty(), "{command}");
+        assert!(!meta.rememberable, "{command}");
+        assert!(!meta.rule_resolvable, "{command}");
+    }
 }
 
 #[test]
@@ -182,14 +190,22 @@ fn package_commands_are_rule_resolvable_but_not_rememberable() {
     let (config, _temp) = config();
     let hook = ShellPolicyHook::from_config(&config);
 
-    let package = context(&hook, json!({"argv": ["npm", "run", "test"]}));
+    let package = context(&hook, json!({"argv": ["npm", "install"]}));
     let ApprovalNeed::Required { rememberable, .. } = package.need else {
-        panic!("npm run must ask")
+        panic!("npm install must ask")
     };
     assert!(!rememberable);
     assert!(!package.meta.rememberable);
     assert!(package.meta.rule_resolvable);
-    assert_eq!(suggested_argv(&package.meta), vec!["npm", "run", "test"]);
+    assert_eq!(suggested_argv(&package.meta), vec!["npm", "install"]);
+
+    for command in [
+        json!({"argv": ["npm", "run", "test"]}),
+        json!({"argv": ["npm", "test"]}),
+    ] {
+        let context = context(&hook, command.clone());
+        assert_eq!(context.meta, ApprovalRequestMeta::none(), "{command}");
+    }
 }
 
 #[test]
@@ -459,19 +475,20 @@ fn a_copy_publishes_one_read_source_and_one_write_destination() {
 #[test]
 fn runner_suggestions_require_named_payloads_and_never_blanket_run_or_eval() {
     assert_eq!(
-        suggested_argv(&meta_for(json!({"argv": ["bun", "run", "test"]}))),
-        vec!["bun", "run", "test"]
-    );
-    assert_eq!(
         suggested_argv(&meta_for(json!({"argv": ["pytest", "scripts/x.py"]}))),
         vec!["pytest", "scripts/x.py"]
     );
     for argv in [
+        json!({"argv": ["bun", "run", "test"]}),
         json!({"argv": ["deno", "eval", "console.log(1)"]}),
         json!({"argv": ["deno", "eval"]}),
         json!({"argv": ["deno", "run"]}),
         json!({"argv": ["uv", "run", "--with", "pkg", "python", "scripts/x.py"]}),
         json!({"argv": ["bun", "test"]}),
+        json!({"argv": ["npm", "test"]}),
+        json!({"argv": ["pnpm", "start", "x"]}),
+        json!({"argv": ["yarn", "exec", "foo"]}),
+        json!({"argv": ["cargo", "run", "--bin", "x"]}),
     ] {
         let meta = meta_for(argv.clone());
         assert!(meta.suggestions.is_empty(), "{argv}");
@@ -505,4 +522,24 @@ fn git_ssh_url_mutations_fail_closed_while_clone_stays_rule_only() {
         );
         assert!(meta.suggestions.is_empty(), "{command}");
     }
+}
+
+#[test]
+fn dangerous_payload_flags_fail_closed() {
+    for argv in [
+        json!({"argv": ["git", "diff", "--output=/tmp/x"]}),
+        json!({"argv": ["git", "--exec-path=/tmp/evil", "foo"]}),
+        json!({"argv": ["git", "branch", "-D", "main"]}),
+    ] {
+        let meta = meta_for(argv.clone());
+        assert_fail_closed(&meta);
+    }
+
+    let meta = meta_for(json!({"argv": ["git", "-c", "core.pager=cat", "status"]}));
+    assert_eq!(
+        (meta.rememberable, meta.rule_resolvable),
+        (false, true),
+        "a global config override stays rule-only"
+    );
+    assert!(meta.suggestions.is_empty());
 }

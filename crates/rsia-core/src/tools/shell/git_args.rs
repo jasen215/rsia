@@ -1,8 +1,9 @@
-//! Position-aware `git` global option scanning (spec 313.2 §2.1).
+//! Position-aware `git` global option scanning.
 //!
-//! Only the options before the `git` subcommand can carry a command-line
-//! configuration override (`-c` / `--config-env`). A `-c` after the
-//! subcommand belongs to the subcommand (`git diff -c`, `git clone -c`).
+//! Shared by risk classification and permission-rule validation (spec 302.2)
+//! and sandbox SSH denial (spec 313.2 §2.1). Only the options before the `git`
+//! subcommand are global options; a `-c` after the subcommand belongs to the
+//! subcommand (`git diff -c`, `git clone -c`).
 
 /// Global options that take a separate value word.
 const VALUE_OPTIONS: &[&str] = &[
@@ -25,19 +26,68 @@ const VALUE_PREFIXES: &[&str] = &[
     "--attr-source=",
 ];
 
-/// The `-c` / `--config-env` keys configured before the git subcommand.
-///
-/// Scanning stops at `--` or the first word that is not an option. Flag-only
-/// global options such as `--no-pager` are skipped so they cannot hide a
-/// configuration override.
+/// What one scan of the pre-subcommand region found.
+struct Globals {
+    has_override: bool,
+    overrides_ssh: bool,
+    exec_vehicle: bool,
+    subcommand: usize,
+}
+
+/// Whether a `-c` / `--config-env` global option appears before the subcommand,
+/// including a value-less `-c` (spec 302.2).
 #[must_use]
-pub(super) fn global_config_keys(args: &[String]) -> Vec<&str> {
-    let mut keys = Vec::new();
+pub(super) fn config_override_present(args: &[String]) -> bool {
+    scan(args).has_override
+}
+
+/// Whether a pre-subcommand global option is `-p`, `--paginate`, `--exec-path`
+/// (with `=` or a following value), or `--attr-source` (with `=` or a value).
+#[must_use]
+pub(super) fn exec_vehicle_global(args: &[String]) -> bool {
+    scan(args).exec_vehicle
+}
+
+/// Index of the first token that is not a global option: the subcommand, or
+/// `--`; equals `args.len()` when every token is a global option.
+#[must_use]
+pub(super) fn subcommand_index(args: &[String]) -> usize {
+    scan(args).subcommand
+}
+
+/// Whether a `git` global option overrides `core.sshCommand` (spec 313.2 §2.1).
+///
+/// Matched case-insensitively across split, attached, and `--config-env` forms.
+#[must_use]
+pub(super) fn overrides_ssh_command(args: &[String]) -> bool {
+    scan(args).overrides_ssh
+}
+
+fn scan(args: &[String]) -> Globals {
+    let mut has_override = false;
+    let mut overrides_ssh = false;
+    let mut exec_vehicle = false;
     let mut index = 0;
-    while index < args.len() {
-        let arg = args[index].as_str();
-        if arg == "--" {
+    while let Some(arg) = args.get(index).map(String::as_str) {
+        if arg == "--" || !arg.starts_with('-') {
             break;
+        }
+        if is_exec_vehicle(arg) {
+            exec_vehicle = true;
+        }
+        if arg == "-c" || arg == "--config-env" {
+            has_override = true;
+            if let Some(value) = args.get(index + 1) {
+                overrides_ssh |= is_ssh_config_key(value);
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(value) = attached_config_value(arg) {
+            has_override = true;
+            overrides_ssh |= is_ssh_config_key(value);
+            index += 1;
+            continue;
         }
         if VALUE_OPTIONS.contains(&arg) {
             index += 2;
@@ -49,63 +99,44 @@ pub(super) fn global_config_keys(args: &[String]) -> Vec<&str> {
             index += 1;
             continue;
         }
-        if arg == "-c" || arg == "--config-env" {
-            if let Some(value) = args.get(index + 1) {
-                keys.push(config_key(value));
-            }
-            index += 2;
-            continue;
-        }
-        if let Some(value) = arg
-            .strip_prefix("--config-env=")
-            .or_else(|| arg.strip_prefix("-c"))
-        {
-            keys.push(config_key(value));
-            index += 1;
-            continue;
-        }
-        if arg.starts_with('-') {
-            index += 1;
-            continue;
-        }
-        break;
+        index += 1;
     }
-    keys
+    Globals {
+        has_override,
+        overrides_ssh,
+        exec_vehicle,
+        subcommand: index.min(args.len()),
+    }
 }
 
-fn config_key(value: &str) -> &str {
-    value.split_once('=').map_or(value, |(key, _)| key)
+fn attached_config_value(arg: &str) -> Option<&str> {
+    arg.strip_prefix("--config-env=")
+        .or_else(|| arg.strip_prefix("-c"))
 }
 
-/// Whether a `git` global option overrides `core.sshCommand`.
-///
-/// Gated to tests until 302.2 lands: the temporary branch in `ssh_deny` uses
-/// [`overrides_any_config`], and this function becomes the production call
-/// again when 302.2's rule rejection is merged (spec 313.2 §8 D2).
-#[cfg(test)]
-#[must_use]
-pub(super) fn overrides_ssh_command(args: &[String]) -> bool {
-    global_config_keys(args)
-        .iter()
-        .any(|key| key.eq_ignore_ascii_case("core.sshCommand"))
+fn is_ssh_config_key(value: &str) -> bool {
+    let key = value.split_once('=').map_or(value, |(key, _)| key);
+    key.eq_ignore_ascii_case("core.sshCommand")
 }
 
-/// Any command-line configuration override before the subcommand.
-///
-/// Temporary (spec 313.2 §8 D2): used only until 302.2's `validate_argv`
-/// rejection lands. `git clone` forms stay out of scope because the injected
-/// block outranks repository configuration.
-#[must_use]
-pub(super) fn overrides_any_config(args: &[String]) -> bool {
-    !global_config_keys(args).is_empty()
+fn is_exec_vehicle(arg: &str) -> bool {
+    matches!(arg, "-p" | "--paginate" | "--exec-path" | "--attr-source")
+        || arg.starts_with("--exec-path=")
+        || arg.starts_with("--attr-source=")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{overrides_any_config, overrides_ssh_command};
+    use super::{
+        config_override_present, exec_vehicle_global, overrides_ssh_command, subcommand_index,
+    };
 
-    fn args(words: &[&str]) -> Vec<String> {
-        words.iter().map(|word| (*word).to_owned()).collect()
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    fn rest(args: &[String], index: usize) -> Vec<&str> {
+        args[index..].iter().map(String::as_str).collect()
     }
 
     #[test]
@@ -152,7 +183,7 @@ mod tests {
             &["--config-env=CORE.SSHCommand=VAR", "fetch"][..],
             &["-c", "core.sshCommand=ssh", "--", "fetch"][..],
         ] {
-            assert!(overrides_ssh_command(&args(words)), "{words:?}");
+            assert!(overrides_ssh_command(&argv(words)), "{words:?}");
         }
     }
 
@@ -170,28 +201,83 @@ mod tests {
             &["--", "-c", "core.sshCommand=ssh"][..],
             &["-c"][..],
         ] {
-            assert!(!overrides_ssh_command(&args(words)), "{words:?}");
+            assert!(!overrides_ssh_command(&argv(words)), "{words:?}");
         }
     }
 
     #[test]
-    fn any_global_override_is_detected_for_the_temporary_branch() {
-        assert!(overrides_any_config(&args(&[
-            "-c",
-            "core.pager=cat",
-            "status"
-        ])));
-        assert!(overrides_any_config(&args(&[
-            "--config-env=core.pager=VAR",
-            "status"
-        ])));
-        assert!(!overrides_any_config(&args(&["status"])));
-        assert!(!overrides_any_config(&args(&["diff", "-c"])));
-        assert!(!overrides_any_config(&args(&[
-            "clone",
-            "-c",
-            "core.sshCommand=ssh",
-            "URL"
-        ])));
+    fn a_bare_value_option_consumes_its_value() {
+        let args = argv(&["-C", "dir", "status"]);
+        let index = subcommand_index(&args);
+        assert_eq!(index, 2);
+        assert_eq!(rest(&args, index), ["status"]);
+
+        let args = argv(&["--git-dir", "/x", "log"]);
+        assert_eq!(subcommand_index(&args), 2);
+
+        let args = argv(&["--attr-source", "HEAD", "status"]);
+        assert_eq!(subcommand_index(&args), 2);
+    }
+
+    #[test]
+    fn an_attached_value_option_consumes_nothing_extra() {
+        for argv_pair in [&["-Cdir", "status"][..], &["--git-dir=/x", "log"][..]] {
+            let args = argv(argv_pair);
+            let index = subcommand_index(&args);
+            assert_eq!(index, 1, "{argv_pair:?}");
+            assert_eq!(rest(&args, index), [argv_pair[1]]);
+        }
+    }
+
+    #[test]
+    fn a_global_config_override_is_found_before_the_subcommand() {
+        let args = argv(&["--no-pager", "-c", "k=v", "diff"]);
+        assert!(config_override_present(&args));
+        assert_eq!(subcommand_index(&args), 3);
+
+        let args = argv(&["--config-env=k=v", "log"]);
+        assert!(config_override_present(&args));
+        assert_eq!(subcommand_index(&args), 1);
+
+        let args = argv(&["--config-env", "k=v", "log"]);
+        assert!(config_override_present(&args));
+        assert_eq!(subcommand_index(&args), 2);
+
+        let args = argv(&["-ck=v", "status"]);
+        assert!(config_override_present(&args));
+        assert_eq!(subcommand_index(&args), 1);
+    }
+
+    #[test]
+    fn a_value_less_config_override_still_counts() {
+        let args = argv(&["-c"]);
+        assert!(config_override_present(&args));
+        assert_eq!(subcommand_index(&args), 1);
+    }
+
+    #[test]
+    fn the_separator_stops_the_scan_at_index_zero() {
+        let args = argv(&["--", "status"]);
+        assert_eq!(subcommand_index(&args), 0);
+    }
+
+    #[test]
+    fn a_global_exec_vehicle_option_is_found() {
+        for argv_pair in [
+            &["-p", "log"][..],
+            &["--paginate", "log"][..],
+            &["--exec-path=/tmp/evil", "foo"][..],
+            &["--attr-source", "HEAD", "status"][..],
+        ] {
+            assert!(exec_vehicle_global(&argv(argv_pair)), "{argv_pair:?}");
+        }
+    }
+
+    #[test]
+    fn subcommand_flags_are_not_global_options() {
+        let args = argv(&["diff", "-c", "k=v"]);
+        assert!(!config_override_present(&args));
+        assert!(!exec_vehicle_global(&args));
+        assert_eq!(subcommand_index(&args), 0);
     }
 }

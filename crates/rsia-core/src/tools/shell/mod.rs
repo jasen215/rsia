@@ -63,7 +63,7 @@ pub use provider::{
 };
 pub use rules::{
     CommandClass, PathArg, class_of, classify_program, classify_program_at, classify_redirect,
-    hardline_script, path_args, pipeline_findings,
+    hardline_script, path_args, payload_flag_risk, pipeline_findings,
 };
 pub use safe_set::{BoundedScope, SafeScope, exempts, exempts_bounded};
 pub use tool::{

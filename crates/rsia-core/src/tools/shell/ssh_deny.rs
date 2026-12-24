@@ -45,7 +45,7 @@ pub(super) fn check(segment: &Segment, unwrapped: &Unwrapped) -> Option<RiskFind
     if segment.words.iter().any(|word| is_git_env_assignment(word)) {
         return Some(finding(SANDBOX_GIT_SSH_RULE, "Git SSH environment"));
     }
-    if program == "git" && git_args::overrides_any_config(&unwrapped.args) {
+    if program == "git" && git_args::overrides_ssh_command(&unwrapped.args) {
         return Some(finding(SANDBOX_GIT_SSH_RULE, "Git SSH configuration"));
     }
     None

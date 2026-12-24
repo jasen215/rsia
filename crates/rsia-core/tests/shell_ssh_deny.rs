@@ -320,24 +320,27 @@ fn config_env_abbreviations_and_later_dash_c_are_not_overrides() {
     }
 }
 
-// Temporary until 302.2 lands (spec 313.2 §8 D2): any global `-c` /
-// `--config-env` stays a hard deny. Replace this with `Confirm` + `Unknown`
-// assertions when 302.2's rule rejection is merged.
 #[test]
-fn other_git_config_overrides_are_denied_until_pairing_lands() {
+fn other_git_config_overrides_are_confirm_unknown() {
     let fixture = fixture();
     for command in [
         "git -c core.pager=cat status",
         "git --config-env=core.pager=VAR status",
-        "sh -c 'git -c core.pager=cat status'",
     ] {
-        assert_blocked(
-            &command_request(command),
-            &fixture.policy,
-            &fixture.rw,
-            SANDBOX_GIT_SSH_RULE,
+        let verdict = assert_graded_as(command, &fixture, RiskLevel::Confirm, "shell.risk.unknown");
+        assert!(
+            verdict
+                .findings
+                .iter()
+                .any(|finding| finding.kind == RiskKind::Unknown),
+            "{command}: {verdict:?}"
         );
     }
+    assert_allowed_by_ssh_deny(
+        &command_request("sh -c 'git -c core.pager=cat status'"),
+        &fixture.policy,
+        &fixture.rw,
+    );
 }
 
 #[test]
