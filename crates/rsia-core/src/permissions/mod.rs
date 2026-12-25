@@ -23,7 +23,7 @@ pub use roots::{
 pub use suggest::{
     SuggestInput, payload_command_prefix, payload_runner, payload_takes_argument,
     prefix_ends_with_payload_runner, render_matcher, suggest_command, suggest_command_from,
-    suggest_command_prefix, suggest_path, suggest_tool, suggestion_summary,
+    suggest_command_prefix, suggest_known_cli, suggest_path, suggest_tool, suggestion_summary,
 };
 
 /// Home-relative paths that hold credentials.

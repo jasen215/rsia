@@ -1254,3 +1254,307 @@ fn an_ordinary_external_file_still_asks_or_allows_as_before() {
         ApprovalRequirement::Required { .. }
     ));
 }
+
+/// A real `shell.exec` hook over the rule layer, rooted at the hook's own rw.
+fn known_cli_deps(
+    defaults: PermissionDefaults,
+    grants: Vec<SessionGrant>,
+) -> (FakeDeps, tempfile::TempDir) {
+    let (hook, temp) = shell_hook();
+    let rw = temp.path().join("rw");
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let deps = fake_deps_with_paths(roots)
+        .with_permissions(Box::new(
+            FixedPermissions::from_defaults(defaults).with_grants(grants),
+        ))
+        .with_hook(Box::new(hook));
+    (deps, temp)
+}
+
+fn known_cli_invocation(
+    argv: &[&str],
+    approval_policy: ApprovalPolicy,
+) -> rsia_core::tools::policy::ToolInvocation<'static> {
+    invocation_with_caps(
+        "shell.exec",
+        vec![Capability::CodeExecute],
+        vec![Capability::CodeExecute],
+        approval_policy,
+        json!({ "argv": argv }),
+    )
+}
+
+fn command_prefix(tokens: &[&str]) -> PermissionMatcher {
+    PermissionMatcher::CommandPrefix {
+        argv: tokens.iter().map(|token| (*token).to_owned()).collect(),
+    }
+}
+
+#[test]
+fn a_known_cli_offers_a_prefix_session_grant() {
+    let abort = AbortCell::new();
+    let (deps, _temp) = known_cli_deps(default_defaults(), Vec::new());
+    let pre = deps
+        .pre_approval(
+            &known_cli_invocation(&["gh", "pr", "list"], ApprovalPolicy::Ask),
+            &abort,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            pre.requirement,
+            ApprovalRequirement::Required {
+                rememberable: false,
+                ..
+            }
+        ),
+        "{:?}",
+        pre.requirement
+    );
+    assert!(pre.rule_resolvable);
+    assert_eq!(pre.suggestions.len(), 1);
+    assert_eq!(
+        pre.suggestions[0].matcher,
+        command_prefix(&["gh", "pr", "list"])
+    );
+    assert!(pre.session_rememberable);
+    assert!(pre.effective_roots.external.is_empty());
+
+    // A session grant for the suggested prefix allows the next call without a
+    // prompt and contributes no sandbox mount.
+    let (deps, _temp) = known_cli_deps(
+        default_defaults(),
+        vec![session_grant(
+            turn_context().session_id(),
+            &["gh", "pr", "list"],
+        )],
+    );
+    let pre = deps
+        .pre_approval(
+            &known_cli_invocation(&["gh", "pr", "list"], ApprovalPolicy::Ask),
+            &abort,
+        )
+        .unwrap();
+    assert!(
+        matches!(pre.requirement, ApprovalRequirement::NotRequired { .. }),
+        "{:?}",
+        pre.requirement
+    );
+    assert!(pre.effective_roots.external.is_empty());
+
+    // A path invocation keeps the invoked token in the prefix, so the grant
+    // matches the same command on the next call.
+    let (deps, _temp) = known_cli_deps(default_defaults(), Vec::new());
+    let pre = deps
+        .pre_approval(
+            &known_cli_invocation(&["/opt/homebrew/bin/gh", "pr", "list"], ApprovalPolicy::Ask),
+            &abort,
+        )
+        .unwrap();
+    assert_eq!(
+        pre.suggestions[0].matcher,
+        command_prefix(&["/opt/homebrew/bin/gh", "pr", "list"])
+    );
+    let (deps, _temp) = known_cli_deps(
+        default_defaults(),
+        vec![session_grant(
+            turn_context().session_id(),
+            &["/opt/homebrew/bin/gh", "pr", "list"],
+        )],
+    );
+    let pre = deps
+        .pre_approval(
+            &known_cli_invocation(&["/opt/homebrew/bin/gh", "pr", "list"], ApprovalPolicy::Ask),
+            &abort,
+        )
+        .unwrap();
+    assert!(
+        matches!(pre.requirement, ApprovalRequirement::NotRequired { .. }),
+        "{:?}",
+        pre.requirement
+    );
+}
+
+#[test]
+fn an_off_table_or_web_known_cli_has_no_session_grant() {
+    let abort = AbortCell::new();
+    let (deps, _temp) = known_cli_deps(default_defaults(), Vec::new());
+    for argv in [
+        &["gh", "pr", "merge"][..],
+        &["gh", "pr", "list", "--web"][..],
+        &["definitely-unknown"][..],
+    ] {
+        let pre = deps
+            .pre_approval(&known_cli_invocation(argv, ApprovalPolicy::Ask), &abort)
+            .unwrap();
+        assert!(
+            matches!(
+                pre.requirement,
+                ApprovalRequirement::Required {
+                    rememberable: false,
+                    ..
+                }
+            ),
+            "{argv:?}: {:?}",
+            pre.requirement
+        );
+        assert!(pre.rule_resolvable, "{argv:?}");
+        assert!(pre.suggestions.is_empty(), "{argv:?}");
+        assert!(!pre.session_rememberable, "{argv:?}");
+    }
+}
+
+#[test]
+fn hf_download_path_boundaries_follow_the_rule_layer() {
+    let abort = AbortCell::new();
+    let (deps, temp) = known_cli_deps(default_defaults(), Vec::new());
+    let rw_models = temp.path().join("rw").join("models");
+    let rw_models = rw_models.to_str().expect("a UTF-8 path");
+
+    // In-workspace `--local-dir` with the default `workspace_write = auto`:
+    // step 7 treats the write as allowed (p45.2 §3.4), so the gate does not
+    // prompt even though the hook verdict is confirm.
+    let pre = deps
+        .pre_approval(
+            &known_cli_invocation(
+                &["hf", "download", "x", "--local-dir", rw_models],
+                ApprovalPolicy::Ask,
+            ),
+            &abort,
+        )
+        .unwrap();
+    assert!(
+        matches!(pre.requirement, ApprovalRequirement::NotRequired { .. }),
+        "{:?}",
+        pre.requirement
+    );
+    assert!(pre.suggestions.is_empty());
+
+    // Without `--local-dir` the call has no path and falls through to the hook.
+    let pre = deps
+        .pre_approval(
+            &known_cli_invocation(&["hf", "download", "x"], ApprovalPolicy::Ask),
+            &abort,
+        )
+        .unwrap();
+    assert!(matches!(
+        pre.requirement,
+        ApprovalRequirement::Required {
+            rememberable: false,
+            ..
+        }
+    ));
+    assert_eq!(pre.suggestions.len(), 1);
+    assert_eq!(
+        pre.suggestions[0].matcher,
+        command_prefix(&["hf", "download"])
+    );
+    assert!(pre.session_rememberable);
+
+    // An external `--local-dir` asks as `external_write` with the prefix
+    // suggestion; 302.4 is the precondition for keeping the boundary after a
+    // session grant hits.
+    let outside = tempfile::tempdir().expect("an external directory");
+    let outside_models = outside.path().join("models");
+    let pre = deps
+        .pre_approval(
+            &known_cli_invocation(
+                &[
+                    "hf",
+                    "download",
+                    "x",
+                    "--local-dir",
+                    outside_models.to_str().expect("a UTF-8 path"),
+                ],
+                ApprovalPolicy::Ask,
+            ),
+            &abort,
+        )
+        .unwrap();
+    let ApprovalRequirement::Required { reason, .. } = &pre.requirement else {
+        panic!("an external write asks: {:?}", pre.requirement);
+    };
+    assert_eq!(reason.code, "external_write");
+    assert_eq!(pre.suggestions.len(), 1);
+    assert_eq!(
+        pre.suggestions[0].matcher,
+        command_prefix(&["hf", "download"])
+    );
+    assert!(pre.session_rememberable);
+
+    // Under `workspace_write = "ask"` step 7 offers a path suggestion for the
+    // in-workspace write instead of the command prefix.
+    let (deps, temp) = known_cli_deps(ask_defaults(), Vec::new());
+    let rw_models = temp.path().join("rw").join("models");
+    let pre = deps
+        .pre_approval(
+            &known_cli_invocation(
+                &[
+                    "hf",
+                    "download",
+                    "x",
+                    "--local-dir",
+                    rw_models.to_str().expect("a UTF-8 path"),
+                ],
+                ApprovalPolicy::Ask,
+            ),
+            &abort,
+        )
+        .unwrap();
+    let ApprovalRequirement::Required { reason, .. } = &pre.requirement else {
+        panic!("a workspace write asks under ask: {:?}", pre.requirement);
+    };
+    assert_eq!(reason.code, "workspace_write");
+    assert_eq!(pre.suggestions.len(), 1);
+    assert!(matches!(
+        pre.suggestions[0].matcher,
+        PermissionMatcher::Path { .. }
+    ));
+}
+
+#[test]
+fn approval_policy_controls_the_session_option() {
+    let abort = AbortCell::new();
+    for policy in [ApprovalPolicy::Ask, ApprovalPolicy::Never] {
+        let (deps, _temp) = known_cli_deps(default_defaults(), Vec::new());
+        let pre = deps
+            .pre_approval(&known_cli_invocation(&["gh", "pr", "list"], policy), &abort)
+            .unwrap();
+        assert!(
+            matches!(
+                pre.requirement,
+                ApprovalRequirement::Required {
+                    rememberable: false,
+                    ..
+                }
+            ),
+            "{policy:?}: {:?}",
+            pre.requirement
+        );
+        // `Never` still answers a tool-level `Required` (p45 rule 6), so the
+        // session option stays available; only `Always` withholds it.
+        assert_eq!(pre.suggestions.len(), 1, "{policy:?}");
+        assert!(pre.session_rememberable, "{policy:?}");
+    }
+
+    let (deps, _temp) = known_cli_deps(default_defaults(), Vec::new());
+    let pre = deps
+        .pre_approval(
+            &known_cli_invocation(&["gh", "pr", "list"], ApprovalPolicy::Always),
+            &abort,
+        )
+        .unwrap();
+    assert!(matches!(
+        pre.requirement,
+        ApprovalRequirement::Required {
+            rememberable: false,
+            ..
+        }
+    ));
+    assert!(pre.suggestions.is_empty());
+    assert!(!pre.session_rememberable);
+}

@@ -401,6 +401,47 @@ fn a_passthrough_still_suggests_the_grant_prefix() {
 }
 
 #[test]
+fn a_passthrough_unknown_class_has_no_suggestion() {
+    let (config, _temp) = config();
+    for (program, args) in [("gh", vec!["pr", "list"]), ("definitely-unknown", vec![])] {
+        let grant: Vec<String> = std::iter::once("rtk".to_owned())
+            .chain(std::iter::once(program.to_owned()))
+            .chain(args.iter().map(|arg| (*arg).to_owned()))
+            .collect();
+        let mut plan = plan_with_findings(
+            vec![
+                RiskFinding {
+                    rule_id: "shell.risk.passthrough".to_owned(),
+                    reason: "profile".to_owned(),
+                    kind: RiskKind::Other,
+                },
+                RiskFinding {
+                    rule_id: "shell.risk.unknown".to_owned(),
+                    reason: "unknown".to_owned(),
+                    kind: RiskKind::Unknown,
+                },
+            ],
+            Some(grant.clone()),
+        );
+        plan.unwrapped = Some(Unwrapped {
+            chain: vec!["rtk".to_owned()],
+            program: program.to_owned(),
+            raw_program: "rtk".to_owned(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            grant,
+            kind: UnwrappedKind::Passthrough,
+            forced: None,
+            findings: Vec::new(),
+        });
+        assert_eq!(
+            approval_meta(&plan, &config.policy),
+            ApprovalRequestMeta::rule_only(),
+            "{program} {args:?}"
+        );
+    }
+}
+
+#[test]
 fn an_unavailable_sandbox_never_asks() {
     let (mut config, _temp) = config();
     config.policy.capabilities = SandboxCapabilities::unavailable();
@@ -543,4 +584,83 @@ fn dangerous_payload_flags_fail_closed() {
         "a global config override stays rule-only"
     );
     assert!(meta.suggestions.is_empty());
+}
+
+#[test]
+fn known_cli_prefixes_are_suggested_without_a() {
+    let (config, _temp) = config();
+    let hook = ShellPolicyHook::from_config(&config);
+    for (argv, expected) in [
+        (
+            json!({"argv": ["gh", "pr", "list"]}),
+            vec!["gh", "pr", "list"],
+        ),
+        (
+            json!({"argv": ["hf", "models", "ls"]}),
+            vec!["hf", "models", "ls"],
+        ),
+        (
+            json!({"argv": ["hf", "download", "llama/x", "--local-dir", "models"]}),
+            vec!["hf", "download"],
+        ),
+        (
+            json!({"argv": ["gh", "run", "list", "-w", "ci.yml"]}),
+            vec!["gh", "run", "list"],
+        ),
+    ] {
+        let context = context(&hook, argv.clone());
+        assert!(
+            matches!(
+                context.need,
+                ApprovalNeed::Required {
+                    rememberable: false,
+                    ..
+                }
+            ),
+            "{argv}"
+        );
+        assert!(!context.meta.rememberable, "{argv}");
+        assert!(context.meta.rule_resolvable, "{argv}");
+        assert!(!context.meta.session_rememberable, "{argv}");
+        assert_eq!(suggested_argv(&context.meta), expected, "{argv}");
+    }
+}
+
+#[test]
+fn rejected_known_cli_forms_stay_rule_only() {
+    let (config, _temp) = config();
+    let hook = ShellPolicyHook::from_config(&config);
+    for argv in [
+        json!({"argv": ["gh", "auth", "token"]}),
+        json!({"argv": ["gh", "auth", "status"]}),
+        json!({"argv": ["gh", "auth", "status", "--show-token"]}),
+        json!({"argv": ["gh", "api"]}),
+        json!({"argv": ["gh", "secret", "set"]}),
+        json!({"argv": ["gh", "pr", "merge"]}),
+        json!({"argv": ["gh", "search"]}),
+        json!({"argv": ["hf", "auth", "token"]}),
+        json!({"argv": ["hf", "env"]}),
+        json!({"argv": ["hf", "upload"]}),
+        json!({"argv": ["hf", "jobs"]}),
+        json!({"argv": ["hf", "sandbox"]}),
+        json!({"argv": ["hf", "skills"]}),
+        json!({"argv": ["gh", "pr", "list", "--web"]}),
+        json!({"argv": ["gh", "pr", "view", "--browser"]}),
+        json!({"argv": ["gh", "pr", "list", "-w"]}),
+        json!({"argv": ["hf", "download", "x", "--token", "hf_xxx"]}),
+        json!({"argv": ["hf", "models", "info", "x", "--token=t"]}),
+    ] {
+        let context = context(&hook, argv.clone());
+        assert!(
+            matches!(
+                context.need,
+                ApprovalNeed::Required {
+                    rememberable: false,
+                    ..
+                }
+            ),
+            "{argv}"
+        );
+        assert_eq!(context.meta, ApprovalRequestMeta::rule_only(), "{argv}");
+    }
 }

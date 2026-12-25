@@ -2422,3 +2422,45 @@ fn payload_flag_verdicts_survive_the_policy_layer() {
         );
     }
 }
+
+#[test]
+fn hf_download_paths_do_not_change_its_classification() {
+    let fixture = fixture();
+    let plan = evaluate(
+        &request_argv(&["hf", "download", "x", "--local-dir", "models"]),
+        &fixture.policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("a confirm plan");
+    assert_eq!(plan.verdict.level, RiskLevel::Confirm);
+    assert!(
+        plan.verdict
+            .rule_ids()
+            .iter()
+            .any(|id| id == "shell.risk.unknown"),
+        "{:?}",
+        plan.verdict.rule_ids()
+    );
+    assert_eq!(
+        plan.paths,
+        vec![rsia_core::tools::shell::PathArg {
+            value: std::fs::canonicalize(&fixture.rw)
+                .expect("a canonical rw root")
+                .join("models")
+                .to_string_lossy()
+                .into_owned(),
+            access: Access::Write,
+            escalated: false,
+        }]
+    );
+
+    let listing = evaluate(
+        &request_argv(&["hf", "models", "ls"]),
+        &fixture.policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("a confirm plan");
+    assert!(listing.paths.is_empty());
+}
