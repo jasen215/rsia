@@ -1615,3 +1615,55 @@ fn approval_policy_controls_the_session_option() {
     assert!(pre.suggestions.is_empty());
     assert!(!pre.session_rememberable);
 }
+
+fn host_shell_hook() -> (ShellPolicyHook, tempfile::TempDir) {
+    let fixture = shell_fixture();
+    let mut policy = fixture.policy;
+    policy.write_approval = WriteApproval::All;
+    policy.execution = rsia_core::tools::shell::ExecutionBackend::Host;
+    policy.capabilities = rsia_core::tools::shell::SandboxCapabilities::host();
+    let config = ShellToolConfig {
+        policy,
+        cwd: fixture.rw,
+        executor: Arc::new(RecordingExecutor::new(b"", b"")),
+        audit: Arc::new(RecordingAudit::default()),
+        redaction: redaction(),
+        roots: Vec::new(),
+        rebind: Arc::new(UnavailableRebinder),
+        git_author: None,
+        client_env: None,
+        origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        execution: rsia_core::tools::shell::ExecutionBackend::Host,
+        policy_integrity: None,
+    };
+    (ShellPolicyHook::from_config(&config), fixture.temp)
+}
+
+#[test]
+fn a_host_git_ssh_remote_stays_every_time_without_a_or_s() {
+    let (hook, _temp) = host_shell_hook();
+    let deps = base_deps().with_hook(Box::new(hook));
+    let abort = AbortCell::new();
+    for command in [
+        "git fetch git@github.com:org/repo.git",
+        "git push ssh://git@github.com/org/repo.git main",
+        "git clone git@github.com:org/repo.git",
+    ] {
+        let pre = deps
+            .pre_approval(&shell_text_invocation(command), &abort)
+            .unwrap();
+        assert!(
+            matches!(
+                pre.requirement,
+                ApprovalRequirement::Required {
+                    rememberable: false,
+                    ..
+                }
+            ),
+            "{command}"
+        );
+        assert!(!pre.rule_resolvable, "{command}");
+        assert!(!pre.session_rememberable, "{command}");
+        assert!(pre.suggestions.is_empty(), "{command}");
+    }
+}

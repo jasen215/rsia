@@ -25,6 +25,9 @@ use super::types::{
 };
 use super::unwrap::{ProcessUnwrapEnv, UnwrapEnv, Unwrapped, UnwrappedKind, unwrap_segment_in};
 
+/// Rule id for a Host-mode git ssh remote approval note (spec 313.3 §3.6).
+pub(super) const HOST_GIT_OVER_SSH_RULE: &str = "shell.risk.host_git_over_ssh";
+
 /// Evaluates one request into a launchable plan and a frozen verdict.
 ///
 /// # Errors
@@ -643,6 +646,17 @@ fn classify_unwrapped_with(
         .any(|finding| finding.kind == RiskKind::Destructive);
     for finding in findings {
         verdict.add_kind(level, finding.kind, finding.rule_id, finding.reason);
+    }
+    if policy.execution == ExecutionBackend::Host
+        && basename_matches(&unwrapped.program, "git")
+        && super::git_args::ssh_remote_present(&unwrapped.args)
+    {
+        verdict.add_kind(
+            RiskLevel::Confirm,
+            RiskKind::Network,
+            HOST_GIT_OVER_SSH_RULE,
+            "git over ssh uses the host private key",
+        );
     }
 
     let recursive = is_recursive_destructive(&unwrapped.program, &unwrapped.args);

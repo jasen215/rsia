@@ -65,6 +65,88 @@ pub(super) fn overrides_ssh_command(args: &[String]) -> bool {
     scan(args).overrides_ssh
 }
 
+/// Subcommands whose first positional word is a remote or repository URL.
+const REMOTE_SUBCOMMANDS: &[&str] = &["fetch", "pull", "push", "clone", "ls-remote"];
+
+/// Subcommand options that consume the next word as their value, so the
+/// remote search skips the option and its value together.
+const REMOTE_VALUE_OPTIONS: &[&str] = &[
+    "-b",
+    "--branch",
+    "-c",
+    "--config",
+    "--depth",
+    "--filter",
+    "-j",
+    "--jobs",
+    "--negotiation-tip",
+    "-o",
+    "--origin",
+    "--receive-pack",
+    "--reference",
+    "--reference-if-able",
+    "--server-option",
+    "--shallow-exclude",
+    "--shallow-since",
+    "--sort",
+    "--template",
+    "--upload-pack",
+];
+
+/// Whether a remote-taking git subcommand names an SSH remote
+/// (spec 313.3 §3.6).
+///
+/// Only the first positional word after the subcommand is inspected:
+/// refspecs (`main:main`, `refs/heads/x:refs/heads/y`) and a clone directory
+/// are never treated as remotes. `ssh://` is recognized case-insensitively;
+/// a scp-like `[user@]host:path` needs a non-empty host without `/` or `\`
+/// and a non-empty path not starting with `\`.
+#[must_use]
+pub(super) fn ssh_remote_present(args: &[String]) -> bool {
+    let rest = args.get(subcommand_index(args)..).unwrap_or(&[]);
+    let Some(subcommand) = rest.first().map(String::as_str) else {
+        return false;
+    };
+    if !REMOTE_SUBCOMMANDS.contains(&subcommand) {
+        return false;
+    }
+    let mut words = rest[1..].iter();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            return words.next().is_some_and(|remote| is_ssh_remote(remote));
+        }
+        if word.starts_with('-') {
+            if REMOTE_VALUE_OPTIONS.contains(&word.as_str()) {
+                let _ = words.next();
+            }
+            continue;
+        }
+        return is_ssh_remote(word);
+    }
+    false
+}
+
+fn is_ssh_remote(remote: &str) -> bool {
+    if remote
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ssh://"))
+    {
+        return true;
+    }
+    if remote.contains("://") {
+        return false;
+    }
+    let Some((host, path)) = remote.split_once(':') else {
+        return false;
+    };
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    !host.is_empty()
+        && !host.contains('/')
+        && !host.contains('\\')
+        && !path.is_empty()
+        && !path.starts_with('\\')
+}
+
 fn scan(args: &[String]) -> Globals {
     let mut has_override = false;
     let mut overrides_ssh = false;
@@ -272,6 +354,47 @@ mod tests {
             &["--attr-source", "HEAD", "status"][..],
         ] {
             assert!(exec_vehicle_global(&argv(argv_pair)), "{argv_pair:?}");
+        }
+    }
+
+    #[test]
+    fn ssh_remotes_are_recognized_at_the_remote_position() {
+        use super::ssh_remote_present;
+        let argv = |words: &[&str]| {
+            words
+                .iter()
+                .map(|word| (*word).to_owned())
+                .collect::<Vec<_>>()
+        };
+        for words in [
+            &["fetch", "git@github.com:org/repo.git"][..],
+            &["pull", "ssh://git@github.com/org/repo.git"][..],
+            &["push", "git@github.com:org/repo.git", "main"][..],
+            &["clone", "git@github.com:org/repo.git"][..],
+            &["clone", "-b", "main", "git@github.com:org/repo.git"][..],
+            &["ls-remote", "ssh://github.com/org/repo.git"][..],
+            &["-C", "/tmp/w", "fetch", "git@github.com:org/repo.git"][..],
+            &["fetch", "--depth", "1", "git@github.com:org/repo.git"][..],
+            &["fetch", "--", "git@github.com:org/repo.git"][..],
+            &["clone", "SSH://github.com/org/repo.git"][..],
+            &["fetch", "github.com:org/repo.git"][..],
+        ] {
+            assert!(ssh_remote_present(&argv(words)), "{words:?}");
+        }
+        for words in [
+            &["fetch", "origin"][..],
+            &["push", "origin", "main:main"][..],
+            &["fetch", "refs/heads/x:refs/heads/y"][..],
+            &["fetch", "https://github.com/org/repo.git"][..],
+            &["fetch", "file:///tmp/repo.git"][..],
+            &["fetch", "./local/repo"][..],
+            &["fetch", "/tmp/repo"][..],
+            &["remote", "add", "origin", "git@github.com:org/repo.git"][..],
+            &["config", "core.sshCommand", "ssh"][..],
+            &["status", "git@github.com:org/repo.git"][..],
+            &["fetch"][..],
+        ] {
+            assert!(!ssh_remote_present(&argv(words)), "{words:?}");
         }
     }
 

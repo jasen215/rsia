@@ -90,7 +90,12 @@ fn the_host_git_neutralizes_only_the_retained_keys() {
     assert_eq!(value_of(&env, "GIT_CONFIG_KEY_0"), Some("core.hooksPath"));
     assert_eq!(value_of(&env, "GIT_CONFIG_VALUE_0"), Some("/dev/null"));
     assert_eq!(value_of(&env, "GIT_CONFIG_KEY_1"), Some("core.sshCommand"));
-    assert_eq!(value_of(&env, "GIT_CONFIG_VALUE_1"), Some("false"));
+    assert_eq!(
+        value_of(&env, "GIT_CONFIG_VALUE_1"),
+        Some(
+            "ssh -T -o BatchMode=yes -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes -o PermitLocalCommand=no -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=30"
+        )
+    );
 }
 
 #[test]

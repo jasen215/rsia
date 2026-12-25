@@ -29,12 +29,12 @@ fn git_config_get(env: &[(String, String)], cwd: &Path, args: &[&str]) -> String
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-fn assert_command_line_overrides_block(env: &[(String, String)], cwd: &Path) {
+fn assert_command_line_overrides_block(env: &[(String, String)], cwd: &Path, pin: &str) {
     let mut with_var = env.to_vec();
     with_var.push(("RSIA_TEST_SSH_COMMAND".to_owned(), "FROM_ENV".to_owned()));
     assert_eq!(
         git_config_get(&with_var, cwd, &["config", "--get", "core.sshCommand"]),
-        "false"
+        pin
     );
     assert_eq!(
         git_config_get(
@@ -101,12 +101,16 @@ fn command_line_overrides_beat_the_sandbox_block() {
     let exec = root.path().join("exec");
     std::fs::create_dir_all(&exec).expect("exec dir");
     let env = rsia_core::sandbox::env::sanitize(&[], &exec, None);
-    assert_command_line_overrides_block(&env, root.path());
+    assert_command_line_overrides_block(&env, root.path(), "false");
 }
 
 #[test]
 fn command_line_overrides_beat_the_host_block() {
     let root = tempfile::tempdir().expect("temp");
     let env = rsia_core::process::env::host_env(&[], &[]);
-    assert_command_line_overrides_block(&env, root.path());
+    assert_command_line_overrides_block(
+        &env,
+        root.path(),
+        "ssh -T -o BatchMode=yes -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes -o PermitLocalCommand=no -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=30",
+    );
 }

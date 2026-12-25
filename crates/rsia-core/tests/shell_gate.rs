@@ -1874,3 +1874,68 @@ fn a_git_config_override_is_blocked_before_dispatch_in_both_backends() {
         }
     }
 }
+
+fn host_shell_config() -> (ShellToolConfig, tempfile::TempDir) {
+    let (mut config, temp) = config();
+    config.policy.execution = rsia_core::tools::shell::ExecutionBackend::Host;
+    config.policy.capabilities = SandboxCapabilities::host();
+    config.execution = rsia_core::tools::shell::ExecutionBackend::Host;
+    (config, temp)
+}
+
+fn summary_of(
+    config: &ShellToolConfig,
+    command: &str,
+) -> (String, rsia_core::tools::policy::ApprovalRequestMeta) {
+    let hook = ShellPolicyHook::from_config(config);
+    let context = hook.approval_context(&call(json!({ "command": command })), &turn_context());
+    let ApprovalNeed::Required {
+        reason,
+        rememberable,
+    } = context.need
+    else {
+        panic!(
+            "expected an approval prompt for {command}: {:?}",
+            context.need
+        );
+    };
+    assert!(!rememberable, "{command}");
+    (reason.summary, context.meta)
+}
+
+#[test]
+fn a_host_git_ssh_remote_names_the_host_key_in_the_approval_summary() {
+    let (host, _host_temp) = host_shell_config();
+    let (summary, meta) = summary_of(&host, "git push git@github.com:org/repo.git main");
+    assert!(
+        summary.contains("rule_ids=shell.risk.destructive,shell.risk.host_git_over_ssh"),
+        "{summary}"
+    );
+    assert!(summary.contains("note=host_git_over_ssh"), "{summary}");
+    assert!(summary.contains("backend=host"), "{summary}");
+    assert_eq!(
+        (
+            meta.rememberable,
+            meta.rule_resolvable,
+            meta.session_rememberable
+        ),
+        (false, false, false)
+    );
+    assert!(meta.suggestions.is_empty());
+
+    for command in [
+        "git fetch https://github.com/org/repo.git",
+        "git fetch origin",
+        "git push origin main:main",
+    ] {
+        let (summary, _) = summary_of(&host, command);
+        assert!(
+            !summary.contains("host_git_over_ssh"),
+            "{command}: {summary}"
+        );
+    }
+
+    let (sandbox, _sandbox_temp) = config();
+    let (summary, _) = summary_of(&sandbox, "git push git@github.com:org/repo.git main");
+    assert!(!summary.contains("host_git_over_ssh"), "{summary}");
+}

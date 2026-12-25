@@ -49,6 +49,9 @@ pub fn capability_view(
         HostCapabilityState::Denied => reasons.push("git_https_denied_by_policy".to_owned()),
     }
     reasons.push("sandbox_ssh_denied_by_policy".to_owned());
+    // Host shell Git over SSH is open under spec 313.3 §3.1.1; the guarantee
+    // comes from the controlled mediation and audit, not OS isolation.
+    reasons.push("host_git_over_ssh_open".to_owned());
 
     HostSshStatusView {
         host_git_ssh: host,
@@ -170,6 +173,28 @@ mod tests {
                 .iter()
                 .any(|reason| reason == "identity_file_missing")
         );
+    }
+
+    #[test]
+    fn the_host_shell_git_over_ssh_surface_is_disclosed_without_the_pin() {
+        let view = capability_view(None, true, true, HostCapabilityState::Available);
+        assert_eq!(
+            view.reasons
+                .iter()
+                .filter(|reason| reason.as_str() == "host_git_over_ssh_open")
+                .count(),
+            1
+        );
+        assert_eq!(
+            view.reasons.last().map(String::as_str),
+            Some("host_git_over_ssh_open")
+        );
+        for forbidden in ["BatchMode", "ConnectTimeout", "ssh -T", "IdentityFile"] {
+            assert!(
+                !view.reasons.iter().any(|reason| reason.contains(forbidden)),
+                "{forbidden} leaked into reasons"
+            );
+        }
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::tools::policy::types::{
 
 use super::audit::fingerprint;
 use super::containment::leading_kind;
-use super::policy::evaluate;
+use super::policy::{HOST_GIT_OVER_SSH_RULE, evaluate};
 use super::rules::{OPAQUE_RULE_ID, class_of};
 use super::safe_set;
 use super::tool::ShellToolConfig;
@@ -195,6 +195,9 @@ fn context_for_plan(
         })
     {
         summary.push_str(" note=gitignored");
+    }
+    if has_rule(plan, HOST_GIT_OVER_SSH_RULE) {
+        summary.push_str(" note=host_git_over_ssh");
     }
     let Ok(reason) = ApprovalReason::new("shell_risk", summary) else {
         return ApprovalContext {

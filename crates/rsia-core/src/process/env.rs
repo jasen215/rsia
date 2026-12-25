@@ -103,10 +103,14 @@ pub const NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
     ("TERM", "dumb"),
 ];
 
-/// Command-scope git configuration that neutralizes repository hooks and SSH.
+/// Command-scope git configuration that neutralizes repository hooks and pins
+/// the Host shell SSH command (spec 232, 313.3 §3.1).
 pub const HOST_GIT_CONFIG: &[(&str, &str)] = &[
     ("core.hooksPath", "/dev/null"),
-    ("core.sshCommand", "false"),
+    (
+        "core.sshCommand",
+        crate::host_ssh::command::SHELL_GIT_SSH_COMMAND,
+    ),
 ];
 
 /// Whether one key is in the sandbox sanitized set.
@@ -254,10 +258,8 @@ mod tests {
             env.iter()
                 .any(|(key, value)| key == "GIT_CONFIG_KEY_1" && value == "core.sshCommand")
         );
-        assert!(
-            env.iter()
-                .any(|(key, value)| key == "GIT_CONFIG_VALUE_1" && value == "false")
-        );
+        assert!(env.iter().any(|(key, value)| key == "GIT_CONFIG_VALUE_1"
+            && value == crate::host_ssh::command::SHELL_GIT_SSH_COMMAND));
     }
 
     #[test]
