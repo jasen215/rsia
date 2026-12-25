@@ -1311,3 +1311,79 @@ fn tree_output_paths_are_writes() {
         );
     }
 }
+
+#[test]
+fn hf_download_write_directories_are_classified() {
+    assert_eq!(
+        path_args(
+            "hf",
+            &[
+                "download".into(),
+                "llama/x".into(),
+                "--local-dir".into(),
+                "models".into(),
+            ],
+        ),
+        vec![PathArg {
+            value: "models".into(),
+            access: Access::Write,
+            escalated: false,
+        }]
+    );
+    assert_eq!(
+        path_args(
+            "hf",
+            &[
+                "download".into(),
+                "x".into(),
+                "--local-dir=models".into(),
+                "--cache-dir".into(),
+                "cache".into(),
+            ],
+        ),
+        vec![
+            PathArg {
+                value: "models".into(),
+                access: Access::Write,
+                escalated: false,
+            },
+            PathArg {
+                value: "cache".into(),
+                access: Access::Write,
+                escalated: false,
+            },
+        ]
+    );
+    assert!(path_args("hf", &["download".into(), "x".into()]).is_empty());
+    assert!(
+        path_args(
+            "hf",
+            &[
+                "models".into(),
+                "ls".into(),
+                "--local-dir".into(),
+                "models".into(),
+            ],
+        )
+        .is_empty()
+    );
+    assert!(
+        path_args(
+            "definitely-unknown",
+            &["--local-dir".into(), "models".into()],
+        )
+        .is_empty()
+    );
+    assert!(
+        path_args(
+            "gh",
+            &[
+                "pr".into(),
+                "list".into(),
+                "--local-dir".into(),
+                "models".into(),
+            ],
+        )
+        .is_empty()
+    );
+}

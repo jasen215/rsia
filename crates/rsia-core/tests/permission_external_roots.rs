@@ -14,7 +14,8 @@ use std::sync::{Arc, OnceLock};
 use rsia_core::domain::WorkspaceRoot;
 use rsia_core::permissions::{
     EffectiveRoots, ExternalRoot, OneShotRoot, PathAccess, PermissionEffect, PermissionMatcher,
-    PermissionRule, PermissionScope, PermissionSnapshot, RuleAuthor, external_roots,
+    PermissionRule, PermissionScope, PermissionSnapshot, RuleAuthor, SessionGrant, SessionGrantKey,
+    external_roots, session_grant_roots,
 };
 use rsia_core::process::lifecycle::GroupKill;
 use rsia_core::sandbox::writable::EffectiveWritableRoots;
@@ -27,7 +28,9 @@ use rsia_core::tools::shell::{
 use rsia_extension::{
     CallCtx, CancelToken, Limits, SeamFuture, ToolCall, ToolError, ToolId, ToolResult,
 };
-use rsia_protocol::{PermissionRuleId, RootMode, SandboxMode, Timestamp, ToolCallId};
+use rsia_protocol::{
+    PermissionRuleId, RootMode, SandboxMode, SessionId, Timestamp, ToolCallId, WorkspaceId,
+};
 use serde_json::json;
 use support::block_on_poll_once;
 use support::shell::redaction;
@@ -658,4 +661,21 @@ fn a_one_shot_mount_that_the_backend_cannot_build_fails_closed() {
         0,
         "a failed rebind must not dispatch"
     );
+}
+
+#[test]
+fn a_command_prefix_session_grant_contributes_no_root() {
+    let grant = SessionGrant {
+        key: SessionGrantKey {
+            approval_root: SessionId::new(),
+            workspace: WorkspaceId::parse("workspace-a").expect("a workspace id"),
+            cwd: PathBuf::from("/work"),
+            matcher: PermissionMatcher::CommandPrefix {
+                argv: vec!["gh".to_owned(), "pr".to_owned(), "list".to_owned()],
+            },
+        },
+        rule_id: PermissionRuleId::new(),
+        created_at: Timestamp::from_millis(1),
+    };
+    assert!(session_grant_roots(&[grant]).is_empty());
 }

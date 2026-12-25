@@ -827,6 +827,66 @@ async fn a_session_grant_is_not_persisted_and_stops_the_next_prompt() {
     assert!(allowed.contains("grant=session"), "{allowed}");
 }
 
+/// A known CLI prefix is offered as a session grant (`s`): the first call
+/// asks with `can_remember=false` and `can_remember_session=true`, the grant
+/// covers the same prefix on the next call, and an off-table subcommand still
+/// asks.
+#[tokio::test]
+async fn a_known_cli_session_grant_stops_the_next_prompt() {
+    let mut turns = tool_turn(shell_call(&["gh", "pr", "list"]));
+    turns.extend(tool_turn(shell_call(&["gh", "pr", "list"])));
+    turns.extend(tool_turn(shell_call(&["gh", "pr", "merge"])));
+    let mut fixture = Fixture::new_with_sandbox_config(turns, files_only_sandbox());
+    let conn = accepting_conn(&fixture).await;
+
+    let (params, _) = user_message("list it");
+    fixture
+        .handler()
+        .handle(params, &RequestMeta::default(), &conn)
+        .await
+        .expect("the turn starts");
+    let requested = next_method(&mut fixture, "approval.requested").await;
+    let payload = &requested.params["payload"];
+    assert_eq!(payload["can_remember"], json!(false), "{payload}");
+    assert_eq!(payload["can_remember_session"], json!(true), "{payload}");
+    let approval_id: ApprovalId =
+        serde_json::from_value(payload["approval_id"].clone()).expect("an approval id");
+    respond_body(&fixture, &conn, approval_id, json!({"grant": "session"}))
+        .await
+        .expect("a session grant is accepted");
+    let _ = next_method(&mut fixture, "turn.finished").await;
+
+    let first = log_lines(&fixture).join("\n");
+    let line = first
+        .lines()
+        .find(|line| line.contains("approval.audit event=request"))
+        .unwrap_or_else(|| panic!("a request line; log:\n{first}"));
+    assert!(line.contains("can_remember=false"), "{line}");
+    assert!(line.contains("can_remember_session=true"), "{line}");
+    assert!(
+        !project_permissions(&fixture, fixture.workspace.clone()).exists(),
+        "a session grant is never written to disk"
+    );
+
+    let mark = log_lines(&fixture).len();
+    run_turn(&mut fixture, &conn, "list it again").await;
+    let second = log_lines(&fixture)[mark..].join("\n");
+    assert!(!second.contains("approval.audit event=request"), "{second}");
+    let allowed = second
+        .lines()
+        .find(|line| line.contains("approval.audit event=allowed"))
+        .unwrap_or_else(|| panic!("an allowed line; log:\n{second}"));
+    assert!(allowed.contains("grant=session"), "{allowed}");
+
+    // `gh pr merge` is outside the table, so the prefix grant does not cover it.
+    let mark = log_lines(&fixture).len();
+    let approval_id = start_shell_approval(&mut fixture, &conn, "merge it").await;
+    let _ = respond(&fixture, &conn, approval_id, "deny", None, false).await;
+    let _ = next_method(&mut fixture, "turn.finished").await;
+    let third = log_lines(&fixture)[mark..].join("\n");
+    assert!(third.contains("approval.audit event=request"), "{third}");
+}
+
 /// Task 13 ruling: `remember=true` stays the session cache, so it writes no
 /// rule and records no session grant; only `grant=project` is durable.
 #[tokio::test]

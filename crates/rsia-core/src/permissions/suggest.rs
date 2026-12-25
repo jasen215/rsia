@@ -12,6 +12,7 @@ use rsia_extension::ToolId;
 
 use crate::command_profile::basename;
 use crate::tools::policy::{Access, ApprovalSuggestion, PathCheck};
+use crate::tools::shell::rules::{has_flag, has_prefix, has_short};
 use crate::tools::shell::{CommandClass, UnwrappedKind, class_of};
 
 use super::types::{PathAccess, PermissionMatcher, PermissionScope};
@@ -25,6 +26,149 @@ const MAX_PREFIX_TOKENS: usize = 8;
 
 /// The longest single token a suggested prefix may carry.
 const MAX_TOKEN_BYTES: usize = 64;
+
+/// One known-CLI prefix the approval card may suggest.
+struct KnownCliPrefix {
+    /// Subcommand words after the program (1..=2 words).
+    words: &'static [&'static str],
+    /// Whether `-w` means `--web` for this subcommand (`gh run list -w` is `--workflow`).
+    web_w: bool,
+}
+
+/// One known CLI program and the fixed prefixes it may suggest.
+struct KnownCli {
+    program: &'static str,
+    prefixes: &'static [KnownCliPrefix],
+}
+
+/// The closed table of known CLIs that may suggest a fixed prefix (spec 302.1 §3.1).
+///
+/// The table is the single source of truth: the approval card and the storable
+/// suggestion both read it, and `validate.rs` does not reference it. A program
+/// or subcommand outside the table keeps `rule_only()`.
+const KNOWN_CLI_TABLE: &[KnownCli] = &[
+    KnownCli {
+        program: "gh",
+        prefixes: &[
+            KnownCliPrefix {
+                words: &["pr", "list"],
+                web_w: true,
+            },
+            KnownCliPrefix {
+                words: &["pr", "status"],
+                web_w: true,
+            },
+            KnownCliPrefix {
+                words: &["pr", "checks"],
+                web_w: true,
+            },
+            KnownCliPrefix {
+                words: &["pr", "diff"],
+                web_w: true,
+            },
+            KnownCliPrefix {
+                words: &["pr", "view"],
+                web_w: true,
+            },
+            KnownCliPrefix {
+                words: &["issue", "list"],
+                web_w: true,
+            },
+            KnownCliPrefix {
+                words: &["issue", "status"],
+                web_w: false,
+            },
+            KnownCliPrefix {
+                words: &["issue", "view"],
+                web_w: true,
+            },
+            KnownCliPrefix {
+                words: &["repo", "list"],
+                web_w: false,
+            },
+            KnownCliPrefix {
+                words: &["repo", "view"],
+                web_w: true,
+            },
+            KnownCliPrefix {
+                words: &["run", "list"],
+                web_w: false,
+            },
+            KnownCliPrefix {
+                words: &["run", "view"],
+                web_w: true,
+            },
+            KnownCliPrefix {
+                words: &["release", "list"],
+                web_w: false,
+            },
+            KnownCliPrefix {
+                words: &["release", "view"],
+                web_w: true,
+            },
+            KnownCliPrefix {
+                words: &["workflow", "list"],
+                web_w: false,
+            },
+            KnownCliPrefix {
+                words: &["workflow", "view"],
+                web_w: true,
+            },
+            KnownCliPrefix {
+                words: &["status"],
+                web_w: false,
+            },
+        ],
+    },
+    KnownCli {
+        program: "hf",
+        prefixes: &[
+            KnownCliPrefix {
+                words: &["version"],
+                web_w: false,
+            },
+            KnownCliPrefix {
+                words: &["cache", "list"],
+                web_w: false,
+            },
+            KnownCliPrefix {
+                words: &["cache", "ls"],
+                web_w: false,
+            },
+            KnownCliPrefix {
+                words: &["cache", "verify"],
+                web_w: false,
+            },
+            KnownCliPrefix {
+                words: &["models", "card"],
+                web_w: false,
+            },
+            KnownCliPrefix {
+                words: &["models", "info"],
+                web_w: false,
+            },
+            KnownCliPrefix {
+                words: &["models", "list"],
+                web_w: false,
+            },
+            KnownCliPrefix {
+                words: &["models", "ls"],
+                web_w: false,
+            },
+            KnownCliPrefix {
+                words: &["auth", "whoami"],
+                web_w: false,
+            },
+            KnownCliPrefix {
+                words: &["download"],
+                web_w: false,
+            },
+        ],
+    },
+];
+
+/// Long flags that disqualify a known-CLI suggestion for every table entry.
+const KNOWN_CLI_DENIED_FLAGS: &[&str] = &["--web", "--browser", "--show-token", "--token"];
 
 /// Node package-manager subcommands that execute an arbitrary script.
 const NODE_SCRIPT_SUBCOMMANDS: &[&str] = &[
@@ -207,10 +351,12 @@ pub fn suggest_command_prefix(
 /// The kind and class gate decide whether a rule may exist at all: an exec
 /// vehicle, an opaque resolution, and a probe fail closed, as does an
 /// unresolved segment whose class is neither interpreter nor package. A
-/// passthrough segment is suggestable under any class, because its grant keeps
-/// the profile word (`rtk grep`), which is the narrow rule the approver wants.
-/// A payload runner with no named payload, and a computed prefix that stops at
-/// one, yield no suggestion.
+/// known CLI (`gh`/`hf`) under the unknown class takes its fixed table prefix
+/// (spec 302.1 §3.1) instead of the generic scan. A passthrough segment is
+/// suggestable under any class, because its grant keeps the profile word
+/// (`rtk grep`), which is the narrow rule the approver wants. A payload
+/// runner with no named payload, and a computed prefix that stops at one,
+/// yield no suggestion.
 #[must_use]
 pub fn suggest_command_from(
     input: &SuggestInput<'_>,
@@ -222,6 +368,9 @@ pub fn suggest_command_from(
         UnwrappedKind::ExecVehicle | UnwrappedKind::Opaque | UnwrappedKind::Probe
     ) {
         return None;
+    }
+    if let Some(suggestion) = suggest_known_cli(input) {
+        return Some(suggestion);
     }
     if payload_takes_argument(input.program, input.args) {
         return None;
@@ -241,11 +390,7 @@ pub fn suggest_command_from(
     if prefix_ends_with_payload_runner(&argv) {
         return None;
     }
-    Some(ApprovalSuggestion {
-        scope: PermissionScope::Project,
-        summary: suggestion_summary(&PermissionMatcher::CommandPrefix { argv: argv.clone() }),
-        matcher: PermissionMatcher::CommandPrefix { argv },
-    })
+    Some(command_suggestion(argv))
 }
 
 /// The narrowest path rule that covers `check`, if the path is suggestable.
@@ -304,12 +449,17 @@ pub fn suggest_command(
     cwd: &Path,
 ) -> Option<ApprovalSuggestion> {
     let argv = suggest_command_prefix(argv, allowed_roots, cwd)?;
+    Some(command_suggestion(argv))
+}
+
+/// One `CommandPrefix` suggestion with its one-line summary.
+fn command_suggestion(argv: Vec<String>) -> ApprovalSuggestion {
     let matcher = PermissionMatcher::CommandPrefix { argv };
-    Some(ApprovalSuggestion {
+    ApprovalSuggestion {
         scope: PermissionScope::Project,
         summary: suggestion_summary(&matcher),
         matcher,
-    })
+    }
 }
 
 /// The suggestion for allowing one tool id, or `None` when the id must always
@@ -338,6 +488,51 @@ pub fn suggest_tool(tool_id: &ToolId) -> Option<ApprovalSuggestion> {
 /// notice prefix are this exact string.
 pub fn suggestion_summary(matcher: &PermissionMatcher) -> String {
     format!("always allow {} (this project)", render_matcher(matcher))
+}
+
+/// The fixed known-CLI prefix suggestion, or `None` outside the table.
+///
+/// Only a known-CLI unknown-class suggestion is eligible; the approval card's
+/// unknown-kind branch calls this directly so a passthrough profile prefix
+/// (`rtk gh pr list`) never gains a suggestion (spec 302.1 AC-6).
+#[must_use]
+pub fn suggest_known_cli(input: &SuggestInput<'_>) -> Option<ApprovalSuggestion> {
+    Some(command_suggestion(known_cli_prefix(input)?))
+}
+
+/// The fixed prefix a known CLI may suggest, or `None` outside the table.
+#[must_use]
+fn known_cli_prefix(input: &SuggestInput<'_>) -> Option<Vec<String>> {
+    if input.kind != UnwrappedKind::Unknown || input.class != CommandClass::Unknown {
+        return None;
+    }
+    let program = basename(input.program);
+    let entry = KNOWN_CLI_TABLE.iter().find(|cli| cli.program == program)?;
+    // The gate matches the invoked token (`unwrapped.grant`), which keeps a
+    // path (`/opt/homebrew/bin/gh`) that the table lookup normalizes away.
+    let invoked = input.grant.first().map_or(program, String::as_str);
+    entry.prefixes.iter().find_map(|prefix| {
+        let matched = input.args.len() >= prefix.words.len()
+            && prefix
+                .words
+                .iter()
+                .zip(input.args.iter())
+                .all(|(word, arg)| arg == word);
+        if !matched || known_cli_denied_flag(input.args, prefix.web_w) {
+            return None;
+        }
+        let mut argv = vec![invoked.to_owned()];
+        argv.extend(prefix.words.iter().map(|word| (*word).to_owned()));
+        Some(argv)
+    })
+}
+
+/// Whether `args` carries a flag that must withhold a known-CLI suggestion.
+#[must_use]
+fn known_cli_denied_flag(args: &[String], web_w: bool) -> bool {
+    has_flag(args, KNOWN_CLI_DENIED_FLAGS)
+        || has_prefix(args, KNOWN_CLI_DENIED_FLAGS)
+        || (web_w && has_short(args, 'w'))
 }
 
 /// Whether `token` can extend a suggested prefix.

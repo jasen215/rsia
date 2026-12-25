@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 use rsia_extension::ToolCall;
 
 use crate::context::turn_context::TurnContext;
-use crate::permissions::{EffectiveRoots, RiskKind, SuggestInput, suggest_command_from};
+use crate::permissions::{
+    EffectiveRoots, RiskKind, SuggestInput, suggest_command_from, suggest_known_cli,
+};
 use crate::tools::policy::hook::{
     Access as HookAccess, Containment, HookFacts, PathCheck, ToolPolicyHook,
 };
 use crate::tools::policy::types::{
-    ApprovalContext, ApprovalNeed, ApprovalReason, ApprovalRequestMeta,
+    ApprovalContext, ApprovalNeed, ApprovalReason, ApprovalRequestMeta, ApprovalSuggestion,
 };
 
 use super::audit::fingerprint;
@@ -231,7 +233,16 @@ pub fn approval_meta(plan: &Plan, policy: &CommandPolicy) -> ApprovalRequestMeta
         return ApprovalRequestMeta::rule_only();
     }
     if kind == RiskKind::Unknown {
-        return ApprovalRequestMeta::rule_only();
+        let Some(suggestion) = known_cli_suggestion(plan) else {
+            return ApprovalRequestMeta::rule_only();
+        };
+        return ApprovalRequestMeta {
+            rememberable: false,
+            rule_resolvable: true,
+            suggestions: vec![suggestion],
+            // The gate decides whether a session grant is offered.
+            session_rememberable: false,
+        };
     }
     let (rememberable, rule_resolvable) = match kind {
         RiskKind::Interpreter => (true, true),
@@ -246,20 +257,7 @@ pub fn approval_meta(plan: &Plan, policy: &CommandPolicy) -> ApprovalRequestMeta
     if !rememberable && !rule_resolvable {
         return ApprovalRequestMeta::none();
     }
-    let Some(unwrapped) = plan.unwrapped.as_ref() else {
-        return ApprovalRequestMeta::none();
-    };
-    let mut roots = policy.read_roots.clone();
-    roots.extend(policy.write_roots.iter().cloned());
-    roots.extend(policy.read_allow.iter().cloned());
-    let input = SuggestInput {
-        kind: unwrapped.kind,
-        class: class_of(&unwrapped.program),
-        program: &unwrapped.program,
-        args: &unwrapped.args,
-        grant: &unwrapped.grant,
-    };
-    let Some(suggestion) = suggest_command_from(&input, &roots, &plan.cwd) else {
+    let Some(suggestion) = suggest_for_plan(plan, policy) else {
         // `rememberable = true` requires a suggestion; a rule-resolvable
         // verdict without one (an inline `-c` payload or a bare runner) also
         // fails closed.
@@ -272,6 +270,39 @@ pub fn approval_meta(plan: &Plan, policy: &CommandPolicy) -> ApprovalRequestMeta
         // The gate decides whether a session grant is offered.
         session_rememberable: false,
     }
+}
+
+/// The known-CLI table suggestion for an unknown-class verdict.
+///
+/// Unknown-kind approvals only suggest the fixed `gh`/`hf` prefixes; a
+/// passthrough profile prefix (`rtk gh pr list`) fails closed (spec 302.1
+/// AC-6), and the known-CLI branch needs no policy roots.
+fn known_cli_suggestion(plan: &Plan) -> Option<ApprovalSuggestion> {
+    let unwrapped = plan.unwrapped.as_ref()?;
+    let input = SuggestInput {
+        kind: unwrapped.kind,
+        class: class_of(&unwrapped.program),
+        program: &unwrapped.program,
+        args: &unwrapped.args,
+        grant: &unwrapped.grant,
+    };
+    suggest_known_cli(&input)
+}
+
+/// The command suggestion for one frozen plan, from the current policy roots.
+fn suggest_for_plan(plan: &Plan, policy: &CommandPolicy) -> Option<ApprovalSuggestion> {
+    let unwrapped = plan.unwrapped.as_ref()?;
+    let mut roots = policy.read_roots.clone();
+    roots.extend(policy.write_roots.iter().cloned());
+    roots.extend(policy.read_allow.iter().cloned());
+    let input = SuggestInput {
+        kind: unwrapped.kind,
+        class: class_of(&unwrapped.program),
+        program: &unwrapped.program,
+        args: &unwrapped.args,
+        grant: &unwrapped.grant,
+    };
+    suggest_command_from(&input, &roots, &plan.cwd)
 }
 
 /// Whether the verdict carries one exact rule id.

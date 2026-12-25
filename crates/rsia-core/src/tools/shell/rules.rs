@@ -435,6 +435,16 @@ pub fn path_args(program: &str, args: &[String]) -> Vec<PathArg> {
             .into_iter()
             .map(|value| path_arg(value, Access::Write))
             .collect(),
+        "hf" => {
+            if args.first().is_some_and(|arg| arg == "download") {
+                values_after(args, &["--local-dir", "--cache-dir"])
+                    .into_iter()
+                    .map(|value| path_arg(value, Access::Write))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        }
         "tree" => {
             let mut paths: Vec<PathArg> = values(args)
                 .into_iter()
@@ -1176,11 +1186,11 @@ fn attached_value(args: &[String], flags: &[&str]) -> Option<String> {
     None
 }
 
-fn has_flag(args: &[String], flags: &[&str]) -> bool {
+pub(crate) fn has_flag(args: &[String], flags: &[&str]) -> bool {
     args.iter().any(|arg| flags.contains(&arg.as_str()))
 }
 
-fn has_prefix(args: &[String], flags: &[&str]) -> bool {
+pub(crate) fn has_prefix(args: &[String], flags: &[&str]) -> bool {
     args.iter().any(|arg| {
         flags.iter().any(|flag| {
             arg == flag
@@ -1192,7 +1202,7 @@ fn has_prefix(args: &[String], flags: &[&str]) -> bool {
     })
 }
 
-fn has_short(args: &[String], flag: char) -> bool {
+pub(crate) fn has_short(args: &[String], flag: char) -> bool {
     args.iter().any(|arg| {
         arg.starts_with('-') && !arg.starts_with("--") && arg.chars().skip(1).any(|c| c == flag)
     })

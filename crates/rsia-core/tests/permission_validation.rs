@@ -13,7 +13,7 @@ use rsia_core::permissions::{
     validate_rule,
 };
 use rsia_core::tools::policy::{Access, ApprovalSuggestion, PathCheck};
-use rsia_core::tools::shell::{CommandClass, UnwrappedKind};
+use rsia_core::tools::shell::{CommandClass, UnwrappedKind, class_of};
 use rsia_extension::ToolId;
 use rsia_protocol::{PermissionRuleId, Timestamp};
 
@@ -1070,4 +1070,292 @@ fn package_script_prefixes_have_no_suggestion() {
         suggest(&["git", "status"]),
         Some(vec!["git".to_owned(), "status".to_owned()])
     );
+}
+
+/// The suggestion for a command under the known-CLI kind gate.
+fn known_cli_suggest(program: &str, args: &[&str]) -> Option<Vec<String>> {
+    known_cli_suggest_with(UnwrappedKind::Unknown, program, args)
+}
+
+fn known_cli_suggest_with(
+    kind: UnwrappedKind,
+    program: &str,
+    args: &[&str],
+) -> Option<Vec<String>> {
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let grant: Vec<String> = std::iter::once(program.to_owned())
+        .chain(args.iter().cloned())
+        .collect();
+    let input = SuggestInput {
+        kind,
+        class: class_of(program),
+        program,
+        args: &args,
+        grant: &grant,
+    };
+    let root = suggest_root();
+    suggest_command_from(&input, std::slice::from_ref(root), root).map(|suggestion| {
+        let PermissionMatcher::CommandPrefix { argv } = suggestion.matcher else {
+            panic!("a command suggestion");
+        };
+        argv
+    })
+}
+
+fn suggestion(tokens: &[&str]) -> Option<Vec<String>> {
+    Some(tokens.iter().map(|token| (*token).to_owned()).collect())
+}
+
+#[test]
+fn known_cli_table_prefixes_are_suggested() {
+    for (program, args, expected) in [
+        ("gh", &["pr", "list"][..], &["gh", "pr", "list"][..]),
+        ("gh", &["pr", "status"][..], &["gh", "pr", "status"][..]),
+        ("gh", &["status"][..], &["gh", "status"][..]),
+        (
+            "gh",
+            &["issue", "status"][..],
+            &["gh", "issue", "status"][..],
+        ),
+        (
+            "gh",
+            &["run", "list", "-w", "ci.yml"][..],
+            &["gh", "run", "list"][..],
+        ),
+        (
+            "gh",
+            &["pr", "list", "--json", "number"][..],
+            &["gh", "pr", "list"][..],
+        ),
+        ("hf", &["version"][..], &["hf", "version"][..]),
+        ("hf", &["models", "ls"][..], &["hf", "models", "ls"][..]),
+        (
+            "hf",
+            &["cache", "verify"][..],
+            &["hf", "cache", "verify"][..],
+        ),
+        ("hf", &["auth", "whoami"][..], &["hf", "auth", "whoami"][..]),
+        (
+            "hf",
+            &["download", "llama/model"][..],
+            &["hf", "download"][..],
+        ),
+        (
+            "/opt/homebrew/bin/gh",
+            &["pr", "list"][..],
+            &["/opt/homebrew/bin/gh", "pr", "list"][..],
+        ),
+    ] {
+        assert_eq!(
+            known_cli_suggest(program, args),
+            suggestion(expected),
+            "{program} {args:?}"
+        );
+    }
+}
+
+#[test]
+fn every_known_cli_table_entry_is_suggested_with_its_web_w() {
+    let gh = [
+        (&["pr", "list"][..], true),
+        (&["pr", "status"][..], true),
+        (&["pr", "checks"][..], true),
+        (&["pr", "diff"][..], true),
+        (&["pr", "view"][..], true),
+        (&["issue", "list"][..], true),
+        (&["issue", "status"][..], false),
+        (&["issue", "view"][..], true),
+        (&["repo", "list"][..], false),
+        (&["repo", "view"][..], true),
+        (&["run", "list"][..], false),
+        (&["run", "view"][..], true),
+        (&["release", "list"][..], false),
+        (&["release", "view"][..], true),
+        (&["workflow", "list"][..], false),
+        (&["workflow", "view"][..], true),
+        (&["status"][..], false),
+    ];
+    let hf = [
+        (&["version"][..], false),
+        (&["cache", "list"][..], false),
+        (&["cache", "ls"][..], false),
+        (&["cache", "verify"][..], false),
+        (&["models", "card"][..], false),
+        (&["models", "info"][..], false),
+        (&["models", "list"][..], false),
+        (&["models", "ls"][..], false),
+        (&["auth", "whoami"][..], false),
+        (&["download"][..], false),
+    ];
+    for (program, entries) in [("gh", &gh[..]), ("hf", &hf[..])] {
+        for (words, web_w) in entries {
+            let mut expected = vec![program.to_owned()];
+            expected.extend(words.iter().map(|word| (*word).to_owned()));
+            assert_eq!(
+                known_cli_suggest(program, words),
+                Some(expected.clone()),
+                "{program} {words:?}"
+            );
+
+            let mut extra = words.to_vec();
+            extra.push("extra");
+            assert_eq!(
+                known_cli_suggest(program, &extra),
+                Some(expected.clone()),
+                "{program} {extra:?}"
+            );
+
+            let mut with_w = words.to_vec();
+            with_w.push("-w");
+            assert_eq!(
+                known_cli_suggest(program, &with_w),
+                if *web_w { None } else { Some(expected) },
+                "{program} {with_w:?}"
+            );
+
+            let mut with_web = words.to_vec();
+            with_web.push("--web");
+            assert_eq!(
+                known_cli_suggest(program, &with_web),
+                None,
+                "{program} {with_web:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn known_cli_single_tokens_and_groups_are_not_suggested() {
+    for (program, args) in [
+        ("gh", &[][..]),
+        ("hf", &[][..]),
+        ("gh", &["pr"][..]),
+        ("hf", &["cache"][..]),
+        ("hf", &["auth"][..]),
+        ("hf", &["models"][..]),
+    ] {
+        assert_eq!(known_cli_suggest(program, args), None, "{program} {args:?}");
+    }
+}
+
+#[test]
+fn known_cli_off_table_subcommands_are_not_suggested() {
+    for (program, args) in [
+        ("gh", &["auth", "token"][..]),
+        ("gh", &["auth", "status"][..]),
+        ("gh", &["api"][..]),
+        ("gh", &["secret", "set"][..]),
+        ("gh", &["extension"][..]),
+        ("gh", &["skill"][..]),
+        ("gh", &["pr", "merge"][..]),
+        ("gh", &["search"][..]),
+        ("hf", &["auth", "token"][..]),
+        ("hf", &["env"][..]),
+        ("hf", &["upload"][..]),
+        ("hf", &["cp"][..]),
+        ("hf", &["sync"][..]),
+        ("hf", &["jobs"][..]),
+        ("hf", &["sandbox"][..]),
+        ("hf", &["skills"][..]),
+        ("hf", &["datasets"][..]),
+        ("hf", &["spaces"][..]),
+        ("hf", &["cache", "prune"][..]),
+        ("hf", &["update"][..]),
+        ("definitely-unknown", &[][..]),
+        ("foo", &["bar"][..]),
+    ] {
+        assert_eq!(known_cli_suggest(program, args), None, "{program} {args:?}");
+    }
+}
+
+#[test]
+fn known_cli_denied_flags_withhold_the_suggestion() {
+    for (program, args) in [
+        ("gh", &["pr", "list", "--web"][..]),
+        ("gh", &["pr", "list", "--web=true"][..]),
+        ("gh", &["pr", "view", "--browser"][..]),
+        ("gh", &["pr", "list", "-w"][..]),
+        ("gh", &["issue", "view", "-w"][..]),
+        ("gh", &["status", "--show-token"][..]),
+        ("hf", &["download", "x", "--token", "hf_xxx"][..]),
+        ("hf", &["download", "x", "--token=hf_xxx"][..]),
+        ("hf", &["models", "info", "x", "--token", "t"][..]),
+        ("hf", &["cache", "verify", "x", "--token=t"][..]),
+    ] {
+        assert_eq!(known_cli_suggest(program, args), None, "{program} {args:?}");
+    }
+    assert_eq!(
+        known_cli_suggest("gh", &["run", "list", "-w", "ci.yml"]),
+        suggestion(&["gh", "run", "list"])
+    );
+}
+
+#[test]
+fn known_cli_requires_the_unknown_unwrap_kind() {
+    // A passthrough segment keeps its pre-existing grant-prefix suggestion
+    // (`a_passthrough_suggests_its_grant_even_with_a_read_only_class`); only
+    // the fail-closed kinds stay `None`.
+    for kind in [
+        UnwrappedKind::ExecVehicle,
+        UnwrappedKind::Opaque,
+        UnwrappedKind::Probe,
+    ] {
+        assert_eq!(
+            known_cli_suggest_with(kind, "gh", &["pr", "list"]),
+            None,
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn off_table_known_cli_rules_are_still_storable() {
+    for argv in [
+        &["gh", "pr", "merge"][..],
+        &["gh", "auth", "token"][..],
+        &["gh", "pr", "list", "--web"][..],
+        &["hf", "upload"][..],
+        &["hf", "download", "x", "--token", "t"][..],
+    ] {
+        validate_command(argv).expect("an explicit operator rule stays storable");
+    }
+}
+
+#[test]
+fn known_cli_table_prefixes_are_storable() {
+    for (program, words) in [
+        ("gh", &["pr", "list"][..]),
+        ("gh", &["pr", "status"][..]),
+        ("gh", &["pr", "checks"][..]),
+        ("gh", &["pr", "diff"][..]),
+        ("gh", &["pr", "view"][..]),
+        ("gh", &["issue", "list"][..]),
+        ("gh", &["issue", "status"][..]),
+        ("gh", &["issue", "view"][..]),
+        ("gh", &["repo", "list"][..]),
+        ("gh", &["repo", "view"][..]),
+        ("gh", &["run", "list"][..]),
+        ("gh", &["run", "view"][..]),
+        ("gh", &["release", "list"][..]),
+        ("gh", &["release", "view"][..]),
+        ("gh", &["workflow", "list"][..]),
+        ("gh", &["workflow", "view"][..]),
+        ("gh", &["status"][..]),
+        ("hf", &["version"][..]),
+        ("hf", &["cache", "list"][..]),
+        ("hf", &["cache", "ls"][..]),
+        ("hf", &["cache", "verify"][..]),
+        ("hf", &["models", "card"][..]),
+        ("hf", &["models", "info"][..]),
+        ("hf", &["models", "list"][..]),
+        ("hf", &["models", "ls"][..]),
+        ("hf", &["auth", "whoami"][..]),
+        ("hf", &["download"][..]),
+    ] {
+        let argv: Vec<&str> = std::iter::once(program)
+            .chain(words.iter().copied())
+            .collect();
+        validate_command(&argv)
+            .unwrap_or_else(|err| panic!("{program} {words:?} is not storable: {err:?}"));
+    }
 }
