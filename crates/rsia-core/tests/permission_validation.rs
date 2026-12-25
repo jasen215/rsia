@@ -161,10 +161,23 @@ fn a_payload_runner_with_a_named_payload_is_storable() {
     // its flags must not be mistaken for a missing payload.
     assert!(validate_command(&["rm", "-rf", "build"]).is_ok());
     assert!(validate_command(&["git", "-C", "repo", "status"]).is_ok());
+    for argv in [
+        &["npm", "run", "build"][..],
+        &["pnpm", "start", "x"][..],
+        &["yarn", "exec", "foo"][..],
+        &["npm", "test", "foo"][..],
+        &["bun", "run", "test"][..],
+        &["deno", "eval", "code"][..],
+        &["npm", "exec", "pkg"][..],
+        &["docker", "run", "alpine"][..],
+        &["uv", "run", "python", "scripts/x.py"][..],
+    ] {
+        assert!(validate_command(argv).is_ok(), "{argv:?} must be storable");
+    }
 }
 
 #[test]
-fn payload_flags_and_script_runners_are_forbidden_for_allow_rules() {
+fn payload_flag_allow_rules_are_storable_and_loadable() {
     for argv in [
         &["git", "-c", "core.sshCommand=x", "fetch"][..],
         &["git", "-c", "k=v", "diff"][..],
@@ -174,6 +187,9 @@ fn payload_flags_and_script_runners_are_forbidden_for_allow_rules() {
         &["git", "diff", "--ext-diff"][..],
         &["git", "diff", "--no-index", "a", "b"][..],
         &["git", "branch", "-D", "main"][..],
+        &["git", "branch", "-f", "main", "HEAD"][..],
+        &["git", "branch", "--forc", "main", "HEAD"][..],
+        &["git", "branch", "--delete-merged", "origin/*"][..],
         &["git", "worktree", "remove", "--force", "../w"][..],
         &["git", "--exec-path=/tmp/evil", "foo"][..],
         &["git", "-p", "log"][..],
@@ -184,45 +200,50 @@ fn payload_flags_and_script_runners_are_forbidden_for_allow_rules() {
         &["rg", "-z", "p"][..],
         &["find", ".", "-fls", "out"][..],
         &["sed", "-i", "s/a/b/", "f"][..],
-        &["npm", "test"][..],
         &["npm", "test", "foo"][..],
         &["pnpm", "start", "x"][..],
         &["yarn", "exec", "foo"][..],
-        &["cargo", "run", "--bin", "x"][..],
         &["bun", "run", "test"][..],
         &["deno", "run", "scripts/run.ts"][..],
+        &["deno", "eval", "code"][..],
         &["uv", "run", "python", "scripts/x.py"][..],
-        &["rtk", "npm", "test"][..],
+        &["docker", "run", "alpine"][..],
         &["/opt/homebrew/bin/rtk", "git", "diff", "--output=/tmp/x"][..],
-    ] {
-        let error = validate_command(argv).expect_err("a forbidden payload flag or runner");
-        assert!(
-            matches!(&error, RuleValidationError::Forbidden { field, .. } if field == "argv"),
-            "{argv:?}: {error:?}"
-        );
-    }
-
-    for argv in [
-        &["git", "status"][..],
-        &["git", "rev-parse", "HEAD"][..],
-        &["git", "diff"][..],
-        &["git", "branch"][..],
-        &["git", "diff", "-c"][..],
-        &["git", "commit", "-c", "HEAD"][..],
-        &["git", "-C", "repo", "status"][..],
-        &["rg", "-c", "pattern"][..],
-        &["rg", "pattern"][..],
-        &["sort", "-c", "file"][..],
-        &["cargo", "test"][..],
-        &["tree", "src"][..],
-        &["npm", "install"][..],
-        &["pytest", "tests/a.py"][..],
-        &["python3", "scripts/x.py"][..],
-        &["rtk", "grep", "-rn", "x", "."][..],
     ] {
         assert!(
             validate_command(argv).is_ok(),
             "{argv:?} must stay storable"
+        );
+        assert!(
+            loaded_rule_rejection(&command_rule(PermissionEffect::Allow, argv)).is_none(),
+            "{argv:?} must stay loadable"
+        );
+    }
+
+    for argv in [
+        &["npm", "test"][..],
+        &["npm", "run"][..],
+        &["npm", "run", "--silent"][..],
+        &["pnpm", "start"][..],
+        &["bun", "test"][..],
+        &["bun", "run"][..],
+        &["cargo", "run"][..],
+        &["cargo", "run", "--bin", "x"][..],
+        &["deno", "run"][..],
+        &["deno", "eval"][..],
+        &["deno", "test"][..],
+        &["uv", "run"][..],
+        &["uv", "run", "--with", "pkg", "python"][..],
+        &["npm", "run", "--if-present", "x"][..],
+        &["rtk", "npm", "test"][..],
+    ] {
+        assert!(
+            validate_command(argv).is_err(),
+            "{argv:?} must stay refused"
+        );
+        assert!(
+            loaded_rule_rejection(&command_rule(PermissionEffect::Allow, argv)).is_some(),
+            "{argv:?} must stay dropped"
         );
     }
 }
@@ -252,32 +273,44 @@ fn deny_and_ask_rules_may_carry_payload_flags_and_script_runners() {
 }
 
 #[test]
-fn loaded_legacy_allow_rules_with_payload_flags_are_dropped() {
+fn loaded_payload_flag_and_named_script_rules_are_kept() {
     for argv in [
-        &["npm", "test"][..],
         &["npm", "run", "build"][..],
-        &["cargo", "run", "--bin", "x"][..],
         &["git", "-c", "core.sshCommand=x", "fetch"][..],
         &["git", "diff", "--output=/tmp/x"][..],
         &["git", "branch", "-D", "x"][..],
-    ] {
-        assert!(
-            loaded_rule_rejection(&command_rule(PermissionEffect::Allow, argv)).is_some(),
-            "{argv:?} must be dropped"
-        );
-    }
-
-    for argv in [
         &["git", "status"][..],
         &["cargo", "test"][..],
         &["rg", "pattern"][..],
         &["git", "diff", "-c"][..],
         &["git", "branch", "-a"][..],
         &["npm", "install"][..],
+        &["tree", "-o", "out.txt"][..],
+        &["npm", "test", "foo"][..],
+        &["bun", "run", "test"][..],
+        &["git", "branch", "--delete-merged", "origin/*"][..],
     ] {
         assert!(
             loaded_rule_rejection(&command_rule(PermissionEffect::Allow, argv)).is_none(),
             "{argv:?} must load"
+        );
+    }
+
+    for argv in [
+        &["npm", "test"][..],
+        &["npm", "run"][..],
+        &["cargo", "run", "--bin", "x"][..],
+        &["cargo", "run"][..],
+        &["bun", "test"][..],
+        &["deno", "eval"][..],
+        &["deno", "run"][..],
+        &["uv", "run"][..],
+        &["git"][..],
+        &["rtk"][..],
+    ] {
+        assert!(
+            loaded_rule_rejection(&command_rule(PermissionEffect::Allow, argv)).is_some(),
+            "{argv:?} must be dropped"
         );
     }
 }
@@ -798,7 +831,7 @@ fn loaded_legacy_rules_are_dropped_but_not_fatal() {
             PermissionEffect::Allow,
             &["npm", "run", "build"]
         ))
-        .is_some()
+        .is_none()
     );
 }
 
@@ -1031,27 +1064,54 @@ fn new_runners_cannot_create_broad_allow_rules() {
         "test".into()
     ]));
 
-    assert_eq!(suggest(&["bun", "run", "test"]), None);
+    assert_eq!(
+        suggest(&["bun", "run", "test"]),
+        Some(vec!["bun".to_owned(), "run".to_owned(), "test".to_owned()])
+    );
+    assert!(validate_command(&["bun", "run", "test"]).is_ok());
     assert_eq!(suggest(&["uv", "run", "--with", "pkg", "python"]), None);
 }
 
 #[test]
-fn package_script_prefixes_have_no_suggestion() {
+fn named_package_script_prefixes_are_suggested_and_bare_or_flag_first_are_not() {
     for argv in [
         &["npm", "test"][..],
+        &["npm", "run"][..],
+        &["npm", "run", "--silent"][..],
+        &["npm", "run", "--if-present", "x"][..],
+        &["npm", "restart"][..],
+        &["npm", "stop"][..],
+        &["pnpm", "start"][..],
+        &["bun", "test"][..],
+        &["bun", "run"][..],
+        &["cargo", "run"][..],
+        &["cargo", "run", "--bin", "x"][..],
+        &["deno", "run"][..],
+        &["deno", "eval"][..],
+        &["deno", "test"][..],
+        &["uv", "run"][..],
+        &["uv", "run", "--with", "pkg", "python"][..],
+    ] {
+        assert_eq!(suggest(argv), None, "{argv:?}");
+    }
+
+    for argv in [
+        &["npm", "run", "build"][..],
         &["npm", "test", "foo"][..],
         &["pnpm", "start", "x"][..],
         &["yarn", "exec", "foo"][..],
         &["yarn", "dlx", "pkg"][..],
-        &["npm", "restart"][..],
-        &["npm", "stop"][..],
-        &["npm", "run", "build"][..],
-        &["cargo", "run", "--bin", "x"][..],
         &["bun", "run", "test"][..],
-        &["deno", "run", "scripts/run.ts"][..],
+        &["deno", "run", "scripts/x.py"][..],
+        &["deno", "eval", "code"][..],
         &["uv", "run", "python", "scripts/x.py"][..],
+        &["npm", "exec", "pkg"][..],
+        &["npm", "x", "pkg"][..],
+        &["pnpm", "dlx", "pkg"][..],
+        &["docker", "run", "alpine"][..],
     ] {
-        assert_eq!(suggest(argv), None, "{argv:?}");
+        let expected: Vec<String> = argv.iter().map(|token| (*token).to_owned()).collect();
+        assert_eq!(suggest(argv), Some(expected), "{argv:?}");
     }
 
     assert_eq!(

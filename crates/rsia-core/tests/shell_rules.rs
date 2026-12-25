@@ -641,46 +641,22 @@ fn read_only_commands_refuse_execution_and_output_side_effects() {
             "shell.risk.destructive",
         ),
         (
-            "tree",
-            &["-o", "out.txt", "src"],
-            RiskKind::Destructive,
-            "shell.risk.destructive",
-        ),
-        (
-            "tree",
-            &["-oout.txt", "src"],
-            RiskKind::Destructive,
-            "shell.risk.destructive",
-        ),
-        (
-            "tree",
-            &["--output", "out.txt", "src"],
-            RiskKind::Destructive,
-            "shell.risk.destructive",
-        ),
-        (
-            "tree",
-            &["--output=out.txt", "src"],
-            RiskKind::Destructive,
-            "shell.risk.destructive",
-        ),
-        (
             "git",
             &["-c", "core.pager=helper", "status"],
-            RiskKind::Unknown,
-            "shell.risk.unknown",
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
         ),
         (
             "git",
             &["--no-pager", "-c", "diff.external=helper", "diff"],
-            RiskKind::Unknown,
-            "shell.risk.unknown",
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
         ),
         (
             "git",
             &["-c", "diff.external=helper", "log"],
-            RiskKind::Unknown,
-            "shell.risk.unknown",
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
         ),
     ];
 
@@ -698,6 +674,7 @@ fn read_only_commands_refuse_execution_and_output_side_effects() {
 
     for (program, args) in [
         ("tree", vec!["src"]),
+        ("tree", vec!["-o", "out.txt", "src"]),
         ("find", vec!["."]),
         ("rg", vec!["pattern", "src"]),
         ("sort", vec!["input"]),
@@ -738,20 +715,20 @@ fn payload_flag_risk_matrix_covers_git_and_read_only_shapes() {
         (
             "git",
             &["-c", "core.pager=helper", "status"],
-            RiskKind::Unknown,
-            "shell.risk.unknown",
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
         ),
         (
             "git",
             &["--config-env=core.pager=ENV", "log"],
-            RiskKind::Unknown,
-            "shell.risk.unknown",
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
         ),
         (
             "git",
             &["--config-env", "core.pager=ENV", "log"],
-            RiskKind::Unknown,
-            "shell.risk.unknown",
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
         ),
         (
             "git",
@@ -828,8 +805,8 @@ fn payload_flag_risk_matrix_covers_git_and_read_only_shapes() {
         (
             "git",
             &["diff", "--no-index", "a", "b"],
-            RiskKind::Unknown,
-            "shell.risk.unknown",
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
         ),
         (
             "git",
@@ -840,6 +817,114 @@ fn payload_flag_risk_matrix_covers_git_and_read_only_shapes() {
         (
             "git",
             &["branch", "-c", "old", "new"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["branch", "-f", "main", "HEAD"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["branch", "-u", "origin/main"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["branch", "-uorigin/main"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["branch", "-df", "main"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["branch", "--force", "main", "HEAD"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["branch", "--set-upstream-to=origin/main"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["branch", "--unset-upstream"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["branch", "--edit-description"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["branch", "--delete-merged", "origin/*"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["branch", "--forc", "main", "HEAD"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["branch", "--edit-desc"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["branch", "--unset-up"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["branch", "--set-upstream-t=origin/main"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["branch", "--mov", "a", "b"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["branch", "--cop", "a", "b"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["branch", "--delete-m", "origin/*"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["branch", "--co", "a", "b"],
+            RiskKind::Destructive,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["branch", "--del", "origin/*"],
             RiskKind::Destructive,
             "shell.risk.destructive",
         ),
@@ -932,24 +1017,6 @@ fn payload_flag_risk_matrix_covers_git_and_read_only_shapes() {
             &["--in-place", "s/a/b/", "f"],
             RiskKind::Destructive,
             "shell.risk.in_place_edit",
-        ),
-        (
-            "tree",
-            &["-o", "out.txt", "src"],
-            RiskKind::Destructive,
-            "shell.risk.destructive",
-        ),
-        (
-            "tree",
-            &["-oout.txt", "src"],
-            RiskKind::Destructive,
-            "shell.risk.destructive",
-        ),
-        (
-            "tree",
-            &["--output=out.txt", "src"],
-            RiskKind::Destructive,
-            "shell.risk.destructive",
         ),
     ];
 
@@ -1284,6 +1351,48 @@ fn bun_run_requires_explicit_local_path_syntax() {
     check(&["bun", "run", "missing-script"], false);
 }
 
+#[test]
+fn git_branch_listing_shapes_stay_safe() {
+    for args in [
+        vec!["branch", "-a"],
+        vec!["branch", "--list"],
+        vec!["branch", "--all"],
+        vec!["branch", "--verbose"],
+        vec!["branch", "--format=%(refname)"],
+        vec!["branch", "--color=always"],
+        vec!["branch", "--no-color"],
+        vec!["branch", "--show-current"],
+        vec!["branch", "--contains", "HEAD"],
+        vec!["branch", "--merged"],
+        vec!["branch", "--track", "origin/main"],
+    ] {
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        let (level, findings) = classify_program("git", &args);
+        assert_eq!(level, RiskLevel::Safe, "git {args:?}");
+        assert!(
+            findings.iter().any(|f| f.rule_id == "shell.risk.read_only"),
+            "git {args:?}: {findings:?}"
+        );
+        assert!(payload_flag_risk("git", &args).is_none(), "git {args:?}");
+    }
+}
+
+#[test]
+fn tree_output_is_not_a_program_level_finding() {
+    let args: Vec<String> = ["-o", "out.txt", "src"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let (level, findings) = classify_program("tree", &args);
+    assert_eq!(level, RiskLevel::Safe, "tree {args:?}");
+    assert!(
+        findings.iter().any(|f| f.rule_id == "shell.risk.read_only"),
+        "tree {args:?}: {findings:?}"
+    );
+    assert!(payload_flag_risk("tree", &args).is_none());
+}
+
+#[test]
 fn tree_output_paths_are_writes() {
     for args in [
         vec!["-o", "out.txt", "src"],

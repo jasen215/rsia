@@ -321,18 +321,23 @@ fn config_env_abbreviations_and_later_dash_c_are_not_overrides() {
 }
 
 #[test]
-fn other_git_config_overrides_are_confirm_unknown() {
+fn other_git_config_overrides_are_confirm_exec_vehicle() {
     let fixture = fixture();
     for command in [
         "git -c core.pager=cat status",
         "git --config-env=core.pager=VAR status",
     ] {
-        let verdict = assert_graded_as(command, &fixture, RiskLevel::Confirm, "shell.risk.unknown");
+        let verdict = assert_graded_as(
+            command,
+            &fixture,
+            RiskLevel::Confirm,
+            "shell.risk.exec_vehicle",
+        );
         assert!(
             verdict
                 .findings
                 .iter()
-                .any(|finding| finding.kind == RiskKind::Unknown),
+                .any(|finding| finding.kind == RiskKind::ExecVehicle),
             "{command}: {verdict:?}"
         );
     }

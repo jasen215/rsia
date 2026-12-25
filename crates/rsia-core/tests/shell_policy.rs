@@ -2374,7 +2374,22 @@ fn payload_flag_verdicts_survive_the_policy_layer() {
             &["git", "branch", "-D", "main"],
             &["shell.risk.destructive"],
         ),
-        (&["tree", "-o", "out.txt", "."], &["shell.risk.destructive"]),
+        (
+            &["git", "branch", "-f", "main", "HEAD"],
+            &["shell.risk.destructive"],
+        ),
+        (
+            &["git", "branch", "--forc", "main", "HEAD"],
+            &["shell.risk.destructive"],
+        ),
+        (
+            &["git", "branch", "--delete-merged", "origin/*"],
+            &["shell.risk.destructive"],
+        ),
+        (
+            &["git", "branch", "--edit-description"],
+            &["shell.risk.destructive"],
+        ),
         (
             &["rg", "--pre", "sh", "p", "."],
             &["shell.risk.exec_vehicle"],
@@ -2383,11 +2398,15 @@ fn payload_flag_verdicts_survive_the_policy_layer() {
         (&["npm", "test"], &["shell.risk.package"]),
         (
             &["git", "-c", "core.pager=cat", "status"],
-            &["shell.risk.unknown"],
+            &["shell.risk.exec_vehicle"],
         ),
         (
             &["git", "--config-env=core.pager=ENV", "log"],
-            &["shell.risk.unknown"],
+            &["shell.risk.exec_vehicle"],
+        ),
+        (
+            &["git", "diff", "--no-index", "a", "b"],
+            &["shell.risk.exec_vehicle"],
         ),
     ];
     for (argv, rule_ids) in confirmations {
@@ -2409,10 +2428,13 @@ fn payload_flag_verdicts_survive_the_policy_layer() {
     for argv in [
         &["git", "diff"][..],
         &["git", "branch", "-a"][..],
+        &["git", "branch", "--list"][..],
+        &["git", "branch", "--no-color"][..],
         &["git", "diff", "-c"][..],
         &["rg", "-c", "pattern"][..],
         &["sort", "-c", "file"][..],
         &["git", "worktree", "list"][..],
+        &["tree", "."][..],
     ] {
         let verdict = verdict_for_argv(argv, &policy, &cwd);
         assert_eq!(
@@ -2463,4 +2485,53 @@ fn hf_download_paths_do_not_change_its_classification() {
     )
     .expect("a confirm plan");
     assert!(listing.paths.is_empty());
+}
+
+#[test]
+fn write_side_effect_paths_share_the_path_write_verdict() {
+    let (_temp, cwd, _ro, policy) = setup();
+    let commands: &[&[&str]] = &[
+        &["tree", "-o", "out.txt", "."],
+        &["sort", "-o", "out.txt", "in.txt"],
+        &["uniq", "in.txt", "out.txt"],
+    ];
+    for argv in commands.iter().copied() {
+        let verdict = verdict_for_argv(argv, &policy, &cwd);
+        assert_eq!(verdict.level, RiskLevel::Low, "{argv:?}: {verdict:?}");
+        assert!(
+            verdict
+                .rule_ids()
+                .iter()
+                .any(|id| id == "shell.risk.write_target"),
+            "{argv:?} must report the write target: {:?}",
+            verdict.rule_ids()
+        );
+        assert!(
+            !verdict
+                .rule_ids()
+                .iter()
+                .any(|id| id == "shell.risk.destructive"),
+            "{argv:?} must not be a program-level destructive finding: {:?}",
+            verdict.rule_ids()
+        );
+    }
+
+    let mut all = policy.clone();
+    all.write_approval = WriteApproval::All;
+    for argv in commands.iter().copied() {
+        let verdict = verdict_for_argv(argv, &all, &cwd);
+        assert_eq!(
+            verdict.level,
+            RiskLevel::Confirm,
+            "write_approval = all promotes {argv:?}: {verdict:?}"
+        );
+        assert!(
+            verdict
+                .rule_ids()
+                .iter()
+                .any(|id| id == "shell.risk.write_approval_all"),
+            "{argv:?} under write_approval = all must report write_approval_all: {:?}",
+            verdict.rule_ids()
+        );
+    }
 }

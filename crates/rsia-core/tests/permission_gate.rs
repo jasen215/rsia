@@ -1102,12 +1102,12 @@ fn a_stored_allow_rule_does_not_unlock_a_dangerous_payload_flag() {
         pre.requirement
     );
 
-    // A stored `tree` allow still reaches a plain listing.
+    // A stored `git diff` allow does not unlock `--no-index` (step 4).
     let (hook, _temp) = shell_hook();
-    let deps = deps_with_rule(&allow_command(&["tree"])).with_hook(Box::new(hook));
+    let deps = deps_with_rule(&allow_command(&["git", "diff"])).with_hook(Box::new(hook));
     let pre = deps
         .pre_approval(
-            &shell_low_invocation(&["tree", "-o", "out.txt", "."]),
+            &shell_low_invocation(&["git", "diff", "--no-index", "a", "b"]),
             &abort,
         )
         .unwrap();
@@ -1119,17 +1119,74 @@ fn a_stored_allow_rule_does_not_unlock_a_dangerous_payload_flag() {
                 ..
             }
         ),
-        "tree -o writes a file behind a stored `tree` allow: {:?}",
+        "--no-index asks behind a stored `git diff` allow: {:?}",
         pre.requirement
     );
+    assert!(!pre.rule_resolvable);
+
+    // A stored `git -c` allow still reaches a config override through step 4.
+    let (hook, _temp) = shell_hook();
+    let deps = deps_with_rule(&allow_command(&["git", "-c", "core.pager=cat", "status"]))
+        .with_hook(Box::new(hook));
     let pre = deps
-        .pre_approval(&shell_low_invocation(&["tree", "."]), &abort)
+        .pre_approval(
+            &shell_low_invocation(&["git", "-c", "core.pager=cat", "status"]),
+            &abort,
+        )
         .unwrap();
     assert!(
-        matches!(pre.requirement, ApprovalRequirement::NotRequired { .. }),
-        "listing a tree stays allowed: {:?}",
+        matches!(
+            pre.requirement,
+            ApprovalRequirement::Required {
+                rememberable: false,
+                ..
+            }
+        ),
+        "a global config override asks behind its stored allow: {:?}",
         pre.requirement
     );
+    assert!(!pre.rule_resolvable);
+
+    // A stored `git branch` allow still reaches branch mutations through step 4.
+    let (hook, _temp) = shell_hook();
+    let deps = deps_with_rule(&allow_command(&["git", "branch"])).with_hook(Box::new(hook));
+    let pre = deps
+        .pre_approval(
+            &shell_low_invocation(&["git", "branch", "-f", "main", "HEAD"]),
+            &abort,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            pre.requirement,
+            ApprovalRequirement::Required {
+                rememberable: false,
+                ..
+            }
+        ),
+        "branch -f asks behind a stored `git branch` allow: {:?}",
+        pre.requirement
+    );
+    assert!(!pre.rule_resolvable);
+
+    let pre = deps
+        .pre_approval(
+            &shell_low_invocation(&["git", "branch", "--delete-merged", "origin/*"]),
+            &abort,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            pre.requirement,
+            ApprovalRequirement::Required {
+                rememberable: false,
+                ..
+            }
+        ),
+        "branch --delete-merged asks behind a stored `git branch` allow: {:?}",
+        pre.requirement
+    );
+    assert!(!pre.rule_resolvable);
 }
 
 #[test]

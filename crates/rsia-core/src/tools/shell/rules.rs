@@ -165,8 +165,8 @@ pub fn classify_program_at(
 }
 
 /// A dangerous payload flag on an otherwise read-only command: the risk kind,
-/// finding rule id, and classifier reason. Shared by the classifier and rule
-/// validation (spec 302.2 §3.1).
+/// finding rule id, and classifier reason. Shared by the classifier (spec 302.2 §3.1,
+/// 302.3 §3.1).
 #[must_use]
 pub fn payload_flag_risk(
     program: &str,
@@ -226,17 +226,6 @@ pub fn payload_flag_risk(
                 None
             }
         }
-        "tree" => {
-            if has_prefix(args, &["-o", "--output"]) || attached_value(args, &["-o"]).is_some() {
-                Some((
-                    RiskKind::Destructive,
-                    "shell.risk.destructive",
-                    "tree output file write",
-                ))
-            } else {
-                None
-            }
-        }
         _ => None,
     }
 }
@@ -244,8 +233,8 @@ pub fn payload_flag_risk(
 fn git_payload_flag_risk(args: &[String]) -> Option<(RiskKind, &'static str, &'static str)> {
     if super::git_args::config_override_present(args) {
         return Some((
-            RiskKind::Unknown,
-            "shell.risk.unknown",
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
             "git global configuration override",
         ));
     }
@@ -282,20 +271,15 @@ fn git_payload_flag_risk(args: &[String]) -> Option<(RiskKind, &'static str, &'s
             }
             if has_flag(options, &["--no-index"]) {
                 return Some((
-                    RiskKind::Unknown,
-                    "shell.risk.unknown",
-                    "git no-index outside the repository",
+                    RiskKind::ExecVehicle,
+                    "shell.risk.exec_vehicle",
+                    "git diff path outside the repository",
                 ));
             }
             None
         }
         "branch" => {
-            if has_flag(
-                options,
-                &[
-                    "-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy",
-                ],
-            ) {
+            if branch_mutation(options) {
                 Some((
                     RiskKind::Destructive,
                     "shell.risk.destructive",
@@ -321,6 +305,38 @@ fn git_payload_flag_risk(args: &[String]) -> Option<(RiskKind, &'static str, &'s
         }
         _ => None,
     }
+}
+
+/// Mutating `git branch` long options; git accepts unique abbreviations, so a
+/// prefix or an extension of one of these is treated as a mutation too.
+const BRANCH_MUTATION_LONG: &[&str] = &[
+    "--delete",
+    "--delete-merged",
+    "--move",
+    "--copy",
+    "--force",
+    "--set-upstream-to",
+    "--unset-upstream",
+    "--edit-description",
+];
+
+fn branch_mutation(args: &[String]) -> bool {
+    if ['d', 'D', 'm', 'M', 'c', 'C', 'f', 'u']
+        .into_iter()
+        .any(|flag| has_short(args, flag))
+    {
+        return true;
+    }
+    args.iter().any(|arg| {
+        let Some(rest) = arg.strip_prefix("--") else {
+            return false;
+        };
+        let name = format!("--{}", rest.split('=').next().unwrap_or(rest));
+        name.len() > 2
+            && BRANCH_MUTATION_LONG
+                .iter()
+                .any(|known| known.starts_with(name.as_str()) || name.starts_with(*known))
+    })
 }
 
 /// The path arguments a command uses.
