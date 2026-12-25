@@ -278,6 +278,7 @@ fn a_command_prefix_rule_matches_the_hooks_expanded_argv() {
         force_write: false,
         risk_kinds: &[],
         session_grants: &[],
+        workspace_roots: &[],
     };
     assert!(matches!(
         evaluate(&with_command, &snapshot, defaults),

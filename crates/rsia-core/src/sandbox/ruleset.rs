@@ -116,6 +116,9 @@ pub struct RuleSet {
     pub write: Vec<PathBuf>,
     /// Canonical paths masked from both read and write.
     pub deny: Vec<DenyPath>,
+    /// Canonicalized workspace roots; the exemption boundary for sensitive-name
+    /// denies (spec 306 §3.2). Every entry is also in `read`.
+    pub workspace_roots: Vec<PathBuf>,
     /// The sandbox temp root. Each execution gets a private directory below it.
     pub temp_root: PathBuf,
     /// The sandbox mode this ruleset was built for.
@@ -214,6 +217,7 @@ impl RuleSet {
         writable: &EffectiveWritableRoots,
     ) -> Result<Self, ProbeError> {
         let mut read = Vec::new();
+        let mut canonical_workspace_roots = Vec::new();
         let mut expected_workspace = Vec::new();
         let mut expected_extra = Vec::new();
         let mut expected_external = Vec::new();
@@ -221,6 +225,7 @@ impl RuleSet {
         for root in workspace_roots {
             let canonical = canonicalize(&root.path, "sandbox.roots")?;
             read.push(canonical.clone());
+            canonical_workspace_roots.push(canonical.clone());
             if root.mode == RootMode::Rw {
                 expected_workspace.push(canonical);
             }
@@ -286,6 +291,7 @@ impl RuleSet {
             read,
             write,
             deny: build_deny(env, paths),
+            workspace_roots: canonical_workspace_roots,
             temp_root: writable::exec_base(&paths.data_root),
             mode,
             tool,

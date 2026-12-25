@@ -208,6 +208,9 @@ pub struct PermissionFacts<'a> {
     pub risk_kinds: &'a [RiskKind],
     /// The live session grants the approval root holds (spec 142 §3.5).
     pub session_grants: &'a [SessionGrant],
+    /// Canonicalized workspace roots; sensitive names outside every root are
+    /// refused (spec 306 §3.2.2).
+    pub workspace_roots: &'a [PathBuf],
 }
 
 /// The identity of one in-memory session grant (spec 142 §3.5).
@@ -243,4 +246,44 @@ pub struct SessionGrant {
 pub struct PermissionRuleDenied {
     pub rule_id: Option<PermissionRuleId>,
     pub message: String,
+    /// Internal reason marker: the gate maps a sensitive-name refusal to
+    /// `PreExecution`; every `Other` refusal keeps its existing mapping.
+    pub kind: DenialKind,
+}
+
+/// Which boundary a refusal blames (spec 306 §3.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DenialKind {
+    /// Any pre-existing refusal (a `Deny` rule, a read-only root, or an
+    /// external boundary) that keeps its prior mapping.
+    Other,
+    /// The target is outside every workspace root and matches the global
+    /// sensitive-name list (spec 306 §3.2.2).
+    SensitiveNameOutsideWorkspace {
+        matched: String,
+        kind: SensitiveNameKind,
+    },
+}
+
+impl DenialKind {
+    /// The wire `reason` for a sensitive-name denial (spec 306 §2.1.2).
+    pub const SENSITIVE_NAME_REASON: &str = "sensitive_name_outside_workspace";
+}
+
+/// Whether a sensitive-name hit came from the file name or a directory name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SensitiveNameKind {
+    File,
+    Dir,
+}
+
+impl SensitiveNameKind {
+    /// The `details.kind` wire value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Dir => "dir",
+        }
+    }
 }

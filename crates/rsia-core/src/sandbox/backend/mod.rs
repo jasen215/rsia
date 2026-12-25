@@ -1039,6 +1039,7 @@ mod tests {
             read: Vec::new(),
             write: Vec::new(),
             deny: Vec::new(),
+            workspace_roots: Vec::new(),
             temp_root: PathBuf::from("/tmp"),
             mode: SandboxMode::WorkspaceWrite,
             tool: None,

@@ -13,9 +13,10 @@ use rsia_protocol::{PermissionRuleId, SessionId, Timestamp};
 use crate::context::turn_context::TurnContext;
 use crate::domain::WorkspaceRoot;
 use crate::permissions::{
-    ClassifiedPath, EffectiveRoots, ExternalRoot, OneShotRoot, PathClass, PermissionDecision,
-    PermissionDefaults, PermissionFacts, PermissionSnapshot, RiskKind, SessionGrant, evaluate,
-    external_roots, session_grant_roots, suggest_path,
+    ClassifiedPath, DenialKind, EffectiveRoots, ExternalRoot, OneShotRoot, PathClass,
+    PermissionDecision, PermissionDefaults, PermissionFacts, PermissionSnapshot, RiskKind,
+    SessionGrant, evaluate, roots::canonical_workspace_roots, roots::external_roots_against,
+    session_grant_roots, suggest_path,
 };
 use crate::turn::{AbortCause, AbortCell};
 
@@ -277,7 +278,8 @@ impl ToolGate {
             .permissions
             .map(|permissions| permissions.session_grants(inv.policy.approval_root))
             .unwrap_or_default();
-        let mut external = external_roots(&snapshot, deps.workspace_roots);
+        let canonical_workspace = canonical_workspace_roots(deps.workspace_roots);
+        let mut external = external_roots_against(&snapshot, &canonical_workspace);
         merge_external_roots(&mut external, session_grant_roots(&grants));
         let roots = EffectiveRoots {
             workspace: deps.workspace_roots.to_vec(),
@@ -355,16 +357,30 @@ impl ToolGate {
                     force_write,
                     risk_kinds: &risk_kinds,
                     session_grants: &grants,
+                    workspace_roots: &canonical_workspace,
                 };
                 match evaluate(&rule_facts, &snapshot, permissions.defaults()) {
                     PermissionDecision::Deny(denied) => {
-                        return Err(match denied.rule_id {
-                            Some(rule_id) => PolicyError::RuleDenied {
-                                rule_id,
-                                message: denied.message,
-                            },
-                            None => PolicyError::Forbidden {
-                                capability: boundary_capability(inv.spec),
+                        return Err(match denied.kind {
+                            DenialKind::SensitiveNameOutsideWorkspace { matched, kind } => {
+                                PolicyError::pre_execution(
+                                    rsia_protocol::ErrorCode::Forbidden,
+                                    denied.message,
+                                    serde_json::json!({
+                                        "reason": DenialKind::SENSITIVE_NAME_REASON,
+                                        "matched": matched,
+                                        "kind": kind.as_str(),
+                                    }),
+                                )
+                            }
+                            DenialKind::Other => match denied.rule_id {
+                                Some(rule_id) => PolicyError::RuleDenied {
+                                    rule_id,
+                                    message: denied.message,
+                                },
+                                None => PolicyError::Forbidden {
+                                    capability: boundary_capability(inv.spec),
+                                },
                             },
                         }
                         .into_failure());

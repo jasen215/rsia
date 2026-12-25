@@ -5,18 +5,21 @@
 //! own error and approval types, and `FallThrough` means "use 45's existing
 //! composition" unchanged.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use rsia_protocol::{ApprovalPolicy, PermissionRuleId, RootMode};
 
+use crate::tools::fs::secret::{
+    is_public_ca_bundle, is_sensitive_dir_name, is_sensitive_file_name,
+};
 use crate::tools::policy::{Access, ApprovalNeed, ApprovalReason, ApprovalSuggestion};
 
 use super::matcher::{MatchSubject, best_match_iter, is_expired};
 use super::suggest::suggest_path;
 use super::types::{
-    CanonicalTarget, ClassifiedPath, ExternalDefault, PathAccess, PermissionDefaults,
+    CanonicalTarget, ClassifiedPath, DenialKind, ExternalDefault, PathAccess, PermissionDefaults,
     PermissionEffect, PermissionFacts, PermissionMatcher, PermissionRule, PermissionRuleDenied,
-    PermissionSnapshot, RiskKind, WorkspaceWriteDefault,
+    PermissionSnapshot, RiskKind, SensitiveNameKind, WorkspaceWriteDefault,
 };
 
 /// What the rule layer decided for one call.
@@ -55,6 +58,8 @@ pub struct ApprovalAsk {
 
 /// Evaluate the fixed order (spec 45.2 §3.3).
 ///
+/// 0. A sensitive name outside every workspace root is refused before any
+///    rule: no allow rule, grant, or approval may open it (spec 306 §3.2.2).
 /// 1. A matching `Deny` rule wins over everything.
 /// 2. A write into a read-only workspace root is refused: the root mode is a
 ///    hard upper bound no rule can widen.
@@ -72,6 +77,17 @@ pub fn evaluate(
     snapshot: &PermissionSnapshot,
     defaults: PermissionDefaults,
 ) -> PermissionDecision {
+    // 0. The doc order above is the contract; the check ignores the access
+    //    mode and the escalation flag.
+    if let Some(denied) = facts
+        .paths
+        .iter()
+        .filter(|target| !inside_workspace(&target.canonical, facts.workspace_roots))
+        .find_map(|target| sensitive_name_denied(&target.canonical))
+    {
+        return PermissionDecision::Deny(denied);
+    }
+
     let targets: Vec<CanonicalTarget> = facts.paths.iter().map(target_of).collect();
     let subject = MatchSubject {
         tool_id: facts.tool_id,
@@ -90,6 +106,7 @@ pub fn evaluate(
         return PermissionDecision::Deny(PermissionRuleDenied {
             rule_id: Some(rule.id),
             message: format!("denied by permission rule {}", rule.id),
+            kind: DenialKind::Other,
         });
     }
 
@@ -99,6 +116,7 @@ pub fn evaluate(
         return PermissionDecision::Deny(PermissionRuleDenied {
             rule_id: None,
             message: "the target is inside a read-only workspace root".to_owned(),
+            kind: DenialKind::Other,
         });
     }
 
@@ -294,6 +312,7 @@ fn boundary(
                                 "the target is inside a read-only external root; run \
                                  `rsia permissions add --allow-path <dir> --write` to authorize writes"
                                     .to_owned(),
+                            kind: DenialKind::Other,
                         });
                     }
                     // An `Rw` root authorizes the write; a rule already
@@ -310,6 +329,7 @@ fn boundary(
                                     "the target is outside the workspace and no permission rule \
                                      allows it"
                                         .to_owned(),
+                                kind: DenialKind::Other,
                             });
                         }
                     },
@@ -414,4 +434,47 @@ fn covering_root(roots: &[(PathBuf, RootMode)], target: &Path) -> Option<(PathBu
         .filter(|(root, _)| target.starts_with(root))
         .max_by_key(|(root, _)| root.components().count())
         .map(|(root, mode)| (root.clone(), *mode))
+}
+
+/// The refusal for a sensitive name on a canonical target outside the workspace
+/// (spec 306 §3.2.2), or `None` when the path carries no sensitive name.
+#[must_use]
+pub(crate) fn sensitive_name_denied(path: &Path) -> Option<PermissionRuleDenied> {
+    let (matched, kind) = sensitive_name_hit(path)?;
+    let message = match kind {
+        SensitiveNameKind::File => format!(
+            "the target is outside the workspace and matches the sensitive file name `{matched}`"
+        ),
+        SensitiveNameKind::Dir => format!(
+            "the target is outside the workspace and is under the sensitive directory `{matched}`"
+        ),
+    };
+    Some(PermissionRuleDenied {
+        rule_id: None,
+        message,
+        kind: DenialKind::SensitiveNameOutsideWorkspace { matched, kind },
+    })
+}
+
+/// The first sensitive name on `path`: its final component as a file name, or
+/// any component as a directory name.
+fn sensitive_name_hit(path: &Path) -> Option<(String, SensitiveNameKind)> {
+    if let Some(name) = path.file_name().and_then(|name| name.to_str())
+        && is_sensitive_file_name(name)
+        && !is_public_ca_bundle(path)
+    {
+        return Some((name.to_owned(), SensitiveNameKind::File));
+    }
+    path.components().find_map(|component| {
+        let Component::Normal(part) = component else {
+            return None;
+        };
+        let name = part.to_str()?;
+        is_sensitive_dir_name(name).then(|| (name.to_owned(), SensitiveNameKind::Dir))
+    })
+}
+
+/// Whether `path` is inside at least one canonical workspace root.
+fn inside_workspace(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| path.starts_with(root))
 }

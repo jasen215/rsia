@@ -1131,3 +1131,126 @@ fn a_stored_allow_rule_does_not_unlock_a_dangerous_payload_flag() {
         pre.requirement
     );
 }
+
+#[test]
+fn a_sensitive_file_outside_the_workspace_is_forbidden_without_an_approval() {
+    let env_file = world().outside.join(".env");
+    ensure_file(&env_file);
+    let deps = base_deps();
+    let abort = AbortCell::new();
+    let inv = fs_invocation(
+        "fs.read",
+        vec![Capability::FsRead],
+        vec![Capability::FsRead],
+        write_args(&env_file),
+    );
+    let failure = deps.pre_approval(&inv, &abort).unwrap_err();
+    assert_eq!(failure.code, ErrorCode::Forbidden);
+    assert!(failure.message.contains(".env"), "{}", failure.message);
+    assert_eq!(
+        failure.details["reason"],
+        "sensitive_name_outside_workspace"
+    );
+    assert_eq!(failure.details["matched"], ".env");
+    assert_eq!(failure.details["kind"], "file");
+    assert_eq!(deps.broker.pending_count(session()), 0);
+    assert!(deps.observer.requested_facts().is_empty());
+}
+
+#[test]
+fn a_sensitive_directory_outside_the_workspace_reports_dir_kind() {
+    let key = world().outside.join(".ssh/authorized_keys");
+    ensure_file(&key);
+    let deps = base_deps();
+    let abort = AbortCell::new();
+    let inv = fs_invocation(
+        "fs.read",
+        vec![Capability::FsRead],
+        vec![Capability::FsRead],
+        write_args(&key),
+    );
+    let failure = deps.pre_approval(&inv, &abort).unwrap_err();
+    assert_eq!(failure.code, ErrorCode::Forbidden);
+    assert_eq!(failure.details["matched"], ".ssh");
+    assert_eq!(failure.details["kind"], "dir");
+}
+
+#[test]
+fn an_allow_rule_and_a_session_grant_cannot_open_a_sensitive_name_outside() {
+    let env_file = world().outside.join(".env");
+    ensure_file(&env_file);
+    let deps = deps_with_rule(&allow_path(&world().outside, PathAccess::Write));
+    let abort = AbortCell::new();
+    let inv = fs_invocation(
+        "fs.read",
+        vec![Capability::FsRead],
+        vec![Capability::FsRead],
+        write_args(&env_file),
+    );
+    assert_eq!(
+        deps.pre_approval(&inv, &abort).unwrap_err().code,
+        ErrorCode::Forbidden
+    );
+
+    let grant = session_path_grant(session(), &world().outside, PathAccess::Read);
+    let permissions = FixedPermissions::from_defaults(default_defaults()).with_grants(vec![grant]);
+    let deps = base_deps()
+        .with_permissions(Box::new(permissions))
+        .with_deny_set(PathDenySet::from_environment(
+            &world().data,
+            Some(&world().home),
+        ));
+    assert_eq!(
+        deps.pre_approval(&inv, &abort).unwrap_err().code,
+        ErrorCode::Forbidden
+    );
+}
+
+#[test]
+fn a_sensitive_name_inside_the_workspace_keeps_today_behaviour() {
+    let env_file = world().work.join(".env");
+    ensure_file(&env_file);
+    let deps = base_deps();
+    let abort = AbortCell::new();
+    let read = fs_invocation(
+        "fs.read",
+        vec![Capability::FsRead],
+        vec![Capability::FsRead],
+        write_args(&env_file),
+    );
+    let pre = deps.pre_approval(&read, &abort).unwrap();
+    assert!(matches!(
+        pre.requirement,
+        ApprovalRequirement::NotRequired { .. }
+    ));
+    let write = fs_invocation(
+        "fs.write",
+        vec![Capability::FsWrite],
+        vec![Capability::FsRead, Capability::FsWrite],
+        write_args(&env_file),
+    );
+    let pre = deps.pre_approval(&write, &abort).unwrap();
+    assert!(matches!(
+        pre.requirement,
+        ApprovalRequirement::NotRequired { .. }
+    ));
+}
+
+#[test]
+fn an_ordinary_external_file_still_asks_or_allows_as_before() {
+    let notes = world().outside.join("notes.txt");
+    ensure_file(&notes);
+    let deps = base_deps();
+    let abort = AbortCell::new();
+    let inv = fs_invocation(
+        "fs.read",
+        vec![Capability::FsRead],
+        vec![Capability::FsRead],
+        write_args(&notes),
+    );
+    let pre = deps.pre_approval(&inv, &abort).unwrap();
+    assert!(matches!(
+        pre.requirement,
+        ApprovalRequirement::Required { .. }
+    ));
+}

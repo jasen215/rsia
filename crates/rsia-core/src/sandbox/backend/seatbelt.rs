@@ -23,6 +23,7 @@ use crate::sandbox::ruleset::{
 use crate::sandbox::{
     BackendCapabilities, DenyKind, NetworkEgress, NetworkOutbound, RuleSet, ScratchTmp,
 };
+use crate::tools::fs::secret::sensitive_name_patterns;
 
 /// The non-file permissions every profile grants.
 ///
@@ -179,6 +180,7 @@ pub fn profile(
         },
     );
     private_execution_write_rules(&mut out, Path::new(sandbox_tmp));
+    emit_sensitive_name_guard(&mut out, ruleset);
     emit_denies(&mut out, ruleset);
     out
 }
@@ -263,11 +265,7 @@ fn profile_body(ruleset: &RuleSet, sandbox_tmp: &str, policy: &ProfilePolicy<'_>
     // `Ro` child, making it writable.
     let roots = mount_roots(ruleset);
     for root in shallowest_first(&roots) {
-        if ruleset.is_writable(root, &ruleset.write) {
-            allow_pair(&mut out, "allow file-read* file-write*", root, &mut allowed);
-        } else {
-            allow_pair(&mut out, "allow file-read*", root, &mut allowed);
-        }
+        allow_pair(&mut out, root_permission(ruleset, root), root, &mut allowed);
     }
 
     // A read root that is itself a symlink gets a literal rule in addition to
@@ -398,6 +396,51 @@ fn emit_denies(out: &mut String, ruleset: &RuleSet) {
     }
 }
 
+/// The sensitive-name deny followed by the workspace reopen (spec 306 §3.2.3).
+///
+/// The order is the contract: the deny overrides every earlier mount allow,
+/// then the workspace reopen restores the workspace roots, and the hardline
+/// or protected denies emitted after this helper still win.
+fn emit_sensitive_name_guard(out: &mut String, ruleset: &RuleSet) {
+    emit_sensitive_name_denies(out);
+    emit_workspace_reopen(out, ruleset);
+}
+
+/// The global sensitive-name deny (spec 306 §3.2.3).
+///
+/// Both regexes are generated from the same tables as the rule-layer
+/// predicates. The example exemption is a `require-not` on the file rule only:
+/// a path under a sensitive directory still matches the directory rule.
+fn emit_sensitive_name_denies(out: &mut String) {
+    let patterns = sensitive_name_patterns();
+    push_line(
+        out,
+        &format!(
+            "(deny file-read* file-write* (require-all (regex \"{}\") (require-not (regex \"{}\")) (require-not (regex \"{}\"))))",
+            quoted_str(&patterns.file),
+            quoted_str(&patterns.example),
+            quoted_str(&patterns.public_ca),
+        ),
+    );
+    push_line(
+        out,
+        &format!(
+            "(deny file-read* file-write* (regex \"{}\"))",
+            quoted_str(&patterns.dir),
+        ),
+    );
+}
+
+/// Re-open the workspace roots after the sensitive-name deny (spec 306 §3.2.3).
+///
+/// A read-only root gets reads only; a writable root gets reads and writes, or
+/// a workspace `.env` write would be refused by the deny above.
+fn emit_workspace_reopen(out: &mut String, ruleset: &RuleSet) {
+    for root in shallowest_first(&ruleset.workspace_roots) {
+        push_allow(out, root_permission(ruleset, root), root);
+    }
+}
+
 pub(super) fn write_protected_profile(
     exec_dir: &Path,
     ruleset: &RuleSet,
@@ -406,6 +449,7 @@ pub(super) fn write_protected_profile(
     plan: &ProtectedWritePlan,
 ) -> std::io::Result<PathBuf> {
     let mut out = profile_body(ruleset, scratch, policy);
+    emit_sensitive_name_guard(&mut out, ruleset);
     project_protected_write_rules(&mut out, ruleset, plan, None).map_err(std::io::Error::other)?;
     let execution_dir = private_execution_write_rules(&mut out, Path::new(scratch));
     project_protected_write_rules(&mut out, ruleset, plan, Some(&execution_dir))
@@ -559,14 +603,23 @@ fn push_allow(out: &mut String, permission: &str, path: &Path) {
     );
 }
 
+/// The SBPL allow permission for one root: writable roots get both grants,
+/// read-only roots get reads only.
+fn root_permission(ruleset: &RuleSet, root: &Path) -> &'static str {
+    if ruleset.is_writable(root, &ruleset.write) {
+        "allow file-read* file-write*"
+    } else {
+        "allow file-read*"
+    }
+}
+
 /// Canonicalize a path, falling back to the original when it does not exist.
 fn realpath(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Escape a path for an SBPL string literal.
-fn quoted(path: &Path) -> String {
-    let text = path.to_string_lossy();
+/// Escape a text literal for an SBPL string literal.
+fn quoted_str(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
         if character == '"' || character == '\\' {
@@ -575,6 +628,11 @@ fn quoted(path: &Path) -> String {
         escaped.push(character);
     }
     escaped
+}
+
+/// Escape a path for an SBPL string literal.
+fn quoted(path: &Path) -> String {
+    quoted_str(&path.to_string_lossy())
 }
 
 /// Append one profile line.
@@ -591,7 +649,9 @@ mod tests {
     use super::{
         PROFILE_FILE, ProfilePolicy, ProtectedWritePlan, write_profile, write_protected_profile,
     };
+    use crate::permissions::resolve::sensitive_name_denied;
     use crate::sandbox::{DenyKind, DenyPath, RuleSet, ScratchTmp};
+    use crate::tools::fs::secret::sensitive_name_patterns;
     use rsia_protocol::{SandboxMode, ToolCallId};
 
     fn ruleset() -> RuleSet {
@@ -599,6 +659,7 @@ mod tests {
             read: Vec::new(),
             write: Vec::new(),
             deny: Vec::new(),
+            workspace_roots: Vec::new(),
             temp_root: std::path::PathBuf::from("/tmp"),
             mode: SandboxMode::WorkspaceWrite,
             tool: None,
@@ -625,6 +686,7 @@ mod tests {
             read: vec![root.path().to_path_buf()],
             write: Vec::new(),
             deny: Vec::new(),
+            workspace_roots: Vec::new(),
             temp_root: root.path().join("tmp"),
             mode: SandboxMode::ReadOnly,
             tool: None,
@@ -1207,5 +1269,173 @@ mod tests {
             )),
             "private temp must not widen the protected parent"
         );
+    }
+
+    fn profile_with_workspaces(ro: &Path, rw: &Path) -> String {
+        let mut set = ruleset();
+        set.mode = SandboxMode::WorkspaceWrite;
+        set.read = vec![ro.to_path_buf(), rw.to_path_buf()];
+        set.write = vec![rw.to_path_buf()];
+        set.workspace_roots = vec![ro.to_path_buf(), rw.to_path_buf()];
+        set.deny.push(DenyPath {
+            path: PathBuf::from("/home/u/.ssh"),
+            kind: DenyKind::Dir,
+        });
+        super::profile(
+            &set,
+            "/tmp/rsia-exec",
+            crate::sandbox::NetworkEgress::Deny,
+            None,
+            false,
+            ScratchTmp::Deny,
+        )
+    }
+
+    #[test]
+    fn sensitive_denies_precede_the_workspace_carveout_and_the_hardline_denies() {
+        let root = tempfile::tempdir().unwrap();
+        let ro = std::fs::canonicalize(root.path()).unwrap().join("ro");
+        let rw = root.path().join("rw");
+        std::fs::create_dir_all(&ro).unwrap();
+        std::fs::create_dir_all(&rw).unwrap();
+        let rw = std::fs::canonicalize(&rw).unwrap();
+        let profile = profile_with_workspaces(&ro, &rw);
+        let sensitive = profile
+            .find("(deny file-read* file-write* (require-all (regex ")
+            .expect("the file-name deny");
+        let dir_deny = profile
+            .find("(deny file-read* file-write* (regex ")
+            .expect("the directory deny");
+        // `profile_body` already emits a mount allow for each root, so the
+        // carveout emitted after the sensitive deny is the last occurrence.
+        let ro_carveout = profile
+            .rfind(&format!(
+                "(allow file-read* (subpath \"{}\"))",
+                super::quoted(&ro)
+            ))
+            .expect("the read-only carveout");
+        let rw_carveout = profile
+            .rfind(&format!(
+                "(allow file-read* file-write* (subpath \"{}\"))",
+                super::quoted(&rw)
+            ))
+            .expect("the writable carveout");
+        let hardline = profile
+            .rfind("(deny file-read* file-write* (subpath \"/home/u/.ssh\"))")
+            .expect("the hardline credentials deny");
+        assert!(sensitive < dir_deny, "{profile}");
+        assert!(dir_deny < ro_carveout, "{profile}");
+        assert!(dir_deny < rw_carveout, "{profile}");
+        assert!(ro_carveout < hardline, "{profile}");
+        assert!(rw_carveout < hardline, "{profile}");
+        assert!(
+            !profile.contains(&format!(
+                "(allow file-read* file-write* (subpath \"{}\"))",
+                super::quoted(&ro)
+            )),
+            "a read-only root must not get a write carveout: {profile}"
+        );
+    }
+
+    #[test]
+    fn the_emitted_regexes_match_exactly_the_predicates() {
+        let patterns = sensitive_name_patterns();
+        let file = regex::Regex::new(&patterns.file).unwrap();
+        let dir = regex::Regex::new(&patterns.dir).unwrap();
+        let example = regex::Regex::new(&patterns.example).unwrap();
+        let public_ca = regex::Regex::new(&patterns.public_ca).unwrap();
+        for path in [
+            "/repo/org/.env",
+            "/repo/org/.env.local",
+            "/repo/org/prod.env",
+            "/repo/org/tls/server.pem",
+            "/repo/org/tls/server.key",
+            "/repo/org/store.p12",
+            "/repo/org/store.pfx",
+            "/repo/org/app.keystore",
+            "/repo/org/id_rsa",
+            "/repo/org/id_ed25519",
+            "/repo/org/credentials",
+            "/repo/org/credentials.json",
+            "/repo/org/service-account.json",
+            "/repo/org/service-account-prod.json",
+            "/repo/org/.netrc",
+            "/repo/org/.npmrc",
+            "/repo/org/.pypirc",
+            "/repo/org/.git-credentials",
+            "/repo/org/.ssh/authorized_keys",
+            "/repo/org/.aws/credentials",
+            "/repo/org/.gnupg/secring.gpg",
+            "/repo/org/.kube/config",
+            "/repo/org/.docker/config.json",
+            "/repo/org/.ENV",
+            "/repo/org/.SSH/authorized_keys",
+            "/repo/org/.env.example",
+            "/repo/org/.env.sample",
+            "/repo/org/.env.template",
+            "/repo/org/.env.dist",
+            "/repo/org/.env.local.example",
+            "/repo/org/prod.env.example",
+            "/repo/org/service.key.example",
+            "/repo/org/notes.txt",
+            "/repo/org/config.toml",
+            "/repo/org/aws/credentials.yaml",
+            "/etc/ssl/cert.pem",
+            "/private/etc/ssl/cert.pem",
+            "/etc/ssl/certs/example.pem",
+            "/private/etc/ssl/certs/example.pem",
+        ] {
+            let hit = (file.is_match(path) && !example.is_match(path) && !public_ca.is_match(path))
+                || dir.is_match(path);
+            let expected = sensitive_name_denied(Path::new(path)).is_some();
+            assert_eq!(hit, expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_protected_write_deny_follows_the_workspace_carveout() {
+        use rsia_extension::{ProtectedEntry, ProtectedKind, ProtectedWritePlan};
+
+        let root = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(root.path()).unwrap();
+        let agents = ws.join("AGENTS.md");
+        std::fs::write(&agents, "rules\n").unwrap();
+        let mut set = ruleset();
+        set.read = vec![ws.clone()];
+        set.write = vec![ws.clone()];
+        set.workspace_roots = vec![ws.clone()];
+        let plan = ProtectedWritePlan::new(
+            1,
+            "roots",
+            "protected",
+            ToolCallId::new().to_string(),
+            vec![ProtectedEntry {
+                path: agents.to_string_lossy().into_owned(),
+                kind: ProtectedKind::File,
+            }],
+            Vec::new(),
+        );
+        let policy = ProfilePolicy {
+            egress: crate::sandbox::NetworkEgress::Deny,
+            proxy: None,
+            allow_local_bind: false,
+            scratch: ScratchTmp::Deny,
+        };
+        let path =
+            write_protected_profile(&ws, &set, ws.to_str().unwrap(), &policy, &plan).unwrap();
+        let profile = std::fs::read_to_string(path).unwrap();
+        let carveout = profile
+            .find(&format!(
+                "(allow file-read* file-write* (subpath \"{}\"))",
+                super::quoted(&ws)
+            ))
+            .expect("the workspace carveout");
+        let protected = profile
+            .find(&format!(
+                "(deny file-write* (literal \"{}\"))",
+                super::quoted(&agents)
+            ))
+            .expect("the protected write deny");
+        assert!(carveout < protected, "{profile}");
     }
 }
