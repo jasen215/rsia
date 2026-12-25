@@ -5,16 +5,19 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use rsia_core::permissions::{
-    ClassifiedPath, ExternalDefault, PathAccess, PathClass, PermissionDecision, PermissionDefaults,
-    PermissionEffect, PermissionFacts, PermissionMatcher, PermissionRule, PermissionScope,
-    PermissionSnapshot, RiskKind, RuleAuthor, WorkspaceWriteDefault, evaluate,
+    ClassifiedPath, DenialKind, ExternalDefault, PathAccess, PathClass, PermissionDecision,
+    PermissionDefaults, PermissionEffect, PermissionFacts, PermissionMatcher, PermissionRule,
+    PermissionScope, PermissionSnapshot, RiskKind, RuleAuthor, SensitiveNameKind, SessionGrant,
+    SessionGrantKey, WorkspaceWriteDefault, evaluate,
 };
 use rsia_core::tools::policy::{
     Access, ApprovalContext, ApprovalNeed, ApprovalReason, ApprovalRequestMeta, ApprovalSuggestion,
     PathCheck,
 };
 use rsia_extension::ToolId;
-use rsia_protocol::{ApprovalPolicy, PermissionRuleId, RootMode, Timestamp};
+use rsia_protocol::{
+    ApprovalPolicy, PermissionRuleId, RootMode, SessionId, Timestamp, WorkspaceId,
+};
 
 fn root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
@@ -139,6 +142,7 @@ fn facts() -> PermissionFacts<'static> {
         force_write: false,
         risk_kinds: &[],
         session_grants: &[],
+        workspace_roots: &[],
     }
 }
 
@@ -402,4 +406,144 @@ fn exec_vehicle_risk_kinds_skip_allow_rules() {
         evaluate(&facts, &snapshot, defaults()),
         PermissionDecision::Ask(ask) if !ask.rememberable && !ask.rule_resolvable
     ));
+}
+
+fn leaked<T: Clone>(items: &[T]) -> &'static [T] {
+    Box::leak(items.to_vec().into_boxed_slice())
+}
+
+fn external_file(path: &str, access: Access, escalated: bool) -> ClassifiedPath {
+    ClassifiedPath {
+        check: PathCheck {
+            path: logical(path).to_string_lossy().into_owned(),
+            access,
+            escalated,
+        },
+        canonical: ensure_file(&logical(path)),
+        class: PathClass::External,
+    }
+}
+
+fn deny_hit(decision: PermissionDecision) -> (String, SensitiveNameKind) {
+    let PermissionDecision::Deny(denied) = decision else {
+        panic!("expected a sensitive-name denial: {decision:?}");
+    };
+    assert_eq!(denied.rule_id, None);
+    let DenialKind::SensitiveNameOutsideWorkspace { matched, kind } = denied.kind else {
+        panic!("expected a sensitive-name denial: {denied:?}");
+    };
+    assert!(denied.message.contains(&matched), "{}", denied.message);
+    (matched, kind)
+}
+
+#[test]
+fn a_sensitive_file_name_outside_the_workspace_is_denied_before_any_rule() {
+    let ws = ensure_dir(&logical("/ws"));
+    let rules = [allow_path("/outside", PathAccess::Read)];
+    let snapshot = PermissionSnapshot {
+        project: rules.to_vec(),
+        ..PermissionSnapshot::default()
+    };
+    let paths = leak(vec![external_file("/outside/.env", Access::Read, false)]);
+    let facts = PermissionFacts {
+        paths,
+        workspace_roots: leaked(std::slice::from_ref(&ws)),
+        ..facts()
+    };
+    let (matched, kind) = deny_hit(evaluate(&facts, &snapshot, defaults()));
+    assert_eq!(matched, ".env");
+    assert_eq!(kind, SensitiveNameKind::File);
+}
+
+#[test]
+fn a_sensitive_directory_outside_the_workspace_is_denied_by_ancestor() {
+    let ws = ensure_dir(&logical("/ws"));
+    for (path, matched) in [
+        ("/outside/.ssh/authorized_keys", ".ssh"),
+        ("/outside/deploy/.aws/config", ".aws"),
+        ("/outside/.docker/config.json", ".docker"),
+        ("/outside/.kube/config", ".kube"),
+    ] {
+        let paths = leak(vec![external_file(path, Access::Write, true)]);
+        let facts = PermissionFacts {
+            paths,
+            workspace_roots: leaked(std::slice::from_ref(&ws)),
+            ..facts()
+        };
+        let (hit, kind) = deny_hit(evaluate(&facts, &PermissionSnapshot::default(), defaults()));
+        assert_eq!(hit, matched, "{path}");
+        assert_eq!(kind, SensitiveNameKind::Dir, "{path}");
+    }
+}
+
+#[test]
+fn a_sensitive_file_example_outside_the_workspace_is_not_denied() {
+    let ws = ensure_dir(&logical("/ws"));
+    let paths = leak(vec![external_file(
+        "/outside/.env.example",
+        Access::Read,
+        false,
+    )]);
+    let facts = PermissionFacts {
+        paths,
+        workspace_roots: leaked(std::slice::from_ref(&ws)),
+        ..facts()
+    };
+    let decision = evaluate(&facts, &PermissionSnapshot::default(), defaults());
+    assert!(
+        !matches!(decision, PermissionDecision::Deny(_)),
+        "{decision:?}"
+    );
+}
+
+#[test]
+fn a_sensitive_name_inside_a_workspace_root_is_not_denied() {
+    let ws = ensure_dir(&logical("/ws"));
+    for access in [Access::Read, Access::Write] {
+        let paths = leak(vec![ClassifiedPath {
+            check: PathCheck {
+                path: logical("/ws/.env").to_string_lossy().into_owned(),
+                access,
+                escalated: false,
+            },
+            canonical: ensure_file(&logical("/ws/.env")),
+            class: PathClass::Workspace {
+                root: ws.clone(),
+                mode: RootMode::Rw,
+            },
+        }]);
+        let facts = PermissionFacts {
+            paths,
+            workspace_roots: leaked(std::slice::from_ref(&ws)),
+            ..facts()
+        };
+        let decision = evaluate(&facts, &PermissionSnapshot::default(), defaults());
+        assert_eq!(decision, PermissionDecision::Allow, "{access:?}");
+    }
+}
+
+#[test]
+fn a_session_path_grant_cannot_open_a_sensitive_name_outside_the_workspace() {
+    let ws = ensure_dir(&logical("/ws"));
+    let grant = SessionGrant {
+        key: SessionGrantKey {
+            approval_root: SessionId::new(),
+            workspace: WorkspaceId::parse("workspace-a").unwrap(),
+            cwd: logical("/outside"),
+            matcher: PermissionMatcher::Path {
+                path: ensure_dir(&logical("/outside")),
+                access: PathAccess::Read,
+            },
+        },
+        rule_id: PermissionRuleId::new(),
+        created_at: Timestamp::from_millis(1),
+    };
+    let paths = leak(vec![external_file("/outside/.env", Access::Read, false)]);
+    let facts = PermissionFacts {
+        paths,
+        workspace_roots: leaked(std::slice::from_ref(&ws)),
+        session_grants: leaked(&[grant]),
+        ..facts()
+    };
+    deny_hit(evaluate(&facts, &PermissionSnapshot::default(), defaults()));
 }

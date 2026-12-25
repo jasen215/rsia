@@ -98,10 +98,15 @@ pub fn external_roots(
     snapshot: &PermissionSnapshot,
     workspace_roots: &[WorkspaceRoot],
 ) -> Vec<ExternalRoot> {
-    let workspace: Vec<PathBuf> = workspace_roots
-        .iter()
-        .map(|root| canonical_root(&root.path))
-        .collect();
+    let workspace = canonical_workspace_roots(workspace_roots);
+    external_roots_against(snapshot, &workspace)
+}
+
+/// The external roots the `Allow` path rules grant, against canonical roots.
+pub(crate) fn external_roots_against(
+    snapshot: &PermissionSnapshot,
+    canonical_workspace: &[PathBuf],
+) -> Vec<ExternalRoot> {
     let mut roots: Vec<ExternalRoot> = Vec::new();
     for rule in snapshot.user.iter().chain(snapshot.project.iter()) {
         if rule.effect != PermissionEffect::Allow || is_expired(rule) {
@@ -110,7 +115,10 @@ pub fn external_roots(
         let PermissionMatcher::Path { path, access } = &rule.matcher else {
             continue;
         };
-        if workspace.iter().any(|root| path.starts_with(root)) {
+        if canonical_workspace
+            .iter()
+            .any(|root| path.starts_with(root))
+        {
             continue;
         }
         let mode = match access {
@@ -132,6 +140,14 @@ pub fn external_roots(
         }
     }
     roots
+}
+
+/// The canonical path of every workspace root, in declaration order.
+pub(crate) fn canonical_workspace_roots(roots: &[WorkspaceRoot]) -> Vec<PathBuf> {
+    roots
+        .iter()
+        .map(|root| canonical_root(&root.path))
+        .collect()
 }
 
 /// The external roots the live session grants mount (spec 142 §3.5).

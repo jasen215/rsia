@@ -1622,3 +1622,42 @@ fn sandbox_and_path_guard_share_data_deny_entries() {
     );
     assert_eq!(rsia_core::permissions::DATA_DENY_FILES, &["db", "lock"]);
 }
+
+#[test]
+fn workspace_roots_are_recorded_and_stay_inside_read() {
+    let (root, rw, ro, env) = fixture();
+    let roots = vec![
+        WorkspaceRoot {
+            path: rw.clone(),
+            mode: RootMode::Rw,
+            primary: true,
+        },
+        WorkspaceRoot {
+            path: ro.clone(),
+            mode: RootMode::Ro,
+            primary: false,
+        },
+    ];
+    let paths = SandboxPaths {
+        data_root: root.path().join("data"),
+        socket: root.path().join("s.sock"),
+    };
+    let set = RuleSet::build(
+        &SandboxConfig::default(),
+        &roots,
+        SandboxMode::WorkspaceWrite,
+        &paths,
+        &env,
+    )
+    .unwrap();
+    let rw = std::fs::canonicalize(&rw).unwrap();
+    let ro = std::fs::canonicalize(&ro).unwrap();
+    assert_eq!(set.workspace_roots, vec![rw.clone(), ro.clone()]);
+    for workspace in &set.workspace_roots {
+        assert!(
+            set.read.contains(workspace),
+            "workspace root {workspace:?} must be in read"
+        );
+    }
+    assert!(!set.write.contains(&ro));
+}

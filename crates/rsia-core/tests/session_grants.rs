@@ -113,6 +113,7 @@ fn facts_with(
         force_write: false,
         risk_kinds: &[],
         session_grants: grants,
+        workspace_roots: &[],
     }
 }
 
@@ -163,6 +164,53 @@ fn a_session_grant_allows_its_matcher() {
         defaults(),
     );
     assert!(matches!(decision, PermissionDecision::AllowSession(_)));
+}
+
+#[test]
+fn a_path_session_grant_cannot_open_an_outside_sensitive_name() {
+    let grant = SessionGrant {
+        key: SessionGrantKey {
+            approval_root: root(),
+            workspace: WorkspaceId::parse("workspace-a").unwrap(),
+            cwd: cwd(),
+            matcher: PermissionMatcher::Path {
+                path: PathBuf::from("/outside"),
+                access: rsia_core::permissions::PathAccess::Read,
+            },
+        },
+        rule_id: PermissionRuleId::new(),
+        created_at: Timestamp::from_millis(1),
+    };
+    let path: &'static [ClassifiedPath] = Box::leak(
+        vec![ClassifiedPath {
+            check: PathCheck {
+                path: "/outside/.env".to_owned(),
+                access: Access::Read,
+                escalated: true,
+            },
+            canonical: PathBuf::from("/outside/.env"),
+            class: PathClass::External,
+        }]
+        .into_boxed_slice(),
+    );
+    let facts = PermissionFacts {
+        paths: path,
+        workspace_roots: &[],
+        session_grants: leaked_grants(&[grant]),
+        ..facts_for(&["x"], &[])
+    };
+    let decision = evaluate(&facts, &snapshot(), defaults());
+    assert!(
+        matches!(
+            decision,
+            PermissionDecision::Deny(ref denied)
+                if matches!(
+                    denied.kind,
+                    rsia_core::permissions::DenialKind::SensitiveNameOutsideWorkspace { .. }
+                )
+        ),
+        "{decision:?}"
+    );
 }
 
 #[test]

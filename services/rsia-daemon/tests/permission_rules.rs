@@ -226,6 +226,7 @@ fn command_facts<'a>(
         force_write: false,
         risk_kinds: &[],
         session_grants: &[],
+        workspace_roots: &[],
     }
 }
 
@@ -1439,6 +1440,7 @@ async fn a_tool_rule_skips_the_mcp_prompt() {
         force_write: false,
         risk_kinds: &[],
         session_grants: &[],
+        workspace_roots: &[],
     };
     assert_eq!(
         evaluate(&facts, &evaluator.snapshot(), evaluator.defaults()),
@@ -1680,6 +1682,7 @@ async fn an_ask_path_rule_mounts_the_target_once_for_o() {
         force_write: false,
         risk_kinds: &[],
         session_grants: &[],
+        workspace_roots: &[],
     };
     let evaluator = TurnPermissionEvaluator::new(
         Arc::clone(&fixture.runtime.permissions),
