@@ -233,20 +233,6 @@ pub fn payload_runner(program: &str, args: &[String]) -> bool {
     is_runner_pair(program, subcommand)
 }
 
-/// Whether `argv` is a runner program followed by a payload subcommand pair.
-/// Later tokens are ignored: any of them can change which payload runs.
-#[must_use]
-pub fn payload_command_prefix(argv: &[String]) -> bool {
-    let Some((program, args)) = argv.split_first() else {
-        return false;
-    };
-    let program = basename(program);
-    let Some(subcommand) = args.first().map(String::as_str) else {
-        return false;
-    };
-    is_runner_pair(program, subcommand)
-}
-
 /// Whether `program` is invoked without the payload argument it needs.
 ///
 /// This is the narrower refusal predicate. [`payload_runner`] also answers true
@@ -323,9 +309,6 @@ pub fn suggest_command_prefix(
 ) -> Option<Vec<String>> {
     let first = argv.first()?;
     if is_wrapper_token(first) {
-        return None;
-    }
-    if payload_command_prefix(argv) {
         return None;
     }
     let args = argv.get(1..).unwrap_or_default();

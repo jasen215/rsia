@@ -339,7 +339,36 @@ fn payload_flag_risk_beats_a_stored_allow_prefix() {
             &["git", "branch"],
             RiskKind::Destructive,
         ),
-        (&["tree", "-o", "/tmp/x"], &["tree"], RiskKind::Destructive),
+        (
+            &["git", "-c", "core.pager=cat", "status"],
+            &["git", "-c", "core.pager=cat", "status"],
+            RiskKind::ExecVehicle,
+        ),
+        (
+            &["git", "--config-env=core.pager=ENV", "log"],
+            &["git", "--config-env=core.pager=ENV", "log"],
+            RiskKind::ExecVehicle,
+        ),
+        (
+            &["git", "diff", "--no-index", "a", "b"],
+            &["git", "diff"],
+            RiskKind::ExecVehicle,
+        ),
+        (
+            &["git", "branch", "-f", "main", "HEAD"],
+            &["git", "branch"],
+            RiskKind::Destructive,
+        ),
+        (
+            &["git", "branch", "--forc", "main", "HEAD"],
+            &["git", "branch"],
+            RiskKind::Destructive,
+        ),
+        (
+            &["git", "branch", "--delete-merged", "origin/*"],
+            &["git", "branch"],
+            RiskKind::Destructive,
+        ),
         (
             &["git", "diff", "--ext-diff"],
             &["git", "diff"],
@@ -376,6 +405,7 @@ fn payload_flag_risk_beats_a_stored_allow_prefix() {
         (&["git", "branch", "-a"][..], &["git", "branch"][..]),
         (&["git", "diff", "-c"][..], &["git", "diff"][..]),
         (&["tree"][..], &["tree"][..]),
+        (&["tree", "-o", "out.txt"][..], &["tree"][..]),
         (
             &["git", "diff", "--output=/tmp/x"][..],
             &["git", "diff"][..],

@@ -269,11 +269,23 @@ fn low_is_approved_only_under_write_approval_all() {
         hook.approval_need(&call(json!({"argv": ["touch", "a"]})), &turn_context()),
         ApprovalNeed::NotRequired
     );
+    assert_eq!(
+        hook.approval_need(
+            &call(json!({"argv": ["tree", "-o", "out.txt", "."]})),
+            &turn_context()
+        ),
+        ApprovalNeed::NotRequired
+    );
 
     let (mut all, _temp2) = config();
     all.policy.write_approval = rsia_core::tools::shell::WriteApproval::All;
     let hook = ShellPolicyHook::from_config(&all);
     let need = hook.approval_need(&call(json!({"argv": ["touch", "a"]})), &turn_context());
+    assert!(matches!(need, ApprovalNeed::Required { .. }));
+    let need = hook.approval_need(
+        &call(json!({"argv": ["tree", "-o", "out.txt", "."]})),
+        &turn_context(),
+    );
     assert!(matches!(need, ApprovalNeed::Required { .. }));
 }
 

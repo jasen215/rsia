@@ -10,12 +10,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::command_profile::{WrapperKind, profile_for_basename};
-use crate::tools::shell::payload_flag_risk;
 
 use super::covers_credential_path;
-use super::suggest::{
-    payload_command_prefix, payload_takes_argument, prefix_ends_with_payload_runner,
-};
+use super::suggest::{payload_takes_argument, prefix_ends_with_payload_runner};
 use super::types::{PathAccess, PermissionEffect, PermissionMatcher, PermissionRule};
 
 /// The roots no rule may name or cover.
@@ -380,8 +377,7 @@ pub(crate) fn is_bare_entry_denied(token: &str) -> bool {
 /// The reason a loaded legacy allow rule must be dropped, if any.
 ///
 /// Returns a message for a profile rule with no subcommand, a bare-entry
-/// single-token rule, a prefix that stops at a payload runner, and an allow
-/// prefix that carries a payload flag or script-runner pair (spec 302.2 §3.2).
+/// single-token rule, and a prefix that stops at a payload runner.
 /// An exec-vehicle rule is kept on disk and refused by the resolver instead
 /// (spec 138 §4.5, §4.4).
 #[must_use]
@@ -437,8 +433,8 @@ pub fn loaded_credential_rejection(
     })
 }
 
-/// The 138 minimum-scope violations plus the payload-flag and script-runner
-/// refusals (spec 302.2 §3.2), shared by creation and load.
+/// The 138 minimum-scope violations (spec 45.2 §3.2), shared by creation and
+/// load.
 ///
 /// `include_exec_vehicle` is true for a new rule; a loaded exec-vehicle rule is
 /// kept on disk and refused by the resolver instead (spec 138 §4.5, §4.4).
@@ -472,25 +468,13 @@ fn command_scope_violation(
     } else {
         argv
     };
-    if let Some((program, args)) = effective.split_first() {
-        if payload_takes_argument(program, args) {
-            return Err(RuleValidationError::forbidden(
-                "argv",
-                format!("{program} needs a payload argument"),
-            ));
-        }
-        if let Some((_, _, reason)) = payload_flag_risk(program, args) {
-            return Err(RuleValidationError::forbidden(
-                "argv",
-                format!("{program} carries a dangerous payload flag: {reason}"),
-            ));
-        }
-        if payload_command_prefix(effective) {
-            return Err(RuleValidationError::forbidden(
-                "argv",
-                format!("{program} executes a script or payload"),
-            ));
-        }
+    if let Some((program, args)) = effective.split_first()
+        && payload_takes_argument(program, args)
+    {
+        return Err(RuleValidationError::forbidden(
+            "argv",
+            format!("{program} needs a payload argument"),
+        ));
     }
     if effective.len() == 1 && is_bare_entry_denied(basename) {
         return Err(RuleValidationError::forbidden(

@@ -1,9 +1,9 @@
 //! Position-aware `git` global option scanning.
 //!
-//! Shared by risk classification and permission-rule validation (spec 302.2)
-//! and sandbox SSH denial (spec 313.2 §2.1). Only the options before the `git`
-//! subcommand are global options; a `-c` after the subcommand belongs to the
-//! subcommand (`git diff -c`, `git clone -c`).
+//! Shared by risk classification (spec 302.2, 302.3) and sandbox SSH denial
+//! (spec 313.2 §2.1). Only the options before the `git` subcommand are global
+//! options; a `-c` after the subcommand belongs to the subcommand (`git diff -c`,
+//! `git clone -c`).
 
 /// Global options that take a separate value word.
 const VALUE_OPTIONS: &[&str] = &[
@@ -58,6 +58,8 @@ pub(super) fn subcommand_index(args: &[String]) -> usize {
 /// Whether a `git` global option overrides `core.sshCommand` (spec 313.2 §2.1).
 ///
 /// Matched case-insensitively across split, attached, and `--config-env` forms.
+/// The remaining `-c` / `--config-env` keys are classified as `ExecVehicle` by
+/// `payload_flag_risk` (spec 302.3 §3.1).
 #[must_use]
 pub(super) fn overrides_ssh_command(args: &[String]) -> bool {
     scan(args).overrides_ssh
