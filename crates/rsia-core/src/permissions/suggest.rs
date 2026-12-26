@@ -12,7 +12,7 @@ use rsia_extension::ToolId;
 
 use crate::command_profile::basename;
 use crate::tools::policy::{Access, ApprovalSuggestion, PathCheck};
-use crate::tools::shell::rules::{has_flag, has_prefix, has_short};
+use crate::tools::shell::args::{has_flag, has_prefix, has_short};
 use crate::tools::shell::{CommandClass, UnwrappedKind, class_of};
 
 use super::types::{PathAccess, PermissionMatcher, PermissionScope};

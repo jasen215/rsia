@@ -1,4 +1,6 @@
-//! Position-aware `git` global option scanning.
+//! The `git` argv grammar and its decision primitives: the global option
+//! scan, the subcommand and read-only verb table, payload flag risks,
+//! `reset --hard` worktree scope, and path targets.
 //!
 //! Shared by risk classification (spec 302.2, 302.3), path extraction
 //! (spec 302.5 §3.1), and sandbox SSH denial (spec 313.2 §2.1, spec 313.4 §2.1). Only the
@@ -9,8 +11,16 @@
 //! options git 2.56.1 takes without a value, options it takes a value for, and
 //! everything else (forms git rejects, unknown options, trailing value options
 //! without a value), which sets `Globals::unrecognized` and fails closed.
+//!
+//! `rules.rs` only assembles levels, findings, and merged path targets from
+//! these primitives (spec 302.8 §3.1).
 
 use std::path::{Path, PathBuf};
+
+use crate::permissions::RiskKind;
+
+use super::args::{has_flag, has_prefix, has_short, values, values_after};
+use super::types::Access;
 
 /// Global options that take no value word (spec 302.7 §3.1 table A).
 const NO_VALUE_OPTIONS: &[&str] = &[
@@ -391,17 +401,318 @@ fn is_exec_vehicle(arg: &str) -> bool {
         || arg.starts_with("--attr-source=")
 }
 
+/// The payload flag risks of a `git` command (spec 302.2 §3.1, spec 302.3 §3.1).
+#[must_use]
+pub(super) fn git_payload_flag_risk(
+    args: &[String],
+) -> Option<(RiskKind, &'static str, &'static str)> {
+    if config_override_present(args) {
+        return Some((
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+            "git global configuration override",
+        ));
+    }
+    if exec_vehicle_global(args) {
+        return Some((
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+            "git global option runs a helper",
+        ));
+    }
+    if has_prefix(args, &["--upload-pack", "--receive-pack"]) {
+        return Some((
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+            "git remote helper override",
+        ));
+    }
+    let (subcommand, options) = git_subcommand(args);
+    match subcommand {
+        "status" | "diff" | "log" | "show" | "rev-parse" => {
+            if has_prefix(options, &["--output"]) {
+                return Some((
+                    RiskKind::Destructive,
+                    "shell.risk.destructive",
+                    "git output file write",
+                ));
+            }
+            if has_flag(options, &["--ext-diff", "--textconv"]) {
+                return Some((
+                    RiskKind::ExecVehicle,
+                    "shell.risk.exec_vehicle",
+                    "git external diff execution",
+                ));
+            }
+            if has_flag(options, &["--no-index"]) {
+                return Some((
+                    RiskKind::ExecVehicle,
+                    "shell.risk.exec_vehicle",
+                    "git diff path outside the repository",
+                ));
+            }
+            None
+        }
+        "branch" => {
+            if branch_mutation(options) {
+                Some((
+                    RiskKind::Destructive,
+                    "shell.risk.destructive",
+                    "git branch mutation",
+                ))
+            } else {
+                None
+            }
+        }
+        "worktree" => {
+            if options
+                .first()
+                .is_some_and(|arg| matches!(arg.as_str(), "add" | "remove" | "move" | "prune"))
+            {
+                Some((
+                    RiskKind::Destructive,
+                    "shell.risk.destructive",
+                    "git worktree mutation",
+                ))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Mutating `git branch` long options; git accepts unique abbreviations, so a
+/// prefix or an extension of one of these is treated as a mutation too.
+pub(super) const BRANCH_MUTATION_LONG: &[&str] = &[
+    "--delete",
+    "--delete-merged",
+    "--move",
+    "--copy",
+    "--force",
+    "--set-upstream-to",
+    "--unset-upstream",
+    "--edit-description",
+];
+
+/// Whether `git branch` options mutate a branch; see `BRANCH_MUTATION_LONG`.
+#[must_use]
+pub(super) fn branch_mutation(args: &[String]) -> bool {
+    if ['d', 'D', 'm', 'M', 'c', 'C', 'f', 'u']
+        .into_iter()
+        .any(|flag| has_short(args, flag))
+    {
+        return true;
+    }
+    args.iter().any(|arg| {
+        let Some(rest) = arg.strip_prefix("--") else {
+            return false;
+        };
+        let name = format!("--{}", rest.split('=').next().unwrap_or(rest));
+        name.len() > 2
+            && BRANCH_MUTATION_LONG
+                .iter()
+                .any(|known| known.starts_with(name.as_str()) || name.starts_with(*known))
+    })
+}
+
+/// The `git` subcommand and the options that follow it, after the
+/// global-option zone.
+#[must_use]
+pub(super) fn git_subcommand(args: &[String]) -> (&str, &[String]) {
+    let index = subcommand_index(args);
+    let rest = &args[index..];
+    (
+        rest.first().map(String::as_str).unwrap_or(""),
+        rest.get(1..).unwrap_or(&[]),
+    )
+}
+
+/// Whether a `git` subcommand and its options only read repository state
+/// (spec 45.7 §3.5). Shared by `git_path_args` here and
+/// `rules.rs::classify_git` / `rules.rs::path_args` (spec 302.5 §3.1).
+#[must_use]
+pub(super) fn git_subcommand_is_read_only(subcommand: &str, options: &[String]) -> bool {
+    match subcommand {
+        "" | "status" | "diff" | "log" | "show" | "rev-parse" | "branch" => true,
+        "worktree" => options.first().is_none_or(|arg| arg == "list"),
+        "remote" => options
+            .first()
+            .is_none_or(|arg| matches!(arg.as_str(), "-v" | "--verbose" | "show" | "get-url")),
+        "config" => options.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--get" | "--get-all" | "--list" | "-l" | "--show-origin"
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// Whether `cwd` is inside a linked worktree's `.worktrees` directory.
+#[must_use]
+pub(super) fn in_linked_worktree(cwd: &Path) -> bool {
+    cwd.components()
+        .any(|component| component.as_os_str() == ".worktrees")
+}
+
+/// Whether a `git reset --hard` only touches a linked worktree
+/// (spec 302.7 §3.2).
+///
+/// `fold` gives the `-C` chain and the last `--work-tree` / `--git-dir`; a
+/// pre-subcommand form git rejects or cannot classify (`unrecognized`) fails
+/// closed, and `--git-dir` always leaves the worktree scope, whatever its
+/// shape, because it can reset another repository's index and HEAD. A relative
+/// `--work-tree` is resolved against the final `-C` directory; without either
+/// the `cwd` itself must qualify. `.` and `..` are resolved lexically
+/// (`paths::normalize_lexical`), so `-C ../..` from a worktree does not stay
+/// in `.worktrees`.
+#[must_use]
+pub(super) fn a_hard_reset_stays_in_a_worktree(args: &[String], cwd: Option<&Path>) -> bool {
+    let folded = fold(args, cwd);
+    if folded.unrecognized || folded.git_dir.is_some() {
+        return false;
+    }
+    let directory = match folded.work_tree {
+        Some(value) => {
+            let value = PathBuf::from(value);
+            match &folded.cwd {
+                Some(base) if !value.is_absolute() => base.join(value),
+                _ => value,
+            }
+        }
+        None => match folded.cwd {
+            Some(cwd) => cwd,
+            None => return false,
+        },
+    };
+    in_linked_worktree(&super::paths::normalize_lexical(&directory))
+}
+
+/// The path targets of a `git` command (spec 302.5 §3.1).
+///
+/// Global `-C` / `--git-dir` / `--work-tree` values, the operands after
+/// `--no-index` on `diff`, `-O` orderfiles on `diff` / `log` / `show`, the
+/// pathspec after `--` on `status` / `diff` / `log` / `show`, and the paths of
+/// `add` become targets. Relative values are prefixed with the final `-C`
+/// directory, lexically; `policy.rs` still resolves the result against `cwd`.
+///
+/// Returns raw `(value, access)` pairs in target order; `rules.rs::path_args`
+/// merges duplicates through `push_path`.
+#[must_use]
+pub(super) fn git_path_args(args: &[String]) -> Vec<(String, Access)> {
+    let (subcommand, options) = git_subcommand(args);
+    let read_only = !subcommand.is_empty() && git_subcommand_is_read_only(subcommand, options);
+    let redirect_access = if read_only && git_payload_flag_risk(args).is_none() {
+        Access::Read
+    } else {
+        Access::Write
+    };
+    let mut paths = Vec::new();
+    let mut git_cwd: Option<PathBuf> = None;
+    let mut deferred: Vec<(String, Access)> = Vec::new();
+    for retarget in retargets(args) {
+        match retarget {
+            Retarget::Cwd(dir) => {
+                let access = if dir.starts_with('-') {
+                    // git cannot change to a dash-prefixed directory; fail closed.
+                    Access::Write
+                } else {
+                    redirect_access
+                };
+                let joined = match &git_cwd {
+                    Some(base) => base.join(dir.as_str()),
+                    None => PathBuf::from(dir.as_str()),
+                };
+                let value = joined.to_string_lossy().into_owned();
+                paths.push((value, access));
+                git_cwd = Some(joined);
+            }
+            Retarget::GitDir(value) => {
+                deferred.push((value, Access::Write));
+            }
+            Retarget::WorkTree(value) => {
+                deferred.push((value, redirect_access));
+            }
+        }
+    }
+    let base = git_cwd.as_deref();
+    let prefixed = |value: String| -> String {
+        match base {
+            Some(base) if !Path::new(value.as_str()).is_absolute() => {
+                base.join(value.as_str()).to_string_lossy().into_owned()
+            }
+            _ => value,
+        }
+    };
+    for (value, access) in deferred {
+        paths.push((prefixed(value), access));
+    }
+    if subcommand == "diff"
+        && let Some(index) = options.iter().position(|arg| arg == "--no-index")
+    {
+        for value in values(&options[index + 1..]) {
+            paths.push((prefixed(value), Access::Read));
+        }
+    }
+    if matches!(subcommand, "diff" | "log" | "show") {
+        for value in values_after(options, &["-O"]) {
+            paths.push((prefixed(value), Access::Read));
+        }
+    }
+    if matches!(subcommand, "status" | "diff" | "log" | "show")
+        && let Some(index) = options.iter().position(|arg| arg == "--")
+    {
+        for arg in &options[index + 1..] {
+            paths.push((prefixed(arg.clone()), Access::Read));
+        }
+    }
+    if subcommand == "add" {
+        for value in values(options) {
+            paths.push((prefixed(value), Access::Write));
+        }
+    }
+    paths
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        Retarget, config_override_present, exec_vehicle_global, fold, overrides_ssh_command,
-        retargets, subcommand_index,
+        Access, Retarget, config_override_present, exec_vehicle_global, fold, git_path_args,
+        overrides_ssh_command, retargets, subcommand_index,
     };
 
     fn argv(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    #[test]
+    fn git_path_args_returns_raw_pairs_for_the_rules_layer_to_merge() {
+        let paths = git_path_args(&argv(&[
+            "--work-tree",
+            "w",
+            "--work-tree",
+            "w",
+            "-C",
+            "sub",
+            "status",
+            "--",
+            "a",
+            "a",
+        ]));
+        assert_eq!(
+            paths,
+            vec![
+                ("sub".to_owned(), Access::Read),
+                // A relative `--work-tree` resolves against the final `-C`.
+                ("sub/w".to_owned(), Access::Read),
+                ("sub/w".to_owned(), Access::Read),
+                ("sub/a".to_owned(), Access::Read),
+                ("sub/a".to_owned(), Access::Read),
+            ]
+        );
     }
 
     fn rest(args: &[String], index: usize) -> Vec<&str> {
