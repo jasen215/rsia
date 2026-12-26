@@ -527,6 +527,80 @@ fn git_reset_depends_on_the_working_tree() {
 }
 
 #[test]
+fn git_hard_reset_retargets_use_the_folded_working_tree() {
+    let linked = Path::new("/repo/rsia/.worktrees/w1");
+    let level = |argv: &[&str], cwd: Option<&Path>| {
+        let args: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+        classify_program_at("git", &args, cwd).0
+    };
+    // Known global options keep the linked worktree scope.
+    for argv in [
+        &["-C", "wt", "reset", "--hard"][..],
+        &["-C", "../w2", "reset", "--hard"][..],
+        &["--no-pager", "reset", "--hard"][..],
+        &["-P", "reset", "--hard"][..],
+        &["--namespace", "ns", "reset", "--hard"][..],
+        &["--work-tree=b", "-C", "a", "reset", "--hard"][..],
+    ] {
+        assert_eq!(level(argv, Some(linked)), RiskLevel::Low, "{argv:?}");
+    }
+    // `--work-tree` resolves against the final `-C` directory, and the last
+    // occurrence wins.
+    for argv in [
+        &["--work-tree=..", "-C", "../..", "reset", "--hard"][..],
+        &["--work-tree=a", "--work-tree=../..", "reset", "--hard"][..],
+    ] {
+        assert_eq!(level(argv, Some(linked)), RiskLevel::Confirm, "{argv:?}");
+    }
+    // `--git-dir` always leaves the worktree scope, whatever its shape.
+    for argv in [
+        &["--git-dir=/main/.git", "reset", "--hard"][..],
+        &[
+            "--git-dir",
+            "/repo/rsia/.git/worktrees/w1",
+            "reset",
+            "--hard",
+        ][..],
+        &["--git-dir=/repo/rsia/.worktrees/w1", "reset", "--hard"][..],
+        &[
+            "--git-dir=/main/.git",
+            "--work-tree=/repo/rsia/.worktrees/w1",
+            "reset",
+            "--hard",
+        ][..],
+    ] {
+        assert_eq!(level(argv, Some(linked)), RiskLevel::Confirm, "{argv:?}");
+    }
+    // A `..` escape, a form git rejects, or an unknown global option fails closed.
+    for argv in [
+        &["-C", "../..", "reset", "--hard"][..],
+        &["--namespace", "ns", "-C", "../..", "reset", "--hard"][..],
+        &["-C=wt", "reset", "--hard"][..],
+        &["-Cwt", "reset", "--hard"][..],
+        &["--future-flag", "reset", "--hard"][..],
+        &["-Z", "reset", "--hard"][..],
+        &["reset", "--har"][..],
+    ] {
+        assert_eq!(level(argv, Some(linked)), RiskLevel::Confirm, "{argv:?}");
+    }
+    // `-C` consumes the next token unconditionally, so `git -C reset --hard` has
+    // no subcommand: the read-only empty-subcommand branch, never `Low`.
+    assert_eq!(
+        level(&["-C", "reset", "--hard"], Some(linked)),
+        RiskLevel::Safe
+    );
+    // `-c` and the other execution-vehicle globals stay Confirm (302.3).
+    for argv in [
+        &["-c", "core.pager=cat", "-C", "../..", "reset", "--hard"][..],
+        &["--config-env", "core.pager=X", "reset", "--hard"][..],
+        &["-p", "reset", "--hard"][..],
+        &["--attr-source", "HEAD", "reset", "--hard"][..],
+    ] {
+        assert_eq!(level(argv, Some(linked)), RiskLevel::Confirm, "{argv:?}");
+    }
+}
+
+#[test]
 fn git_push_delete_and_clean_stay_confirm() {
     assert_eq!(
         classify_program_at(

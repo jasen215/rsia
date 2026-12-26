@@ -1018,46 +1018,36 @@ fn in_linked_worktree(cwd: &Path) -> bool {
         .any(|component| component.as_os_str() == ".worktrees")
 }
 
-/// Whether a `git reset --hard` only touches a linked worktree.
+/// Whether a `git reset --hard` only touches a linked worktree
+/// (spec 302.7 §3.2).
 ///
-/// `-C` and `--work-tree` change which checkout the command operates on, so
-/// the last directory the argv names wins over `cwd`; with neither, there is
-/// no recoverable scope and the caller keeps the prompt. A relative value is
-/// resolved against `cwd`; with no `cwd` it stays lexical, so a value that does
-/// not itself name `.worktrees` fails closed.
+/// `fold` gives the `-C` chain and the last `--work-tree` / `--git-dir`; a
+/// pre-subcommand form git rejects or cannot classify (`unrecognized`) fails
+/// closed, and `--git-dir` always leaves the worktree scope, whatever its
+/// shape, because it can reset another repository's index and HEAD. A relative
+/// `--work-tree` is resolved against the final `-C` directory; without either
+/// the `cwd` itself must qualify. `.` and `..` are resolved lexically
+/// (`paths::normalize_lexical`), so `-C ../..` from a worktree does not stay
+/// in `.worktrees`.
 fn a_hard_reset_stays_in_a_worktree(args: &[String], cwd: Option<&Path>) -> bool {
-    let mut directory: Option<PathBuf> = cwd.map(Path::to_path_buf);
-    let mut index = 0;
-    while index < args.len() {
-        let arg = args[index].as_str();
-        let value = match arg {
-            "-C" | "--work-tree" => {
-                index += 1;
-                args.get(index).map(String::as_str)
-            }
-            _ => match arg
-                .strip_prefix("--work-tree=")
-                .or_else(|| arg.strip_prefix("-C="))
-            {
-                Some(value) => Some(value),
-                None if arg.starts_with('-') => {
-                    index += 1;
-                    continue;
-                }
-                None => break,
-            },
-        };
-        let Some(value) = value else {
-            return false;
-        };
-        let named = Path::new(value);
-        directory = Some(match &directory {
-            Some(current) => current.join(named),
-            None => named.to_path_buf(),
-        });
-        index += 1;
+    let folded = super::git_args::fold(args, cwd);
+    if folded.unrecognized || folded.git_dir.is_some() {
+        return false;
     }
-    directory.as_deref().is_some_and(in_linked_worktree)
+    let directory = match folded.work_tree {
+        Some(value) => {
+            let value = PathBuf::from(value);
+            match &folded.cwd {
+                Some(base) if !value.is_absolute() => base.join(value),
+                _ => value,
+            }
+        }
+        None => match folded.cwd {
+            Some(cwd) => cwd,
+            None => return false,
+        },
+    };
+    in_linked_worktree(&super::paths::normalize_lexical(&directory))
 }
 
 fn classify_runner(program: &str, args: &[String]) -> Option<CommandClass> {
