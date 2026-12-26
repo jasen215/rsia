@@ -1909,6 +1909,9 @@ fn a_git_config_override_is_blocked_before_dispatch_in_both_backends() {
             "git --config-env=core.sshCommand=VAR fetch",
             "git --config-env core.sshCommand=VAR fetch",
             "git -C . -c core.sshCommand=ssh fetch",
+            "git -c include.path=/tmp/evil.cfg fetch",
+            "git --config-env=include.path=VAR fetch",
+            "git -c includeIf.gitdir:/tmp/w/.git.path=/tmp/evil.cfg fetch",
         ] {
             let error = precondition
                 .check(&call(json!({"command": command})), &spec(), &turn_context())
@@ -1923,6 +1926,8 @@ fn a_git_config_override_is_blocked_before_dispatch_in_both_backends() {
             "git commit -m \"docs: core.sshCommand\"",
             "grep \"ssh://\" src/",
             "git clone ssh://git@github.com/org/repo.git",
+            "git -c core.pager=cat status",
+            "git clone -c include.path=/tmp/evil.cfg ssh://git@github.com/org/repo.git",
         ] {
             precondition
                 .check(&call(json!({"command": command})), &spec(), &turn_context())

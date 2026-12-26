@@ -188,6 +188,8 @@ fn git_clone_with_an_ssh_url_is_confirm_unknown() {
         "git clone ssh://git@github.com/org/repo.git",
         "git clone -c core.sshCommand=ssh ssh://git@github.com/org/repo.git",
         "git clone --config core.sshCommand=ssh ssh://git@github.com/org/repo.git",
+        "git clone -c include.path=/tmp/evil.cfg ssh://git@github.com/org/repo.git",
+        "git clone --config include.path=/tmp/evil.cfg ssh://git@github.com/org/repo.git",
     ] {
         let verdict = assert_graded_as(command, &fixture, RiskLevel::Confirm, "shell.risk.unknown");
         assert!(
@@ -326,6 +328,7 @@ fn other_git_config_overrides_are_confirm_exec_vehicle() {
     for command in [
         "git -c core.pager=cat status",
         "git --config-env=core.pager=VAR status",
+        "git -c core.pager=cat fetch origin",
     ] {
         let verdict = assert_graded_as(
             command,
@@ -438,11 +441,67 @@ fn a_denied_ssh_wrapper_never_creates_its_marker() {
 }
 
 #[test]
-fn a_global_include_path_override_is_not_hard_denied_yet() {
+fn a_global_include_path_override_is_hard_denied() {
     let fixture = fixture();
     for command in [
         "git -c include.path=/tmp/evil.cfg fetch origin",
+        "git -c INCLUDE.PATH=/tmp/evil.cfg fetch origin",
+        "git -c include.path fetch origin",
+        "git -cinclude.path=/tmp/evil.cfg fetch origin",
         "git --config-env=include.path=EVIL fetch origin",
+        "git --config-env include.path=EVIL fetch origin",
+        "git --config-env=INCLUDE.PATH=EVIL fetch origin",
+        "git -C . -c include.path=/tmp/evil.cfg fetch origin",
+        "git --no-pager -c include.path=/tmp/evil.cfg fetch origin",
+        "env git -c include.path=/tmp/evil.cfg fetch origin",
+        "sh -c 'git -c include.path=/tmp/evil.cfg fetch origin'",
+    ] {
+        assert_blocked(
+            &command_request(command),
+            &fixture.policy,
+            &fixture.rw,
+            SANDBOX_GIT_SSH_RULE,
+        );
+    }
+}
+
+#[test]
+fn a_global_include_if_path_override_is_hard_denied() {
+    let fixture = fixture();
+    for command in [
+        "git -c includeIf.gitdir:/tmp/w/.git.path=/tmp/evil.cfg fetch origin",
+        "git -c includeIf.onbranch:main.path=/tmp/evil.cfg fetch origin",
+        "git -c INCLUDEIF.GITDIR:/tmp/w/.git.PATH=/tmp/evil.cfg fetch origin",
+        "git -c includeIf.path=/tmp/evil.cfg fetch origin",
+        "git --config-env=includeIf.gitdir:/tmp/w/.git.path=EVIL fetch origin",
+        "git --config-env includeIf.onbranch:main.path=EVIL fetch origin",
+    ] {
+        assert_blocked(
+            &command_request(command),
+            &fixture.policy,
+            &fixture.rw,
+            SANDBOX_GIT_SSH_RULE,
+        );
+    }
+}
+
+#[test]
+fn include_forms_outside_the_command_line_scope_are_not_ssh_denials() {
+    let fixture = fixture();
+    for command in [
+        "git --config-e=include.path=EVIL fetch origin",
+        "git --config-e include.path EVIL fetch origin",
+        "git -c --config-env=include.path=EVIL fetch origin",
+        "git -c -c include.path=/tmp/evil.cfg fetch origin",
+        "git -C -c include.path=/tmp/evil.cfg status",
+        "git -c includeIf.gitdir:/a=b.path=/tmp/evil.cfg fetch origin",
+        "git -c include.path.evil=/tmp/evil.cfg fetch origin",
+        "git diff -c include.path=/tmp/evil.cfg",
+        "git clone -c include.path=/tmp/evil.cfg ssh://git@github.com/org/repo.git",
+        "git clone --config include.path=/tmp/evil.cfg ssh://git@github.com/org/repo.git",
+        "git -- -c include.path=/tmp/evil.cfg",
+        "grep -c include.path src/",
+        "rg \"include.path\" docs/",
     ] {
         assert_allowed_by_ssh_deny(&command_request(command), &fixture.policy, &fixture.rw);
     }

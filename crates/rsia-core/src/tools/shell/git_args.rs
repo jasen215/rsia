@@ -1,7 +1,7 @@
 //! Position-aware `git` global option scanning.
 //!
 //! Shared by risk classification (spec 302.2, 302.3), path extraction
-//! (spec 302.5 §3.1), and sandbox SSH denial (spec 313.2 §2.1). Only the
+//! (spec 302.5 §3.1), and sandbox SSH denial (spec 313.2 §2.1, spec 313.4 §2.1). Only the
 //! options before the `git` subcommand are global options; a `-c` after the
 //! subcommand belongs to the subcommand (`git diff -c`, `git clone -c`).
 
@@ -77,10 +77,12 @@ pub(super) fn subcommand_index(args: &[String]) -> usize {
     scan(args).subcommand
 }
 
-/// Whether a `git` global option overrides `core.sshCommand` (spec 313.2 §2.1).
+/// Whether a `git` global option can override the execution-layer
+/// `core.sshCommand` pin (spec 313.2 §2.1, spec 313.4 §2.1).
 ///
-/// Matched case-insensitively across split, attached, and `--config-env` forms.
-/// The remaining `-c` / `--config-env` keys are classified as `ExecVehicle` by
+/// Matches `core.sshCommand`, `include.path`, and `includeIf.*.path`
+/// case-insensitively across split, attached, and `--config-env` forms. The
+/// remaining `-c` / `--config-env` keys are classified as `ExecVehicle` by
 /// `payload_flag_risk` (spec 302.3 §3.1).
 #[must_use]
 pub(super) fn overrides_ssh_command(args: &[String]) -> bool {
@@ -185,14 +187,14 @@ fn scan(args: &[String]) -> Globals {
         if arg == "-c" || arg == "--config-env" {
             has_override = true;
             if let Some(value) = args.get(index + 1) {
-                overrides_ssh |= is_ssh_config_key(value);
+                overrides_ssh |= overrides_ssh_command_key(value);
             }
             index += 2;
             continue;
         }
         if let Some(value) = attached_config_value(arg) {
             has_override = true;
-            overrides_ssh |= is_ssh_config_key(value);
+            overrides_ssh |= overrides_ssh_command_key(value);
             index += 1;
             continue;
         }
@@ -240,9 +242,12 @@ fn attached_config_value(arg: &str) -> Option<&str> {
         .or_else(|| arg.strip_prefix("-c"))
 }
 
-fn is_ssh_config_key(value: &str) -> bool {
+fn overrides_ssh_command_key(value: &str) -> bool {
     let key = value.split_once('=').map_or(value, |(key, _)| key);
-    key.eq_ignore_ascii_case("core.sshCommand")
+    let key = key.to_ascii_lowercase();
+    key == "core.sshcommand"
+        || key == "include.path"
+        || (key.starts_with("includeif.") && key.ends_with(".path"))
 }
 
 fn is_exec_vehicle(arg: &str) -> bool {
@@ -309,6 +314,30 @@ mod tests {
             ][..],
             &["--config-env=CORE.SSHCommand=VAR", "fetch"][..],
             &["-c", "core.sshCommand=ssh", "--", "fetch"][..],
+            &["-c", "include.path=/tmp/evil.cfg", "fetch"][..],
+            &["-c", "INCLUDE.PATH=/tmp/evil.cfg", "fetch"][..],
+            &["-c", "include.path=/tmp/é", "fetch"][..],
+            &["-c", "include.path", "fetch"][..],
+            &["-cinclude.path=/tmp/evil.cfg", "fetch"][..],
+            &["--config-env=include.path=EVIL", "fetch"][..],
+            &["--config-env", "include.path=EVIL", "fetch"][..],
+            &[
+                "-c",
+                "includeIf.gitdir:/tmp/w/.git.path=/tmp/evil.cfg",
+                "fetch",
+            ][..],
+            &["-c", "includeIf.onbranch:main.path=/tmp/evil.cfg", "fetch"][..],
+            &[
+                "-c",
+                "INCLUDEIF.GITDIR:/tmp/w/.git.PATH=/tmp/evil.cfg",
+                "fetch",
+            ][..],
+            &["-c", "includeIf.path=/tmp/evil.cfg", "fetch"][..],
+            &[
+                "--config-env",
+                "includeIf.gitdir:/tmp/w/.git.path=EVIL",
+                "fetch",
+            ][..],
         ] {
             assert!(overrides_ssh_command(&argv(words)), "{words:?}");
         }
@@ -327,6 +356,20 @@ mod tests {
             &["--", "core.sshCommand=ssh"][..],
             &["--", "-c", "core.sshCommand=ssh"][..],
             &["-c"][..],
+            &["-c", "include.path.evil=/tmp/evil.cfg", "fetch"][..],
+            &["-c", "include.pathfoo=/tmp/evil.cfg", "fetch"][..],
+            &["-c", "includeIf.gitdir:/d.path2=/tmp/evil.cfg", "fetch"][..],
+            &["-c", "includeIf.gitdir:/a=b.path=/tmp/evil.cfg", "fetch"][..],
+            &["-c", "clé=/tmp/evil.cfg", "fetch"][..],
+            &["-c", ".path=/tmp/evil.cfg", "fetch"][..],
+            &["-c", "includ=/tmp/evil.cfg", "fetch"][..],
+            &["-c", "-c", "include.path=/tmp/evil.cfg", "fetch"][..],
+            &["-C", "-c", "include.path=/tmp/evil.cfg", "status"][..],
+            &["--config-e=include.path=/tmp/evil.cfg", "fetch"][..],
+            &["diff", "-c", "include.path=/tmp/evil.cfg"][..],
+            &["clone", "-c", "include.path=/tmp/evil.cfg", "URL"][..],
+            &["clone", "--config", "include.path=/tmp/evil.cfg", "URL"][..],
+            &["--", "-c", "include.path=/tmp/evil.cfg"][..],
         ] {
             assert!(!overrides_ssh_command(&argv(words)), "{words:?}");
         }

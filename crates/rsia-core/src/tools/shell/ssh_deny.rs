@@ -7,7 +7,8 @@
 //! 2. Hidden sandbox SSH helpers (`rsia __sandbox-ssh` / `__sandbox-connect`).
 //! 3. Git SSH / config environment assignments (`GIT_SSH`, `GIT_SSH_COMMAND`,
 //!    `GIT_CONFIG_*`).
-//! 4. `git` global `-c` / `--config-env` overrides of `core.sshCommand`.
+//! 4. `git` global `-c` / `--config-env` overrides of keys that can rewrite
+//!    `core.sshCommand` (`core.sshCommand`, `include.path`, `includeIf.*.path`).
 //!
 //! Text that merely contains `ssh://` or `core.sshCommand` (`grep`,
 //! `git commit -m`, `curl`) is graded by the command itself.
@@ -46,7 +47,10 @@ pub(super) fn check(segment: &Segment, unwrapped: &Unwrapped) -> Option<RiskFind
         return Some(finding(SANDBOX_GIT_SSH_RULE, "Git SSH environment"));
     }
     if program == "git" && git_args::overrides_ssh_command(&unwrapped.args) {
-        return Some(finding(SANDBOX_GIT_SSH_RULE, "Git SSH configuration"));
+        return Some(finding(
+            SANDBOX_GIT_SSH_RULE,
+            "Git SSH configuration; includes can rewrite core.sshCommand",
+        ));
     }
     None
 }
