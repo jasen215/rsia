@@ -1,17 +1,32 @@
-//! Policy canonical form and `PolicyDigest` (spec 315.1 §3.5).
+//! Security policy contract implementation: canonical form (315.1),
+//! compiler and pure evaluator (315.2).
+
+pub mod compile;
+pub mod evaluate;
+pub mod grant;
+pub mod request;
+
+pub use compile::{CompileError, CompileInputs, CompiledPolicy, compile};
+pub use evaluate::{EvaluationInput, RuleDecision, RuleDenyOrigin, evaluate, permit_valid};
+pub use grant::grant_covers;
+pub use request::{REQUEST_SCHEMA_VERSION_V1, RequestDigestError, request_digest};
 
 use std::borrow::Cow;
 
 use rsia_protocol::Timestamp;
+use rsia_protocol::WorkspaceRootView;
 use rsia_protocol::security::{
     Action, EffectiveSecurityPolicy, EvaluatorVersion, ExecutionSurfaceId, GrantConstraints,
-    GrantId, GrantScope, PolicyDigest, Principal, ResourceSelector,
+    GrantId, GrantScope, PolicyDigest, Principal, ResourceSelector, SecuritySubject,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::context::canonical::CanonicalEncoder;
 use crate::context::canonical_json;
 use crate::tools::shell::types::DEFAULT_MAX_COMMAND_BYTES;
+
+/// Current compiled-policy evaluator version (315.1 §3.1, 315.2 §3.2).
+pub const EVALUATOR_VERSION: EvaluatorVersion = EvaluatorVersion(1);
 
 /// Domain prefix of the policy digest.
 pub const POLICY_DIGEST_PREFIX: &str = "rsia.policy/v1";
@@ -110,16 +125,7 @@ pub fn policy_digest(input: &CanonicalPolicyInput) -> Result<PolicyDigest, Polic
         }
     }
     normalized.policy.actions.sort();
-    normalized
-        .policy
-        .resources
-        .workspace_roots
-        .sort_by(|left, right| {
-            left.path
-                .cmp(&right.path)
-                .then_with(|| left.mode.as_str().cmp(right.mode.as_str()))
-                .then_with(|| left.primary.cmp(&right.primary))
-        });
+    sort_workspace_roots(&mut normalized.policy.resources.workspace_roots);
     normalized.policy.resources.denied_paths.sort();
     normalized.grants.sort_by_key(|left| left.id);
     let value = serde_json::to_value(&normalized).map_err(|_| PolicyCanonicalError::Unencodable)?;
@@ -148,7 +154,7 @@ const fn limit_exceeded(field: &'static str, limit: usize) -> PolicyCanonicalErr
 /// Wire-level path normalization for the canonical form: always `/`, never the
 /// OS-native separator of `tools::shell::normalize_lexical`, so digests match
 /// across platforms.
-fn normalize_path(raw: &str) -> Result<String, PolicyCanonicalError> {
+pub(crate) fn normalize_path(raw: &str) -> Result<String, PolicyCanonicalError> {
     let unified = if raw.contains('\\') {
         Cow::Owned(raw.replace('\\', "/"))
     } else {
@@ -172,4 +178,21 @@ fn normalize_path(raw: &str) -> Result<String, PolicyCanonicalError> {
     } else {
         Ok(format!("/{}", segments.join("/")))
     }
+}
+
+/// Canonical `workspace_roots` order shared by the digest and the compiler:
+/// path, then wire mode, then `primary`.
+pub(crate) fn sort_workspace_roots(roots: &mut [WorkspaceRootView]) {
+    roots.sort_by(|left, right| {
+        left.path
+            .cmp(&right.path)
+            .then_with(|| left.mode.as_str().cmp(right.mode.as_str()))
+            .then_with(|| left.primary.cmp(&right.primary))
+    });
+}
+
+/// The subject identity shared by snapshot binding and grant coverage:
+/// `turn_id` is not part of it.
+pub(crate) fn same_subject_identity(left: &SecuritySubject, right: &SecuritySubject) -> bool {
+    left.agent_id == right.agent_id && left.session_id == right.session_id
 }
