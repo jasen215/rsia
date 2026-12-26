@@ -4,33 +4,78 @@
 //! (spec 302.5 §3.1), and sandbox SSH denial (spec 313.2 §2.1, spec 313.4 §2.1). Only the
 //! options before the `git` subcommand are global options; a `-c` after the
 //! subcommand belongs to the subcommand (`git diff -c`, `git clone -c`).
+//!
+//! The pre-subcommand zone is classified by three tables (spec 302.7 §3.1):
+//! options git 2.56.1 takes without a value, options it takes a value for, and
+//! everything else (forms git rejects, unknown options, trailing value options
+//! without a value), which sets `Globals::unrecognized` and fails closed.
 
-/// Global options that take a separate value word.
+use std::path::{Path, PathBuf};
+
+/// Global options that take no value word (spec 302.7 §3.1 table A).
+const NO_VALUE_OPTIONS: &[&str] = &[
+    "-v",
+    "--version",
+    "-h",
+    "--help",
+    "--html-path",
+    "--man-path",
+    "--info-path",
+    "-p",
+    "--paginate",
+    "-P",
+    "--no-pager",
+    "--no-replace-objects",
+    "--no-lazy-fetch",
+    "--no-optional-locks",
+    "--no-advice",
+    "--bare",
+    "--literal-pathspecs",
+    "--glob-pathspecs",
+    "--noglob-pathspecs",
+    "--icase-pathspecs",
+];
+
+/// Global options that take a separate value word (spec 302.7 §3.1 table B);
+/// `--exec-path` is accepted bare too.
 const VALUE_OPTIONS: &[&str] = &[
     "-C",
+    "-c",
+    "--config-env",
+    "--exec-path",
     "--git-dir",
     "--work-tree",
     "--namespace",
-    "--super-prefix",
-    "--exec-path",
     "--attr-source",
 ];
 
-/// Global options that take an attached value (`--git-dir=PATH`, `-CPATH`).
-const VALUE_PREFIXES: &[&str] = &[
+/// Global options that take an attached `=` value (table B); `--list-cmds` is
+/// accepted only in this form.
+const ATTACHED_VALUE_PREFIXES: &[&str] = &[
+    "--config-env=",
+    "--exec-path=",
     "--git-dir=",
     "--work-tree=",
     "--namespace=",
-    "--super-prefix=",
-    "--exec-path=",
     "--attr-source=",
+    "--list-cmds=",
 ];
+
+/// Forms git 2.56.1 rejects that the tolerant scan still consumes (table C):
+/// `--super-prefix` (removed) keeps its 2-token consumption so the subcommand
+/// index is unchanged.
+const REJECTED_VALUE_OPTIONS: &[&str] = &["--super-prefix"];
+
+/// Attached forms git rejects (table C) that the tolerant scan skips as one
+/// token.
+const REJECTED_ATTACHED_PREFIXES: &[&str] = &["--super-prefix="];
 
 /// What one scan of the pre-subcommand region found.
 struct Globals {
     has_override: bool,
     overrides_ssh: bool,
     exec_vehicle: bool,
+    unrecognized: bool,
     subcommand: usize,
     retargets: Vec<Retarget>,
 }
@@ -54,6 +99,53 @@ pub(super) enum Retarget {
 #[must_use]
 pub(super) fn retargets(args: &[String]) -> Vec<Retarget> {
     scan(args).retargets
+}
+
+/// The directory and redirection a `git` command ends up using
+/// (spec 302.7 §3.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Folded {
+    /// The final working directory: `start` after the `-C` chain.
+    pub(super) cwd: Option<PathBuf>,
+    /// The last `--work-tree` value, raw (unprefixed, unnormalized).
+    pub(super) work_tree: Option<String>,
+    /// The last `--git-dir` value, raw.
+    pub(super) git_dir: Option<String>,
+    /// A pre-subcommand form outside tables A / B, or a missing value.
+    pub(super) unrecognized: bool,
+}
+
+/// Folds the pre-subcommand retargets of one `git` command (spec 302.7 §3.1).
+///
+/// The `-C` chain applies in order from `start` (relative joins, absolute
+/// replaces); `--work-tree` and `--git-dir` keep only their last value, since
+/// git overwrites them in argv order. `unrecognized` records any form git
+/// rejects; `git_path_args` still walks every `retarget`, unchanged.
+#[must_use]
+pub(super) fn fold(args: &[String], start: Option<&Path>) -> Folded {
+    let globals = scan(args);
+    let mut cwd = start.map(Path::to_path_buf);
+    let mut work_tree = None;
+    let mut git_dir = None;
+    for retarget in globals.retargets {
+        match retarget {
+            Retarget::Cwd(dir) => {
+                let dir = Path::new(&dir);
+                cwd = Some(match &cwd {
+                    Some(base) => base.join(dir),
+                    None => dir.to_path_buf(),
+                });
+            }
+            Retarget::WorkTree(value) => work_tree = Some(value),
+            Retarget::GitDir(value) => git_dir = Some(value),
+        }
+    }
+    Folded {
+        cwd,
+        work_tree,
+        git_dir,
+        unrecognized: globals.unrecognized,
+    }
 }
 
 /// Whether a `-c` / `--config-env` global option appears before the subcommand,
@@ -175,6 +267,7 @@ fn scan(args: &[String]) -> Globals {
     let mut has_override = false;
     let mut overrides_ssh = false;
     let mut exec_vehicle = false;
+    let mut unrecognized = false;
     let mut retargets = Vec::new();
     let mut index = 0;
     while let Some(arg) = args.get(index).map(String::as_str) {
@@ -186,28 +279,46 @@ fn scan(args: &[String]) -> Globals {
         }
         if arg == "-c" || arg == "--config-env" {
             has_override = true;
-            if let Some(value) = args.get(index + 1) {
-                overrides_ssh |= overrides_ssh_command_key(value);
+            match args.get(index + 1) {
+                Some(value) => {
+                    overrides_ssh |= overrides_ssh_command_key(value);
+                    index += 2;
+                }
+                None => {
+                    // A trailing value option is rejected by git (table C).
+                    unrecognized = true;
+                    index += 1;
+                }
             }
-            index += 2;
             continue;
         }
         if let Some(value) = attached_config_value(arg) {
             has_override = true;
             overrides_ssh |= overrides_ssh_command_key(value);
+            // `--config-env=<name>=<envvar>` is table B; `-c<name>=<value>` is
+            // rejected attached syntax (table C).
+            unrecognized |= arg.starts_with("-c");
             index += 1;
             continue;
         }
         if VALUE_OPTIONS.contains(&arg) {
-            if let Some(value) = args.get(index + 1) {
-                match arg {
-                    "-C" => retargets.push(Retarget::Cwd(value.clone())),
-                    "--git-dir" => retargets.push(Retarget::GitDir(value.clone())),
-                    "--work-tree" => retargets.push(Retarget::WorkTree(value.clone())),
-                    _ => {}
+            match args.get(index + 1) {
+                Some(value) => {
+                    match arg {
+                        "-C" => retargets.push(Retarget::Cwd(value.clone())),
+                        "--git-dir" => retargets.push(Retarget::GitDir(value.clone())),
+                        "--work-tree" => retargets.push(Retarget::WorkTree(value.clone())),
+                        _ => {}
+                    }
+                    index += 2;
+                }
+                None => {
+                    // Bare `--exec-path` is accepted (it prints and exits);
+                    // every other trailing value option is rejected.
+                    unrecognized |= arg != "--exec-path";
+                    index += 1;
                 }
             }
-            index += 2;
             continue;
         }
         if let Some(value) = arg.strip_prefix("--git-dir=") {
@@ -220,18 +331,42 @@ fn scan(args: &[String]) -> Globals {
             index += 1;
             continue;
         }
-        if VALUE_PREFIXES.iter().any(|prefix| arg.starts_with(*prefix))
-            || (arg.starts_with("-C") && arg.len() > 2)
+        if ATTACHED_VALUE_PREFIXES
+            .iter()
+            .any(|prefix| arg.starts_with(*prefix))
         {
             index += 1;
             continue;
         }
+        if REJECTED_ATTACHED_PREFIXES
+            .iter()
+            .any(|prefix| arg.starts_with(*prefix))
+            || (arg.starts_with("-C") && arg.len() > 2)
+        {
+            // `--super-prefix=<prefix>`, `-C<dir>` and `-C=<dir>` are rejected
+            // attached forms (table C); `-c<name>=<value>` is handled above.
+            unrecognized = true;
+            index += 1;
+            continue;
+        }
+        if REJECTED_VALUE_OPTIONS.contains(&arg) {
+            unrecognized = true;
+            index += if args.get(index + 1).is_some() { 2 } else { 1 };
+            continue;
+        }
+        if NO_VALUE_OPTIONS.contains(&arg) {
+            index += 1;
+            continue;
+        }
+        // Unknown pre-subcommand option: skip one token and fail closed.
+        unrecognized = true;
         index += 1;
     }
     Globals {
         has_override,
         overrides_ssh,
         exec_vehicle,
+        unrecognized,
         subcommand: index.min(args.len()),
         retargets,
     }
@@ -258,9 +393,11 @@ fn is_exec_vehicle(arg: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::{
-        Retarget, config_override_present, exec_vehicle_global, overrides_ssh_command, retargets,
-        subcommand_index,
+        Retarget, config_override_present, exec_vehicle_global, fold, overrides_ssh_command,
+        retargets, subcommand_index,
     };
 
     fn argv(args: &[&str]) -> Vec<String> {
@@ -544,5 +681,152 @@ mod tests {
         assert!(!config_override_present(&args));
         assert!(!exec_vehicle_global(&args));
         assert_eq!(subcommand_index(&args), 0);
+    }
+
+    #[test]
+    fn fold_joins_the_change_directory_chain_from_the_start_directory() {
+        let start = Path::new("/repo/rsia/.worktrees/w1");
+        let folded = fold(&argv(&["-C", "a", "-C", "b", "status"]), Some(start));
+        assert_eq!(
+            folded.cwd,
+            Some(PathBuf::from("/repo/rsia/.worktrees/w1/a/b"))
+        );
+        assert_eq!(folded.work_tree, None);
+        assert_eq!(folded.git_dir, None);
+        assert!(!folded.unrecognized);
+
+        let folded = fold(&argv(&["-C", "a", "-C", "/abs", "status"]), Some(start));
+        assert_eq!(folded.cwd, Some(PathBuf::from("/abs")));
+
+        let folded = fold(&argv(&["status"]), Some(start));
+        assert_eq!(folded.cwd, Some(start.to_path_buf()));
+
+        let folded = fold(&argv(&["-C", "a", "status"]), None);
+        assert_eq!(folded.cwd, Some(PathBuf::from("a")));
+
+        assert_eq!(fold(&argv(&["status"]), None).cwd, None);
+    }
+
+    #[test]
+    fn fold_keeps_the_last_work_tree_and_git_dir_unprefixed() {
+        let folded = fold(
+            &argv(&[
+                "--work-tree=a",
+                "--git-dir=/first/.git",
+                "--work-tree",
+                "b",
+                "--git-dir",
+                "/last/.git",
+                "status",
+            ]),
+            Some(Path::new("/repo/rsia/.worktrees/w1")),
+        );
+        assert_eq!(folded.work_tree.as_deref(), Some("b"));
+        assert_eq!(folded.git_dir.as_deref(), Some("/last/.git"));
+        assert!(!folded.unrecognized);
+        // `git_path_args` still sees every occurrence through `retargets`.
+        assert_eq!(
+            retargets(&argv(&["--work-tree=a", "--work-tree", "b", "status"])),
+            vec![
+                Retarget::WorkTree("a".to_owned()),
+                Retarget::WorkTree("b".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn fold_accepts_the_no_value_and_value_option_tables() {
+        for words in [
+            &["-v"][..],
+            &["--version"][..],
+            &["-h"][..],
+            &["--help"][..],
+            &["--html-path"][..],
+            &["--man-path"][..],
+            &["--info-path"][..],
+            &["-p"][..],
+            &["--paginate"][..],
+            &["-P"][..],
+            &["--no-pager"][..],
+            &["--no-replace-objects"][..],
+            &["--no-lazy-fetch"][..],
+            &["--no-optional-locks"][..],
+            &["--no-advice"][..],
+            &["--bare"][..],
+            &["--literal-pathspecs"][..],
+            &["--glob-pathspecs"][..],
+            &["--noglob-pathspecs"][..],
+            &["--icase-pathspecs"][..],
+            &["-C", "a"][..],
+            &["-c", "k=v"][..],
+            &["--config-env", "k=v"][..],
+            &["--config-env=k=v"][..],
+            &["--exec-path"][..],
+            &["--exec-path", "/x"][..],
+            &["--exec-path=/x"][..],
+            &["--git-dir", "/x"][..],
+            &["--git-dir=/x"][..],
+            &["--work-tree", "w"][..],
+            &["--work-tree=w"][..],
+            &["--namespace", "ns"][..],
+            &["--namespace=ns"][..],
+            &["--attr-source", "HEAD"][..],
+            &["--attr-source=HEAD"][..],
+            &["--list-cmds=main"][..],
+            &["--no-pager", "reset", "--hard"][..],
+        ] {
+            assert!(!fold(&argv(words), None).unrecognized, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn fold_marks_the_rejected_and_unknown_forms_unrecognized() {
+        for words in [
+            &["-Ca"][..],
+            &["-C=a"][..],
+            &["-ck=v"][..],
+            &["--super-prefix", "pfx/"][..],
+            &["--super-prefix=pfx/"][..],
+            &["--list-cmds"][..],
+            &["--git-d="][..],
+            &["--gi="][..],
+            &["--wor="][..],
+            &["--no-pag"][..],
+            &["--future-flag"][..],
+            &["-Z"][..],
+            &["--no-pager-x"][..],
+            &["-C"][..],
+            &["-c"][..],
+            &["--config-env"][..],
+            &["--git-dir"][..],
+            &["--work-tree"][..],
+            &["--namespace"][..],
+            &["--attr-source"][..],
+        ] {
+            assert!(fold(&argv(words), None).unrecognized, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn the_option_tables_keep_the_existing_subcommand_index() {
+        for (argv_pair, expected) in [
+            (&["--no-pager", "reset", "--hard"][..], 1),
+            (&["-P", "reset", "--hard"][..], 1),
+            (&["--bare", "status"][..], 1),
+            (&["--list-cmds=main", "status"][..], 1),
+            (&["--namespace", "ns", "-C", "../..", "reset"][..], 4),
+            (&["--super-prefix", "pfx/", "status"][..], 2),
+            (&["-Cdir", "status"][..], 1),
+            (&["--future-flag", "status"][..], 1),
+            (&["--exec-path", "/x", "status"][..], 2),
+            (&["-C"][..], 1),
+            (&["-c"][..], 1),
+        ] {
+            assert_eq!(
+                subcommand_index(&argv(argv_pair)),
+                expected,
+                "{argv_pair:?}"
+            );
+        }
     }
 }
