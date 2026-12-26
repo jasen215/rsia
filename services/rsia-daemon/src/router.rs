@@ -1329,7 +1329,8 @@ mod tests {
             json!([
                 "ssh_host_profile_missing",
                 "git_https_provided_by_sandbox",
-                "sandbox_ssh_denied_by_policy"
+                "sandbox_ssh_denied_by_policy",
+                "host_git_over_ssh_open"
             ])
         );
         assert!(status.get("execution").is_some());

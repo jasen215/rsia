@@ -85,6 +85,21 @@ pub fn git_ssh_command(ssh: &Path, profile: &ResolvedSshHost) -> Option<String> 
     ))
 }
 
+/// The non-interactive floor shared by the discovered and shell Git SSH
+/// commands (spec 313.3 §3.1, §8 D5).
+///
+/// The profile command keeps its own strict construction and does not use
+/// this table.
+pub const SAFE_SSH_OPTIONS: &str = "-T -o BatchMode=yes -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes -o PermitLocalCommand=no -o ControlMaster=no -o ControlPath=none";
+
+/// The fixed `core.sshCommand` Host shell children receive (spec 313.3 §3.1).
+///
+/// Bare `ssh` resolves through the inherited host `PATH`. The string adds the
+/// safety floor and `ConnectTimeout=30`, and deliberately omits `-F`, `-i`,
+/// and every host-key or identity option so OpenSSH reads the user's own
+/// configuration and defaults.
+pub const SHELL_GIT_SSH_COMMAND: &str = "ssh -T -o BatchMode=yes -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes -o PermitLocalCommand=no -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=30";
+
 /// The fixed string Git receives for a discovered alias.
 ///
 /// OpenSSH reads the operator's normal system/user configuration. This string
@@ -94,9 +109,7 @@ pub fn git_ssh_command(ssh: &Path, profile: &ResolvedSshHost) -> Option<String> 
 #[must_use]
 pub fn discovered_git_ssh_command(ssh: &Path) -> Option<String> {
     let ssh = quoted_path(ssh)?;
-    Some(format!(
-        "{ssh} -T -o BatchMode=yes -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes -o PermitLocalCommand=no -o ControlMaster=no -o ControlPath=none"
-    ))
+    Some(format!("{ssh} {SAFE_SSH_OPTIONS}"))
 }
 
 /// Quote one shell word with POSIX single quotes.
@@ -166,7 +179,10 @@ mod tests {
     use std::ffi::OsString;
     use std::path::Path;
 
-    use super::{discovered_git_ssh_command, git_ssh_command, posix_quote, ssh_exec_argv};
+    use super::{
+        SAFE_SSH_OPTIONS, SHELL_GIT_SSH_COMMAND, discovered_git_ssh_command, git_ssh_command,
+        posix_quote, ssh_exec_argv,
+    };
     use crate::config::ResolvedSshHost;
 
     fn profile(identity: &str, known: &str) -> ResolvedSshHost {
@@ -326,5 +342,39 @@ mod tests {
         ] {
             assert!(!command.contains(absent), "{absent}: {command}");
         }
+        assert_eq!(command, format!("/usr/bin/ssh {SAFE_SSH_OPTIONS}"));
+    }
+
+    #[test]
+    fn the_shell_git_ssh_command_is_the_safety_floor_with_a_connect_timeout() {
+        assert_eq!(
+            SHELL_GIT_SSH_COMMAND,
+            format!("ssh {SAFE_SSH_OPTIONS} -o ConnectTimeout=30")
+        );
+        assert!(SHELL_GIT_SSH_COMMAND.starts_with("ssh "));
+        for absent in [
+            "-F",
+            " -i ",
+            "StrictHostKeyChecking",
+            "UpdateHostKeys",
+            "PreferredAuthentications",
+            "UserKnownHostsFile",
+            "GlobalKnownHostsFile",
+            "IdentityFile",
+            "IdentitiesOnly",
+            "IdentityAgent",
+            "ProxyJump",
+            "ProxyCommand",
+        ] {
+            assert!(!SHELL_GIT_SSH_COMMAND.contains(absent), "{absent}");
+        }
+    }
+
+    #[test]
+    fn the_discovered_git_ssh_command_is_the_safety_floor() {
+        assert_eq!(
+            discovered_git_ssh_command(Path::new("/usr/bin/ssh")).unwrap(),
+            format!("/usr/bin/ssh {SAFE_SSH_OPTIONS}")
+        );
     }
 }

@@ -748,3 +748,35 @@ fn rejected_known_cli_forms_stay_rule_only() {
         assert_eq!(context.meta, ApprovalRequestMeta::rule_only(), "{argv}");
     }
 }
+
+fn host_meta_for(args: serde_json::Value) -> ApprovalRequestMeta {
+    let (mut config, _temp) = config();
+    config.policy.execution = rsia_core::tools::shell::ExecutionBackend::Host;
+    config.policy.capabilities = SandboxCapabilities::host();
+    config.execution = rsia_core::tools::shell::ExecutionBackend::Host;
+    let hook = ShellPolicyHook::from_config(&config);
+    context(&hook, args).meta
+}
+
+#[test]
+fn host_git_ssh_remotes_fail_closed_while_sandbox_clone_stays_rule_only() {
+    for command in [
+        "git fetch git@github.com:org/repo.git",
+        "git push ssh://git@github.com/org/repo.git main",
+        "git clone git@github.com:org/repo.git",
+    ] {
+        let meta = host_meta_for(json!({"command": command}));
+        assert_eq!(
+            (
+                meta.rememberable,
+                meta.rule_resolvable,
+                meta.session_rememberable
+            ),
+            (false, false, false),
+            "{command}"
+        );
+        assert!(meta.suggestions.is_empty(), "{command}");
+    }
+    let meta = meta_for(json!({"command": "git clone ssh://git@github.com/org/repo.git"}));
+    assert_eq!((meta.rememberable, meta.rule_resolvable), (false, true));
+}

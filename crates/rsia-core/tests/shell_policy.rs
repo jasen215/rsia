@@ -2535,3 +2535,88 @@ fn write_side_effect_paths_share_the_path_write_verdict() {
         );
     }
 }
+
+fn git_ssh_verdict(command: &str, host: bool) -> RiskVerdict {
+    let fixture = fixture();
+    let mut policy = fixture.policy;
+    policy.execution = if host {
+        rsia_core::tools::shell::ExecutionBackend::Host
+    } else {
+        rsia_core::tools::shell::ExecutionBackend::Process
+    };
+    if host {
+        policy.capabilities = SandboxCapabilities::host();
+    }
+    verdict_from_result(shell_command_for(command, &policy, &fixture.rw))
+}
+
+#[test]
+fn host_git_ssh_remotes_carry_the_network_finding() {
+    for command in [
+        "git fetch git@github.com:org/repo.git",
+        "git pull ssh://git@github.com/org/repo.git",
+        "git push git@github.com:org/repo.git main",
+        "git clone git@github.com:org/repo.git",
+        "git ls-remote ssh://github.com/org/repo.git",
+        "git clone -b main git@github.com:org/repo.git",
+        "git fetch --depth 1 git@github.com:org/repo.git",
+    ] {
+        let verdict = git_ssh_verdict(command, true);
+        assert_eq!(verdict.level, RiskLevel::Confirm, "{command}: {verdict:?}");
+        let finding = verdict
+            .findings
+            .iter()
+            .find(|finding| finding.rule_id == "shell.risk.host_git_over_ssh")
+            .unwrap_or_else(|| panic!("{command}: missing finding: {verdict:?}"));
+        assert_eq!(finding.kind, RiskKind::Network, "{command}");
+        assert_eq!(finding.reason, "git over ssh uses the host private key");
+        if command.starts_with("git fetch")
+            || command.starts_with("git pull")
+            || command.starts_with("git push")
+        {
+            assert!(
+                verdict
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule_id == "shell.risk.destructive"),
+                "{command}: {verdict:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn host_git_ssh_finding_is_host_only_and_skips_non_ssh_remotes() {
+    for command in [
+        "git fetch https://github.com/org/repo.git",
+        "git fetch origin",
+        "git push origin main:main",
+        "git remote add origin git@github.com:org/repo.git",
+        "git config core.sshCommand \"ssh -i /tmp/id_rsa\"",
+        "git fetch refs/heads/x:refs/heads/y",
+        "git fetch file:///tmp/repo.git",
+    ] {
+        let verdict = git_ssh_verdict(command, true);
+        assert!(
+            !verdict
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == "shell.risk.host_git_over_ssh"),
+            "{command}: {verdict:?}"
+        );
+    }
+    for command in [
+        "git fetch git@github.com:org/repo.git",
+        "git push ssh://git@github.com/org/repo.git main",
+        "git clone git@github.com:org/repo.git",
+    ] {
+        let verdict = git_ssh_verdict(command, false);
+        assert!(
+            !verdict
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == "shell.risk.host_git_over_ssh"),
+            "{command}: {verdict:?}"
+        );
+    }
+}

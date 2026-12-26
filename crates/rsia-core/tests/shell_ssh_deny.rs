@@ -436,3 +436,14 @@ fn a_denied_ssh_wrapper_never_creates_its_marker() {
     );
     assert!(!marker.exists(), "the denied wrapper must not run");
 }
+
+#[test]
+fn a_global_include_path_override_is_not_hard_denied_yet() {
+    let fixture = fixture();
+    for command in [
+        "git -c include.path=/tmp/evil.cfg fetch origin",
+        "git --config-env=include.path=EVIL fetch origin",
+    ] {
+        assert_allowed_by_ssh_deny(&command_request(command), &fixture.policy, &fixture.rw);
+    }
+}
