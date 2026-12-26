@@ -293,4 +293,9 @@ mod tests {
             r#"{"a":{"b":2,"y":true},"z":[3,1]}"#
         );
     }
+
+    #[test]
+    fn request_hash_prefix_is_frozen() {
+        assert_eq!(REQUEST_HASH_PREFIX, "rsia.request/v1");
+    }
 }

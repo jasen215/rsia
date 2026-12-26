@@ -232,7 +232,7 @@ impl GroupToolScope {
                 .map(|(index, root)| {
                     format!(
                         "{}:{}",
-                        root_mode(root.mode),
+                        root.mode.as_str(),
                         logical_path(&root.path, primary, self.cwd.as_deref(), index)
                     )
                 })
@@ -242,14 +242,6 @@ impl GroupToolScope {
                 .as_ref()
                 .map(|path| logical_path(path, primary, self.cwd.as_deref(), 0)),
         }
-    }
-}
-
-/// The short wire spelling of a root mode.
-fn root_mode(mode: RootMode) -> &'static str {
-    match mode {
-        RootMode::Ro => "ro",
-        RootMode::Rw => "rw",
     }
 }
 
