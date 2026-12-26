@@ -143,6 +143,8 @@ pub enum RootMode {
 }
 
 impl RootMode {
+    /// The frozen wire name.
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ro => "ro",

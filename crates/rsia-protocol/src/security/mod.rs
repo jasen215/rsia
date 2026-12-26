@@ -12,7 +12,9 @@ pub use decision::{
     AuthorityRef, AuthorizationDecision, AuthorizationVerdict, PolicyDenyReason, PolicyLayer,
     RequestedEffect, SecurityRequest, SessionBindingRef,
 };
-pub use grant::{GrantConstraints, GrantScope};
+pub use grant::{
+    CapabilityGrant, GrantConstraints, GrantScope, GrantSnapshot, OneShotPermit, PermitState,
+};
 pub use policy::{
     Action, EffectiveSecurityPolicy, EvaluatorVersion, PolicyDigest, PolicyEpoch, PolicyIntent,
     PolicyNarrowingReason, Principal, ReadScope, RequestDigest, ResourcePolicy, ResourceSelector,

@@ -1,0 +1,155 @@
+{
+  "cases": [
+    {
+      "name": "profile_read_only",
+      "effective": {
+        "profile": "read_only",
+        "source": "local_interactive",
+        "trust": "untrusted",
+        "read_scope": "full_disk",
+        "actions": ["fs_read", "shell_exec"],
+        "resources": {
+          "workspace_roots": [
+            {"path": "/Users/dev/project", "mode": "rw", "primary": true},
+            {"path": "/Users/dev/project-ro", "mode": "ro", "primary": false}
+          ],
+          "denied_paths": ["/Users/dev/project/.env", "/Users/dev/project/.git/objects"]
+        },
+        "approval": "ask"
+      },
+      "narrowed_reasons": []
+    },
+    {
+      "name": "profile_workspace_write",
+      "effective": {
+        "profile": "workspace_write",
+        "source": "local_interactive",
+        "trust": "untrusted",
+        "read_scope": "full_disk",
+        "actions": ["fs_read", "fs_write", "shell_exec"],
+        "resources": {
+          "workspace_roots": [
+            {"path": "/Users/dev/project", "mode": "rw", "primary": true},
+            {"path": "/Users/dev/project-ro", "mode": "ro", "primary": false}
+          ],
+          "denied_paths": ["/Users/dev/project/.env", "/Users/dev/project/.git/objects"]
+        },
+        "approval": "ask"
+      },
+      "narrowed_reasons": []
+    },
+    {
+      "name": "profile_danger_full_access",
+      "effective": {
+        "profile": "danger_full_access",
+        "source": "local_interactive",
+        "trust": "untrusted",
+        "read_scope": "full_disk",
+        "actions": ["fs_read", "fs_write", "shell_exec"],
+        "resources": {
+          "workspace_roots": [
+            {"path": "/Users/dev/project", "mode": "rw", "primary": true},
+            {"path": "/Users/dev/project-ro", "mode": "ro", "primary": false}
+          ],
+          "denied_paths": ["/Users/dev/project/.env", "/Users/dev/project/.git/objects"]
+        },
+        "approval": "ask"
+      },
+      "narrowed_reasons": []
+    },
+    {
+      "name": "ceiling_narrows",
+      "effective": {
+        "profile": "workspace_write",
+        "source": "local_interactive",
+        "trust": "untrusted",
+        "read_scope": "full_disk",
+        "actions": ["fs_read", "fs_write", "shell_exec"],
+        "resources": {
+          "workspace_roots": [
+            {"path": "/Users/dev/project", "mode": "rw", "primary": true},
+            {"path": "/Users/dev/project-ro", "mode": "ro", "primary": false}
+          ],
+          "denied_paths": ["/Users/dev/project/.env", "/Users/dev/project/.git/objects"]
+        },
+        "approval": "ask"
+      },
+      "narrowed_reasons": ["ceiling"]
+    },
+    {
+      "name": "non_local_downgrades",
+      "effective": {
+        "profile": "workspace_write",
+        "source": "non_local",
+        "trust": "untrusted",
+        "read_scope": "scoped",
+        "actions": ["fs_read", "fs_write", "shell_exec"],
+        "resources": {
+          "workspace_roots": [
+            {"path": "/Users/dev/project", "mode": "rw", "primary": true},
+            {"path": "/Users/dev/project-ro", "mode": "ro", "primary": false}
+          ],
+          "denied_paths": ["/Users/dev/project/.env", "/Users/dev/project/.git/objects"]
+        },
+        "approval": "ask"
+      },
+      "narrowed_reasons": ["origin"]
+    },
+    {
+      "name": "non_local_implicit_scope",
+      "effective": {
+        "profile": "workspace_write",
+        "source": "non_local",
+        "trust": "untrusted",
+        "read_scope": "scoped",
+        "actions": ["fs_read", "fs_write", "shell_exec"],
+        "resources": {
+          "workspace_roots": [
+            {"path": "/Users/dev/project", "mode": "rw", "primary": true},
+            {"path": "/Users/dev/project-ro", "mode": "ro", "primary": false}
+          ],
+          "denied_paths": ["/Users/dev/project/.env", "/Users/dev/project/.git/objects"]
+        },
+        "approval": "ask"
+      },
+      "narrowed_reasons": ["origin"]
+    },
+    {
+      "name": "explicit_full_disk_fallback",
+      "effective": {
+        "profile": "workspace_write",
+        "source": "local_interactive",
+        "trust": "untrusted",
+        "read_scope": "scoped",
+        "actions": ["fs_read", "fs_write", "shell_exec"],
+        "resources": {
+          "workspace_roots": [
+            {"path": "/Users/dev/project", "mode": "rw", "primary": true},
+            {"path": "/Users/dev/project-ro", "mode": "ro", "primary": false}
+          ],
+          "denied_paths": ["/Users/dev/project/.env", "/Users/dev/project/.git/objects"]
+        },
+        "approval": "ask"
+      },
+      "narrowed_reasons": ["read_scope_fallback"]
+    },
+    {
+      "name": "subagent_narrows",
+      "effective": {
+        "profile": "read_only",
+        "source": "subagent",
+        "trust": "untrusted",
+        "read_scope": "scoped",
+        "actions": ["fs_read", "shell_exec"],
+        "resources": {
+          "workspace_roots": [
+            {"path": "/Users/dev/project", "mode": "ro", "primary": true}
+          ],
+          "denied_paths": ["/Users/dev/project/.env", "/Users/dev/project/.git/objects"]
+        },
+        "approval": "ask"
+      },
+      "narrowed_reasons": ["origin"]
+    }
+  ]
+}
