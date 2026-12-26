@@ -2,6 +2,7 @@
 //! classification, path and environment policy, bounded capture, and p45
 //! approval seams.
 
+pub(crate) mod args;
 pub mod audit;
 pub mod capture;
 mod cargo_args;
