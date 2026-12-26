@@ -2488,6 +2488,105 @@ fn hf_download_paths_do_not_change_its_classification() {
 }
 
 #[test]
+fn git_and_cargo_path_targets_are_published_by_the_path_policy() {
+    let fixture = fixture();
+    let rw = std::fs::canonicalize(&fixture.rw).expect("a canonical rw root");
+    let outside = tempfile::tempdir().expect("an outside directory");
+    let outside = std::fs::canonicalize(outside.path()).expect("a canonical outside directory");
+
+    let status = evaluate(
+        &request_argv(&["git", "-C", outside.to_str().expect("utf8"), "status"]),
+        &fixture.policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("a git status plan");
+    assert_eq!(status.verdict.level, RiskLevel::Safe);
+    assert_eq!(
+        status.paths,
+        vec![rsia_core::tools::shell::PathArg {
+            value: outside.to_string_lossy().into_owned(),
+            access: Access::Read,
+            escalated: false,
+        }]
+    );
+
+    let git_dir = outside.join(".git");
+    let git_dir_plan = evaluate(
+        &request_argv(&["git", &format!("--git-dir={}", git_dir.display()), "status"]),
+        &fixture.policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("a git --git-dir plan");
+    assert_eq!(git_dir_plan.verdict.level, RiskLevel::Low);
+    assert!(
+        git_dir_plan
+            .verdict
+            .rule_ids()
+            .iter()
+            .any(|id| id == "shell.risk.write_target"),
+        "{:?}",
+        git_dir_plan.verdict.rule_ids()
+    );
+    assert_eq!(
+        git_dir_plan.paths,
+        vec![rsia_core::tools::shell::PathArg {
+            value: git_dir.to_string_lossy().into_owned(),
+            access: Access::Write,
+            escalated: false,
+        }]
+    );
+
+    let add = evaluate(
+        &request_argv(&["git", "-C", rw.to_str().expect("utf8"), "add", "f"]),
+        &fixture.policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("a git add plan");
+    assert_eq!(add.verdict.level, RiskLevel::Low);
+    assert_eq!(
+        add.paths,
+        vec![
+            rsia_core::tools::shell::PathArg {
+                value: rw.to_string_lossy().into_owned(),
+                access: Access::Write,
+                escalated: false,
+            },
+            rsia_core::tools::shell::PathArg {
+                value: rw.join("f").to_string_lossy().into_owned(),
+                access: Access::Write,
+                escalated: false,
+            },
+        ]
+    );
+
+    let manifest = outside.join("Cargo.toml");
+    let cargo = evaluate(
+        &request_argv(&[
+            "cargo",
+            "test",
+            "--manifest-path",
+            manifest.to_str().expect("utf8"),
+        ]),
+        &fixture.policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("a cargo test plan");
+    assert_eq!(cargo.verdict.level, RiskLevel::Low);
+    assert_eq!(
+        cargo.paths,
+        vec![rsia_core::tools::shell::PathArg {
+            value: manifest.to_string_lossy().into_owned(),
+            access: Access::Write,
+            escalated: false,
+        }]
+    );
+}
+
+#[test]
 fn write_side_effect_paths_share_the_path_write_verdict() {
     let (_temp, cwd, _ro, policy) = setup();
     let commands: &[&[&str]] = &[

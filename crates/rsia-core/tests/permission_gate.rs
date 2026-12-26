@@ -28,7 +28,9 @@ use support::gate_fixtures::{
     invocation_with_caps_and_always_ask,
 };
 use support::policy::{spec, turn_context};
-use support::shell::{RecordingAudit, RecordingExecutor, fixture as shell_fixture, redaction};
+use support::shell::{
+    Fixture as ShellFixture, RecordingAudit, RecordingExecutor, fixture as shell_fixture, redaction,
+};
 
 /// The immutable test environment: two workspace roots, a data root, a home,
 /// and an external directory.
@@ -306,16 +308,13 @@ fn session() -> rsia_protocol::SessionId {
     turn_context().session_id()
 }
 
-/// A real `shell.exec` hook over a throwaway shell policy.
-fn shell_hook() -> (ShellPolicyHook, tempfile::TempDir) {
-    let fixture = shell_fixture();
-    // These tests exercise gate plumbing, not interpreter containment. `All`
-    // keeps the interpreter prompt so a rule, grant, or display can be tested.
-    let mut policy = fixture.policy;
-    policy.write_approval = WriteApproval::All;
+/// A shell hook over a fixture's policy with the given `write_approval`.
+fn shell_hook_with(fixture: &ShellFixture, write_approval: WriteApproval) -> ShellPolicyHook {
+    let mut policy = fixture.policy.clone();
+    policy.write_approval = write_approval;
     let config = ShellToolConfig {
         policy,
-        cwd: fixture.rw,
+        cwd: fixture.rw.clone(),
         executor: Arc::new(RecordingExecutor::new(b"", b"")),
         audit: Arc::new(RecordingAudit::default()),
         redaction: redaction(),
@@ -327,7 +326,15 @@ fn shell_hook() -> (ShellPolicyHook, tempfile::TempDir) {
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
     };
-    (ShellPolicyHook::from_config(&config), fixture.temp)
+    ShellPolicyHook::from_config(&config)
+}
+
+/// A real `shell.exec` hook over a throwaway shell policy.
+fn shell_hook() -> (ShellPolicyHook, tempfile::TempDir) {
+    let fixture = shell_fixture();
+    // These tests exercise gate plumbing, not interpreter containment. `All`
+    // keeps the interpreter prompt so a rule, grant, or display can be tested.
+    (shell_hook_with(&fixture, WriteApproval::All), fixture.temp)
 }
 
 fn python_invocation() -> rsia_core::tools::policy::ToolInvocation<'static> {
@@ -1332,6 +1339,24 @@ fn known_cli_deps(
     (deps, temp)
 }
 
+/// A real `shell.exec` hook over the rule layer with the policy's default
+/// `write_approval`: the `write_approval = all` lift used by `known_cli_deps`
+/// turns every write target into an unlockable `shell_risk` and hides the
+/// boundary (spec 302.5 AC-6).
+fn rule_layer_deps(defaults: PermissionDefaults) -> (FakeDeps, tempfile::TempDir) {
+    let fixture = shell_fixture();
+    let hook = shell_hook_with(&fixture, fixture.policy.write_approval);
+    let roots = vec![WorkspaceRoot {
+        path: fixture.rw.clone(),
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let deps = fake_deps_with_paths(roots)
+        .with_permissions(Box::new(FixedPermissions::from_defaults(defaults)))
+        .with_hook(Box::new(hook));
+    (deps, fixture.temp)
+}
+
 fn known_cli_invocation(
     argv: &[&str],
     approval_policy: ApprovalPolicy,
@@ -1570,6 +1595,159 @@ fn hf_download_path_boundaries_follow_the_rule_layer() {
     assert!(matches!(
         pre.suggestions[0].matcher,
         PermissionMatcher::Path { .. }
+    ));
+}
+
+#[test]
+fn git_retarget_and_orderfile_paths_reach_the_rule_layer() {
+    let abort = AbortCell::new();
+    let (deps, temp) = rule_layer_deps(ask_defaults());
+    let rw = temp.path().join("rw");
+    let outside = temp.path().join("outside");
+    std::fs::create_dir_all(&outside).expect("an outside directory");
+    let rw = rw.to_str().expect("a UTF-8 path");
+    let outside = outside.to_str().expect("a UTF-8 path");
+
+    let git = |argv: &[&str]| known_cli_invocation(argv, ApprovalPolicy::Ask);
+
+    // `-C`, `--work-tree`, and `-O` are read targets outside the workspace.
+    for argv in [
+        vec!["git", "-C", outside, "status"],
+        vec!["git", "--work-tree", outside, "diff"],
+        vec!["git", "diff", "-O", outside],
+    ] {
+        let pre = deps.pre_approval(&git(&argv), &abort).unwrap();
+        let ApprovalRequirement::Required { reason, .. } = &pre.requirement else {
+            panic!("{argv:?} must ask: {:?}", pre.requirement);
+        };
+        assert_eq!(reason.code, "external_read", "{argv:?}");
+    }
+
+    // `--git-dir` and a non-read-only `-C` target are writes.
+    for argv in [
+        vec!["git", "--git-dir", outside, "status"],
+        vec!["git", "-C", outside, "add", "f"],
+    ] {
+        let pre = deps.pre_approval(&git(&argv), &abort).unwrap();
+        let ApprovalRequirement::Required { reason, .. } = &pre.requirement else {
+            panic!("{argv:?} must ask: {:?}", pre.requirement);
+        };
+        assert_eq!(reason.code, "external_write", "{argv:?}");
+    }
+
+    // Workspace reads need no prompt; workspace writes ask under
+    // `workspace_write = "ask"` with a path suggestion.
+    let pre = deps
+        .pre_approval(&git(&["git", "-C", rw, "status"]), &abort)
+        .unwrap();
+    assert!(matches!(
+        pre.requirement,
+        ApprovalRequirement::NotRequired { .. }
+    ));
+    let pre = deps
+        .pre_approval(&git(&["git", "-C", rw, "add", "f"]), &abort)
+        .unwrap();
+    let ApprovalRequirement::Required { reason, .. } = &pre.requirement else {
+        panic!(
+            "a workspace write must ask under ask: {:?}",
+            pre.requirement
+        );
+    };
+    assert_eq!(reason.code, "workspace_write");
+    assert!(
+        pre.suggestions
+            .iter()
+            .any(|suggestion| matches!(suggestion.matcher, PermissionMatcher::Path { .. }))
+    );
+
+    // `--no-index` is still a temporary `ExecVehicle` (302.3 §8 D4): step 4
+    // answers before the boundary, while both operands are read targets.
+    let pre = deps
+        .pre_approval(
+            &git(&["git", "diff", "--no-index", outside, outside]),
+            &abort,
+        )
+        .unwrap();
+    let ApprovalRequirement::Required { reason, .. } = &pre.requirement else {
+        panic!("--no-index must ask: {:?}", pre.requirement);
+    };
+    assert_eq!(reason.code, "shell_risk");
+}
+
+#[test]
+fn git_and_cargo_external_paths_are_denied_under_deny_defaults() {
+    let abort = AbortCell::new();
+    let (deps, temp) = rule_layer_deps(deny_defaults());
+    let outside = temp.path().join("outside");
+    std::fs::create_dir_all(&outside).expect("an outside directory");
+    let outside = outside.to_str().expect("a UTF-8 path");
+    for argv in [
+        vec!["git", "-C", outside, "status"],
+        vec!["git", "--git-dir", outside, "status"],
+        vec!["cargo", "test", "--manifest-path", outside],
+    ] {
+        let failure = deps
+            .pre_approval(&known_cli_invocation(&argv, ApprovalPolicy::Ask), &abort)
+            .unwrap_err();
+        assert_eq!(failure.code, ErrorCode::Forbidden, "{argv:?}");
+    }
+    assert_eq!(deps.broker.pending_count(session()), 0);
+}
+
+#[test]
+fn cargo_manifest_path_is_a_write_boundary() {
+    let abort = AbortCell::new();
+    let (deps, temp) = rule_layer_deps(ask_defaults());
+    let rw = temp.path().join("rw");
+    let outside = temp.path().join("outside");
+    std::fs::create_dir_all(&outside).expect("an outside directory");
+    let rw = rw.to_str().expect("a UTF-8 path");
+    let outside = outside.to_str().expect("a UTF-8 path");
+
+    let pre = deps
+        .pre_approval(
+            &known_cli_invocation(
+                &["cargo", "test", "--manifest-path", outside],
+                ApprovalPolicy::Ask,
+            ),
+            &abort,
+        )
+        .unwrap();
+    let ApprovalRequirement::Required { reason, .. } = &pre.requirement else {
+        panic!("an external manifest path must ask: {:?}", pre.requirement);
+    };
+    assert_eq!(reason.code, "external_write");
+
+    let pre = deps
+        .pre_approval(
+            &known_cli_invocation(
+                &["cargo", "test", "--manifest-path", rw],
+                ApprovalPolicy::Ask,
+            ),
+            &abort,
+        )
+        .unwrap();
+    let ApprovalRequirement::Required { reason, .. } = &pre.requirement else {
+        panic!(
+            "a workspace manifest path must ask under ask: {:?}",
+            pre.requirement
+        );
+    };
+    assert_eq!(reason.code, "workspace_write");
+
+    // The pre-subcommand form is rejected by cargo and has no target.
+    let pre = deps
+        .pre_approval(
+            &known_cli_invocation(
+                &["cargo", "--manifest-path", outside, "test"],
+                ApprovalPolicy::Ask,
+            ),
+            &abort,
+        )
+        .unwrap();
+    assert!(matches!(
+        pre.requirement,
+        ApprovalRequirement::NotRequired { .. }
     ));
 }
 

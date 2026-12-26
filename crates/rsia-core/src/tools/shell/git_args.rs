@@ -1,9 +1,9 @@
 //! Position-aware `git` global option scanning.
 //!
-//! Shared by risk classification (spec 302.2, 302.3) and sandbox SSH denial
-//! (spec 313.2 §2.1). Only the options before the `git` subcommand are global
-//! options; a `-c` after the subcommand belongs to the subcommand (`git diff -c`,
-//! `git clone -c`).
+//! Shared by risk classification (spec 302.2, 302.3), path extraction
+//! (spec 302.5 §3.1), and sandbox SSH denial (spec 313.2 §2.1). Only the
+//! options before the `git` subcommand are global options; a `-c` after the
+//! subcommand belongs to the subcommand (`git diff -c`, `git clone -c`).
 
 /// Global options that take a separate value word.
 const VALUE_OPTIONS: &[&str] = &[
@@ -32,6 +32,28 @@ struct Globals {
     overrides_ssh: bool,
     exec_vehicle: bool,
     subcommand: usize,
+    retargets: Vec<Retarget>,
+}
+
+/// A global option that changes the directory or repository `git` uses
+/// (spec 302.5 §3.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Retarget {
+    /// `-C <dir>`: change directory before doing anything else.
+    Cwd(String),
+    /// `--git-dir <path>` or `--git-dir=<path>`.
+    GitDir(String),
+    /// `--work-tree <dir>` or `--work-tree=<dir>`.
+    WorkTree(String),
+}
+
+/// The `-C` / `--git-dir` / `--work-tree` values before the subcommand, in
+/// argv order and only in the forms git accepts: `-C<dir>` and `-C=<dir>` are
+/// rejected by git, so they yield no entry even though the tolerant subcommand
+/// scan still skips `-C<dir>` as one token.
+#[must_use]
+pub(super) fn retargets(args: &[String]) -> Vec<Retarget> {
+    scan(args).retargets
 }
 
 /// Whether a `-c` / `--config-env` global option appears before the subcommand,
@@ -151,6 +173,7 @@ fn scan(args: &[String]) -> Globals {
     let mut has_override = false;
     let mut overrides_ssh = false;
     let mut exec_vehicle = false;
+    let mut retargets = Vec::new();
     let mut index = 0;
     while let Some(arg) = args.get(index).map(String::as_str) {
         if arg == "--" || !arg.starts_with('-') {
@@ -174,7 +197,25 @@ fn scan(args: &[String]) -> Globals {
             continue;
         }
         if VALUE_OPTIONS.contains(&arg) {
+            if let Some(value) = args.get(index + 1) {
+                match arg {
+                    "-C" => retargets.push(Retarget::Cwd(value.clone())),
+                    "--git-dir" => retargets.push(Retarget::GitDir(value.clone())),
+                    "--work-tree" => retargets.push(Retarget::WorkTree(value.clone())),
+                    _ => {}
+                }
+            }
             index += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--git-dir=") {
+            retargets.push(Retarget::GitDir(value.to_owned()));
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--work-tree=") {
+            retargets.push(Retarget::WorkTree(value.to_owned()));
+            index += 1;
             continue;
         }
         if VALUE_PREFIXES.iter().any(|prefix| arg.starts_with(*prefix))
@@ -190,6 +231,7 @@ fn scan(args: &[String]) -> Globals {
         overrides_ssh,
         exec_vehicle,
         subcommand: index.min(args.len()),
+        retargets,
     }
 }
 
@@ -212,7 +254,8 @@ fn is_exec_vehicle(arg: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        config_override_present, exec_vehicle_global, overrides_ssh_command, subcommand_index,
+        Retarget, config_override_present, exec_vehicle_global, overrides_ssh_command, retargets,
+        subcommand_index,
     };
 
     fn argv(args: &[&str]) -> Vec<String> {
@@ -395,6 +438,60 @@ mod tests {
             &["fetch"][..],
         ] {
             assert!(!ssh_remote_present(&argv(words)), "{words:?}");
+        }
+    }
+
+    #[test]
+    fn retargets_are_reported_in_order_and_only_in_accepted_forms() {
+        assert_eq!(
+            retargets(&argv(&["-C", "a", "-C", "b", "status"])),
+            vec![Retarget::Cwd("a".to_owned()), Retarget::Cwd("b".to_owned()),]
+        );
+        assert_eq!(
+            retargets(&argv(&[
+                "--git-dir=/x",
+                "--work-tree",
+                "w",
+                "-C",
+                "a",
+                "status",
+            ])),
+            vec![
+                Retarget::GitDir("/x".to_owned()),
+                Retarget::WorkTree("w".to_owned()),
+                Retarget::Cwd("a".to_owned()),
+            ]
+        );
+        assert_eq!(
+            retargets(&argv(&["--git-dir", "/x", "--work-tree=w", "log"])),
+            vec![
+                Retarget::GitDir("/x".to_owned()),
+                Retarget::WorkTree("w".to_owned()),
+            ]
+        );
+        assert_eq!(
+            retargets(&argv(&["-C", "-c", "status"])),
+            vec![Retarget::Cwd("-c".to_owned())]
+        );
+        assert_eq!(
+            retargets(&argv(&["-c", "k=v", "-C", "a", "status"])),
+            vec![Retarget::Cwd("a".to_owned())]
+        );
+        assert_eq!(
+            retargets(&argv(&["--namespace", "ns", "-C", "a", "status"])),
+            vec![Retarget::Cwd("a".to_owned())]
+        );
+        for words in [
+            &["-Ca", "status"][..],
+            &["-C=a", "status"][..],
+            &["-C"][..],
+            &["--git-dir"][..],
+            &["--work-tree"][..],
+            &["diff", "-C", "a"][..],
+            &["--", "-C", "a"][..],
+            &["status"][..],
+        ] {
+            assert!(retargets(&argv(words)).is_empty(), "{words:?}");
         }
     }
 

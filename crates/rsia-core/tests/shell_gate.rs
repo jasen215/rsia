@@ -10,7 +10,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use rsia_core::domain::WorkspaceRoot;
-use rsia_core::permissions::{ExternalDefault, PermissionDefaults};
+use rsia_core::permissions::{
+    ExternalDefault, PathAccess, PermissionDefaults, PermissionEffect, PermissionMatcher,
+    PermissionRule, PermissionScope, PermissionSnapshot, RuleAuthor,
+};
 use rsia_core::sandbox::SandboxBackend;
 use rsia_core::sandbox::writable::{EffectiveWritableRoots, PrivateTempRoot};
 use rsia_core::tools::policy::{
@@ -28,11 +31,12 @@ use rsia_extension::{
     CallCtx, Limits, SeamFuture, ToolCall, ToolError, ToolId, ToolResult, ToolSpec,
 };
 use rsia_protocol::{
-    ApprovalAction, ApprovalPolicy, ErrorCode, RootMode, SandboxMode, Timestamp, ToolCallId,
+    ApprovalAction, ApprovalPolicy, ErrorCode, PermissionRuleId, RootMode, SandboxMode, Timestamp,
+    ToolCallId,
 };
 use serde_json::json;
 use support::fs::FixedClock;
-use support::gate_fixtures::FixedPermissions;
+use support::gate_fixtures::{FakeDispatch, FixedPermissions, RecordingObserver};
 use support::policy::{
     RecordingSender, context_with_generation, context_with_session, policy, policy_at, turn_context,
 };
@@ -685,29 +689,22 @@ fn an_external_ask_without_an_approver_is_no_approver() {
     assert_eq!(calls, 0);
 }
 
-/// AC-1: an `Allow` read rule for an external directory makes the shell gate
-/// mount it read-only and skip approval entirely, recording `reason=rule`.
-///
-/// This is the shell half of AC-1: the rule layer, not the sandbox, answers the
-/// call. The dispatch records the `EffectiveRoots` it received, the sender
-/// records any prompt (there must be none even with an approver registered),
-/// and the observer records the single `approval_allowed` audit line.
-#[test]
-fn ac1_a_shell_external_read_rule_mounts_and_skips_approval() {
-    use rsia_core::domain::WorkspaceRoot;
-    use rsia_core::permissions::{
-        PathAccess, PermissionEffect, PermissionMatcher, PermissionRule, PermissionScope,
-        PermissionSnapshot, RuleAuthor,
-    };
-    use rsia_protocol::{PermissionRuleId, RootMode};
-    use support::gate_fixtures::{FakeDispatch, RecordingObserver};
+/// What one rule-layer gate run left behind: the outcome, the dispatch and
+/// observer records, the approval sender, and the rule that allowed the path.
+struct RuleGateRun {
+    outcome: ToolGateOutcome,
+    dispatch: FakeDispatch,
+    observer: RecordingObserver,
+    sender: Arc<RecordingSender>,
+    rule: PermissionRule,
+}
 
+/// Runs one gate call over a rule layer whose single rule allows reading
+/// `outside`, so the shell gate mounts it read-only (spec 45.2 AC-1).
+/// An approver is registered and an allow answer is queued, so a prompt would
+/// be both deliverable and observable instead of failing as `no_approver`.
+fn run_gate_with_external_read_rule(outside: &Path, args: serde_json::Value) -> RuleGateRun {
     let fixture = fixture();
-    let outside_temp = tempfile::tempdir().expect("an external directory");
-    let outside =
-        std::fs::canonicalize(outside_temp.path()).expect("a canonical external directory");
-    std::fs::write(outside.join("note.txt"), "outside\n").expect("the external file");
-
     let config = ShellToolConfig {
         policy: fixture.policy.clone(),
         cwd: fixture.rw.clone(),
@@ -730,12 +727,11 @@ fn ac1_a_shell_external_read_rule_mounts_and_skips_approval() {
         primary: true,
     }];
     let paths = RootsGuard::new(WorkspaceRoots::new(workspace_roots.clone()));
-
     let rule = PermissionRule {
         id: PermissionRuleId::new(),
         effect: PermissionEffect::Allow,
         matcher: PermissionMatcher::Path {
-            path: outside.clone(),
+            path: outside.to_path_buf(),
             access: PathAccess::Read,
         },
         scope: PermissionScope::Project,
@@ -750,15 +746,12 @@ fn ac1_a_shell_external_read_rule_mounts_and_skips_approval() {
         ..PermissionSnapshot::default()
     };
     let permissions = FixedPermissions::new(snapshot, PermissionDefaults::default());
-
     let dispatch = FakeDispatch::default();
     let observer = RecordingObserver::default();
     let clock = FixedClock;
     let sender = Arc::new(RecordingSender::new());
     let router = Arc::new(ApprovalRouter::new());
     let ctx = turn_context();
-    // An approver exists and an answer is queued, so a prompt would be both
-    // deliverable and observable instead of failing as `no_approver`.
     router.register_approver(ctx.session_id(), 1);
     sender.answer_next(rsia_protocol::ApprovalDecision::Allow, false);
     let sender_port: Arc<dyn rsia_core::tools::policy::ApprovalSender> =
@@ -781,7 +774,6 @@ fn ac1_a_shell_external_read_rule_mounts_and_skips_approval() {
         workspace_roots: &workspace_roots,
         add_dirs: &[],
     };
-
     let spec = spec();
     let tool_policy = rsia_core::tools::policy::ToolPolicy::new(
         rsia_protocol::PresetId::new(),
@@ -798,7 +790,7 @@ fn ac1_a_shell_external_read_rule_mounts_and_skips_approval() {
         rsia_core::tools::shell::ExecutionBackend::Process,
     );
     let inv = ToolInvocation {
-        call: call(json!({"argv": ["ls", outside.display().to_string()]})),
+        call: call(args),
         spec: &spec,
         policy: &tool_policy,
         turn_limits: Limits::new(u64::MAX, 0),
@@ -818,7 +810,39 @@ fn ac1_a_shell_external_read_rule_mounts_and_skips_approval() {
         Poll::Ready(outcome) => outcome,
         Poll::Pending => panic!("gate did not resolve synchronously"),
     };
+    drop(future);
+    RuleGateRun {
+        outcome,
+        dispatch,
+        observer,
+        sender,
+        rule,
+    }
+}
 
+/// AC-1: an `Allow` read rule for an external directory makes the shell gate
+/// mount it read-only and skip approval entirely, recording `reason=rule`.
+///
+/// This is the shell half of AC-1: the rule layer, not the sandbox, answers the
+/// call. The dispatch records the `EffectiveRoots` it received, the sender
+/// records any prompt (there must be none even with an approver registered),
+/// and the observer records the single `approval_allowed` audit line.
+#[test]
+fn ac1_a_shell_external_read_rule_mounts_and_skips_approval() {
+    let outside_temp = tempfile::tempdir().expect("an external directory");
+    let outside =
+        std::fs::canonicalize(outside_temp.path()).expect("a canonical external directory");
+    std::fs::write(outside.join("note.txt"), "outside\n").expect("the external file");
+    let RuleGateRun {
+        outcome,
+        dispatch,
+        observer,
+        sender,
+        rule,
+    } = run_gate_with_external_read_rule(
+        &outside,
+        json!({"argv": ["ls", outside.display().to_string()]}),
+    );
     assert!(
         matches!(outcome, ToolGateOutcome::Executed(_)),
         "the rule allowed the call: {outcome:?}"
@@ -848,6 +872,38 @@ fn ac1_a_shell_external_read_rule_mounts_and_skips_approval() {
     assert_eq!(reason, "rule");
     assert_eq!(grant, "-");
     assert_eq!(rule_ids, &vec![rule.id.to_string()]);
+}
+
+/// A write target inside an external read-only root is refused by the shell
+/// precondition before any approval: the rule mounts the root as `Ro`, the
+/// effective shell policy refuses the write, and the gate returns
+/// `CommandBlocked` without prompting (spec 302.5 AC-6).
+#[test]
+fn a_write_into_a_read_only_external_root_is_blocked_before_approval() {
+    let outside_temp = tempfile::tempdir().expect("an external directory");
+    let outside =
+        std::fs::canonicalize(outside_temp.path()).expect("a canonical external directory");
+    let outside = outside.display().to_string();
+    for argv in [
+        vec!["git", "--git-dir", outside.as_str(), "status"],
+        vec!["cargo", "test", "--manifest-path", outside.as_str()],
+    ] {
+        let RuleGateRun {
+            outcome,
+            dispatch,
+            sender,
+            ..
+        } = run_gate_with_external_read_rule(Path::new(&outside), json!({"argv": argv}));
+        let ToolGateOutcome::Failed(failure) = outcome else {
+            panic!("{argv:?} must be blocked: {outcome:?}");
+        };
+        assert_eq!(failure.code, ErrorCode::CommandBlocked, "{argv:?}");
+        assert_eq!(dispatch.calls(), 0);
+        assert!(
+            sender.requests.lock().unwrap().is_empty(),
+            "a blocked write must not prompt"
+        );
+    }
 }
 
 /// The outcome, prompt record, and dispatch roots of one escalated gate run.
