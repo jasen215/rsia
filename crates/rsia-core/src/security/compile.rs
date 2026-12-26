@@ -255,7 +255,7 @@ impl Reasons {
     }
 }
 
-const fn reason_rank(reason: PolicyNarrowingReason) -> u8 {
+pub(crate) const fn reason_rank(reason: PolicyNarrowingReason) -> u8 {
     match reason {
         PolicyNarrowingReason::Ceiling => 0,
         PolicyNarrowingReason::Origin => 1,

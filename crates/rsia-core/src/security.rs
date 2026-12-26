@@ -4,11 +4,16 @@
 pub mod compile;
 pub mod evaluate;
 pub mod grant;
+pub mod publish;
 pub mod request;
 
 pub use compile::{CompileError, CompileInputs, CompiledPolicy, compile};
 pub use evaluate::{EvaluationInput, RuleDecision, RuleDenyOrigin, evaluate, permit_valid};
 pub use grant::grant_covers;
+pub use publish::{
+    CommitGrantsError, PolicyPublication, PolicyPublish, PolicyPublishError, PublishedSnapshot,
+    SecurityPublication, SnapshotError, canonical_grant,
+};
 pub use request::{REQUEST_SCHEMA_VERSION_V1, RequestDigestError, request_digest};
 
 use std::borrow::Cow;
