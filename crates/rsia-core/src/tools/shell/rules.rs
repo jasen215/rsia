@@ -174,6 +174,17 @@ pub fn payload_flag_risk(
 ) -> Option<(RiskKind, &'static str, &'static str)> {
     match basename(program).as_str() {
         "git" => git_payload_flag_risk(args),
+        "cargo" => {
+            if super::cargo_args::config_override_present(args) {
+                Some((
+                    RiskKind::ExecVehicle,
+                    "shell.risk.exec_vehicle",
+                    "cargo configuration override can set build.rustc-wrapper",
+                ))
+            } else {
+                None
+            }
+        }
         "rg" => {
             if has_prefix(args, &["--pre", "--hostname-bin", "--search-zip"])
                 || has_flag(args, &["-z"])
@@ -567,20 +578,28 @@ fn git_path_args(args: &[String]) -> Vec<PathArg> {
     paths
 }
 
-/// The path targets of a `cargo` command (spec 302.5 §3.1).
+/// The path targets of a `cargo` command (spec 302.5 §3.1, 302.6 §2.1).
 ///
-/// Only `--manifest-path` after the subcommand position is a target: cargo
-/// rejects the option before the subcommand. The subcommand position is the
-/// first token that is not an option, so leading global flags do not hide the
-/// subcommand; cargo's own global-option grammar is spec 302.6.
+/// A `-C <DIRECTORY>` before the subcommand is a read target. `--manifest-path`
+/// is a write target only after the subcommand position and before the first
+/// `--`: the program arguments after `--` cannot name a manifest. `--config`
+/// produces no target; `payload_flag_risk` already classifies it as an
+/// `ExecVehicle`, which `resolve` step 4 asks and cannot unlock.
 fn cargo_path_args(args: &[String]) -> Vec<PathArg> {
-    let Some(index) = args.iter().position(|arg| !arg.starts_with('-')) else {
-        return Vec::new();
+    let mut paths = Vec::new();
+    if let Some(dir) = super::cargo_args::change_directory(args) {
+        push_path(&mut paths, dir, Access::Read);
+    }
+    let index = super::cargo_args::subcommand_index(args);
+    let rest = &args[index..];
+    let rest = match rest.iter().position(|arg| arg == "--") {
+        Some(end) => &rest[..end],
+        None => rest,
     };
-    values_after(&args[index + 1..], &["--manifest-path"])
-        .into_iter()
-        .map(|value| path_arg(value, Access::Write))
-        .collect()
+    for value in values_after(rest.get(1..).unwrap_or(&[]), &["--manifest-path"]) {
+        push_path(&mut paths, value, Access::Write);
+    }
+    paths
 }
 
 /// Adds a target, merging a duplicate: a path that is both read and written is
@@ -1195,29 +1214,17 @@ fn classify_package(program: &str, args: &[String]) -> (RiskLevel, Vec<RiskFindi
             vec![finding("shell.risk.read_only", "version probe")],
         );
     }
-    let subcommand = args.first().map(String::as_str).unwrap_or("");
-    if program == "cargo" && subcommand.is_empty() {
-        return (
-            RiskLevel::Low,
-            vec![finding("shell.risk.bounded_write", "cargo usage")],
-        );
-    }
-    let changing = match program {
-        "cargo" => {
-            if matches!(
-                subcommand,
-                "build" | "check" | "test" | "fmt" | "clippy" | "doc" | "metadata"
-            ) {
-                return (
-                    RiskLevel::Low,
-                    vec![finding("shell.risk.bounded_write", "cargo build output")],
-                );
-            }
-            matches!(
-                subcommand,
-                "" | "add" | "install" | "remove" | "run" | "publish"
-            )
+    if program == "cargo" {
+        if let Some((kind, rule_id, reason)) = payload_flag_risk(program, args) {
+            return (
+                RiskLevel::Confirm,
+                vec![finding_kind(kind, rule_id, reason)],
+            );
         }
+        return classify_cargo(args);
+    }
+    let subcommand = args.first().map(String::as_str).unwrap_or("");
+    let changing = match program {
         "pip" | "pip3" => matches!(subcommand, "install" | "uninstall"),
         "apt" | "apt-get" | "brew" | "dnf" => !matches!(subcommand, "list" | "show" | "info"),
         "npm" | "pnpm" | "yarn" => {
@@ -1239,6 +1246,51 @@ fn classify_package(program: &str, args: &[String]) -> (RiskLevel, Vec<RiskFindi
             RiskLevel::Safe,
             vec![finding("shell.risk.read_only", "read-only package query")],
         )
+    }
+}
+
+/// Classifies a `cargo` command by its real subcommand (spec 302.6 §2.1).
+///
+/// The subcommand is the first token the global option table does not
+/// consume; an option outside the table or a missing value fails closed as a
+/// package change. Only a fully recognized global option zone with no
+/// subcommand, and the read-only `version` / `help` verbs, stay `Low`.
+fn classify_cargo(args: &[String]) -> (RiskLevel, Vec<RiskFinding>) {
+    let package_change = || {
+        (
+            RiskLevel::Confirm,
+            vec![finding_kind(
+                RiskKind::Package,
+                "shell.risk.package",
+                "package or environment change",
+            )],
+        )
+    };
+    if super::cargo_args::unknown_global_option(args) {
+        return package_change();
+    }
+    let subcommand = args
+        .get(super::cargo_args::subcommand_index(args))
+        .map(String::as_str)
+        .unwrap_or("");
+    match subcommand {
+        "" | "version" | "help" => (
+            RiskLevel::Low,
+            vec![finding("shell.risk.bounded_write", "cargo usage")],
+        ),
+        "build" | "check" | "test" | "fmt" | "clippy" | "doc" | "metadata" => (
+            RiskLevel::Low,
+            vec![finding("shell.risk.bounded_write", "cargo build output")],
+        ),
+        "add" | "install" | "remove" | "run" | "publish" => package_change(),
+        _ => (
+            RiskLevel::Confirm,
+            vec![finding_kind(
+                RiskKind::Unknown,
+                "shell.risk.unknown",
+                "unknown cargo subcommand",
+            )],
+        ),
     }
 }
 

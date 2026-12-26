@@ -4,6 +4,7 @@
 
 pub mod audit;
 pub mod capture;
+mod cargo_args;
 pub mod containment;
 pub mod env;
 pub mod error;

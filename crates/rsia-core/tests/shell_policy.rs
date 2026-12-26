@@ -2587,6 +2587,97 @@ fn git_and_cargo_path_targets_are_published_by_the_path_policy() {
 }
 
 #[test]
+fn cargo_global_option_zone_publishes_the_subcommand_and_targets() {
+    let fixture = fixture();
+    let outside = tempfile::tempdir().expect("an outside directory");
+    let outside = std::fs::canonicalize(outside.path()).expect("a canonical outside directory");
+    let outside_s = outside.to_str().expect("utf8");
+
+    let run = evaluate(
+        &request_argv(&["cargo", "-v", "run"]),
+        &fixture.policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("a cargo -v run plan");
+    assert_eq!(run.verdict.level, RiskLevel::Confirm);
+    assert!(
+        run.verdict
+            .rule_ids()
+            .iter()
+            .any(|id| id == "shell.risk.package"),
+        "{:?}",
+        run.verdict.rule_ids()
+    );
+
+    let build = evaluate(
+        &request_argv(&["cargo", "--offline", "build"]),
+        &fixture.policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("a cargo --offline build plan");
+    assert_eq!(build.verdict.level, RiskLevel::Low);
+    assert!(
+        build
+            .verdict
+            .rule_ids()
+            .iter()
+            .any(|id| id == "shell.risk.bounded_write"),
+        "{:?}",
+        build.verdict.rule_ids()
+    );
+
+    let config = evaluate(
+        &request_argv(&[
+            "cargo",
+            "--config",
+            "build.rustc-wrapper=\"/tmp/x\"",
+            "check",
+        ]),
+        &fixture.policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("a cargo --config plan");
+    assert_eq!(config.verdict.level, RiskLevel::Confirm);
+    assert!(
+        config.verdict.findings.iter().any(|finding| {
+            finding.kind == RiskKind::ExecVehicle && finding.rule_id == "shell.risk.exec_vehicle"
+        }),
+        "{:?}",
+        config.verdict.findings
+    );
+    assert!(config.paths.is_empty(), "{:?}", config.paths);
+
+    let change_dir = evaluate(
+        &request_argv(&["cargo", "-C", outside_s, "check"]),
+        &fixture.policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("a cargo -C plan");
+    assert_eq!(change_dir.verdict.level, RiskLevel::Low);
+    assert_eq!(
+        change_dir.paths,
+        vec![rsia_core::tools::shell::PathArg {
+            value: outside_s.to_owned(),
+            access: Access::Read,
+            escalated: false,
+        }]
+    );
+
+    let separator = evaluate(
+        &request_argv(&["cargo", "run", "--", "--manifest-path", "x"]),
+        &fixture.policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("a cargo run plan");
+    assert!(separator.paths.is_empty(), "{:?}", separator.paths);
+}
+
+#[test]
 fn write_side_effect_paths_share_the_path_write_verdict() {
     let (_temp, cwd, _ro, policy) = setup();
     let commands: &[&[&str]] = &[
