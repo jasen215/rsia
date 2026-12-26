@@ -147,6 +147,194 @@ fn cargo_and_find_refine_their_levels() {
 }
 
 #[test]
+fn cargo_real_subcommand_decides_the_level() {
+    let classify = |argv: &[&str]| {
+        let args: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+        classify_program("cargo", &args)
+    };
+    let cases: &[(&[&str], RiskLevel, &str)] = &[
+        (&["run"], RiskLevel::Confirm, "shell.risk.package"),
+        (&["-v", "run"], RiskLevel::Confirm, "shell.risk.package"),
+        (
+            &["-q", "--offline", "install"],
+            RiskLevel::Confirm,
+            "shell.risk.package",
+        ),
+        (
+            &["--offline", "build"],
+            RiskLevel::Low,
+            "shell.risk.bounded_write",
+        ),
+        (
+            &["-vq", "build"],
+            RiskLevel::Low,
+            "shell.risk.bounded_write",
+        ),
+        (&["-vv", "test"], RiskLevel::Low, "shell.risk.bounded_write"),
+        (
+            &["--color", "always", "check"],
+            RiskLevel::Low,
+            "shell.risk.bounded_write",
+        ),
+        (
+            &["-Zflag", "clippy"],
+            RiskLevel::Low,
+            "shell.risk.bounded_write",
+        ),
+        (&["frobnicate"], RiskLevel::Confirm, "shell.risk.unknown"),
+        (
+            &["+nightly", "build"],
+            RiskLevel::Confirm,
+            "shell.risk.unknown",
+        ),
+        (&[], RiskLevel::Low, "shell.risk.bounded_write"),
+        (&["--help"], RiskLevel::Low, "shell.risk.bounded_write"),
+        (&["-h"], RiskLevel::Low, "shell.risk.bounded_write"),
+        (&["--list"], RiskLevel::Low, "shell.risk.bounded_write"),
+        (
+            &["--explain", "E0001"],
+            RiskLevel::Low,
+            "shell.risk.bounded_write",
+        ),
+        (&["--offline"], RiskLevel::Low, "shell.risk.bounded_write"),
+        (
+            &["--verbose", "build"],
+            RiskLevel::Low,
+            "shell.risk.bounded_write",
+        ),
+        (
+            &["version", "--verbose"],
+            RiskLevel::Low,
+            "shell.risk.bounded_write",
+        ),
+        (
+            &["help", "build"],
+            RiskLevel::Low,
+            "shell.risk.bounded_write",
+        ),
+        (&["-v"], RiskLevel::Safe, "shell.risk.read_only"),
+        (&["-V"], RiskLevel::Safe, "shell.risk.read_only"),
+        (&["--version"], RiskLevel::Safe, "shell.risk.read_only"),
+        (&["version"], RiskLevel::Safe, "shell.risk.read_only"),
+    ];
+    for (argv, level, rule_id) in cases {
+        let (got_level, findings) = classify(argv);
+        assert_eq!(got_level, *level, "{argv:?}");
+        assert!(
+            findings.iter().any(|finding| finding.rule_id == *rule_id),
+            "{argv:?}: {findings:?}"
+        );
+    }
+    let (_, findings) = classify(&["frobnicate"]);
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.kind == RiskKind::Unknown),
+        "{findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.reason == "unknown cargo subcommand"),
+        "{findings:?}"
+    );
+    let (_, findings) = classify(&["-v", "run"]);
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.kind == RiskKind::Package),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn cargo_config_override_is_an_exec_vehicle() {
+    let classify = |argv: &[&str]| {
+        let args: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+        classify_program("cargo", &args)
+    };
+    let cases: &[&[&str]] = &[
+        &["--config", "build.rustc-wrapper=\"/tmp/x\"", "check"],
+        &["--config", "/other/cfg.toml", "check"],
+        &["check", "--config", "/other/cfg.toml"],
+        &["--config=/other/cfg.toml", "build"],
+        &["--config"],
+        &["--frob", "--config", "x", "build"],
+        &["frobnicate", "--config", "x"],
+    ];
+    for argv in cases {
+        let args: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+        assert!(
+            matches!(
+                payload_flag_risk("cargo", &args),
+                Some((RiskKind::ExecVehicle, "shell.risk.exec_vehicle", _))
+            ),
+            "{argv:?}"
+        );
+        let (level, findings) = classify_program("cargo", &args);
+        assert_eq!(level, RiskLevel::Confirm, "{argv:?}");
+        assert!(
+            findings.iter().any(|finding| {
+                finding.kind == RiskKind::ExecVehicle
+                    && finding.rule_id == "shell.risk.exec_vehicle"
+                    && finding.reason.contains("build.rustc-wrapper")
+            }),
+            "{argv:?}: {findings:?}"
+        );
+    }
+
+    // After the first `--` the token is a program argument, not a cargo option.
+    let (level, findings) = classify(&["run", "--", "--config", "x"]);
+    assert_eq!(level, RiskLevel::Confirm);
+    assert!(
+        findings
+            .iter()
+            .all(|finding| finding.kind != RiskKind::ExecVehicle),
+        "{findings:?}"
+    );
+    let args: Vec<String> = ["run", "--", "--config", "x"]
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect();
+    assert!(payload_flag_risk("cargo", &args).is_none());
+
+    let (level, findings) = classify(&["check", "--", "--config", "x"]);
+    assert_eq!(level, RiskLevel::Low);
+    assert!(
+        findings
+            .iter()
+            .all(|finding| finding.kind != RiskKind::ExecVehicle),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn cargo_unknown_or_missing_global_options_fail_closed() {
+    let classify = |argv: &[&str]| {
+        let args: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+        classify_program("cargo", &args)
+    };
+    for argv in [
+        &["-Z", "check", "--manifest-path", "x"][..],
+        &["--frob", "build"][..],
+        &["-Z"][..],
+        &["--color"][..],
+        &["--explain"][..],
+        &["-C"][..],
+        &["--manifest-path", "x", "test"][..],
+    ] {
+        let (level, findings) = classify(argv);
+        assert_eq!(level, RiskLevel::Confirm, "{argv:?}");
+        assert!(
+            findings.iter().any(|finding| {
+                finding.kind == RiskKind::Package && finding.rule_id == "shell.risk.package"
+            }),
+            "{argv:?}: {findings:?}"
+        );
+    }
+}
+
+#[test]
 fn sed_is_confirm_only_with_an_in_place_flag() {
     assert_eq!(
         classify_program("sed", &["-i".into(), "s/a/b/".into(), "f".into()]).0,
@@ -1794,6 +1982,66 @@ fn cargo_manifest_path_is_a_write_target() {
 }
 
 #[test]
+fn cargo_global_options_publish_read_targets() {
+    let cases: &[(&[&str], Vec<PathArg>)] = &[
+        (&["-C", "/other", "check"], vec![read_path("/other")]),
+        (&["-C/other", "check"], vec![read_path("/other")]),
+        (&["-C=/other", "check"], vec![read_path("/other")]),
+        (
+            &["--offline", "-C", "/other", "build"],
+            vec![read_path("/other")],
+        ),
+        (
+            &[
+                "-C",
+                "/other",
+                "check",
+                "--manifest-path",
+                "/other/Cargo.toml",
+            ],
+            vec![read_path("/other"), write_path("/other/Cargo.toml")],
+        ),
+        (&["-C", "build", "install"], vec![read_path("build")]),
+    ];
+    for (argv, expected) in cases {
+        assert_eq!(path_args_of("cargo", argv), *expected, "{argv:?}");
+    }
+    for argv in [
+        &["check", "-C", "/other"][..],
+        &["--config", "/other/cfg.toml", "check"][..],
+        &["--config=/other/cfg.toml", "check"][..],
+        &["check", "--config", "/other/cfg.toml"][..],
+        &["--frob", "-C", "/other", "check"][..],
+        &["-C"][..],
+        &["-C=", "check"][..],
+    ] {
+        assert!(
+            path_args_of("cargo", argv).is_empty(),
+            "{argv:?}: {:?}",
+            path_args_of("cargo", argv)
+        );
+    }
+}
+
+#[test]
+fn cargo_manifest_path_after_the_separator_is_not_a_target() {
+    assert!(path_args_of("cargo", &["run", "--", "--manifest-path", "x"]).is_empty());
+    assert_eq!(
+        path_args_of(
+            "cargo",
+            &["test", "--manifest-path", "x", "--", "--manifest-path", "y"]
+        ),
+        vec![write_path("x")]
+    );
+    assert_eq!(
+        path_args_of("cargo", &["-Zflag", "test", "--manifest-path", "x"]),
+        vec![write_path("x")]
+    );
+    assert!(path_args_of("cargo", &["--manifest-path", "x", "test"]).is_empty());
+    assert!(path_args_of("cargo", &["-Z", "check", "--manifest-path", "x"]).is_empty());
+}
+
+#[test]
 fn git_and_cargo_extraction_keeps_classification() {
     let cases: &[(&str, &[&str], RiskLevel, &str)] = &[
         (
@@ -1835,8 +2083,8 @@ fn git_and_cargo_extraction_keeps_classification() {
         (
             "cargo",
             &["--manifest-path", "/other/Cargo.toml", "test"],
-            RiskLevel::Safe,
-            "shell.risk.read_only",
+            RiskLevel::Confirm,
+            "shell.risk.package",
         ),
     ];
     for (program, argv, level, rule_id) in cases {

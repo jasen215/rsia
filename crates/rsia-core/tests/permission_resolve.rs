@@ -379,6 +379,16 @@ fn payload_flag_risk_beats_a_stored_allow_prefix() {
             &["git", "--exec-path=/tmp/evil", "foo"],
             RiskKind::ExecVehicle,
         ),
+        (
+            &["cargo", "--config", "x", "check"],
+            &["cargo"],
+            RiskKind::ExecVehicle,
+        ),
+        (
+            &["cargo", "check", "--config", "x"],
+            &["cargo", "check"],
+            RiskKind::ExecVehicle,
+        ),
     ];
     for (command, prefix, kind) in cases {
         let argv: Vec<String> = command.iter().map(|token| (*token).to_owned()).collect();

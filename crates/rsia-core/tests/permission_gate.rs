@@ -1344,6 +1344,14 @@ fn known_cli_deps(
 /// turns every write target into an unlockable `shell_risk` and hides the
 /// boundary (spec 302.5 AC-6).
 fn rule_layer_deps(defaults: PermissionDefaults) -> (FakeDeps, tempfile::TempDir) {
+    rule_layer_deps_with_rules(defaults, &[])
+}
+
+/// Like `rule_layer_deps`, with `rules` as the project snapshot.
+fn rule_layer_deps_with_rules(
+    defaults: PermissionDefaults,
+    rules: &[PermissionRule],
+) -> (FakeDeps, tempfile::TempDir) {
     let fixture = shell_fixture();
     let hook = shell_hook_with(&fixture, fixture.policy.write_approval);
     let roots = vec![WorkspaceRoot {
@@ -1351,8 +1359,12 @@ fn rule_layer_deps(defaults: PermissionDefaults) -> (FakeDeps, tempfile::TempDir
         mode: RootMode::Rw,
         primary: true,
     }];
+    let snapshot = PermissionSnapshot {
+        project: rules.to_vec(),
+        ..PermissionSnapshot::default()
+    };
     let deps = fake_deps_with_paths(roots)
-        .with_permissions(Box::new(FixedPermissions::from_defaults(defaults)))
+        .with_permissions(Box::new(FixedPermissions::new(snapshot, defaults)))
         .with_hook(Box::new(hook));
     (deps, fixture.temp)
 }
@@ -1735,7 +1747,8 @@ fn cargo_manifest_path_is_a_write_boundary() {
     };
     assert_eq!(reason.code, "workspace_write");
 
-    // The pre-subcommand form is rejected by cargo and has no target.
+    // The pre-subcommand form is rejected by cargo and has no path target; it
+    // now fails closed as a package-risk ask (spec 302.6).
     let pre = deps
         .pre_approval(
             &known_cli_invocation(
@@ -1745,10 +1758,107 @@ fn cargo_manifest_path_is_a_write_boundary() {
             &abort,
         )
         .unwrap();
+    let ApprovalRequirement::Required { reason, .. } = &pre.requirement else {
+        panic!(
+            "the pre-subcommand manifest path must ask: {:?}",
+            pre.requirement
+        );
+    };
+    assert_eq!(reason.code, "shell_risk");
+}
+
+#[test]
+fn cargo_config_override_asks_without_a_or_s_behind_a_stored_allow() {
+    let abort = AbortCell::new();
+
+    // A stored allow for the exact command cannot unlock the ExecVehicle
+    // (step 4 answers before rule lookup).
+    let (hook, _temp) = shell_hook();
+    let deps = deps_with_rule(&allow_command(&["cargo", "--config", "x", "check"]))
+        .with_hook(Box::new(hook));
+    let pre = deps
+        .pre_approval(
+            &shell_low_invocation(&["cargo", "--config", "x", "check"]),
+            &abort,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            pre.requirement,
+            ApprovalRequirement::Required {
+                rememberable: false,
+                ..
+            }
+        ),
+        "a cargo config override asks behind its stored allow: {:?}",
+        pre.requirement
+    );
+    assert!(!pre.rule_resolvable);
+    assert!(pre.suggestions.is_empty());
+
+    // A plain `cargo check` still reaches its stored allow under the policy's
+    // default `write_approval`.
+    let (deps, _temp) =
+        rule_layer_deps_with_rules(default_defaults(), &[allow_command(&["cargo", "check"])]);
+    let pre = deps
+        .pre_approval(&shell_low_invocation(&["cargo", "check"]), &abort)
+        .unwrap();
+    assert!(
+        matches!(pre.requirement, ApprovalRequirement::NotRequired { .. }),
+        "a plain check stays allowed: {:?}",
+        pre.requirement
+    );
+}
+
+#[test]
+fn cargo_directory_and_config_targets_reach_the_rule_layer() {
+    let abort = AbortCell::new();
+    let (deps, temp) = rule_layer_deps(ask_defaults());
+    let rw = temp.path().join("rw");
+    let outside_dir = temp.path().join("outside");
+    std::fs::create_dir_all(&outside_dir).expect("an outside directory");
+    let rw = rw.to_str().expect("a UTF-8 path");
+    let outside = outside_dir.to_str().expect("a UTF-8 path");
+    let cargo = |argv: &[&str]| known_cli_invocation(argv, ApprovalPolicy::Ask);
+
+    // `-C` outside the workspace is a read target.
+    let pre = deps
+        .pre_approval(&cargo(&["cargo", "-C", outside, "check"]), &abort)
+        .unwrap();
+    let ApprovalRequirement::Required { reason, .. } = &pre.requirement else {
+        panic!("an external -C must ask: {:?}", pre.requirement);
+    };
+    assert_eq!(reason.code, "external_read");
+
+    // `-C` inside the workspace needs no prompt.
+    let pre = deps
+        .pre_approval(&cargo(&["cargo", "-C", rw, "check"]), &abort)
+        .unwrap();
     assert!(matches!(
         pre.requirement,
         ApprovalRequirement::NotRequired { .. }
     ));
+
+    // `--config` asks at step 4 with no path target and no `a` / `s`.
+    let pre = deps
+        .pre_approval(&cargo(&["cargo", "--config", outside, "check"]), &abort)
+        .unwrap();
+    let ApprovalRequirement::Required { reason, .. } = &pre.requirement else {
+        panic!("a cargo config override must ask: {:?}", pre.requirement);
+    };
+    assert_eq!(reason.code, "shell_risk");
+    assert!(!pre.rule_resolvable);
+    assert!(pre.suggestions.is_empty());
+
+    // Under deny defaults the outside `-C` read is forbidden.
+    let (deps, temp) = rule_layer_deps(deny_defaults());
+    let outside_dir = temp.path().join("outside");
+    std::fs::create_dir_all(&outside_dir).expect("an outside directory");
+    let outside = outside_dir.to_str().expect("a UTF-8 path");
+    let failure = deps
+        .pre_approval(&cargo(&["cargo", "-C", outside, "check"]), &abort)
+        .unwrap_err();
+    assert_eq!(failure.code, ErrorCode::Forbidden);
 }
 
 #[test]
