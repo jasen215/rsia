@@ -197,6 +197,9 @@ ulid_id!(PairingId, "pairing_id");
 ulid_id!(CronJobId, "cron_job_id");
 ulid_id!(GoalId, "goal_id");
 ulid_id!(UserShellRunId, "run_id");
+ulid_id!(SnapshotId, "snapshot_id");
+ulid_id!(RequestId, "request_id");
+ulid_id!(GrantId, "grant_id");
 
 impl ClientId {
     /// The client id written by a row rebuilt from a log header at startup
@@ -742,6 +745,9 @@ mod c2_tests {
         round_trip::<super::AttachmentId>();
         round_trip::<super::AuditId>();
         round_trip::<super::TaskId>();
+        round_trip::<super::SnapshotId>();
+        round_trip::<super::RequestId>();
+        round_trip::<super::GrantId>();
         rejects::<super::SessionId>();
         rejects::<super::EventId>();
         rejects::<super::MessageId>();
@@ -763,6 +769,9 @@ mod c2_tests {
         rejects::<super::AttachmentId>();
         rejects::<super::AuditId>();
         rejects::<super::TaskId>();
+        rejects::<super::SnapshotId>();
+        rejects::<super::RequestId>();
+        rejects::<super::GrantId>();
     }
 
     #[test]

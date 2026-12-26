@@ -1,0 +1,22 @@
+//! v1 effective security policy, authorization and snapshot contract types
+//! (spec 315.1).
+
+pub mod decision;
+pub mod grant;
+pub mod policy;
+pub mod snapshot;
+pub mod surface;
+
+pub use crate::ids::{GrantId, RequestId, SnapshotId};
+pub use decision::{
+    AuthorityRef, AuthorizationDecision, AuthorizationVerdict, PolicyDenyReason, PolicyLayer,
+    RequestedEffect, SecurityRequest, SessionBindingRef,
+};
+pub use grant::{GrantConstraints, GrantScope};
+pub use policy::{
+    Action, EffectiveSecurityPolicy, EvaluatorVersion, PolicyDigest, PolicyEpoch, PolicyIntent,
+    PolicyNarrowingReason, Principal, ReadScope, RequestDigest, ResourcePolicy, ResourceSelector,
+    SecuritySubject, SourceTrust,
+};
+pub use snapshot::{SecuritySnapshot, SecuritySnapshotView};
+pub use surface::{ExecutionSurfaceId, ExecutionSurfaceReport};

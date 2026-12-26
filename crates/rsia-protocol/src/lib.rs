@@ -22,6 +22,7 @@ pub mod provider_retry;
 pub mod reject;
 pub mod route;
 pub mod search;
+pub mod security;
 pub mod skill;
 pub mod time;
 pub mod ui_page;
@@ -60,11 +61,11 @@ pub use idempotency::{
 };
 pub use ids::{
     AgentId, AgentMessageId, ApprovalId, AttachmentId, AuditId, BindingId, ClientId, CorrelationId,
-    CronJobId, EventId, FileChangeId, GoalId, HookId, LogId, MINIMAL_PRESET_ID,
+    CronJobId, EventId, FileChangeId, GoalId, GrantId, HookId, LogId, MINIMAL_PRESET_ID,
     MINIMAL_PRESET_NAME, MemoryId, MessageId, PairingId, PartId, PermissionRuleId, PlanId,
-    PresetId, ProfileId, ReceiptId, STANDARD_PRESET_ID, STANDARD_PRESET_NAME, SessionId, SpanId,
-    TaskId, TodoId, ToolCallId, TraceId, TurnContextId, TurnId, UlidId, UserShellRunId,
-    WorkspaceId,
+    PresetId, ProfileId, ReceiptId, STANDARD_PRESET_ID, STANDARD_PRESET_NAME, SessionId,
+    SnapshotId, SpanId, TaskId, TodoId, ToolCallId, TraceId, TurnContextId, TurnId, UlidId,
+    UserShellRunId, WorkspaceId,
 };
 pub use log::{
     Level, LogRecordInput, LogSource, MAX_LOG_CATEGORY_BYTES, MAX_LOG_FIELDS_BYTES,

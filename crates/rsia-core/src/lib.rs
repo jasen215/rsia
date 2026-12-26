@@ -13,6 +13,7 @@ pub mod memory;
 pub mod permissions;
 pub mod process;
 pub mod sandbox;
+pub mod security;
 pub mod sse;
 pub mod storage;
 pub mod surface;

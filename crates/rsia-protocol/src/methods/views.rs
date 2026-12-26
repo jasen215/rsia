@@ -142,6 +142,15 @@ pub enum RootMode {
     Rw,
 }
 
+impl RootMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ro => "ro",
+            Self::Rw => "rw",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresetSummary {
     pub preset_id: PresetId,
