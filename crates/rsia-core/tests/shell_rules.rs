@@ -1496,3 +1496,356 @@ fn hf_download_write_directories_are_classified() {
         .is_empty()
     );
 }
+
+fn path_args_of(program: &str, argv: &[&str]) -> Vec<PathArg> {
+    let args: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+    path_args(program, &args)
+}
+
+fn read_path(value: &str) -> PathArg {
+    PathArg {
+        value: value.to_owned(),
+        access: Access::Read,
+        escalated: false,
+    }
+}
+
+fn write_path(value: &str) -> PathArg {
+    PathArg {
+        value: value.to_owned(),
+        access: Access::Write,
+        escalated: false,
+    }
+}
+
+#[test]
+fn git_global_retarget_arguments_become_path_targets() {
+    let cases: &[(&[&str], Vec<PathArg>)] = &[
+        (&["-C", "/other", "status"], vec![read_path("/other")]),
+        (
+            &["-C", "a", "-C", "b", "status"],
+            vec![read_path("a"), read_path("a/b")],
+        ),
+        (
+            &["-C", "/first", "-C", "second", "diff"],
+            vec![read_path("/first"), read_path("/first/second")],
+        ),
+        (
+            &["-C", "a", "-C", "/abs", "status"],
+            vec![read_path("a"), read_path("/abs")],
+        ),
+        (
+            &["--git-dir=/other/.git", "status"],
+            vec![write_path("/other/.git")],
+        ),
+        (
+            &["--git-dir", "/other/.git", "status"],
+            vec![write_path("/other/.git")],
+        ),
+        (&["--work-tree=/other", "diff"], vec![read_path("/other")]),
+        (
+            &["--work-tree", "/other", "checkout", "."],
+            vec![write_path("/other")],
+        ),
+        (
+            &["-C", "a", "--git-dir=.git", "status"],
+            vec![read_path("a"), write_path("a/.git")],
+        ),
+        (
+            &["--git-dir=../a/.git", "-C", "a", "status"],
+            vec![read_path("a"), write_path("a/../a/.git")],
+        ),
+        (
+            &["-C", "a", "--work-tree=sub", "status"],
+            vec![read_path("a"), read_path("a/sub")],
+        ),
+        (
+            &["-C", "a", "add", "f"],
+            vec![write_path("a"), write_path("a/f")],
+        ),
+        (&["add", "."], vec![write_path(".")]),
+        (&["-C", "/other", "frobnicate"], vec![write_path("/other")]),
+        (&["-C", "status"], vec![write_path("status")]),
+        (&["--work-tree", "/other"], vec![write_path("/other")]),
+        (&["-C", "-c", "status"], vec![write_path("-c")]),
+        (&["-C"], Vec::new()),
+        (&["--git-dir"], Vec::new()),
+        (&["--work-tree"], Vec::new()),
+    ];
+    for (argv, expected) in cases {
+        assert_eq!(path_args_of("git", argv), *expected, "{argv:?}");
+    }
+}
+
+#[test]
+fn git_retarget_access_follows_read_only_and_payload_flags() {
+    for argv in [
+        &["-C", "/other", "status"][..],
+        &["-C", "/other", "diff"][..],
+        &["-C", "/other", "log"][..],
+        &["-C", "/other", "show"][..],
+        &["-C", "/other", "rev-parse"][..],
+        &["-C", "/other", "branch"][..],
+        &["-C", "/other", "worktree", "list"][..],
+        &["-C", "/other", "remote", "-v"][..],
+        &["-C", "/other", "config", "--get"][..],
+    ] {
+        assert_eq!(
+            path_args_of("git", argv),
+            vec![read_path("/other")],
+            "{argv:?}"
+        );
+    }
+    for argv in [
+        &["-C", "/other", "checkout", "."][..],
+        &["-C", "/other", "commit", "-m", "x"][..],
+        &["-C", "/other", "branch", "-D", "main"][..],
+        &["-C", "/other", "worktree", "remove", "w"][..],
+        &["-C", "/other", "remote", "add", "o", "u"][..],
+        &["-C", "/other", "config", "--unset", "k"][..],
+        &["-C", "/other", "frobnicate"][..],
+    ] {
+        assert_eq!(
+            path_args_of("git", argv),
+            vec![write_path("/other")],
+            "{argv:?}"
+        );
+    }
+    for argv in [
+        &["-c", "core.pager=cat", "-C", "/other", "status"][..],
+        &["-C", "/other", "-c", "core.pager=cat", "status"][..],
+        &["--no-pager", "-C", "/other", "diff", "--output=/tmp/x"][..],
+        &["-c", "k=v", "--work-tree=/other", "diff"][..],
+        &["--work-tree=/other", "-p", "log"][..],
+    ] {
+        assert_eq!(
+            path_args_of("git", argv)[0],
+            write_path("/other"),
+            "{argv:?}"
+        );
+    }
+    assert_eq!(
+        path_args_of("git", &["-C", "/other", "add", "f"]),
+        vec![write_path("/other"), write_path("/other/f")]
+    );
+    assert_eq!(
+        path_args_of("git", &["-C", "/other", "diff", "--no-index", "a", "b"]),
+        vec![
+            write_path("/other"),
+            read_path("/other/a"),
+            read_path("/other/b"),
+        ]
+    );
+}
+
+#[test]
+fn git_no_index_orderfile_and_pathspec_are_reads() {
+    assert_eq!(
+        path_args_of("git", &["diff", "--no-index", "/etc/passwd", "/dev/null"]),
+        vec![read_path("/etc/passwd"), read_path("/dev/null")]
+    );
+    assert_eq!(
+        path_args_of("git", &["-C", "a", "diff", "--no-index", "x", "y"]),
+        vec![write_path("a"), read_path("a/x"), read_path("a/y")]
+    );
+    assert_eq!(
+        path_args_of("git", &["diff", "--no-index", "--", "a", "b"]),
+        vec![read_path("a"), read_path("b")]
+    );
+    assert_eq!(
+        path_args_of(
+            "git",
+            &["diff", "--no-index", "--stat-width", "100", "p1", "p2"]
+        ),
+        vec![read_path("100"), read_path("p1"), read_path("p2")]
+    );
+
+    assert_eq!(
+        path_args_of("git", &["diff", "-O", "/etc/passwd"]),
+        vec![read_path("/etc/passwd")]
+    );
+    assert_eq!(
+        path_args_of("git", &["log", "-Oorder.txt"]),
+        vec![read_path("order.txt")]
+    );
+    assert_eq!(
+        path_args_of("git", &["show", "-O", "order.txt"]),
+        vec![read_path("order.txt")]
+    );
+    assert_eq!(
+        path_args_of("git", &["-C", "a", "diff", "-O", "rel"]),
+        vec![read_path("a"), read_path("a/rel")]
+    );
+    assert_eq!(
+        path_args_of("git", &["-C", "a", "diff", "--output=out", "-O", "order"]),
+        vec![write_path("a"), read_path("a/order")]
+    );
+
+    for argv in [
+        &["status", "--", "src"][..],
+        &["diff", "--", "src"][..],
+        &["log", "--", "src"][..],
+        &["show", "--", "src"][..],
+    ] {
+        assert_eq!(
+            path_args_of("git", argv),
+            vec![read_path("src")],
+            "{argv:?}"
+        );
+    }
+    assert_eq!(
+        path_args_of("git", &["-C", "a", "status", "--", "src"]),
+        vec![read_path("a"), read_path("a/src")]
+    );
+    assert_eq!(
+        path_args_of("git", &["-C", "a", "status", "--", "a"]),
+        vec![read_path("a"), read_path("a/a")]
+    );
+
+    assert_eq!(
+        path_args_of("git", &["diff", "-O", "x", "--", "x"]),
+        vec![read_path("x")]
+    );
+    assert_eq!(
+        path_args_of("git", &["--git-dir=a", "--work-tree=a", "status"]),
+        vec![write_path("a")]
+    );
+    assert_eq!(
+        path_args_of("git", &["--work-tree=a", "--git-dir=a", "status"]),
+        vec![write_path("a")]
+    );
+}
+
+#[test]
+fn git_forms_outside_the_table_produce_no_target() {
+    for argv in [
+        &["log", "HEAD~1..HEAD"][..],
+        &["show", "HEAD:src/main.rs"][..],
+        &["diff", "HEAD~1"][..],
+        &["branch", "--", "pattern"][..],
+        &["remote", "show", "--", "origin"][..],
+        &["config", "--get", "--", "key"][..],
+        &["worktree", "list", "--", "x"][..],
+        &["rev-parse", "--", "x"][..],
+        &["status", "-O", "x"][..],
+        &["diff", "--orderfile=/etc/passwd"][..],
+        &["diff", "--order-file", "/etc/passwd"][..],
+        &["-C/other", "status"][..],
+        &["-C=/other", "status"][..],
+        &[
+            "--namespace",
+            "ns",
+            "--super-prefix",
+            "pfx/",
+            "--exec-path",
+            "/x",
+            "--attr-source",
+            "HEAD",
+            "status",
+        ][..],
+        &["--namespace=ns", "status"][..],
+        &["frobnicate", "-C", "/other"][..],
+    ] {
+        assert!(
+            path_args_of("git", argv).is_empty(),
+            "{argv:?}: {:?}",
+            path_args_of("git", argv)
+        );
+    }
+}
+
+#[test]
+fn cargo_manifest_path_is_a_write_target() {
+    assert_eq!(
+        path_args_of("cargo", &["test", "--manifest-path", "/other/Cargo.toml"]),
+        vec![write_path("/other/Cargo.toml")]
+    );
+    assert_eq!(
+        path_args_of("cargo", &["build", "--manifest-path=/other/Cargo.toml"]),
+        vec![write_path("/other/Cargo.toml")]
+    );
+    for argv in [
+        &["--manifest-path", "/other/Cargo.toml", "test"][..],
+        &["--manifest-path=/other/Cargo.toml", "test"][..],
+        &["test"][..],
+        &["--manifest-path"][..],
+        &["-v"][..],
+    ] {
+        assert!(
+            path_args_of("cargo", argv).is_empty(),
+            "{argv:?}: {:?}",
+            path_args_of("cargo", argv)
+        );
+    }
+    assert_eq!(
+        path_args_of(
+            "cargo",
+            &["--offline", "build", "--manifest-path", "Cargo.toml"]
+        ),
+        vec![write_path("Cargo.toml")]
+    );
+    assert_eq!(
+        path_args_of(
+            "cargo",
+            &["--color", "always", "test", "--manifest-path", "x"]
+        ),
+        vec![write_path("x")]
+    );
+}
+
+#[test]
+fn git_and_cargo_extraction_keeps_classification() {
+    let cases: &[(&str, &[&str], RiskLevel, &str)] = &[
+        (
+            "git",
+            &["-C", "/other", "status"],
+            RiskLevel::Safe,
+            "shell.risk.read_only",
+        ),
+        (
+            "git",
+            &["--git-dir=/other/.git", "status"],
+            RiskLevel::Safe,
+            "shell.risk.read_only",
+        ),
+        (
+            "git",
+            &["--work-tree=/other", "diff"],
+            RiskLevel::Safe,
+            "shell.risk.read_only",
+        ),
+        (
+            "git",
+            &["-C", "/other", "checkout", "."],
+            RiskLevel::Confirm,
+            "shell.risk.destructive",
+        ),
+        (
+            "git",
+            &["diff", "--no-index", "a", "b"],
+            RiskLevel::Confirm,
+            "shell.risk.exec_vehicle",
+        ),
+        (
+            "cargo",
+            &["test", "--manifest-path", "/other/Cargo.toml"],
+            RiskLevel::Low,
+            "shell.risk.bounded_write",
+        ),
+        (
+            "cargo",
+            &["--manifest-path", "/other/Cargo.toml", "test"],
+            RiskLevel::Safe,
+            "shell.risk.read_only",
+        ),
+    ];
+    for (program, argv, level, rule_id) in cases {
+        let args: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+        let (got_level, findings) = classify_program(program, &args);
+        assert_eq!(got_level, *level, "{program} {argv:?}");
+        assert!(
+            findings.iter().any(|finding| finding.rule_id == *rule_id),
+            "{program} {argv:?}: {findings:?}"
+        );
+    }
+}

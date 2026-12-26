@@ -433,16 +433,8 @@ pub fn path_args(program: &str, args: &[String]) -> Vec<PathArg> {
                 vec![path_arg(value.clone(), Access::Write)]
             })
         }
-        "git" => {
-            if args.first().is_some_and(|arg| arg == "add") {
-                values(&args[1..])
-                    .into_iter()
-                    .map(|value| path_arg(value, Access::Write))
-                    .collect()
-            } else {
-                Vec::new()
-            }
-        }
+        "git" => git_path_args(args),
+        "cargo" => cargo_path_args(args),
         "curl" => values_after(args, &["-o", "--output"])
             .into_iter()
             .map(|value| path_arg(value, Access::Write))
@@ -491,6 +483,116 @@ pub fn path_args(program: &str, args: &[String]) -> Vec<PathArg> {
         }
         _ => Vec::new(),
     }
+}
+
+/// The path targets of a `git` command (spec 302.5 §3.1).
+///
+/// Global `-C` / `--git-dir` / `--work-tree` values, the operands after
+/// `--no-index` on `diff`, `-O` orderfiles on `diff` / `log` / `show`, the
+/// pathspec after `--` on `status` / `diff` / `log` / `show`, and the paths of
+/// `add` become targets. Relative values are prefixed with the final `-C`
+/// directory, lexically; `policy.rs` still resolves the result against `cwd`.
+fn git_path_args(args: &[String]) -> Vec<PathArg> {
+    let (subcommand, options) = git_subcommand(args);
+    let read_only = !subcommand.is_empty() && git_subcommand_is_read_only(subcommand, options);
+    let redirect_access = if read_only && payload_flag_risk("git", args).is_none() {
+        Access::Read
+    } else {
+        Access::Write
+    };
+    let mut paths = Vec::new();
+    let mut git_cwd: Option<PathBuf> = None;
+    let mut deferred: Vec<(String, Access)> = Vec::new();
+    for retarget in super::git_args::retargets(args) {
+        match retarget {
+            super::git_args::Retarget::Cwd(dir) => {
+                let access = if dir.starts_with('-') {
+                    // git cannot change to a dash-prefixed directory; fail closed.
+                    Access::Write
+                } else {
+                    redirect_access
+                };
+                let joined = match &git_cwd {
+                    Some(base) => base.join(dir.as_str()),
+                    None => PathBuf::from(dir.as_str()),
+                };
+                let value = joined.to_string_lossy().into_owned();
+                push_path(&mut paths, value, access);
+                git_cwd = Some(joined);
+            }
+            super::git_args::Retarget::GitDir(value) => {
+                deferred.push((value, Access::Write));
+            }
+            super::git_args::Retarget::WorkTree(value) => {
+                deferred.push((value, redirect_access));
+            }
+        }
+    }
+    let base = git_cwd.as_deref();
+    let prefixed = |value: String| -> String {
+        match base {
+            Some(base) if !Path::new(value.as_str()).is_absolute() => {
+                base.join(value.as_str()).to_string_lossy().into_owned()
+            }
+            _ => value,
+        }
+    };
+    for (value, access) in deferred {
+        push_path(&mut paths, prefixed(value), access);
+    }
+    if subcommand == "diff"
+        && let Some(index) = options.iter().position(|arg| arg == "--no-index")
+    {
+        for value in values(&options[index + 1..]) {
+            push_path(&mut paths, prefixed(value), Access::Read);
+        }
+    }
+    if matches!(subcommand, "diff" | "log" | "show") {
+        for value in values_after(options, &["-O"]) {
+            push_path(&mut paths, prefixed(value), Access::Read);
+        }
+    }
+    if matches!(subcommand, "status" | "diff" | "log" | "show")
+        && let Some(index) = options.iter().position(|arg| arg == "--")
+    {
+        for arg in &options[index + 1..] {
+            push_path(&mut paths, prefixed(arg.clone()), Access::Read);
+        }
+    }
+    if subcommand == "add" {
+        for value in values(options) {
+            push_path(&mut paths, prefixed(value), Access::Write);
+        }
+    }
+    paths
+}
+
+/// The path targets of a `cargo` command (spec 302.5 §3.1).
+///
+/// Only `--manifest-path` after the subcommand position is a target: cargo
+/// rejects the option before the subcommand. The subcommand position is the
+/// first token that is not an option, so leading global flags do not hide the
+/// subcommand; cargo's own global-option grammar is spec 302.6.
+fn cargo_path_args(args: &[String]) -> Vec<PathArg> {
+    let Some(index) = args.iter().position(|arg| !arg.starts_with('-')) else {
+        return Vec::new();
+    };
+    values_after(&args[index + 1..], &["--manifest-path"])
+        .into_iter()
+        .map(|value| path_arg(value, Access::Write))
+        .collect()
+}
+
+/// Adds a target, merging a duplicate: a path that is both read and written is
+/// recorded once as a write (spec 302.5 §3.1 rule 4).
+fn push_path(paths: &mut Vec<PathArg>, value: String, access: Access) {
+    if let Some(existing) = paths.iter_mut().find(|path| path.value == value) {
+        if access == Access::Write {
+            existing.access = Access::Write;
+        }
+        return;
+    }
+    paths.push(path_arg(value, access));
 }
 
 /// Classifies one redirection target.
@@ -789,15 +891,10 @@ fn git_subcommand(args: &[String]) -> (&str, &[String]) {
     )
 }
 
-fn classify_git(args: &[String], cwd: Option<&Path>) -> (RiskLevel, Vec<RiskFinding>) {
-    if let Some((kind, rule_id, reason)) = payload_flag_risk("git", args) {
-        return (
-            RiskLevel::Confirm,
-            vec![finding_kind(kind, rule_id, reason)],
-        );
-    }
-    let (subcommand, options) = git_subcommand(args);
-    let read_only = match subcommand {
+/// Whether a `git` subcommand and its options only read repository state
+/// (spec 45.7 §3.5). Shared by `classify_git` and `path_args` (spec 302.5 §3.1).
+fn git_subcommand_is_read_only(subcommand: &str, options: &[String]) -> bool {
+    match subcommand {
         "" | "status" | "diff" | "log" | "show" | "rev-parse" | "branch" => true,
         "worktree" => options.first().is_none_or(|arg| arg == "list"),
         "remote" => options
@@ -810,7 +907,18 @@ fn classify_git(args: &[String], cwd: Option<&Path>) -> (RiskLevel, Vec<RiskFind
             )
         }),
         _ => false,
-    };
+    }
+}
+
+fn classify_git(args: &[String], cwd: Option<&Path>) -> (RiskLevel, Vec<RiskFinding>) {
+    if let Some((kind, rule_id, reason)) = payload_flag_risk("git", args) {
+        return (
+            RiskLevel::Confirm,
+            vec![finding_kind(kind, rule_id, reason)],
+        );
+    }
+    let (subcommand, options) = git_subcommand(args);
+    let read_only = git_subcommand_is_read_only(subcommand, options);
     if read_only {
         return (
             RiskLevel::Safe,
