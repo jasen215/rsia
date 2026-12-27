@@ -41,22 +41,24 @@ pub enum NetworkOnDenied {
     Ask,
 }
 
-/// Whether the Seatbelt profile grants the host scratch roots (spec 178).
+/// Whether the Seatbelt profile grants the host scratch roots (spec 178, 309.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScratchTmp {
-    /// The profile grants nothing beyond the workspace (the default).
+    /// The profile grants the trusted host scratch roots (spec 178 §3); the
+    /// default since 309.1.
     #[default]
-    Deny,
-    /// The profile grants the trusted host scratch roots (spec 178 §3).
     Allow,
+    /// The profile grants nothing beyond the workspace; restores the pre-309.1
+    /// default.
+    Deny,
 }
 
 /// The `[sandbox.fs]` table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct FsTable {
-    /// The host scratch root policy.
+    /// The host scratch root policy (spec 178); absent means `allow` (309.1).
     pub scratch_tmp: Option<ScratchTmp>,
     /// The requested read scope; absent means `scoped` (spec 309 §3.1).
     pub read_scope: Option<ReadScope>,
@@ -245,7 +247,7 @@ impl Default for SandboxConfig {
             extra_write_paths: Vec::new(),
             network_egress: NetworkEgress::Deny,
             policy: None,
-            scratch_tmp: ScratchTmp::Deny,
+            scratch_tmp: ScratchTmp::default(),
             read_scope: DEFAULT_READ_SCOPE,
             probe_timeout_ms: DEFAULT_PROBE_TIMEOUT_MS,
         }
