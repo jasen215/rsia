@@ -469,6 +469,160 @@ fn bwrap_read_only_binds_git_after_every_write_root() {
     assert!(overlay > bind);
 }
 
+#[test]
+fn bwrap_does_not_ro_bind_a_forged_gitdir_pointer_target() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(root.path()).expect("workspace exists");
+    let evil = workspace.join("evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    std::fs::write(
+        workspace.join(".git"),
+        format!("gitdir: {}\n", evil.display()),
+    )
+    .unwrap();
+    let ruleset = RuleSet {
+        read: vec![workspace.clone()],
+        write: vec![workspace.clone()],
+        deny: Vec::new(),
+        workspace_roots: Vec::new(),
+        temp_root: PathBuf::from("/data/tmp"),
+        mode: SandboxMode::WorkspaceWrite,
+        read_scope: rsia_protocol::security::ReadScope::Scoped,
+        tool: None,
+    };
+    let args = bwrap::arguments(
+        &launcher(Some("0.9.0")),
+        &ruleset,
+        &SandboxRequest::new(vec!["/bin/true".into()], "/work/proj"),
+        "/tmp/rsia-exec",
+        NetworkEgress::Deny,
+    );
+    let workspace = workspace.to_string_lossy().into_owned();
+    let evil = evil.to_string_lossy().into_owned();
+    assert!(
+        adjacent(&args, "--ro-bind", &evil).is_none(),
+        "a forged gitdir target must never be ro-bound: {args:?}"
+    );
+    let git = format!("{workspace}/.git");
+    assert!(
+        adjacent(&args, "--ro-bind", &git).is_some(),
+        "the top-level .git pointer file overlay stays: {args:?}"
+    );
+}
+
+#[test]
+fn bwrap_ro_binds_validated_worktree_metadata_read_roots() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(root.path()).expect("workspace exists");
+    let gitdir = workspace.join("deep/gitdir");
+    let common = workspace.join("deep/common");
+    std::fs::create_dir_all(&gitdir).unwrap();
+    std::fs::create_dir_all(&common).unwrap();
+    std::fs::write(workspace.join(".git"), "gitdir: deep/gitdir\n").unwrap();
+    let gitdir = std::fs::canonicalize(&gitdir).unwrap();
+    let common = std::fs::canonicalize(&common).unwrap();
+    let ruleset = RuleSet {
+        read: vec![workspace.clone(), gitdir.clone(), common.clone()],
+        write: vec![workspace.clone()],
+        deny: Vec::new(),
+        workspace_roots: Vec::new(),
+        temp_root: PathBuf::from("/data/tmp"),
+        mode: SandboxMode::WorkspaceWrite,
+        read_scope: rsia_protocol::security::ReadScope::Scoped,
+        tool: None,
+    };
+    let args = bwrap::arguments(
+        &launcher(Some("0.9.0")),
+        &ruleset,
+        &SandboxRequest::new(vec!["/bin/true".into()], "/work/proj"),
+        "/tmp/rsia-exec",
+        NetworkEgress::Deny,
+    );
+    let workspace = workspace.to_string_lossy().into_owned();
+    let bind = adjacent(&args, "--bind", &workspace).expect("write bind");
+    for target in [
+        gitdir.to_string_lossy().into_owned(),
+        common.to_string_lossy().into_owned(),
+    ] {
+        let overlay = adjacent(&args, "--ro-bind", &target)
+            .unwrap_or_else(|| panic!("missing ro-bind for {target}: {args:?}"));
+        assert!(overlay > bind, "read root must follow the write bind");
+        let count = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--ro-bind" && pair[1] == target)
+            .count();
+        assert_eq!(count, 1, "expected one ro-bind for {target}: {args:?}");
+    }
+    let git = format!("{workspace}/.git");
+    let overlay = adjacent(&args, "--ro-bind", &git).expect("top-level .git overlay");
+    assert!(overlay > bind);
+    let last_read = args
+        .windows(2)
+        .rposition(|pair| pair[0] == "--ro-bind" && pair[1] == gitdir.to_string_lossy())
+        .unwrap();
+    assert!(overlay > last_read, "the top-level .git overlay stays last");
+}
+
+#[test]
+fn seatbelt_reads_validated_worktree_metadata_as_read_only_roots() {
+    let mut ruleset = ruleset();
+    ruleset.read = vec![
+        PathBuf::from("/work/proj"),
+        PathBuf::from("/work/gitdir"),
+        PathBuf::from("/work/common"),
+    ];
+    let profile = seatbelt::profile(
+        &ruleset,
+        "/nonexistent/rsia-exec",
+        NetworkEgress::Deny,
+        None,
+        false,
+        ScratchTmp::Deny,
+    );
+    for root in ["/work/gitdir", "/work/common"] {
+        assert!(
+            profile.contains(&format!("(allow file-read* (subpath \"{root}\"))")),
+            "{profile}"
+        );
+        assert!(
+            !profile.contains(&format!(
+                "(allow file-read* file-write* (subpath \"{root}\"))"
+            )),
+            "{profile}"
+        );
+    }
+}
+
+#[test]
+fn the_default_seatbelt_profile_matches_the_golden_fixture() {
+    let profile = seatbelt::profile(
+        &ruleset(),
+        "/nonexistent/rsia-exec",
+        NetworkEgress::Deny,
+        None,
+        false,
+        ScratchTmp::Deny,
+    );
+    assert_eq!(
+        profile,
+        include_str!("fixtures/sandbox_seatbelt_profile.golden")
+    );
+}
+
+#[test]
+fn the_default_bwrap_argv_matches_the_golden_fixture() {
+    let args = bwrap::arguments(
+        &launcher(Some("0.9.0")),
+        &ruleset(),
+        &SandboxRequest::new(vec!["/bin/echo".into(), "hi".into()], "/work/proj"),
+        "/nonexistent/rsia-exec",
+        NetworkEgress::Deny,
+    );
+    let mut actual = args.join("\n");
+    actual.push('\n');
+    assert_eq!(actual, include_str!("fixtures/sandbox_bwrap_args.golden"));
+}
+
 fn nested(read: &[&str], write: &[&str]) -> RuleSet {
     RuleSet {
         read: read.iter().map(PathBuf::from).collect(),

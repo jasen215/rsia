@@ -13,7 +13,8 @@
 //! child must not read.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::io::Read as _;
+use std::path::{Component, Path, PathBuf};
 
 use rsia_protocol::security::ReadScope;
 use rsia_protocol::{RootMode, SandboxMode};
@@ -25,7 +26,10 @@ use super::roots;
 use super::writable;
 use super::writable::EffectiveWritableRoots;
 use crate::domain::WorkspaceRoot;
-use crate::permissions::{CREDENTIAL_PATHS, DATA_DENY_DIRS, DATA_DENY_FILES, ExternalRoot};
+use crate::permissions::{
+    CREDENTIAL_PATHS, DATA_DENY_DIRS, DATA_DENY_FILES, ExternalRoot, covers_credential_path,
+    statically_forbidden,
+};
 
 /// The sandbox-owned locations the ruleset needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,6 +255,12 @@ impl RuleSet {
             // Validated here even in `ReadOnly`, so a malformed operator root
             // is still a configuration error rather than a silent no-op.
             let canonical = canonicalize(path, "sandbox.extra_write_paths")?;
+            if mode != SandboxMode::ReadOnly && !host_dir_is_writable(&canonical) {
+                return Err(ProbeError::ConfigInvalid {
+                    field: "sandbox.extra_write_paths".to_owned(),
+                    message: format!("{}: not writable on host", canonical.display()),
+                });
+            }
             expected_extra.push(canonical);
         }
         for root in external {
@@ -287,6 +297,35 @@ impl RuleSet {
 
         read.extend(optional_canonical(roots::system_baseline()));
         read.extend(optional_canonical(roots::version_manager_roots(env)));
+
+        let home = env.home().and_then(|home| canonical_if_present(&home));
+        let mut layout_roots = canonical_workspace_roots.clone();
+        if mode != SandboxMode::ReadOnly {
+            layout_roots.extend(expected_extra.iter().cloned());
+        }
+        dedupe(&mut layout_roots);
+        for root in &layout_roots {
+            let Some(layout) = git_worktree_layout(root) else {
+                continue;
+            };
+            let common_allowed = layout.common_dir.as_ref().is_none_or(|common| {
+                worktree_target_allowed(common, &paths.data_root, home.as_deref())
+            });
+            if !common_allowed
+                || !worktree_target_allowed(&layout.gitdir, &paths.data_root, home.as_deref())
+            {
+                tracing::warn!(
+                    root = %root.display(),
+                    "sandbox.worktree: ignoring a layout with a forbidden target"
+                );
+                continue;
+            }
+            read.push(layout.gitdir);
+            if let Some(common) = layout.common_dir {
+                read.push(common);
+            }
+        }
+
         dedupe(&mut read);
         let write = writable.write_roots();
 
@@ -374,6 +413,315 @@ impl RuleSet {
         // The process canary is enforced by the pid namespace or by Seatbelt's
         // same-sandbox signal policy, never by a path deny.
         next
+    }
+}
+
+/// A validated worktree metadata layout for one workspace root (spec 303 §3.1).
+///
+/// The parser accepts only a regular `.git` pointer file, resolves both
+/// `gitdir:` and optional `commondir` with a bounded first-line read, verifies
+/// the backlink (or the submodule `core.worktree` fallback), and enforces the
+/// registered-worktree shape. Nothing in a repository can widen the read set
+/// without passing every check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitWorktreeLayout {
+    /// The `<root>/.git` pointer file.
+    pub dotgit_file: PathBuf,
+    /// The canonical directory the `gitdir:` pointer names.
+    pub gitdir: PathBuf,
+    /// The canonical directory `gitdir/commondir` names, when present.
+    pub common_dir: Option<PathBuf>,
+}
+
+/// The maximum first-line read for `.git`, `commondir`, and `gitdir` pointers.
+const WORKTREE_POINTER_LIMIT: usize = 4096;
+/// The maximum size of a `gitdir/config` submodule fallback file.
+const WORKTREE_CONFIG_LIMIT: usize = 64 * 1024;
+
+/// Resolve the worktree metadata layout below `root`, if `root` is one.
+///
+/// A normal repository (`.git` directory) and a root without `.git` return
+/// `None` silently. Every rejected pointer, backlink, config fallback, or
+/// shape is logged with `warn` before `None` is returned.
+#[must_use]
+pub fn git_worktree_layout(root: &Path) -> Option<GitWorktreeLayout> {
+    let dotgit = root.join(".git");
+    let Ok(metadata) = std::fs::symlink_metadata(&dotgit) else {
+        return None;
+    };
+    if metadata.is_dir() {
+        return None;
+    }
+    if metadata.file_type().is_symlink() {
+        tracing::warn!(
+            root = %root.display(),
+            "sandbox.worktree: ignoring a symlinked .git pointer"
+        );
+        return None;
+    }
+    if !metadata.file_type().is_file() {
+        return None;
+    }
+    match parse_worktree_pointer(root, &dotgit) {
+        Ok(layout) => Some(layout),
+        Err(reason) => {
+            tracing::warn!(
+                root = %root.display(),
+                reason,
+                "sandbox.worktree: ignoring worktree metadata layout"
+            );
+            None
+        }
+    }
+}
+
+fn parse_worktree_pointer(root: &Path, dotgit: &Path) -> Result<GitWorktreeLayout, &'static str> {
+    let line = read_first_line(dotgit, WORKTREE_POINTER_LIMIT)?;
+    let target = line
+        .strip_prefix("gitdir:")
+        .ok_or("pointer line does not start with gitdir:")?
+        .trim();
+    if target.is_empty() {
+        return Err("empty gitdir pointer");
+    }
+    let target = PathBuf::from(target);
+    let joined = if target.is_absolute() {
+        target
+    } else {
+        root.join(target)
+    };
+    let gitdir = canonical_directory(&joined)?;
+    let common_dir = match common_dir_pointer(&gitdir) {
+        Ok(common) => common,
+        Err(reason) => {
+            tracing::warn!(
+                gitdir = %gitdir.display(),
+                reason,
+                "sandbox.worktree: ignoring commondir"
+            );
+            None
+        }
+    };
+    backlink_matches(root, &gitdir)?;
+    if !worktree_shape_ok(&gitdir, common_dir.as_deref()) {
+        return Err("gitdir shape is not a registered worktree or submodule module");
+    }
+    Ok(GitWorktreeLayout {
+        dotgit_file: dotgit.to_path_buf(),
+        gitdir,
+        common_dir,
+    })
+}
+
+fn read_first_line(path: &Path, limit: usize) -> Result<String, &'static str> {
+    let file = std::fs::File::open(path).map_err(|_| "cannot open pointer file")?;
+    let mut bytes = Vec::new();
+    file.take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read pointer file")?;
+    if bytes.len() > limit {
+        return Err("pointer file exceeds the read limit");
+    }
+    let line = bytes
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map_or(&bytes[..], |end| &bytes[..end]);
+    if line.contains(&0) {
+        return Err("pointer line contains a NUL byte");
+    }
+    let text = std::str::from_utf8(line).map_err(|_| "pointer line is not UTF-8")?;
+    Ok(text.trim().to_owned())
+}
+
+fn canonical_directory(path: &Path) -> Result<PathBuf, &'static str> {
+    let canonical = std::fs::canonicalize(path).map_err(|_| "pointer target does not exist")?;
+    if !canonical.is_dir() {
+        return Err("pointer target is not a directory");
+    }
+    Ok(canonical)
+}
+
+fn common_dir_pointer(gitdir: &Path) -> Result<Option<PathBuf>, &'static str> {
+    let path = gitdir.join("commondir");
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(_) => return Ok(None),
+    };
+    if !metadata.file_type().is_file() {
+        return Err("commondir is not a regular file");
+    }
+    let line = read_first_line(&path, WORKTREE_POINTER_LIMIT)?;
+    if line.is_empty() {
+        return Err("empty commondir pointer");
+    }
+    let target = PathBuf::from(&line);
+    let joined = if target.is_absolute() {
+        target
+    } else {
+        gitdir.join(target)
+    };
+    canonical_directory(&joined).map(Some)
+}
+
+fn backlink_matches(root: &Path, gitdir: &Path) -> Result<(), &'static str> {
+    let backlink = gitdir.join("gitdir");
+    match std::fs::symlink_metadata(&backlink) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            let line = read_first_line(&backlink, WORKTREE_POINTER_LIMIT)?;
+            if line.is_empty() {
+                return Err("empty gitdir backlink");
+            }
+            let target = PathBuf::from(&line);
+            let joined = if target.is_absolute() {
+                target
+            } else {
+                gitdir.join(target)
+            };
+            let resolved =
+                std::fs::canonicalize(&joined).map_err(|_| "gitdir backlink does not resolve")?;
+            let expected = std::fs::canonicalize(root.join(".git"))
+                .map_err(|_| ".git pointer does not resolve")?;
+            if resolved == expected {
+                Ok(())
+            } else {
+                Err("gitdir backlink does not match .git")
+            }
+        }
+        Ok(_) => Err("gitdir backlink is not a regular file"),
+        Err(_) => submodule_worktree_matches(root, gitdir),
+    }
+}
+
+fn submodule_worktree_matches(root: &Path, gitdir: &Path) -> Result<(), &'static str> {
+    let path = gitdir.join("config");
+    let metadata = std::fs::symlink_metadata(&path).map_err(|_| "missing gitdir backlink")?;
+    if !metadata.file_type().is_file() {
+        return Err("gitdir config is not a regular file");
+    }
+    let file = std::fs::File::open(&path).map_err(|_| "cannot open gitdir config")?;
+    let mut bytes = Vec::new();
+    file.take((WORKTREE_CONFIG_LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read gitdir config")?;
+    if bytes.len() > WORKTREE_CONFIG_LIMIT {
+        return Err("gitdir config exceeds the read limit");
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| "gitdir config is not UTF-8")?;
+    let value = core_worktree_value(text).ok_or("gitdir config has no core.worktree")?;
+    if value.is_empty() {
+        return Err("empty core.worktree");
+    }
+    let target = PathBuf::from(value);
+    let joined = if target.is_absolute() {
+        target
+    } else {
+        gitdir.join(target)
+    };
+    let resolved = std::fs::canonicalize(&joined).map_err(|_| "core.worktree does not resolve")?;
+    let expected = std::fs::canonicalize(root).map_err(|_| "root does not resolve")?;
+    if resolved == expected {
+        Ok(())
+    } else {
+        Err("core.worktree does not match the root")
+    }
+}
+
+fn core_worktree_value(config: &str) -> Option<&str> {
+    let mut in_core = false;
+    let mut value = None;
+    for raw in config.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') {
+            let section = line.find(']').map(|end| &line[1..end]).unwrap_or_default();
+            in_core = section.trim().eq_ignore_ascii_case("core");
+            continue;
+        }
+        if !in_core {
+            continue;
+        }
+        let (key, raw_value) = match line.split_once('=') {
+            Some((key, value)) => (key, value),
+            None => match line.split_once(char::is_whitespace) {
+                Some((key, value)) => (key, value),
+                None => (line, ""),
+            },
+        };
+        if !key.trim().eq_ignore_ascii_case("worktree") {
+            continue;
+        }
+        let value_text = raw_value.trim();
+        let value_text = value_text
+            .strip_prefix('"')
+            .and_then(|text| text.strip_suffix('"'))
+            .unwrap_or(value_text);
+        value = Some(value_text);
+    }
+    value
+}
+
+fn worktree_shape_ok(gitdir: &Path, common_dir: Option<&Path>) -> bool {
+    match common_dir {
+        Some(common) => gitdir.parent() == Some(common.join("worktrees").as_path()),
+        None => {
+            let components: Vec<Component<'_>> = gitdir.components().collect();
+            components.windows(3).any(|window| {
+                matches!(window[0], Component::Normal(part) if part == ".git")
+                    && matches!(window[1], Component::Normal(part) if part == "modules")
+                    && matches!(window[2], Component::Normal(_))
+            })
+        }
+    }
+}
+
+/// Whether a validated worktree metadata target may become a read root.
+///
+/// Rule 4 (the registered-worktree shape) is the main boundary; this finite
+/// enumeration is the supplementary guard from spec 303 §3.1 rule 5.
+fn worktree_target_allowed(target: &Path, data_root: &Path, home: Option<&Path>) -> bool {
+    if target == Path::new(HOST_ROOT) || statically_forbidden(target).is_some() {
+        return false;
+    }
+    if target.starts_with(data_root) || data_root.starts_with(target) {
+        return false;
+    }
+    match home {
+        Some(home) => target != home && !covers_credential_path(target, home),
+        None => true,
+    }
+}
+
+/// Whether `path` is a directory the host process can write to (best effort).
+///
+/// Returns `false` when the path is missing, not a directory, on a read-only
+/// filesystem on Unix, or fails `access(W_OK)`. A `true` result is only a
+/// preflight check: the kernel remains the final authority, and macOS TCC or
+/// ACL failures are not visible through these syscalls. Used by
+/// `RuleSet::build_with_writable` for configured `extra_write_paths` in a
+/// writable mode (spec 303 §3.3); never treat it as a security guarantee.
+#[must_use]
+pub fn host_dir_is_writable(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        if rustix::fs::access(path, rustix::fs::Access::WRITE_OK).is_err() {
+            return false;
+        }
+        match rustix::fs::statvfs(path) {
+            Ok(stat) => !stat.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        !metadata.permissions().readonly()
     }
 }
 
@@ -689,4 +1037,44 @@ pub(crate) fn maskable_parent(root: &Path, write: &[PathBuf]) -> Option<PathBuf>
         return None;
     }
     Some(parent.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::worktree_target_allowed;
+
+    #[test]
+    fn worktree_target_allowed_rejects_root_home_credentials_and_data_root() {
+        let home = Path::new("/home/u");
+        let data_root = Path::new("/home/u/.local/share/rsia");
+        assert!(!worktree_target_allowed(
+            Path::new("/"),
+            data_root,
+            Some(home)
+        ));
+        assert!(!worktree_target_allowed(home, data_root, Some(home)));
+        assert!(!worktree_target_allowed(
+            &home.join(".ssh"),
+            data_root,
+            Some(home)
+        ));
+        assert!(!worktree_target_allowed(
+            &home.join(".ssh/worktrees/wt"),
+            data_root,
+            Some(home)
+        ));
+        assert!(!worktree_target_allowed(data_root, data_root, Some(home)));
+        assert!(!worktree_target_allowed(
+            &data_root.join("secrets"),
+            data_root,
+            Some(home)
+        ));
+        assert!(worktree_target_allowed(
+            Path::new("/work/main/.git"),
+            data_root,
+            Some(home)
+        ));
+    }
 }

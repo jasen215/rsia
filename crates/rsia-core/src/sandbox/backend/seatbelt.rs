@@ -102,6 +102,17 @@ const NETWORK_ALIAS_ACCESS: &[&str] = &[
     "(allow file-read* (subpath \"/etc/ssl\"))",
 ];
 
+/// The three macOS top-level link nodes every profile exposes as literal
+/// metadata only (spec 303 §3.2).
+///
+/// `/tmp` → `private/tmp`, `/var` → `private/var`, `/etc` → `private/etc`.
+/// `/var/tmp` is a real directory, not a link node. `file-read-metadata`
+/// allows alias traversal to an authorized physical root, and
+/// `file-test-existence` allows the node's own existence checks (`lstat`,
+/// `stat` without following, `test -L`). A check that follows the link, such
+/// as `test -e` or `os.path.exists`, additionally needs target metadata.
+const TOP_LEVEL_LINK_NODES: &[&str] = &["/tmp", "/var", "/etc"];
+
 /// The launcher capabilities the emitted profile establishes.
 ///
 /// Seatbelt creates no namespaces: process and socket isolation come from the
@@ -298,7 +309,7 @@ fn profile_body(ruleset: &RuleSet, sandbox_tmp: &str, policy: &ProfilePolicy<'_>
     // Scratch is granted only in a writable mode: `ReadOnly` keeps every write
     // grant out of the profile, so a config-level `allow` there grants nothing.
     let scratch_allowed = scratch == ScratchTmp::Allow && ruleset.mode != SandboxMode::ReadOnly;
-    let mut scratch_nodes: Vec<&str> = Vec::new();
+    let mut link_nodes: Vec<&str> = TOP_LEVEL_LINK_NODES.to_vec();
     for root in TRUSTED_SCRATCH_ROOTS {
         let physical = Path::new(root.physical);
         let in_read = ruleset
@@ -322,26 +333,25 @@ fn profile_body(ruleset: &RuleSet, sandbox_tmp: &str, policy: &ProfilePolicy<'_>
         }
         if scratch_allowed || in_read || (ruleset.mode != SandboxMode::ReadOnly && in_write) {
             for alias in root.nodes {
-                if !scratch_nodes.contains(alias) {
-                    scratch_nodes.push(alias);
+                if !link_nodes.contains(alias) {
+                    link_nodes.push(alias);
                 }
             }
         }
     }
-    if !scratch_nodes.is_empty() {
-        // A client that spells `/tmp/x` or `/var/tmp/x` queries the link node
-        // before the resolved target; without this metadata/existence grant the
-        // tree allow is unreachable through the alias.
-        let literals = scratch_nodes
-            .iter()
-            .map(|alias| format!("(literal \"{alias}\")"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        push_line(
-            &mut out,
-            &format!("(allow file-read-metadata file-test-existence {literals})"),
-        );
-    }
+    // The three top-level link nodes are emitted unconditionally: a client
+    // that spells `/tmp/x`, `/var/...`, or `/etc/...` queries the link node
+    // before the resolved target. Both permissions are literal-only; an
+    // as-spelled tree rule resolves to the physical path and matches nothing.
+    let literals = link_nodes
+        .iter()
+        .map(|alias| format!("(literal \"{alias}\")"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    push_line(
+        &mut out,
+        &format!("(allow file-read-metadata file-test-existence {literals})"),
+    );
 
     let sandbox_tmp = PathBuf::from(sandbox_tmp);
     allow_pair(&mut out, "allow file-read*", &sandbox_tmp, &mut allowed);
@@ -803,7 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn the_deny_profile_has_no_scratch_rule() {
+    fn the_deny_profile_keeps_only_the_top_level_link_nodes() {
         let profile = super::profile(
             &ruleset(),
             "/tmp/rsia-exec",
@@ -813,7 +823,46 @@ mod tests {
             ScratchTmp::Deny,
         );
         assert!(!profile.contains("/private/tmp"), "{profile}");
-        assert!(!profile.contains("file-test-existence"), "{profile}");
+        assert!(
+            profile.contains(
+                "(allow file-read-metadata file-test-existence (literal \"/tmp\") \
+                 (literal \"/var\") (literal \"/etc\"))"
+            ),
+            "{profile}"
+        );
+        assert!(!profile.contains("(literal \"/var/tmp\")"), "{profile}");
+        assert!(
+            !profile.contains("(allow file-read* file-write* (subpath \"/tmp\"))"),
+            "{profile}"
+        );
+    }
+
+    #[test]
+    fn the_default_profile_emits_no_as_spelled_tree_rule_for_the_link_nodes() {
+        let profile = super::profile(
+            &ruleset(),
+            "/nonexistent/rsia-exec",
+            crate::sandbox::NetworkEgress::Deny,
+            None,
+            false,
+            ScratchTmp::Deny,
+        );
+        for tree in [
+            "(subpath \"/tmp\"",
+            "(subpath \"/var\"",
+            "(subpath \"/etc\"",
+            "(subpath \"/var/tmp\"",
+            "(subpath \"/etc/ssl\"",
+        ] {
+            assert!(!profile.contains(tree), "{tree}: {profile}");
+        }
+        let line = "(allow file-read-metadata file-test-existence (literal \"/tmp\") (literal \"/var\") (literal \"/etc\"))";
+        assert_eq!(profile.matches(line).count(), 1, "{profile}");
+        assert_eq!(
+            profile.matches("file-test-existence").count(),
+            1,
+            "{profile}"
+        );
     }
 
     #[test]
@@ -837,7 +886,7 @@ mod tests {
         assert!(
             profile.contains(
                 "(allow file-read-metadata file-test-existence (literal \"/tmp\") \
-                 (literal \"/var\") (literal \"/var/tmp\"))"
+                 (literal \"/var\") (literal \"/etc\") (literal \"/var/tmp\"))"
             ),
             "{profile}"
         );
@@ -876,7 +925,14 @@ mod tests {
             !profile.contains("(subpath \"/private/tmp\")"),
             "a read-only mode must not grant scratch writes: {profile}"
         );
-        assert!(!profile.contains("file-test-existence"), "{profile}");
+        assert!(
+            profile.contains(
+                "(allow file-read-metadata file-test-existence (literal \"/tmp\") \
+                 (literal \"/var\") (literal \"/etc\"))"
+            ),
+            "the link nodes stay unconditional: {profile}"
+        );
+        assert!(!profile.contains("(literal \"/var/tmp\")"), "{profile}");
 
         let mut writable = ruleset();
         writable.mode = SandboxMode::WorkspaceWrite;
@@ -889,7 +945,13 @@ mod tests {
             ScratchTmp::Allow,
         );
         assert!(profile.contains("(subpath \"/private/tmp\")"), "{profile}");
-        assert!(profile.contains("file-test-existence"), "{profile}");
+        assert!(
+            profile.contains(
+                "(allow file-read-metadata file-test-existence (literal \"/tmp\") \
+                 (literal \"/var\") (literal \"/etc\") (literal \"/var/tmp\"))"
+            ),
+            "{profile}"
+        );
     }
 
     #[test]
@@ -912,7 +974,10 @@ mod tests {
             "{profile}"
         );
         assert!(
-            profile.contains("(allow file-read-metadata file-test-existence (literal \"/tmp\"))"),
+            profile.contains(
+                "(allow file-read-metadata file-test-existence (literal \"/tmp\") \
+                 (literal \"/var\") (literal \"/etc\"))"
+            ),
             "{profile}"
         );
         assert!(

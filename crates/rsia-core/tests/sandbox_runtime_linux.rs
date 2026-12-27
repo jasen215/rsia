@@ -11,8 +11,8 @@ use support::sandbox::{
     HOST_EMAIL, HOST_NAME, assert_agent_identity_overrides, assert_git_default_identity,
     assert_host_identity_applies, assert_hostile_git_config_is_neutralized, assert_only_user_keys,
     assert_repository_identity_wins, assert_special_characters_round_trip, fixture,
-    fixture_with_config, fixture_with_host_author, git_author_ident, host_author, host_git,
-    init_git_repository, program, roots, run, session, try_run, unsandboxed,
+    fixture_with_config, fixture_with_host_author, git_author_ident, git_program, host_author,
+    host_git, init_git_repository, program, roots, run, session, try_run, unsandboxed,
 };
 
 /// A config that permits network egress; every other field is the default.
@@ -2097,4 +2097,156 @@ async fn dynamic_shell_rebind_failure_never_falls_back() {
         !workspace.join("rebind-fallback-marker").exists(),
         "the baseline executor must not run"
     );
+}
+
+/// A git worktree whose main repository and metadata live outside the
+/// workspace, as a real worktree checkout produces.
+struct WorktreeFixture {
+    workspace: std::path::PathBuf,
+    gitdir: std::path::PathBuf,
+    common: std::path::PathBuf,
+}
+
+fn host_git_ok(cwd: &std::path::Path, args: &[&str]) {
+    let output = std::process::Command::new(git_program())
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .expect("host git must run");
+    assert!(
+        output.status.success(),
+        "host git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn worktree_fixture(main: &std::path::Path, workspace: &std::path::Path) -> WorktreeFixture {
+    std::fs::create_dir_all(main).unwrap();
+    let main = std::fs::canonicalize(main).unwrap();
+    host_git_ok(&main, &["init", "-q"]);
+    host_git_ok(&main, &["config", "user.name", "Rsia Test"]);
+    host_git_ok(&main, &["config", "user.email", "rsia@example.invalid"]);
+    host_git_ok(&main, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(main.join("a.txt"), b"one\n").unwrap();
+    host_git_ok(&main, &["add", "a.txt"]);
+    host_git_ok(&main, &["commit", "-q", "-m", "first"]);
+    std::fs::write(main.join("a.txt"), b"one-two\n").unwrap();
+    std::fs::write(main.join("b.txt"), b"two\n").unwrap();
+    host_git_ok(&main, &["add", "a.txt", "b.txt"]);
+    host_git_ok(&main, &["commit", "-q", "-m", "second"]);
+    if workspace.exists() {
+        std::fs::remove_dir(workspace).expect("empty fixture workspace");
+    }
+    let parent = std::fs::canonicalize(workspace.parent().unwrap()).unwrap();
+    let workspace = parent.join(workspace.file_name().unwrap());
+    host_git_ok(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            workspace.to_str().unwrap(),
+            "-b",
+            "wt",
+        ],
+    );
+    let pointer = std::fs::read_to_string(workspace.join(".git")).unwrap();
+    let gitdir = pointer
+        .strip_prefix("gitdir:")
+        .expect("worktree .git pointer")
+        .trim();
+    let gitdir = std::fs::canonicalize(gitdir).unwrap();
+    let commondir = std::fs::read_to_string(gitdir.join("commondir")).unwrap();
+    let common = std::fs::canonicalize(gitdir.join(commondir.trim())).unwrap();
+    WorktreeFixture {
+        workspace,
+        gitdir,
+        common,
+    }
+}
+
+#[tokio::test]
+async fn worktree_git_commands_read_external_metadata_under_bwrap() {
+    require_bwrap();
+    let fixture = fixture(Platform::Linux);
+    worktree_fixture(&fixture.root.path().join("main"), &fixture.workspace);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let git = git_program();
+    let status = run(
+        &session,
+        &[&git, "status", "--porcelain"],
+        &fixture.workspace,
+    )
+    .await;
+    assert_eq!(
+        status.status,
+        0,
+        "git status: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let log = run(&session, &[&git, "log", "--oneline"], &fixture.workspace).await;
+    assert_eq!(
+        log.status,
+        0,
+        "git log: {}",
+        String::from_utf8_lossy(&log.stderr)
+    );
+    let log_text = String::from_utf8_lossy(&log.stdout);
+    assert!(
+        log_text.contains("first") && log_text.contains("second"),
+        "log must show both commits: {log_text}"
+    );
+    let diff = run(
+        &session,
+        &[&git, "diff", "HEAD~1", "--stat"],
+        &fixture.workspace,
+    )
+    .await;
+    assert_eq!(
+        diff.status,
+        0,
+        "git diff: {}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&diff.stdout).contains("b.txt"),
+        "diff stat must name the changed file: {}",
+        String::from_utf8_lossy(&diff.stdout)
+    );
+}
+
+#[tokio::test]
+async fn worktree_metadata_is_read_only_under_bwrap() {
+    require_bwrap();
+    let fixture = fixture(Platform::Linux);
+    let worktree = worktree_fixture(&fixture.root.path().join("main"), &fixture.workspace);
+    let git_file = worktree.workspace.join(".git");
+    let head = worktree.gitdir.join("HEAD");
+    let common_config = worktree.common.join("config");
+    let before_git = std::fs::read(&git_file).unwrap();
+    let before_head = std::fs::read(&head).unwrap();
+    let before_config = std::fs::read(&common_config).unwrap();
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let touch = program("touch");
+    for (label, target) in [
+        ("workspace .git", &git_file),
+        ("gitdir HEAD", &head),
+        ("common config", &common_config),
+    ] {
+        let output = run(
+            &session,
+            &[&touch, target.to_str().unwrap()],
+            &fixture.workspace,
+        )
+        .await;
+        assert_ne!(
+            output.status,
+            0,
+            "touch {label} must fail under bwrap: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(std::fs::read(&git_file).unwrap(), before_git);
+    assert_eq!(std::fs::read(&head).unwrap(), before_head);
+    assert_eq!(std::fs::read(&common_config).unwrap(), before_config);
 }

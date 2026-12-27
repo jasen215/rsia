@@ -380,3 +380,92 @@ fn the_daemon_flow_reaches_the_reopen_argv_for_an_approved_git_head() {
         plan.args
     );
 }
+
+fn write_worktree_layout(main: &Path, wt: &Path) -> (PathBuf, PathBuf) {
+    let common = main.join(".git");
+    let gitdir = common.join("worktrees/wt");
+    std::fs::create_dir_all(wt).expect("worktree root");
+    std::fs::create_dir_all(&gitdir).expect("gitdir");
+    std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display()))
+        .expect("worktree pointer");
+    std::fs::write(
+        gitdir.join("gitdir"),
+        format!("{}\n", wt.join(".git").display()),
+    )
+    .expect("backlink");
+    std::fs::write(gitdir.join("commondir"), "../..\n").expect("commondir");
+    (mkdir_canonical(&gitdir), mkdir_canonical(&common))
+}
+
+#[test]
+fn worktree_metadata_inside_a_writable_root_is_a_protected_subtree() {
+    let temp = TempDir::new().expect("temp");
+    let main = mkdir_canonical(&temp.path().join("main"));
+    let wt = main.join("wt");
+    let (gitdir, common) = write_worktree_layout(&main, &wt);
+    let wt = mkdir_canonical(&wt);
+    let data = mkdir_canonical(&temp.path().join("data"));
+    let home = mkdir_canonical(&temp.path().join("home"));
+    let posture = make_posture(&data, &home, 1);
+    let writable = make_writable(&[main.clone(), wt]);
+
+    let plan = freeze(&posture, &writable, &ToolCallId::new(), &[]).expect("freeze");
+    assert_eq!(
+        entry_for(&plan, &gitdir).map(|entry| entry.kind),
+        Some(ProtectedKind::Subtree)
+    );
+    assert_eq!(
+        entry_for(&plan, &common).map(|entry| entry.kind),
+        Some(ProtectedKind::Subtree)
+    );
+    let duplicates = plan
+        .entries
+        .iter()
+        .filter(|entry| entry.path == gitdir.to_string_lossy().as_ref())
+        .count();
+    assert_eq!(duplicates, 1);
+}
+
+#[test]
+fn a_forged_worktree_layout_adds_no_plan_entry() {
+    let temp = TempDir::new().expect("temp");
+    let wt = mkdir_canonical(&temp.path().join("wt"));
+    let forged = mkdir_canonical(&wt.join("forged"));
+    std::fs::write(wt.join(".git"), format!("gitdir: {}\n", forged.display()))
+        .expect("forged pointer");
+    std::fs::write(forged.join("gitdir"), "../elsewhere/.git\n").expect("forged backlink");
+    let data = mkdir_canonical(&temp.path().join("data"));
+    let home = mkdir_canonical(&temp.path().join("home"));
+    let posture = make_posture(&data, &home, 1);
+    let writable = make_writable(std::slice::from_ref(&wt));
+
+    let plan = freeze(&posture, &writable, &ToolCallId::new(), &[]).expect("freeze");
+    assert!(
+        entry_for(&plan, &forged).is_none(),
+        "a forged layout must not add an entry"
+    );
+    assert_eq!(
+        entry_for(&plan, &wt.join(".git")).map(|entry| entry.kind),
+        Some(ProtectedKind::Subtree)
+    );
+}
+
+#[test]
+fn worktree_metadata_outside_every_write_root_is_not_added_to_the_plan() {
+    let temp = TempDir::new().expect("temp");
+    let main = mkdir_canonical(&temp.path().join("main"));
+    let wt = mkdir_canonical(&temp.path().join("wt"));
+    let (gitdir, common) = write_worktree_layout(&main, &wt);
+    let data = mkdir_canonical(&temp.path().join("data"));
+    let home = mkdir_canonical(&temp.path().join("home"));
+    let posture = make_posture(&data, &home, 1);
+    let writable = make_writable(std::slice::from_ref(&wt));
+
+    let plan = freeze(&posture, &writable, &ToolCallId::new(), &[]).expect("freeze");
+    assert!(entry_for(&plan, &gitdir).is_none());
+    assert!(entry_for(&plan, &common).is_none());
+    assert_eq!(
+        entry_for(&plan, &wt.join(".git")).map(|entry| entry.kind),
+        Some(ProtectedKind::Subtree)
+    );
+}

@@ -1787,3 +1787,203 @@ fn probe_canaries_preserve_the_read_scope() {
         rsia_protocol::security::ReadScope::FullDisk
     );
 }
+
+#[test]
+fn host_dir_is_writable_accepts_a_writable_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    assert!(rsia_core::sandbox::ruleset::host_dir_is_writable(
+        temp.path()
+    ));
+}
+
+#[cfg(unix)]
+struct ReadOnlyDir {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl ReadOnlyDir {
+    fn new(path: &std::path::Path) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o555);
+        std::fs::set_permissions(path, permissions).unwrap();
+        Self {
+            path: path.to_path_buf(),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnlyDir {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(metadata) = std::fs::metadata(&self.path) {
+            let mut permissions = metadata.permissions();
+            permissions.set_mode(0o755);
+            let _ = std::fs::set_permissions(&self.path, permissions);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_root() -> bool {
+    rustix::process::geteuid().as_raw() == 0
+}
+
+#[cfg(unix)]
+#[test]
+fn host_dir_is_writable_rejects_missing_files_and_read_only_directories() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("missing");
+    assert!(!rsia_core::sandbox::ruleset::host_dir_is_writable(&missing));
+    let file = temp.path().join("file");
+    std::fs::write(&file, b"plain").unwrap();
+    assert!(!rsia_core::sandbox::ruleset::host_dir_is_writable(&file));
+    if is_root() {
+        return;
+    }
+    let ro = tempfile::tempdir().unwrap();
+    {
+        let _guard = ReadOnlyDir::new(ro.path());
+        assert!(
+            std::fs::metadata(ro.path()).unwrap().permissions().mode() & 0o222 == 0,
+            "the guard must remove write bits"
+        );
+        assert!(!rsia_core::sandbox::ruleset::host_dir_is_writable(
+            ro.path()
+        ));
+    }
+    assert!(rsia_core::sandbox::ruleset::host_dir_is_writable(ro.path()));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_extra_write_path_fails_with_config_invalid() {
+    use rsia_core::sandbox::ruleset::ProbeError;
+
+    let (root, rw, _ro, env) = fixture();
+    let extra = root.path().join("extra");
+    std::fs::create_dir_all(&extra).unwrap();
+    let extra = std::fs::canonicalize(&extra).unwrap();
+    let guard = ReadOnlyDir::new(&extra);
+    if is_root() {
+        // Root bypasses the mode bits, so the preflight cannot fail here.
+        drop(guard);
+        return;
+    }
+    let config = SandboxConfig {
+        network_egress: NetworkEgress::Deny,
+        extra_write_paths: vec![extra.clone()],
+        ..SandboxConfig::default()
+    };
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let paths = paths_for(&root);
+    let result = RuleSet::build(&config, &roots, SandboxMode::WorkspaceWrite, &paths, &env);
+    match result {
+        Err(ProbeError::ConfigInvalid { field, message }) => {
+            assert_eq!(field, "sandbox.extra_write_paths");
+            assert!(message.contains(&extra.display().to_string()), "{message}");
+            assert!(message.contains("not writable on host"), "{message}");
+        }
+        other => panic!("expected ConfigInvalid, got {other:?}"),
+    }
+    drop(guard);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_writable_extra_write_path_still_joins_the_write_roots() {
+    let (root, rw, _ro, env) = fixture();
+    let extra = root.path().join("extra");
+    std::fs::create_dir_all(&extra).unwrap();
+    let extra = std::fs::canonicalize(&extra).unwrap();
+    let config = SandboxConfig {
+        network_egress: NetworkEgress::Deny,
+        extra_write_paths: vec![extra.clone()],
+        ..SandboxConfig::default()
+    };
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let set = RuleSet::build(
+        &config,
+        &roots,
+        SandboxMode::WorkspaceWrite,
+        &paths_for(&root),
+        &env,
+    )
+    .unwrap();
+    assert!(set.write.contains(&extra));
+    assert_eq!(set.access(&extra), PathAccess::Write);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_mode_skips_the_host_writability_check() {
+    let (root, rw, _ro, env) = fixture();
+    let extra = root.path().join("extra");
+    std::fs::create_dir_all(&extra).unwrap();
+    let extra = std::fs::canonicalize(&extra).unwrap();
+    let _guard = ReadOnlyDir::new(&extra);
+    let config = SandboxConfig {
+        network_egress: NetworkEgress::Deny,
+        extra_write_paths: vec![extra],
+        ..SandboxConfig::default()
+    };
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let set = RuleSet::build(
+        &config,
+        &roots,
+        SandboxMode::ReadOnly,
+        &paths_for(&root),
+        &env,
+    )
+    .unwrap();
+    assert!(set.write.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_approved_external_rw_root_is_not_preflighted() {
+    use rsia_core::permissions::ExternalRoot;
+
+    let (root, rw, _ro, env) = fixture();
+    let external = root.path().join("external");
+    std::fs::create_dir_all(&external).unwrap();
+    let external = std::fs::canonicalize(&external).unwrap();
+    let _guard = ReadOnlyDir::new(&external);
+    let config = SandboxConfig::default();
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let external_roots = vec![ExternalRoot {
+        path: external.clone(),
+        mode: RootMode::Rw,
+        rule_id: rsia_protocol::PermissionRuleId::new(),
+    }];
+    let set = RuleSet::build_with_external(
+        &config,
+        &roots,
+        &external_roots,
+        SandboxMode::WorkspaceWrite,
+        &paths_for(&root),
+        &env,
+        None,
+    )
+    .unwrap();
+    assert!(set.write.contains(&external));
+}

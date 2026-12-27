@@ -10,8 +10,8 @@ use support::sandbox::{
     HOST_EMAIL, HOST_NAME, assert_agent_identity_overrides, assert_git_default_identity,
     assert_host_identity_applies, assert_hostile_git_config_is_neutralized, assert_only_user_keys,
     assert_repository_identity_wins, assert_special_characters_round_trip, fixture,
-    fixture_with_config, fixture_with_host_author, git_author_ident, host_author, host_git,
-    init_git_repository, program, run, session,
+    fixture_with_config, fixture_with_host_author, git_author_ident, git_program, host_author,
+    host_git, init_git_repository, program, run, session,
 };
 
 fn require_seatbelt() {
@@ -1644,4 +1644,360 @@ async fn full_disk_reads_a_sibling_directory_and_etc_hosts_but_not_data_secrets(
     .await;
     assert_os_permission_denied(&touch, "write outside the workspace");
     assert!(!outside_write.exists(), "full_disk must not grant writes");
+}
+
+/// A git worktree whose main repository and metadata live outside the
+/// workspace, as a real worktree checkout produces.
+struct WorktreeFixture {
+    workspace: std::path::PathBuf,
+    gitdir: std::path::PathBuf,
+    common: std::path::PathBuf,
+}
+
+fn host_git_output(cwd: &std::path::Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(git_program())
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .expect("host git must run")
+}
+
+fn host_git_ok(cwd: &std::path::Path, args: &[&str]) {
+    let output = host_git_output(cwd, args);
+    assert!(
+        output.status.success(),
+        "host git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn finish_worktree(main: std::path::PathBuf, workspace: &std::path::Path) -> WorktreeFixture {
+    host_git_ok(&main, &["config", "user.name", "Rsia Test"]);
+    host_git_ok(&main, &["config", "user.email", "rsia@example.invalid"]);
+    host_git_ok(&main, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(main.join("a.txt"), b"one\n").unwrap();
+    host_git_ok(&main, &["add", "a.txt"]);
+    host_git_ok(&main, &["commit", "-q", "-m", "first"]);
+    std::fs::write(main.join("a.txt"), b"one-two\n").unwrap();
+    std::fs::write(main.join("b.txt"), b"two\n").unwrap();
+    host_git_ok(&main, &["add", "a.txt", "b.txt"]);
+    host_git_ok(&main, &["commit", "-q", "-m", "second"]);
+    if workspace.exists() {
+        std::fs::remove_dir(workspace).expect("empty fixture workspace");
+    }
+    let parent = std::fs::canonicalize(workspace.parent().unwrap()).unwrap();
+    let workspace = parent.join(workspace.file_name().unwrap());
+    host_git_ok(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            workspace.to_str().unwrap(),
+            "-b",
+            "wt",
+        ],
+    );
+    let pointer = std::fs::read_to_string(workspace.join(".git")).unwrap();
+    let gitdir = pointer
+        .strip_prefix("gitdir:")
+        .expect("worktree .git pointer")
+        .trim();
+    let gitdir = std::fs::canonicalize(gitdir).unwrap();
+    let commondir = std::fs::read_to_string(gitdir.join("commondir")).unwrap();
+    let common = std::fs::canonicalize(gitdir.join(commondir.trim())).unwrap();
+    WorktreeFixture {
+        workspace,
+        gitdir,
+        common,
+    }
+}
+
+fn worktree_fixture(main: &std::path::Path, workspace: &std::path::Path) -> WorktreeFixture {
+    std::fs::create_dir_all(main).unwrap();
+    let main = std::fs::canonicalize(main).unwrap();
+    host_git_ok(&main, &["init", "-q"]);
+    finish_worktree(main, workspace)
+}
+
+#[tokio::test]
+async fn worktree_git_commands_read_external_metadata_in_seatbelt() {
+    require_seatbelt();
+    let fixture = fixture(Platform::MacOs);
+    worktree_fixture(&fixture.root.path().join("main"), &fixture.workspace);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let git = git_program();
+    let status = run(
+        &session,
+        &[&git, "status", "--porcelain"],
+        &fixture.workspace,
+    )
+    .await;
+    assert_eq!(
+        status.status,
+        0,
+        "git status: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let log = run(&session, &[&git, "log", "--oneline"], &fixture.workspace).await;
+    assert_eq!(
+        log.status,
+        0,
+        "git log: {}",
+        String::from_utf8_lossy(&log.stderr)
+    );
+    let log_text = String::from_utf8_lossy(&log.stdout);
+    assert!(
+        log_text.contains("first") && log_text.contains("second"),
+        "log must show both commits: {log_text}"
+    );
+    let diff = run(
+        &session,
+        &[&git, "diff", "HEAD~1", "--stat"],
+        &fixture.workspace,
+    )
+    .await;
+    assert_eq!(
+        diff.status,
+        0,
+        "git diff: {}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&diff.stdout).contains("b.txt"),
+        "diff stat must name the changed file: {}",
+        String::from_utf8_lossy(&diff.stdout)
+    );
+    let show = run(
+        &session,
+        &[&git, "show", "--stat", "HEAD"],
+        &fixture.workspace,
+    )
+    .await;
+    assert_eq!(
+        show.status,
+        0,
+        "git show: {}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+}
+
+#[tokio::test]
+async fn worktree_outside_the_workspace_parent_reads_metadata_in_seatbelt() {
+    require_seatbelt();
+    let fixture = fixture(Platform::MacOs);
+    let outside = tempfile::tempdir().unwrap();
+    worktree_fixture(&outside.path().join("main"), &fixture.workspace);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let git = git_program();
+    for args in [
+        vec![git.as_str(), "status", "--porcelain"],
+        vec![git.as_str(), "log", "--oneline"],
+        vec![git.as_str(), "diff", "HEAD~1", "--stat"],
+    ] {
+        let output = run(&session, &args, &fixture.workspace).await;
+        assert_eq!(
+            output.status,
+            0,
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[tokio::test]
+async fn worktree_metadata_stays_read_only_in_a_bounded_turn() {
+    require_seatbelt();
+    use rsia_core::permissions::EffectiveRoots;
+    use rsia_core::tools::shell::{SandboxCapabilities, ShellToolProvider};
+    use rsia_extension::{CallCtx, CancelToken, Limits, ToolCall, ToolId};
+    use rsia_protocol::ToolCallId;
+    use serde_json::{Value, json};
+    use support::sandbox::{prepare_shell_tool_config, roots};
+
+    let fixture = fixture(Platform::MacOs);
+    let worktree = worktree_fixture(&fixture.root.path().join("main"), &fixture.workspace);
+    let git_file = worktree.workspace.join(".git");
+    let head = worktree.gitdir.join("HEAD");
+    let common_config = worktree.common.join("config");
+    let before_git = std::fs::read(&git_file).unwrap();
+    let before_head = std::fs::read(&head).unwrap();
+    let before_config = std::fs::read(&common_config).unwrap();
+    let (shell_config, _audit, _rebinder, _writable) = prepare_shell_tool_config(
+        &fixture,
+        SandboxMode::WorkspaceWrite,
+        SandboxCapabilities::enforced(),
+    )
+    .await;
+    std::fs::write(
+        worktree.workspace.join("protected_worktree.py"),
+        r#"from pathlib import Path
+from errno import EACCES, EPERM, EROFS
+paths = Path('targets.txt').read_text().splitlines()
+for index, raw in enumerate(paths[:3]):
+    try:
+        Path(raw).write_text('bad')
+    except OSError as error:
+        if error.errno not in (EACCES, EPERM, EROFS):
+            raise
+        print(f'denied[{index}]={error.errno}')
+    else:
+        raise RuntimeError(f'write unexpectedly succeeded: {raw}')
+Path(paths[3]).write_text('allowed')
+print('ordinary=written')
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        worktree.workspace.join("targets.txt"),
+        format!(
+            "{}\n{}\n{}\nordinary.txt\n",
+            git_file.display(),
+            head.display(),
+            common_config.display()
+        ),
+    )
+    .unwrap();
+    let provider = ShellToolProvider::new(shell_config);
+    let roots = EffectiveRoots {
+        workspace: roots(&fixture),
+        external: Vec::new(),
+        one_shot: Vec::new(),
+    };
+    let call = ToolCall::new(
+        ToolCallId::new(),
+        ToolId::new("shell.exec").unwrap(),
+        json!({"argv": [program("python3"), "protected_worktree.py"]}),
+    );
+    let limits = Limits::new(15_000, 64 * 1024);
+    let cancel = CancelToken::new();
+    let ctx = CallCtx::new(None, Some(ToolCallId::new()), &limits, &cancel);
+    let result = provider
+        .invoke_with_roots(call, &ctx, &roots)
+        .await
+        .expect("bounded shell invocation");
+    let outcome: Value = serde_json::from_str(&result.output).expect("shell outcome");
+    assert_eq!(outcome["exit_code"], json!(0), "outcome={outcome}");
+    let output = outcome["output"].as_str().unwrap_or_default();
+    for marker in ["denied[0]", "denied[1]", "denied[2]", "ordinary=written"] {
+        assert!(output.contains(marker), "missing {marker}: {outcome}");
+    }
+    assert_eq!(std::fs::read(&git_file).unwrap(), before_git);
+    assert_eq!(std::fs::read(&head).unwrap(), before_head);
+    assert_eq!(std::fs::read(&common_config).unwrap(), before_config);
+    assert_eq!(
+        std::fs::read(worktree.workspace.join("ordinary.txt")).unwrap(),
+        b"allowed"
+    );
+}
+
+#[tokio::test]
+async fn macos_top_level_link_nodes_allow_traversal_and_node_metadata() {
+    require_seatbelt();
+    let fixture = fixture(Platform::MacOs);
+    let default_session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let shell = run(
+        &default_session,
+        &[
+            "/bin/sh",
+            "-c",
+            "for p in /tmp /var /etc; do test -L \"$p\" || exit 1; done",
+        ],
+        &fixture.workspace,
+    )
+    .await;
+    assert_eq!(
+        shell.status,
+        0,
+        "link nodes must exist: {}",
+        String::from_utf8_lossy(&shell.stderr)
+    );
+    let readlink = program("readlink");
+    let link = run(&default_session, &[&readlink, "/var"], &fixture.workspace).await;
+    assert_eq!(
+        link.status,
+        0,
+        "readlink /var: {}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&link.stdout).trim(), "private/var");
+    let stat = program("stat");
+    let node = run(
+        &default_session,
+        &[&stat, "-f", "%i", "/tmp"],
+        &fixture.workspace,
+    )
+    .await;
+    assert_eq!(
+        node.status,
+        0,
+        "stat /tmp: {}",
+        String::from_utf8_lossy(&node.stderr)
+    );
+    let hosts = run(
+        &default_session,
+        &["/bin/cat", "/etc/hosts"],
+        &fixture.workspace,
+    )
+    .await;
+    assert_eq!(
+        hosts.status,
+        0,
+        "/etc/hosts through the alias: {}",
+        String::from_utf8_lossy(&hosts.stderr)
+    );
+
+    let alias_root = tempfile::Builder::new()
+        .prefix("rsia-p303-var-")
+        .tempdir_in("/private/var/tmp")
+        .expect("private/var/tmp must be writable on the host");
+    std::fs::write(alias_root.path().join("file"), b"alias-content\n").unwrap();
+    let name = alias_root.path().file_name().unwrap().to_str().unwrap();
+    let config = SandboxConfig {
+        extra_read_paths: vec![alias_root.path().to_path_buf()],
+        ..SandboxConfig::default()
+    };
+    let fixture = fixture_with_config(Platform::MacOs, config);
+    let alias_session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let spelled = format!("/var/tmp/{name}/file");
+    let output = run(&alias_session, &["/bin/cat", &spelled], &fixture.workspace).await;
+    assert_eq!(
+        output.status,
+        0,
+        "as-spelled /var/tmp read: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"alias-content\n");
+}
+
+#[tokio::test]
+async fn a_reftable_worktree_reads_its_metadata_in_seatbelt() {
+    require_seatbelt();
+    let fixture = fixture(Platform::MacOs);
+    let main = fixture.root.path().join("main");
+    std::fs::create_dir_all(&main).unwrap();
+    let main = std::fs::canonicalize(&main).unwrap();
+    let init = host_git_output(&main, &["init", "-q", "--ref-format=reftable"]);
+    if !init.status.success() {
+        eprintln!(
+            "skipped: host git does not support --ref-format=reftable: {}",
+            String::from_utf8_lossy(&init.stderr).trim()
+        );
+        return;
+    }
+    finish_worktree(main, &fixture.workspace);
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let git = git_program();
+    for args in [
+        vec![git.as_str(), "log", "--oneline"],
+        vec![git.as_str(), "status", "--porcelain"],
+    ] {
+        let output = run(&session, &args, &fixture.workspace).await;
+        assert_eq!(
+            output.status,
+            0,
+            "reftable git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
