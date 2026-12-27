@@ -12,7 +12,7 @@ use crate::provider_retry::PROVIDER_RETRY_KIND;
 use crate::route::{ROUTE_ATTEMPT_KIND, ROUTE_DECISION_KIND};
 use crate::{
     AgentMessageId, ApprovalId, DomainError, ErrorCode, EventId, FileChangeId, FinishReasonView,
-    HookId, MemoryId, MessageId, PlanId, SessionId, SessionMessage, TurnId,
+    HookId, MemoryId, MessageId, PermissionMatcherView, PlanId, SessionId, SessionMessage, TurnId,
 };
 
 /// The largest `Custom.payload` allowed, measured as serialized JSON bytes.
@@ -270,6 +270,8 @@ pub enum SessionEvent {
         reason: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        suggestions: Vec<PermissionMatcherView>,
     },
     Rewind {
         to_event_id: EventId,
@@ -312,6 +314,7 @@ impl SessionEvent {
             rule_ids: Vec::new(),
             reason: None,
             targets: Vec::new(),
+            suggestions: Vec::new(),
         }
     }
 
@@ -429,10 +432,59 @@ mod tests {
             rule_ids: vec!["shell.risk.shell_operator".into()],
             reason: Some("timeout".into()),
             targets: vec!["/outside".into()],
+            suggestions: vec![],
         };
         let text = serde_json::to_string(&event).expect("serialize");
         let back: SessionEvent = serde_json::from_str(&text).expect("round trip");
         assert_eq!(back, event);
+    }
+
+    #[test]
+    fn approval_event_with_suggestions_round_trips() {
+        use crate::{PathAccess, PermissionMatcherView};
+        let suggestions = vec![
+            PermissionMatcherView::Tool {
+                tool_id: "mcp__docs__search".into(),
+            },
+            PermissionMatcherView::CommandPrefix {
+                argv: vec!["cargo".into(), "test".into()],
+            },
+            PermissionMatcherView::Path {
+                path: "/repo/docs".into(),
+                access: PathAccess::Read,
+            },
+        ];
+        let event = SessionEvent::Approval {
+            approval_id: ApprovalId::new(),
+            status: ApprovalStatus::Approved,
+            key: None,
+            host: None,
+            rule_ids: Vec::new(),
+            reason: None,
+            targets: Vec::new(),
+            suggestions: suggestions.clone(),
+        };
+        let text = serde_json::to_string(&event).expect("serialize");
+        assert!(text.contains("\"suggestions\""), "{text}");
+        let back: SessionEvent = serde_json::from_str(&text).expect("round trip");
+        assert_eq!(back, event);
+
+        let empty = SessionEvent::approval(ApprovalId::new(), ApprovalStatus::Pending);
+        let text = serde_json::to_string(&empty).expect("serialize");
+        assert!(!text.contains("suggestions"), "{text}");
+    }
+
+    #[test]
+    fn an_approval_event_without_suggestions_deserializes_to_empty() {
+        for status in ["pending", "approved", "denied", "expired"] {
+            let id = ApprovalId::new();
+            let old = json!({"approval": {"approval_id": id, "status": status}});
+            let event: SessionEvent = serde_json::from_value(old).expect("old shape");
+            let SessionEvent::Approval { suggestions, .. } = &event else {
+                panic!("an approval event");
+            };
+            assert!(suggestions.is_empty(), "{status}");
+        }
     }
 
     fn custom(kind: &str, payload: Value, display: bool) -> SessionEvent {

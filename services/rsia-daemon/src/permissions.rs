@@ -890,7 +890,7 @@ fn wire_effect(effect: PermissionEffect) -> WireEffect {
     }
 }
 
-fn core_matcher(
+pub(crate) fn core_matcher(
     matcher: &rsia_protocol::PermissionMatcherView,
 ) -> Result<PermissionMatcher, PermError> {
     use rsia_protocol::PermissionMatcherView;
@@ -912,7 +912,7 @@ fn core_matcher(
     })
 }
 
-fn wire_matcher(matcher: &PermissionMatcher) -> rsia_protocol::PermissionMatcherView {
+pub(crate) fn wire_matcher(matcher: &PermissionMatcher) -> rsia_protocol::PermissionMatcherView {
     use rsia_protocol::{PathAccess as WireAccess, PermissionMatcherView};
     match matcher {
         PermissionMatcher::Tool { tool_id } => PermissionMatcherView::Tool {

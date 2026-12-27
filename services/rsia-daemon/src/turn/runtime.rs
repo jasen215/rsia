@@ -15,7 +15,7 @@ use rsia_extension::ClientEnv;
 use rsia_protocol::ProtocolVersion;
 use rsia_provider::secret::SecretStore;
 use rsia_storage::registry::Registry;
-use rsia_storage::{SqliteIdempotencyStore, SqliteIndex};
+use rsia_storage::{JsonlEventStore, SqliteIdempotencyStore, SqliteIndex};
 
 use crate::approval::ApprovalHub;
 use crate::client_env::ClientEnvStore;
@@ -46,6 +46,11 @@ pub struct TurnRuntime {
     pub context: Arc<TurnContextService>,
     /// The authoritative session log.
     pub events: Arc<dyn EventStore>,
+    /// The concrete session log store, for the read-only approval-history scan.
+    ///
+    /// Invariant: this aliases the `JsonlEventStore` behind `events`, so a
+    /// replayed session log is exactly the log every other reader sees.
+    pub event_log: Arc<JsonlEventStore>,
     /// The session-scoped model override projection (p60.19).
     pub session_models: Arc<crate::session_model::SessionModelOverrides>,
     /// The session-scoped effort override projection (p60.20).

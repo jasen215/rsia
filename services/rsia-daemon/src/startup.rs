@@ -712,6 +712,7 @@ pub async fn prepare_with_secrets(
                         .with_sandbox(Arc::clone(&sandbox)),
                     ),
                     events,
+                    event_log: Arc::clone(&store),
                     session_models,
                     session_efforts,
                     writer,

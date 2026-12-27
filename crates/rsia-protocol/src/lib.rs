@@ -23,6 +23,7 @@ pub mod reject;
 pub mod route;
 pub mod search;
 pub mod security;
+pub mod shell_quote;
 pub mod skill;
 pub mod time;
 pub mod ui_page;

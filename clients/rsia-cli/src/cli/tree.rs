@@ -732,6 +732,8 @@ pub(crate) enum PermissionsTree {
     Add(PermissionsAddArgs),
     /// revoke rules
     Revoke(PermissionsRevokeArgs),
+    /// suggest rules from approval history
+    Suggest(PermissionsSuggestArgs),
 }
 
 /// `permissions list [--scope project|user] [--session <id>]`.
@@ -785,6 +787,22 @@ pub(crate) struct PermissionsRevokeArgs {
     pub(crate) session: Vec<String>,
     /// rule id, or last
     #[arg(value_name = "id|last", num_args = 0..)]
+    pub(crate) words: Vec<String>,
+}
+
+/// `permissions suggest [--days <n>] [--min-count <n>] [--limit <n>]`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct PermissionsSuggestArgs {
+    /// look back this many days
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "n")]
+    pub(crate) days: Vec<String>,
+    /// only candidates approved at least this many times
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "n")]
+    pub(crate) min_count: Vec<String>,
+    /// return at most this many candidates
+    #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "n")]
+    pub(crate) limit: Vec<String>,
+    #[arg(hide = true, num_args = 0..)]
     pub(crate) words: Vec<String>,
 }
 

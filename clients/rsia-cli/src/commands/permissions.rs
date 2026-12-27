@@ -1,4 +1,4 @@
-//! `rsia permissions list|add|revoke`: manage persistent permission rules
+//! `rsia permissions list|add|revoke|suggest`: manage persistent permission rules
 //! (spec 45.2 §3.8).
 //!
 //! Parsing and row rendering live in [`rsia_client::permissions`], the same
@@ -6,10 +6,12 @@
 //! connects, calls the parsed request, and prints the decoded result.
 
 use rsia_client::permissions::{
-    PermissionsRequest, added_row, revoked_row, rule_rows, session_grant_rows,
+    PermissionsRequest, added_row, candidate_rows, no_candidates_row, revoked_row, rule_rows,
+    session_grant_rows, suggest_labels, suggestion_header,
 };
 use rsia_protocol::{
-    ClientId, PermissionRuleView, RulesListResult, RulesRevokeResult, SessionHandle,
+    ClientId, PermissionRuleView, RulesListResult, RulesRevokeResult, RulesSuggestResult,
+    SessionHandle,
 };
 use serde_json::{Value, json};
 
@@ -154,6 +156,23 @@ fn decode(request: &PermissionsRequest, value: Value) -> Result<Rendered, CliErr
             Rendered {
                 lines: vec![revoked_row(result.revoked)],
                 data: serde_json::to_value(result).map_err(invalid)?,
+            }
+        }
+        PermissionsRequest::Suggest {
+            days, min_count, ..
+        } => {
+            let result: RulesSuggestResult = serde_json::from_value(value).map_err(invalid)?;
+            let (days, min_count) = suggest_labels(*days, *min_count);
+            let lines = if result.candidates.is_empty() {
+                vec![no_candidates_row(days, min_count)]
+            } else {
+                let mut lines = vec![suggestion_header(days, min_count)];
+                lines.extend(candidate_rows(&result, "rsia permissions"));
+                lines
+            };
+            Rendered {
+                lines,
+                data: serde_json::to_value(&result).map_err(invalid)?,
             }
         }
     })

@@ -208,9 +208,9 @@ pub const COMMANDS: &[CommandDescriptor] = &[
     CommandDescriptor {
         name: "permissions",
         aliases: &[],
-        description: "list, add, or revoke permission rules",
-        argument_hint: Some("list|add|revoke ..."),
-        argument_choices: &["list", "add", "revoke"],
+        description: "list, add, revoke, or suggest permission rules",
+        argument_hint: Some("list|add|revoke|suggest ..."),
+        argument_choices: &["list", "add", "revoke", "suggest"],
         takes_argument: true,
         arity: Arity::OneOrMore,
         surfaces: &[Surface::Tui, Surface::Cli],

@@ -803,24 +803,11 @@ impl Launch {
         match self {
             Self::Argv(argv) => argv
                 .iter()
-                .map(|word| quote_word(word))
+                .map(|word| rsia_protocol::shell_quote::quote_word(word))
                 .collect::<Vec<_>>()
                 .join(" "),
             Self::Shell { command, .. } => command.clone(),
         }
-    }
-}
-
-fn quote_word(word: &str) -> String {
-    let safe = !word.is_empty()
-        && word.chars().all(|c| {
-            c.is_ascii_alphanumeric()
-                || matches!(c, '-' | '_' | '.' | '/' | ':' | '=' | '@' | '+' | ',')
-        });
-    if safe {
-        word.to_string()
-    } else {
-        format!("'{}'", word.replace('\'', "'\\''"))
     }
 }
 

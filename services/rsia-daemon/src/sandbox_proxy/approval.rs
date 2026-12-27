@@ -127,6 +127,7 @@ impl NetworkApprover for DaemonNetworkApprover {
                     rule_ids: &[],
                     reason: None,
                     targets: &[],
+                    suggestions: &[],
                 },
             );
             let request = ApprovalRequest {
@@ -196,6 +197,7 @@ impl NetworkApprover for DaemonNetworkApprover {
                         rule_ids: &[],
                         reason,
                         targets: &[],
+                        suggestions: &[],
                     },
                 );
             }

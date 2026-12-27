@@ -151,6 +151,7 @@ impl PolicyObserver for DaemonPolicyObserver {
                 rule_ids: facts.rule_ids,
                 reason: None,
                 targets: facts.targets,
+                suggestions: &[],
             },
         );
         self.metrics.record_approval_requested();
@@ -208,6 +209,7 @@ impl PolicyObserver for DaemonPolicyObserver {
                 rule_ids: facts.rule_ids,
                 reason: Some(facts.reason),
                 targets: facts.targets,
+                suggestions: &[],
             },
         );
     }
@@ -739,6 +741,7 @@ mod tests {
             rule_ids: pending_rules,
             reason: None,
             targets: pending_targets,
+            suggestions: pending_suggestions,
         } = &events[0].event
         else {
             panic!("a pending approval event");
@@ -746,6 +749,7 @@ mod tests {
         assert_eq!(pending_id, &approval_id);
         assert_eq!(pending_rules, &rule_ids);
         assert_eq!(pending_targets, &targets);
+        assert!(pending_suggestions.is_empty());
 
         let SessionEvent::Approval {
             status: ApprovalStatus::Expired,

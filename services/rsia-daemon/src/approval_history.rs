@@ -4,9 +4,11 @@
 //! terminal event. The append is best effort: a full disk only produces a
 //! warning, never a changed approval outcome.
 
+use rsia_core::tools::policy::ApprovalSuggestion;
 use rsia_protocol::{ApprovalId, ApprovalStatus, SessionEvent, SessionId};
 
 use crate::log::DaemonLog;
+use crate::permissions::wire_matcher;
 use crate::session_events::SessionEventWriter;
 
 /// The secret-free facts one approval event carries.
@@ -19,6 +21,7 @@ pub(crate) struct ApprovalEvent<'a> {
     pub(crate) rule_ids: &'a [String],
     pub(crate) reason: Option<&'a str>,
     pub(crate) targets: &'a [String],
+    pub(crate) suggestions: &'a [ApprovalSuggestion],
 }
 
 /// Append one approval event; a failed append is a warn line, never an error.
@@ -32,7 +35,19 @@ pub(crate) fn append(writer: &SessionEventWriter, log: &DaemonLog, event: Approv
         rule_ids,
         reason,
         targets,
+        suggestions,
     } = event;
+    // Only a terminal Approved event may carry the offered matchers. The gate
+    // already filtered and validated them; pending, Denied, and Expired events
+    // stay empty by construction (spec 307 §2.1).
+    let suggestions = if status == ApprovalStatus::Approved {
+        suggestions
+            .iter()
+            .map(|suggestion| wire_matcher(&suggestion.matcher))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let session_event = SessionEvent::Approval {
         approval_id,
         status,
@@ -41,6 +56,7 @@ pub(crate) fn append(writer: &SessionEventWriter, log: &DaemonLog, event: Approv
         rule_ids: rule_ids.to_vec(),
         reason: reason.map(str::to_owned),
         targets: targets.to_vec(),
+        suggestions,
     };
     if let Err(error) = writer.append(session, None, session_event) {
         log.warn(&format!(
@@ -55,7 +71,7 @@ mod tests {
 
     use rsia_core::turn::Clock;
     use rsia_core::{EventStore, StorageError};
-    use rsia_protocol::{ApprovalId, ApprovalStatus, Event, SessionId, Timestamp};
+    use rsia_protocol::{ApprovalId, ApprovalStatus, Event, SessionEvent, SessionId, Timestamp};
 
     use super::{ApprovalEvent, append};
     use crate::log::DaemonLog;
@@ -126,6 +142,7 @@ mod tests {
             rule_ids: &[],
             reason: None,
             targets: &[],
+            suggestions: &[],
         }
     }
 
@@ -168,6 +185,7 @@ mod tests {
                 rule_ids: &rule_ids,
                 reason: Some("timeout"),
                 targets: &targets,
+                suggestions: &[],
             },
         );
 
@@ -181,6 +199,7 @@ mod tests {
             rule_ids: recorded_rules,
             reason,
             targets: recorded_targets,
+            suggestions: recorded_suggestions,
         } = &events[0].event
         else {
             panic!("an approval event");
@@ -192,5 +211,128 @@ mod tests {
         assert_eq!(recorded_rules, &rule_ids);
         assert_eq!(reason.as_deref(), Some("timeout"));
         assert_eq!(recorded_targets, &targets);
+        assert!(recorded_suggestions.is_empty());
+    }
+
+    fn suggestion(argv: &[&str]) -> rsia_core::tools::policy::ApprovalSuggestion {
+        use rsia_core::permissions::{PermissionMatcher, PermissionScope};
+        let argv: Vec<String> = argv.iter().map(|token| (*token).to_owned()).collect();
+        rsia_core::tools::policy::ApprovalSuggestion {
+            scope: PermissionScope::Project,
+            matcher: PermissionMatcher::CommandPrefix { argv },
+            summary: String::new(),
+        }
+    }
+
+    #[test]
+    fn an_approved_event_writes_offered_matchers_and_others_stay_empty() {
+        use rsia_core::permissions::{PathAccess, PermissionMatcher, PermissionScope};
+        use rsia_protocol::{PathAccess as WireAccess, PermissionMatcherView};
+        let dir = tempfile::tempdir().unwrap();
+        let log = DaemonLog::open(dir.path()).unwrap();
+        let store = Arc::new(RecordingStore::default());
+        let writer = SessionEventWriter::new(store.clone(), Arc::new(FixedClock));
+        let session = SessionId::new();
+        let approval_id = ApprovalId::new();
+        let suggestions = vec![
+            rsia_core::tools::policy::ApprovalSuggestion {
+                scope: PermissionScope::Project,
+                matcher: PermissionMatcher::Path {
+                    path: std::path::PathBuf::from("/repo/docs"),
+                    access: PathAccess::Read,
+                },
+                summary: String::new(),
+            },
+            suggestion(&["cargo", "test"]),
+        ];
+
+        for status in [
+            ApprovalStatus::Pending,
+            ApprovalStatus::Denied,
+            ApprovalStatus::Expired,
+        ] {
+            append(
+                &writer,
+                &log,
+                ApprovalEvent {
+                    session,
+                    approval_id,
+                    status,
+                    key: None,
+                    host: None,
+                    rule_ids: &[],
+                    reason: None,
+                    targets: &[],
+                    suggestions: &suggestions,
+                },
+            );
+        }
+        append(
+            &writer,
+            &log,
+            ApprovalEvent {
+                session,
+                approval_id,
+                status: ApprovalStatus::Approved,
+                key: None,
+                host: None,
+                rule_ids: &[],
+                reason: None,
+                targets: &[],
+                suggestions: &suggestions,
+            },
+        );
+
+        let events = store.events();
+        assert_eq!(events.len(), 4);
+        for event in &events[..3] {
+            let SessionEvent::Approval { suggestions, .. } = &event.event else {
+                panic!("an approval event");
+            };
+            assert!(suggestions.is_empty());
+        }
+        let SessionEvent::Approval { suggestions, .. } = &events[3].event else {
+            panic!("an approval event");
+        };
+        assert_eq!(
+            suggestions,
+            &vec![
+                PermissionMatcherView::Path {
+                    path: "/repo/docs".into(),
+                    access: WireAccess::Read,
+                },
+                PermissionMatcherView::CommandPrefix {
+                    argv: vec!["cargo".into(), "test".into()],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_approved_event_without_suggestions_stays_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = DaemonLog::open(dir.path()).unwrap();
+        let store = Arc::new(RecordingStore::default());
+        let writer = SessionEventWriter::new(store.clone(), Arc::new(FixedClock));
+        append(
+            &writer,
+            &log,
+            ApprovalEvent {
+                session: SessionId::new(),
+                approval_id: ApprovalId::new(),
+                status: ApprovalStatus::Approved,
+                key: None,
+                host: None,
+                rule_ids: &[],
+                reason: None,
+                targets: &[],
+                suggestions: &[],
+            },
+        );
+        let events = store.events();
+        let SessionEvent::Approval { suggestions, .. } = &events[0].event else {
+            panic!("an approval event");
+        };
+        assert!(suggestions.is_empty());
     }
 }

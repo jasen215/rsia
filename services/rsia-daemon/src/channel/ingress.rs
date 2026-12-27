@@ -210,6 +210,8 @@ struct CommitAnswer<'a> {
     /// The id of a persisted rule, `None` when none was written.
     rule: Option<&'a str>,
     write: RuleWrite,
+    /// The frozen approval metadata carrying the offered suggestions.
+    meta: &'a rsia_core::tools::policy::ApprovalRequestMeta,
     conversation: &'a ConversationKey,
     speaker: &'a PeerId,
 }
@@ -1200,6 +1202,7 @@ impl IngressService {
                     scope: None,
                     rule: None,
                     write: RuleWrite::Skipped,
+                    meta: &meta,
                     conversation,
                     speaker,
                 });
@@ -1216,6 +1219,7 @@ impl IngressService {
                     scope: None,
                     rule: None,
                     write: RuleWrite::Skipped,
+                    meta: &meta,
                     conversation,
                     speaker,
                 });
@@ -1260,6 +1264,7 @@ impl IngressService {
                     scope: Some("project"),
                     rule: Some(&rule_id),
                     write: RuleWrite::Ok,
+                    meta,
                     conversation,
                     speaker,
                 });
@@ -1280,6 +1285,7 @@ impl IngressService {
                     scope: Some("project"),
                     rule: None,
                     write: RuleWrite::Failed,
+                    meta,
                     conversation,
                     speaker,
                 });
@@ -1297,6 +1303,7 @@ impl IngressService {
                     scope: None,
                     rule: None,
                     write: RuleWrite::Skipped,
+                    meta,
                     conversation,
                     speaker,
                 });
@@ -1379,6 +1386,7 @@ impl IngressService {
                     rule_ids: &history.rule_ids,
                     reason,
                     targets: &history.targets,
+                    suggestions: &facts.meta.suggestions,
                 },
             );
         }

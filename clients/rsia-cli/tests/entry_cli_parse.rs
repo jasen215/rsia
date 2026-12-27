@@ -247,6 +247,39 @@ fn permissions_parses_a_tool_rule() {
 }
 
 #[test]
+fn entry_parses_the_suggest_verb_into_the_shared_request() {
+    assert!(matches!(
+        parse("permissions suggest --days 7 --min-count 2 --limit 5"),
+        Ok(Command::Permissions {
+            request: PermissionsRequest::Suggest {
+                days: Some(7),
+                min_count: Some(2),
+                limit: Some(5),
+            },
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse("permissions suggest --json"),
+        Ok(Command::Permissions {
+            request: PermissionsRequest::Suggest {
+                days: None,
+                min_count: None,
+                limit: None,
+            },
+            connection,
+        }) if connection.output.mode == OutputMode::Json
+    ));
+    for text in [
+        "permissions suggest --scope project",
+        "permissions suggest --days abc",
+        "permissions suggest --days",
+    ] {
+        assert_eq!(parse(text).unwrap_err().exit_code(), 2, "{text}");
+    }
+}
+
+#[test]
 fn permissions_parses_every_rule_request() {
     assert!(matches!(
         parse("permissions list"),

@@ -5,7 +5,7 @@ todos	-	-	false	none	client_local	view	open the todo panel
 status	-	-	false	none	client_local	view	show session status
 model	-	[alias]	true	optional_one	protocol	config	switch model by alias, or open the picker
 config	-	-	false	none	protocol	config	show configuration status
-permissions	-	list|add|revoke ...	true	one_or_more	protocol	config	list, add, or revoke permission rules
+permissions	-	list|add|revoke|suggest ...	true	one_or_more	protocol	config	list, add, revoke, or suggest permission rules
 quit	exit	-	false	none	client_local	app	exit the client
 copy	-	[message|code]	true	optional_one	client_local	view	copy a message or its last code block
 attach	-	<path>	true	one_or_more	protocol	session	attach a local file to the next message

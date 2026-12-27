@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use rsia_core::StorageError;
-use rsia_protocol::{ContentBlock, DomainError, EventId, MessageId, SessionId, Timestamp};
+use rsia_protocol::{
+    ContentBlock, DomainError, EventId, MessageId, SessionId, Timestamp, WorkspaceId,
+};
 
 use super::SqliteIndex;
 use super::db_error;
@@ -260,5 +262,157 @@ impl SqliteIndex {
     pub fn message_by_id(&self, id: MessageId) -> Result<Option<IndexedMessage>, StorageError> {
         let conn = self.lock();
         message_by_id(&conn, id)
+    }
+
+    /// Sessions of `workspace` with an `approval` event in the inclusive window.
+    ///
+    /// `sessions.workspace_id`, `events_index.kind`, and
+    /// `events_index.created_at` have no index, so this is one scan over
+    /// `events_index` joined by the `sessions` primary key. It only names the
+    /// sessions to replay; the caller reads their logs.
+    pub fn approval_session_ids_in_window(
+        &self,
+        workspace: WorkspaceId,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<Vec<SessionId>, StorageError> {
+        let conn = self.lock();
+        let mut statement = conn
+            .prepare(
+                "SELECT DISTINCT e.session_id FROM events_index e \
+                 JOIN sessions s ON s.id = e.session_id \
+                 WHERE s.workspace_id = ?1 AND e.kind = 'approval' \
+                 AND e.created_at >= ?2 AND e.created_at <= ?3 \
+                 ORDER BY e.session_id",
+            )
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map(
+                params![workspace.to_string(), from.as_millis(), to.as_millis()],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(db_error)?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            let text = row.map_err(db_error)?;
+            let session = SessionId::parse(&text).map_err(id_error)?;
+            sessions.push(session);
+        }
+        Ok(sessions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rsia_protocol::{SessionId, Timestamp, WorkspaceId};
+
+    use super::SqliteIndex;
+
+    fn session(text: &str) -> SessionId {
+        SessionId::parse(text).expect("a valid session id")
+    }
+
+    fn workspace(text: &str) -> WorkspaceId {
+        WorkspaceId::parse(text).expect("a valid workspace id")
+    }
+
+    fn seed(index: &SqliteIndex, sessions: &[(&str, &str)], events: &[(&str, i64, &str)]) {
+        index.with_connection(|conn| {
+            for (id, workspace_id) in sessions {
+                conn.execute(
+                    "INSERT INTO sessions (id, workspace_id) VALUES (?1, ?2)",
+                    rusqlite::params![id, workspace_id],
+                )
+                .unwrap();
+            }
+            for (n, (session_id, created_at, kind)) in events.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO events_index \
+                     (event_id, session_id, seq, kind, created_at, log_path, \"offset\") \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    rusqlite::params![
+                        format!("evt-{n}"),
+                        session_id,
+                        i64::try_from(n).unwrap(),
+                        kind,
+                        created_at,
+                        "/tmp/log",
+                        i64::try_from(n).unwrap() * 10
+                    ],
+                )
+                .unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn approval_session_ids_in_window_filters_workspace_kind_and_time() {
+        let index = SqliteIndex::open_in_memory().expect("in-memory index");
+        let a = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let b = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+        let c = "01ARZ3NDEKTSV4RRFFQ69G5FAX";
+        let ws1 = "workspace-a";
+        let ws2 = "workspace-b";
+        seed(
+            &index,
+            &[(a, ws1), (b, ws1), (c, ws2)],
+            &[
+                (a, 100, "approval"),
+                (c, 100, "approval"),
+                (b, 100, "message"),
+                (b, 50, "approval"),
+                (b, 200, "approval"),
+            ],
+        );
+        let found = index
+            .approval_session_ids_in_window(
+                workspace(ws1),
+                Timestamp::from_millis(100),
+                Timestamp::from_millis(150),
+            )
+            .expect("the query runs");
+        assert_eq!(found, vec![session(a)]);
+        // Both ends of the window are inclusive.
+        let boundary = index
+            .approval_session_ids_in_window(
+                workspace(ws1),
+                Timestamp::from_millis(50),
+                Timestamp::from_millis(100),
+            )
+            .expect("the query runs");
+        assert_eq!(boundary, vec![session(a), session(b)]);
+    }
+
+    #[test]
+    fn approval_session_ids_in_window_returns_distinct_sessions_in_order() {
+        let index = SqliteIndex::open_in_memory().expect("in-memory index");
+        let a = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let b = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+        let ws = "workspace-a";
+        seed(
+            &index,
+            &[(a, ws), (b, ws)],
+            &[
+                (b, 100, "approval"),
+                (a, 120, "approval"),
+                (a, 130, "approval"),
+            ],
+        );
+        let found = index
+            .approval_session_ids_in_window(
+                workspace(ws),
+                Timestamp::from_millis(100),
+                Timestamp::from_millis(200),
+            )
+            .expect("the query runs");
+        assert_eq!(found, vec![session(a), session(b)]);
+        let empty = index
+            .approval_session_ids_in_window(
+                workspace(ws),
+                Timestamp::from_millis(300),
+                Timestamp::from_millis(400),
+            )
+            .expect("the query runs");
+        assert!(empty.is_empty());
     }
 }

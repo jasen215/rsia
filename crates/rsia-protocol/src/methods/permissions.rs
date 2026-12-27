@@ -231,6 +231,108 @@ pub struct RulesRevokeResult {
     pub revoked: u32,
 }
 
+/// The default look-back window for `approval.rules.suggest` (spec 307 §2.1).
+pub const DEFAULT_SUGGEST_DAYS: u32 = 30;
+/// The default minimum approval count for a suggestion candidate.
+pub const DEFAULT_SUGGEST_MIN_COUNT: u32 = 3;
+/// The default candidate limit for `approval.rules.suggest`.
+pub const DEFAULT_SUGGEST_LIMIT: u32 = 20;
+/// The largest look-back window a caller may request.
+pub const MAX_SUGGEST_DAYS: u32 = 90;
+/// The largest candidate limit a caller may request.
+pub const MAX_SUGGEST_LIMIT: u32 = 50;
+
+/// `approval.rules.suggest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesSuggestParams {
+    /// Look back this many days, within `1..=MAX_SUGGEST_DAYS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days: Option<u32>,
+    /// Only candidates approved at least this many times, at least `1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_count: Option<u32>,
+    /// Return at most this many candidates, within `0..=MAX_SUGGEST_LIMIT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+impl RulesSuggestParams {
+    /// The effective look-back window.
+    #[must_use]
+    pub fn days(&self) -> u32 {
+        self.days.unwrap_or(DEFAULT_SUGGEST_DAYS)
+    }
+
+    /// The effective minimum approval count.
+    #[must_use]
+    pub fn min_count(&self) -> u32 {
+        self.min_count.unwrap_or(DEFAULT_SUGGEST_MIN_COUNT)
+    }
+
+    /// The effective candidate limit.
+    #[must_use]
+    pub fn limit(&self) -> u32 {
+        self.limit.unwrap_or(DEFAULT_SUGGEST_LIMIT)
+    }
+}
+
+impl Params for RulesSuggestParams {
+    const FIELDS: &'static [Field] = &[
+        Field {
+            name: "days",
+            required: false,
+        },
+        Field {
+            name: "min_count",
+            required: false,
+        },
+        Field {
+            name: "limit",
+            required: false,
+        },
+    ];
+
+    fn validate(&self) -> Result<(), DomainError> {
+        if self.days == Some(0) || self.days.is_some_and(|days| days > MAX_SUGGEST_DAYS) {
+            return Err(DomainError::new(
+                ErrorCode::Validation_,
+                format!("days must be between 1 and {MAX_SUGGEST_DAYS}"),
+            ));
+        }
+        if self.min_count == Some(0) {
+            return Err(DomainError::new(
+                ErrorCode::Validation_,
+                "min_count must be at least 1",
+            ));
+        }
+        if self.limit.is_some_and(|limit| limit > MAX_SUGGEST_LIMIT) {
+            return Err(DomainError::new(
+                ErrorCode::Validation_,
+                format!("limit must be at most {MAX_SUGGEST_LIMIT}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One suggested rule candidate and how often it was approved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleSuggestionCandidateView {
+    /// The matcher the offered rule would carry.
+    pub matcher: PermissionMatcherView,
+    /// The number of approvals that offered this matcher.
+    pub count: u32,
+    /// The latest approval event that offered this matcher.
+    pub last_seen: Timestamp,
+}
+
+/// The result of `approval.rules.suggest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesSuggestResult {
+    /// Candidates ranked by count and recency.
+    pub candidates: Vec<RuleSuggestionCandidateView>,
+}
+
 /// One rule the approval UI can offer to persist (spec 45.2 §3.6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalSuggestionView {

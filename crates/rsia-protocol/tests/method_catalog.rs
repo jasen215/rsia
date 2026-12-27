@@ -260,6 +260,7 @@ fn method_names_match_the_spec_table_in_order() {
         "approval.rules.list",
         "approval.rules.add",
         "approval.rules.revoke",
+        "approval.rules.suggest",
         "audit.query",
         "skills.list",
         "channel.status",
