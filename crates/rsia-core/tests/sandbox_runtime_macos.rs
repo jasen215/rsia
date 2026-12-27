@@ -449,13 +449,7 @@ const SCRATCH_MKDIR: &str = "d=/tmp/rsia-scratch-$$; mkdir \"$d\" && rmdir \"$d\
 #[tokio::test]
 async fn scratch_tmp_roots_runtime_macos() {
     require_seatbelt();
-    let allow = fixture_with_config(
-        Platform::MacOs,
-        SandboxConfig {
-            scratch_tmp: ScratchTmp::Allow,
-            ..SandboxConfig::default()
-        },
-    );
+    let allow = fixture_with_config(Platform::MacOs, SandboxConfig::default());
     let allow_session = session(&allow, SandboxMode::WorkspaceWrite).await;
     let output = run(
         &allow_session,
@@ -463,9 +457,15 @@ async fn scratch_tmp_roots_runtime_macos() {
         &allow.workspace,
     )
     .await;
-    assert_eq!(output.status, 0, "scratch write must succeed");
+    assert_eq!(output.status, 0, "the default scratch write must succeed");
 
-    let deny = fixture_with_config(Platform::MacOs, SandboxConfig::default());
+    let deny = fixture_with_config(
+        Platform::MacOs,
+        SandboxConfig {
+            scratch_tmp: ScratchTmp::Deny,
+            ..SandboxConfig::default()
+        },
+    );
     let deny_session = session(&deny, SandboxMode::WorkspaceWrite).await;
     let output = run(
         &deny_session,
@@ -473,7 +473,10 @@ async fn scratch_tmp_roots_runtime_macos() {
         &deny.workspace,
     )
     .await;
-    assert_ne!(output.status, 0, "the default must keep scratch denied");
+    assert_ne!(
+        output.status, 0,
+        "an explicit deny must keep scratch denied"
+    );
 }
 
 /// Binds and connects to a socket inside the execution's private tmp.

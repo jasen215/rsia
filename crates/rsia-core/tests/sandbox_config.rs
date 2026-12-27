@@ -266,15 +266,23 @@ fn exact_hosts_ip_literals_and_strict_suffixes_are_accepted() {
 }
 
 #[test]
-fn scratch_tmp_defaults_to_deny() {
-    assert_eq!(SandboxConfig::default().scratch_tmp, ScratchTmp::Deny);
+fn scratch_tmp_defaults_to_allow() {
+    assert_eq!(SandboxConfig::default().scratch_tmp, ScratchTmp::Allow);
+    assert_eq!(ScratchTmp::default(), ScratchTmp::Allow);
+    let resolved = load("[sandbox]\n")
+        .unwrap()
+        .sandbox
+        .unwrap()
+        .resolve()
+        .unwrap();
+    assert_eq!(resolved.scratch_tmp, ScratchTmp::Allow);
     let resolved = load("[sandbox.fs]\n")
         .unwrap()
         .sandbox
         .unwrap()
         .resolve()
         .unwrap();
-    assert_eq!(resolved.scratch_tmp, ScratchTmp::Deny);
+    assert_eq!(resolved.scratch_tmp, ScratchTmp::Allow);
 }
 
 #[test]
@@ -286,6 +294,13 @@ fn scratch_tmp_config_loads_and_rejects() {
         .resolve()
         .unwrap();
     assert_eq!(resolved.scratch_tmp, ScratchTmp::Allow);
+    let resolved = load("[sandbox.fs]\nscratch_tmp = \"deny\"\n")
+        .unwrap()
+        .sandbox
+        .unwrap()
+        .resolve()
+        .unwrap();
+    assert_eq!(resolved.scratch_tmp, ScratchTmp::Deny);
     let error = load("[sandbox.fs]\nscratch_tmp = \"maybe\"\n").unwrap_err();
     assert_eq!(error.code, ErrorCode::ConfigInvalid);
     let error = load("[sandbox.fs]\nunknown = 1\n").unwrap_err();
@@ -299,17 +314,17 @@ fn an_old_sandbox_snapshot_without_scratch_still_loads() {
     let mut json = serde_json::to_value(SandboxConfig::default()).unwrap();
     json.as_object_mut().unwrap().remove("scratch_tmp");
     let back: SandboxConfig = serde_json::from_value(json).unwrap();
-    assert_eq!(back.scratch_tmp, ScratchTmp::Deny);
+    assert_eq!(back.scratch_tmp, ScratchTmp::Allow);
 }
 
 #[test]
 fn a_scratch_change_moves_the_config_hash() {
     let base = SandboxConfig::default();
-    let allowed = SandboxConfig {
-        scratch_tmp: ScratchTmp::Allow,
+    let denied = SandboxConfig {
+        scratch_tmp: ScratchTmp::Deny,
         ..SandboxConfig::default()
     };
-    assert_ne!(base.hash(), allowed.hash());
+    assert_ne!(base.hash(), denied.hash());
 }
 
 #[test]

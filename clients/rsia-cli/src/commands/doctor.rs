@@ -671,7 +671,9 @@ fn check_sandbox(
 /// The scratch clause `doctor` appends to the sandbox line (spec 178 §4.5).
 ///
 /// Bubblewrap's `/tmp` is always the per-execution private directory, so the
-/// Linux row states that fact instead of the macOS configuration axis.
+/// Linux row states that fact instead of the macOS configuration axis. Since
+/// 309.1 made `allow` the default, a resolved `deny` can only come from an
+/// explicit configuration value, so the label does not mark it as configured.
 fn scratch_clause(selected: SandboxBackendView, state: Option<ScratchTmpView>) -> Option<String> {
     match selected {
         SandboxBackendView::Bubblewrap => Some("scratch: private (always)".to_owned()),
@@ -683,7 +685,7 @@ fn scratch_clause(selected: SandboxBackendView, state: Option<ScratchTmpView>) -
         | SandboxBackendView::None => {
             let label = match state? {
                 ScratchTmpView::Deny => "deny",
-                ScratchTmpView::Allow => "allow (config)",
+                ScratchTmpView::Allow => "allow",
                 ScratchTmpView::Granted => "granted (escalate, this exec)",
             };
             Some(format!("scratch: {label}"))
@@ -1533,7 +1535,7 @@ mod tests {
         );
         assert_eq!(
             scratch_clause(SandboxBackendView::Seatbelt, Some(ScratchTmpView::Allow)).as_deref(),
-            Some("scratch: allow (config)")
+            Some("scratch: allow")
         );
         assert_eq!(
             scratch_clause(SandboxBackendView::Seatbelt, Some(ScratchTmpView::Granted)).as_deref(),

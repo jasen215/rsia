@@ -611,7 +611,7 @@ mod tests {
         current.backend = BackendPreference::Bubblewrap;
         current.extra_read_paths = vec![PathBuf::from("/read")];
         current.extra_write_paths = vec![PathBuf::from("/write")];
-        current.scratch_tmp = ScratchTmp::Allow;
+        current.scratch_tmp = ScratchTmp::Deny;
         current.network_egress = NetworkEgress::Allow;
         current.policy = Some(crate::sandbox::NetworkPolicy {
             allow: vec!["github.com".to_owned()],
