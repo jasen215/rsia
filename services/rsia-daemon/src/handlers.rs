@@ -10,7 +10,7 @@ use rsia_core::host_ssh::{capability_view, resolve_ssh};
 use rsia_core::memory::{memory_slice, snapshot_tokens};
 use rsia_core::sandbox::proxy::SessionProxy;
 use rsia_core::sandbox::status::{PROCESS_DEFAULT_POLICY, SESSION_POLICY_SNAPSHOT, insert_reason};
-use rsia_core::security::{EVALUATOR_VERSION, SnapshotError};
+use rsia_core::security::{EVALUATOR_VERSION, SnapshotError, v1_surface_reports};
 use rsia_core::turn::{Clock, SystemClock};
 use rsia_protocol::methods::params::{Params, validate_params};
 use rsia_protocol::methods::views::{
@@ -383,6 +383,8 @@ impl Handler for SecurityStatusHandler {
             let stored = self.shared.estop.snapshot();
             let mut view = stored.state.status_view();
             view.sandbox = sandbox_view(&self.shared, conn);
+            let surfaces = v1_surface_reports(view.sandbox.as_ref());
+            view.surfaces = Some(surfaces);
             view.execution = Some(execution_view(&self.shared, conn));
             let profiles = self
                 .shared

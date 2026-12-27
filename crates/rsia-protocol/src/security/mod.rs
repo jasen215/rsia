@@ -21,4 +21,7 @@ pub use policy::{
     SecuritySubject, SourceTrust,
 };
 pub use snapshot::{SecuritySnapshot, SecuritySnapshotView};
-pub use surface::{ExecutionSurfaceId, ExecutionSurfaceReport};
+pub use surface::{
+    AvailabilityStatus, BackendGuarantee, ExecutionSurfaceId, ExecutionSurfaceReport,
+    GuaranteeLevel, RegistrationStatus,
+};

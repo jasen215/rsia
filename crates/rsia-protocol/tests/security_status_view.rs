@@ -6,7 +6,9 @@ use rsia_protocol::methods::views::{
     SandboxStatusView, ScratchTmpView, SecurityPolicyView,
 };
 use rsia_protocol::security::{
-    EvaluatorVersion, PolicyEpoch, PolicyNarrowingReason, ReadScope, SecuritySnapshot,
+    AvailabilityStatus, BackendGuarantee, EvaluatorVersion, ExecutionSurfaceId,
+    ExecutionSurfaceReport, GuaranteeLevel, PolicyEpoch, PolicyNarrowingReason, ReadScope,
+    RegistrationStatus, SecuritySnapshot,
 };
 use rsia_protocol::{
     ApprovalPolicy, SandboxMode, SecurityStatusView, SessionPostureView, Timestamp, WorkspaceTrust,
@@ -206,6 +208,7 @@ fn posture_roundtrips_the_frozen_values() {
         policy_epoch: None,
         evaluator_version: None,
         policy_integrity: None,
+        surfaces: None,
         posture: Some(SessionPostureView {
             execution: None,
             profile: "workspace-write".into(),
@@ -240,6 +243,7 @@ fn posture_reports_the_frozen_trust_and_old_payloads_default_untrusted() {
         policy_epoch: None,
         evaluator_version: None,
         policy_integrity: None,
+        surfaces: None,
         posture: Some(SessionPostureView {
             execution: None,
             profile: "read-only".into(),
@@ -283,6 +287,7 @@ fn posture_omits_workspace_write_authorization_fields() {
         policy_epoch: None,
         evaluator_version: None,
         policy_integrity: None,
+        surfaces: None,
         posture: Some(SessionPostureView {
             execution: None,
             profile: "workspace-write".into(),
@@ -362,6 +367,7 @@ fn absent_status() -> SecurityStatusView {
         policy_epoch: None,
         evaluator_version: None,
         policy_integrity: None,
+        surfaces: None,
         posture: None,
     }
 }
@@ -547,4 +553,165 @@ fn a_new_payload_still_deserializes_into_an_older_client_shape() {
     let old: OldStatus = serde_json::from_value(json).unwrap();
     assert!(!old.engaged);
     assert_eq!(old.scope, rsia_protocol::EstopScope::Global);
+}
+
+const FS_LIMITATION: &str = "in-process directory handles and path checks; no OS-level enforcement";
+const SHELL_GAP_LIMITATION: &str =
+    "required dimensions not all full: network=partial, sockets=partial";
+const NOT_INTEGRATED_V1_REASON: &str =
+    "not integrated in v1; full registration and boundary follow in 318.2/318.3";
+
+fn surface_row(
+    id: &str,
+    registration: RegistrationStatus,
+    availability: AvailabilityStatus,
+    guarantee: Option<BackendGuarantee>,
+    uncovered_reason: Option<&str>,
+) -> ExecutionSurfaceReport {
+    ExecutionSurfaceReport {
+        id: ExecutionSurfaceId(id.to_owned()),
+        registration,
+        availability,
+        guarantee,
+        uncovered_reason: uncovered_reason.map(str::to_owned),
+    }
+}
+
+fn uncovered_row(id: &str) -> ExecutionSurfaceReport {
+    surface_row(
+        id,
+        RegistrationStatus::Unregistered,
+        AvailabilityStatus::Unavailable,
+        None,
+        Some(NOT_INTEGRATED_V1_REASON),
+    )
+}
+
+fn status_with_surfaces() -> SecurityStatusView {
+    let mut view = projected_status();
+    view.surfaces = Some(vec![
+        uncovered_row("browser"),
+        uncovered_row("channel"),
+        uncovered_row("computer_use"),
+        uncovered_row("cron"),
+        surface_row(
+            "fs",
+            RegistrationStatus::Registered,
+            AvailabilityStatus::Available,
+            Some(BackendGuarantee {
+                level: GuaranteeLevel::Probed,
+                limitation: Some(FS_LIMITATION.to_owned()),
+            }),
+            None,
+        ),
+        uncovered_row("git"),
+        uncovered_row("mcp"),
+        uncovered_row("memory"),
+        uncovered_row("plugin"),
+        uncovered_row("provider"),
+        uncovered_row("remote_workspace"),
+        surface_row(
+            "shell",
+            RegistrationStatus::Registered,
+            AvailabilityStatus::Partial,
+            Some(BackendGuarantee {
+                level: GuaranteeLevel::Probed,
+                limitation: Some(SHELL_GAP_LIMITATION.to_owned()),
+            }),
+            None,
+        ),
+        uncovered_row("skill"),
+        uncovered_row("ssh"),
+        uncovered_row("subagent"),
+    ]);
+    view
+}
+
+#[test]
+fn an_old_status_payload_without_surfaces_still_deserializes() {
+    let view: SecurityStatusView =
+        serde_json::from_value(serde_json::json!({"engaged": false, "scope": "global"})).unwrap();
+    assert_eq!(view.surfaces, None);
+    let golden = include_str!("contract/methods/security.status/ok.json").trim();
+    assert_eq!(serde_json::to_string(&absent_status()).unwrap(), golden);
+    let golden = include_str!("contract/methods/security.status/ok-mcp.json").trim();
+    let view: SecurityStatusView = serde_json::from_str(golden).unwrap();
+    assert_eq!(view.surfaces, None);
+    assert_eq!(serde_json::to_string(&view).unwrap(), golden);
+}
+
+#[test]
+fn surfaces_are_omitted_when_absent() {
+    let golden = include_str!("contract/methods/security.status/ok-projection.json");
+    let wire = format!("{}\n", serde_json::to_string(&projected_status()).unwrap());
+    assert_eq!(wire, golden);
+    assert!(
+        serde_json::to_value(projected_status())
+            .unwrap()
+            .get("surfaces")
+            .is_none()
+    );
+    let round: SecurityStatusView = serde_json::from_str(golden).unwrap();
+    assert_eq!(round, projected_status());
+}
+
+#[test]
+fn the_surfaces_golden_is_byte_stable_and_round_trips() {
+    let golden = include_str!("contract/methods/security.status/ok-surfaces.json");
+    let wire = format!(
+        "{}\n",
+        serde_json::to_string(&status_with_surfaces()).unwrap()
+    );
+    assert_eq!(wire, golden);
+    let round: SecurityStatusView = serde_json::from_str(golden).unwrap();
+    assert_eq!(round, status_with_surfaces());
+    let value = serde_json::to_value(status_with_surfaces()).unwrap();
+    let keys: Vec<&str> = value
+        .as_object()
+        .expect("status object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let position = |key: &str| keys.iter().position(|name| *name == key).unwrap();
+    assert!(position("policy_integrity") < position("surfaces"));
+    assert_eq!(value["surfaces"].as_array().unwrap().len(), 15);
+}
+
+#[test]
+fn surfaces_roundtrip_every_v1_enum_and_unknown_values() {
+    let mut json = serde_json::to_value(status_with_surfaces()).unwrap();
+    json["surfaces"] = serde_json::json!([
+        {"id":"shell","registration":"future_reg","availability":"future_av","guarantee":{"level":"attested"}},
+        {"id":"future_surface","registration":"registered","availability":"available","guarantee":{"level":"enforced"}}
+    ]);
+    let view: SecurityStatusView = serde_json::from_value(json).unwrap();
+    let surfaces = view.surfaces.expect("surfaces survive unknown values");
+    assert_eq!(surfaces.len(), 2);
+    assert_eq!(surfaces[0].registration, RegistrationStatus::Unknown);
+    assert_eq!(surfaces[0].availability, AvailabilityStatus::Unknown);
+    assert_eq!(
+        surfaces[0].guarantee.as_ref().expect("guarantee").level,
+        GuaranteeLevel::Unknown
+    );
+    assert_eq!(
+        surfaces[1].id,
+        ExecutionSurfaceId("future_surface".to_owned())
+    );
+    assert!(!surfaces[1].id.is_v1_known());
+}
+
+#[test]
+fn a_new_status_payload_with_surfaces_still_deserializes_into_an_older_client_shape() {
+    #[derive(serde::Deserialize)]
+    struct OldStatus {
+        engaged: bool,
+        scope: rsia_protocol::EstopScope,
+    }
+    let json = serde_json::to_value(status_with_surfaces()).unwrap();
+    let old: OldStatus = serde_json::from_value(json).unwrap();
+    assert!(!old.engaged);
+    assert_eq!(old.scope, rsia_protocol::EstopScope::Global);
+    let round: SecurityStatusView =
+        serde_json::from_value(serde_json::to_value(status_with_surfaces()).unwrap()).unwrap();
+    assert_eq!(round, status_with_surfaces());
 }

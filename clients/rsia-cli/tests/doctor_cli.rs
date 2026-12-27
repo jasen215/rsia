@@ -1799,3 +1799,129 @@ async fn doctor_keeps_existing_statuses_and_exit_code_when_projection_is_absent(
     assert!(sandbox_detail.starts_with("full (bubblewrap); shell only"));
     let _ = daemon;
 }
+
+fn surfaces_payload() -> Value {
+    json!([
+        {"id": "fs", "registration": "registered", "availability": "available",
+         "guarantee": {"level": "probed", "limitation": "in-process handles"}},
+        {"id": "shell", "registration": "registered", "availability": "partial",
+         "guarantee": {"level": "probed", "limitation": "gap"}},
+        {"id": "cron", "registration": "unregistered", "availability": "unavailable",
+         "uncovered_reason": "not integrated in v1"},
+        {"id": "git", "registration": "unregistered", "availability": "unavailable",
+         "uncovered_reason": "not integrated in v1"}
+    ])
+}
+
+#[tokio::test]
+async fn doctor_names_surfaces_and_gaps_from_a_new_daemon() {
+    let daemon = doctor_daemon_with_projection(json!({"surfaces": surfaces_payload()}));
+    let json = run_doctor_json(&daemon).await;
+    let detail = json_check(&json, "sandbox")["detail"].as_str().unwrap();
+    assert!(
+        detail.ends_with(
+            "surfaces=fs,shell uncovered=cron,git not_available=shell not_enforced=fs,shell"
+        ),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("shell only; scratch: private (always); surfaces=fs,shell"),
+        "coverage tokens follow the existing clauses: {detail}"
+    );
+    assert_eq!(json_check(&json, "sandbox")["status"], "ok", "{json}");
+}
+
+#[tokio::test]
+async fn coverage_tokens_do_not_change_the_sandbox_check_status() {
+    let daemon = doctor_daemon_full(
+        None,
+        None,
+        "full",
+        &[],
+        Some(json!({"surfaces": surfaces_payload()})),
+    );
+    let json = run_doctor_json(&daemon).await;
+    assert_eq!(json_check(&json, "sandbox")["status"], "ok", "{json}");
+
+    let daemon = doctor_daemon_full(
+        None,
+        None,
+        "partial",
+        &[],
+        Some(json!({"surfaces": surfaces_payload()})),
+    );
+    let json = run_doctor_json(&daemon).await;
+    assert_eq!(json_check(&json, "sandbox")["status"], "warn", "{json}");
+    let detail = json_check(&json, "sandbox")["detail"].as_str().unwrap();
+    assert!(detail.contains("not_available=shell"), "{detail}");
+}
+
+#[tokio::test]
+async fn doctor_reports_coverage_tokens_unavailable_when_status_is_unreachable() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_binary(&["doctor", "--json", "--root", dir.path().to_str().unwrap()]).await;
+    let json: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
+    let sandbox = json_check(&json, "sandbox");
+    assert_eq!(sandbox["status"], "unavailable", "{json}");
+    let detail = sandbox["detail"].as_str().unwrap();
+    assert!(detail.contains("daemon unreachable"), "{detail}");
+    assert!(
+        detail.contains(
+            "; surfaces=unavailable uncovered=unavailable not_available=unavailable not_enforced=unavailable"
+        ),
+        "{detail}"
+    );
+}
+
+#[tokio::test]
+async fn doctor_reports_coverage_tokens_unavailable_when_sandbox_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut script = Script::new();
+    script.on("daemon.health", |_, _| {
+        Reply::Value(json!({"protocol_version": "1.0", "uptime_ms": 1}))
+    });
+    script.on("security.status", |_, _| {
+        Reply::Value(json!({"engaged": false, "scope": "global"}))
+    });
+    script.on("cron.status", |_, _| Reply::Error {
+        code: ErrorCode::MethodNotFound,
+        message: ErrorCode::MethodNotFound.default_message().to_string(),
+    });
+    let daemon = RunningDaemon {
+        daemon: script.start(dir.path()),
+        _dir: dir,
+    };
+    let json = run_doctor_json(&daemon).await;
+    let sandbox = json_check(&json, "sandbox");
+    assert_eq!(sandbox["status"], "unavailable", "{json}");
+    let detail = sandbox["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with("status did not report sandbox; surfaces=unavailable"),
+        "{detail}"
+    );
+    assert!(
+        detail.ends_with("not_available=unavailable not_enforced=unavailable"),
+        "{detail}"
+    );
+    let _ = daemon;
+}
+
+#[tokio::test]
+async fn doctor_keeps_existing_sandbox_clauses_before_the_coverage_tokens() {
+    let daemon = doctor_daemon(None);
+    let json = run_doctor_json(&daemon).await;
+    let sandbox = json_check(&json, "sandbox");
+    assert_eq!(sandbox["status"], "ok", "{json}");
+    let detail = sandbox["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with(
+            "full (bubblewrap); shell only; scratch: private (always); surfaces=unavailable"
+        ),
+        "{detail}"
+    );
+    assert!(
+        detail.ends_with("not_available=unavailable not_enforced=unavailable"),
+        "{detail}"
+    );
+    let _ = daemon;
+}

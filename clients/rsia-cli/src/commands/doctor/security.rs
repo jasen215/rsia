@@ -297,6 +297,7 @@ mod tests {
             policy_epoch: None,
             evaluator_version: None,
             policy_integrity: None,
+            surfaces: None,
             posture: None,
         }
     }

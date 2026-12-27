@@ -153,7 +153,12 @@ async fn security_status_omits_policy_and_reports_epoch_zero_before_any_publicat
     assert_eq!(value["policy_epoch"], json!(0), "{value}");
     assert_eq!(value["evaluator_version"], json!(EVALUATOR_VERSION.0));
     assert!(value.get("policy_integrity").is_none(), "{value}");
-    assert!(value.get("surfaces").is_none(), "{value}");
+    assert!(value.get("surfaces").is_some(), "{value}");
+    assert_eq!(
+        value["surfaces"].as_array().expect("surfaces array").len(),
+        15,
+        "{value}"
+    );
     assert!(value.get("posture").is_none(), "{value}");
     assert!(
         !log_text(&fixture).contains("policy projection omitted"),
@@ -409,4 +414,34 @@ fn estop_status_view_omits_the_projection_fields() {
     assert_eq!(view.policy_epoch, None);
     assert_eq!(view.evaluator_version, None);
     assert_eq!(view.policy_integrity, None);
+    assert_eq!(view.surfaces, None);
+}
+
+#[tokio::test]
+async fn surfaces_are_reported_with_an_active_policy_and_an_unavailable_shell() {
+    let fixture = Fixture::new(vec![]);
+    let shared = fixture.shared(false);
+    publish(
+        &shared.security_publication,
+        &fixture.workspace,
+        subject(&fixture),
+        &[PolicyNarrowingReason::Ceiling],
+    );
+    let value = status(&shared, json!({}), &fixture.conn()).await;
+    assert_eq!(
+        value["policy"]["snapshot"]["active_policy"]["profile"], "workspace_write",
+        "{value}"
+    );
+    let surfaces = value["surfaces"].as_array().expect("surfaces array");
+    assert_eq!(surfaces.len(), 15);
+    let shell = surfaces
+        .iter()
+        .find(|row| row["id"] == "shell")
+        .expect("shell row");
+    assert_eq!(shell["availability"], "unavailable", "{value}");
+    assert_eq!(shell["guarantee"]["level"], "declared", "{value}");
+    assert!(
+        shell["guarantee"]["limitation"].is_string(),
+        "an unavailable shell must disclose its limitation: {value}"
+    );
 }

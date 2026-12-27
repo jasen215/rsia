@@ -17,6 +17,7 @@ use super::clock::Clock;
 use super::container::{CONTAINER_UNRESOLVED, DOCKER_RUNTIME_POSTURE};
 use super::launcher::{Locator, UNSUPPORTED_PLATFORM};
 use super::platform::{Platform, PlatformInfo};
+use super::status::SELFTEST_PENDING;
 use super::{
     AttemptOutcome, BackendPreference, DimensionState, NetworkEgress, ProbeAttempt, ProbeReport,
     SandboxBackend, SandboxConfig, SandboxDimensions,
@@ -38,8 +39,6 @@ pub const PROXY_BRIDGE_DEFERRED: &str = "proxy_bridge_deferred";
 /// The Linux bridge could not be established on this host.
 pub const PROXY_BRIDGE_UNAVAILABLE: &str = "proxy_bridge_unavailable";
 
-/// A candidate that survived resolution but is not yet self-tested.
-const SELFTEST_PENDING: &str = "selftest_pending";
 /// The `Auto` order always ends with the unsandboxed fallback.
 const AUTO_NONE: &str = "auto_none";
 
