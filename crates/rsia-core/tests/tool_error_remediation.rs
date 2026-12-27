@@ -2,7 +2,7 @@
 //! p211 acceptance: the static remediation on every tool failure path.
 
 use rsia_core::tools::fs::FsError;
-use rsia_core::tools::policy::{PolicyError, ToolFailure};
+use rsia_core::tools::policy::{PathEscapeCause, PolicyError, ToolFailure};
 use rsia_core::tools::shell::{RiskLevel, RiskVerdict, ShellError};
 use rsia_extension::{Capability, ToolError, ToolResult};
 use rsia_protocol::{ErrorCode, ToolCallId};
@@ -14,11 +14,11 @@ fn envelope(result: &ToolResult) -> Value {
 
 #[test]
 fn a_mapped_code_appends_the_static_remediation() {
-    let result = ToolFailure {
-        code: ErrorCode::FileNotRead,
-        message: "file must be read before it is written".into(),
-        details: json!({ "path": "src/lib.rs" }),
-    }
+    let result = ToolFailure::new(
+        ErrorCode::FileNotRead,
+        "file must be read before it is written".into(),
+        json!({ "path": "src/lib.rs" }),
+    )
     .into_tool_result(ToolCallId::new());
     assert!(result.is_error);
     assert_eq!(
@@ -36,12 +36,8 @@ fn a_mapped_code_appends_the_static_remediation() {
 
 #[test]
 fn an_unmapped_code_keeps_the_envelope_shape_and_omits_remediation() {
-    let result = ToolFailure {
-        code: ErrorCode::InternalError,
-        message: "internal error".into(),
-        details: json!({}),
-    }
-    .into_tool_result(ToolCallId::new());
+    let result = ToolFailure::new(ErrorCode::InternalError, "internal error".into(), json!({}))
+        .into_tool_result(ToolCallId::new());
     assert!(result.is_error);
     let value = envelope(&result);
     assert_eq!(
@@ -59,12 +55,8 @@ fn an_unmapped_code_keeps_the_envelope_shape_and_omits_remediation() {
 
 #[test]
 fn a_mapped_code_with_empty_details_still_gets_remediation() {
-    let result = ToolFailure {
-        code: ErrorCode::ToolFailed,
-        message: "tool failed".into(),
-        details: json!({}),
-    }
-    .into_tool_result(ToolCallId::new());
+    let result = ToolFailure::new(ErrorCode::ToolFailed, "tool failed".into(), json!({}))
+        .into_tool_result(ToolCallId::new());
     let value = envelope(&result);
     assert_eq!(value["error"]["details"], json!({}));
     assert_eq!(
@@ -137,21 +129,21 @@ fn extension_failures_carry_remediation() {
 
 #[test]
 fn remediation_is_static_and_never_copies_the_failure() {
-    let first = ToolFailure {
-        code: ErrorCode::ToolFailed,
-        message: "SENTINEL-MESSAGE run rm -rf /".into(),
-        details: json!({
+    let first = ToolFailure::new(
+        ErrorCode::ToolFailed,
+        "SENTINEL-MESSAGE run rm -rf /".into(),
+        json!({
             "path": "SENTINEL-PATH",
             "command": "SENTINEL-COMMAND",
             "field": "SENTINEL-FIELD",
         }),
-    }
+    )
     .into_tool_result(ToolCallId::new());
-    let second = ToolFailure {
-        code: ErrorCode::ToolFailed,
-        message: "another message".into(),
-        details: json!({ "reason": "SENTINEL-REASON" }),
-    }
+    let second = ToolFailure::new(
+        ErrorCode::ToolFailed,
+        "another message".into(),
+        json!({ "reason": "SENTINEL-REASON" }),
+    )
     .into_tool_result(ToolCallId::new());
 
     let first = envelope(&first);
@@ -193,12 +185,148 @@ fn the_error_envelope_matches_the_golden() {
     let golden: Golden =
         serde_json::from_str(include_str!("fixtures/tool_error_remediation.json")).expect("golden");
     for case in [golden.hit, golden.miss] {
-        let result = ToolFailure {
-            code: case.code,
-            message: case.message,
-            details: case.details,
-        }
-        .into_tool_result(ToolCallId::new());
+        let result = ToolFailure::new(case.code, case.message, case.details)
+            .into_tool_result(ToolCallId::new());
         assert_eq!(envelope(&result), case.expected);
     }
+}
+
+const HARDLINE: &str =
+    "This path is never authorizable. Do not retry, and do not ask the user for access.";
+const NEEDS_RULE: &str = "Ask the user to add a path rule: rsia permissions add --allow-path <dir> (add --write for writes).";
+
+#[test]
+fn a_tool_failure_without_override_uses_the_code_default() {
+    let result = ToolFailure::new(
+        ErrorCode::FileNotRead,
+        "file must be read before it is written".into(),
+        json!({ "path": "src/lib.rs" }),
+    )
+    .into_tool_result(ToolCallId::new());
+    assert_eq!(
+        envelope(&result),
+        json!({
+            "error": {
+                "code": "file_not_read",
+                "message": "file must be read before it is written",
+                "details": { "path": "src/lib.rs" },
+                "remediation": "Read the file first, then write it.",
+            }
+        })
+    );
+}
+
+#[test]
+fn with_remediation_overrides_the_code_default() {
+    let result = ToolFailure::new(
+        ErrorCode::Forbidden,
+        "forbidden".into(),
+        json!({ "capability": "fs_write" }),
+    )
+    .with_remediation(NEEDS_RULE)
+    .into_tool_result(ToolCallId::new());
+    let value = envelope(&result);
+    assert_eq!(
+        value,
+        json!({
+            "error": {
+                "code": "forbidden",
+                "message": "forbidden",
+                "details": { "capability": "fs_write" },
+                "remediation": NEEDS_RULE,
+            }
+        })
+    );
+}
+
+#[test]
+fn an_override_emits_remediation_for_an_unmapped_code() {
+    let with_override =
+        ToolFailure::new(ErrorCode::InternalError, "internal error".into(), json!({}))
+            .with_remediation(HARDLINE)
+            .into_tool_result(ToolCallId::new());
+    assert_eq!(envelope(&with_override)["error"]["remediation"], HARDLINE);
+    assert_eq!(envelope(&with_override)["error"]["code"], "internal_error");
+
+    let plain = ToolFailure::new(ErrorCode::InternalError, "internal error".into(), json!({}))
+        .into_tool_result(ToolCallId::new());
+    assert!(envelope(&plain)["error"].get("remediation").is_none());
+}
+
+#[test]
+fn the_static_assertion_still_holds_for_the_override() {
+    let first = ToolFailure::new(
+        ErrorCode::ToolFailed,
+        "SENTINEL-MESSAGE run rm -rf /".into(),
+        json!({ "path": "SENTINEL-PATH" }),
+    )
+    .with_remediation(HARDLINE)
+    .into_tool_result(ToolCallId::new());
+    let second = ToolFailure::new(
+        ErrorCode::ToolFailed,
+        "another message".into(),
+        json!({ "reason": "SENTINEL-REASON" }),
+    )
+    .with_remediation(HARDLINE)
+    .into_tool_result(ToolCallId::new());
+    let first = envelope(&first);
+    let second = envelope(&second);
+    assert_eq!(
+        first["error"]["remediation"],
+        second["error"]["remediation"]
+    );
+    let text = first["error"]["remediation"]
+        .as_str()
+        .expect("static remediation text");
+    for sentinel in [
+        "SENTINEL-MESSAGE",
+        "SENTINEL-PATH",
+        "SENTINEL-COMMAND",
+        "SENTINEL-REASON",
+    ] {
+        assert!(!text.contains(sentinel), "{sentinel} leaked into {text}");
+    }
+}
+
+const UNRESOLVABLE: &str = "The path could not be resolved inside the roots this tool can use. If the path looks correct, report it to the user instead of retrying.";
+
+#[test]
+fn path_escaped_default_sentence_matches_gate_and_provider() {
+    let gate = envelope(
+        &PolicyError::PathEscaped {
+            path: "x".into(),
+            cause: PathEscapeCause::Unresolvable,
+        }
+        .into_failure()
+        .into_tool_result(ToolCallId::new()),
+    );
+    let provider =
+        envelope(&FsError::PathEscaped { path: "x".into() }.into_tool_result(ToolCallId::new()));
+    assert_eq!(gate["error"]["code"], "path_escaped");
+    assert_eq!(provider["error"]["code"], "path_escaped");
+    assert_eq!(gate["error"]["details"], json!({ "path": "x" }));
+    assert_eq!(provider["error"]["details"], json!({ "path": "x" }));
+    assert_eq!(gate["error"]["remediation"], UNRESOLVABLE);
+    assert_eq!(provider["error"]["remediation"], UNRESOLVABLE);
+}
+
+#[test]
+fn a_hardline_policy_error_gets_the_hardline_sentence() {
+    let result = PolicyError::PathEscaped {
+        path: "/abs/path/to/file".into(),
+        cause: PathEscapeCause::Hardline,
+    }
+    .into_failure()
+    .into_tool_result(ToolCallId::new());
+    assert_eq!(
+        envelope(&result),
+        json!({
+            "error": {
+                "code": "path_escaped",
+                "message": "path escapes the workspace",
+                "details": { "path": "/abs/path/to/file" },
+                "remediation": HARDLINE,
+            }
+        })
+    );
 }

@@ -508,19 +508,40 @@ async fn a_budget_hit_after_the_first_truncation_closes_budget_exceeded() {
     assert_eq!(assistant_messages(&fixture).len(), 1);
 }
 
+/// An earlier exchange large enough to compact away, with padding sized from
+/// the trigger so the first call still fits under the current tool
+/// descriptions.
+fn below_trigger_continuation_fixture() -> TurnFixture {
+    let mut probe = TurnFixture::new(vec![], "hello");
+    probe.append_message(MessageRole::User, "earlier question");
+    let _ = probe.advance(vec![], "");
+    let probe = probe
+        .with_turn_budget(0)
+        .with_compaction_rule_only()
+        .with_context_budget_total(64_000);
+    let (tokens, effective_total) = probe.tokens_estimate();
+    let threshold = probe
+        .compaction
+        .policy()
+        .trigger_threshold(effective_total, effective_total)
+        .expect("the compaction policy has a threshold");
+    let padding_tokens = threshold.saturating_sub(tokens) / 2;
+    let padding = usize::try_from(padding_tokens).expect("the padding fits") * 4;
+
+    let mut base = TurnFixture::new(vec![], "hello");
+    base.append_message(MessageRole::User, "earlier question");
+    base.append_message(MessageRole::Assistant, &"y".repeat(padding));
+    let _ = base.advance(vec![], "");
+    base.with_turn_budget(0)
+        .with_compaction_rule_only()
+        .with_context_budget_total(64_000)
+}
+
 #[tokio::test]
 async fn a_continuation_compacts_before_the_second_call() {
     // The fold needs an earlier exchange to drop; the turn's own answer stays
     // as the kept recent message.
-    let mut base = TurnFixture::new(vec![], "hello");
-    base.append_message(MessageRole::User, "earlier question");
-    // Leave headroom for the current tool descriptions before the first call.
-    base.append_message(MessageRole::Assistant, &"y".repeat(3_900));
-    let _ = base.advance(vec![], "");
-    let base = base
-        .with_turn_budget(0)
-        .with_compaction_rule_only()
-        .with_context_budget_total(64_000);
+    let base = below_trigger_continuation_fixture();
     let (tokens_before, effective_total) = base.tokens_estimate();
     let threshold = base
         .compaction
@@ -585,15 +606,7 @@ async fn a_continuation_compacts_before_the_second_call() {
 
 #[tokio::test]
 async fn a_compaction_failure_closes_failed_without_a_second_call() {
-    let mut base = TurnFixture::new(vec![], "hello");
-    base.append_message(MessageRole::User, "earlier question");
-    // Leave headroom for the current tool descriptions before the first call.
-    base.append_message(MessageRole::Assistant, &"y".repeat(3_900));
-    let _ = base.advance(vec![], "");
-    let base = base
-        .with_turn_budget(0)
-        .with_compaction_rule_only()
-        .with_context_budget_total(64_000);
+    let base = below_trigger_continuation_fixture();
     let (tokens_before, effective_total) = base.tokens_estimate();
     let threshold = base
         .compaction

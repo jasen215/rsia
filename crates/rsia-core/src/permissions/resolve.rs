@@ -17,9 +17,9 @@ use crate::tools::policy::{Access, ApprovalNeed, ApprovalReason, ApprovalSuggest
 use super::matcher::{MatchSubject, best_match_iter, is_expired};
 use super::suggest::suggest_path;
 use super::types::{
-    CanonicalTarget, ClassifiedPath, DenialKind, ExternalDefault, PathAccess, PermissionDefaults,
-    PermissionEffect, PermissionFacts, PermissionMatcher, PermissionRule, PermissionRuleDenied,
-    PermissionSnapshot, RiskKind, SensitiveNameKind, WorkspaceWriteDefault,
+    BoundaryReason, CanonicalTarget, ClassifiedPath, DenialKind, ExternalDefault, PathAccess,
+    PermissionDefaults, PermissionEffect, PermissionFacts, PermissionMatcher, PermissionRule,
+    PermissionRuleDenied, PermissionSnapshot, RiskKind, SensitiveNameKind, WorkspaceWriteDefault,
 };
 
 /// What the rule layer decided for one call.
@@ -116,7 +116,9 @@ pub fn evaluate(
         return PermissionDecision::Deny(PermissionRuleDenied {
             rule_id: None,
             message: "the target is inside a read-only workspace root".to_owned(),
-            kind: DenialKind::Other,
+            kind: DenialKind::Boundary {
+                reason: BoundaryReason::ReadOnlyWorkspaceRoot,
+            },
         });
     }
 
@@ -308,11 +310,10 @@ fn boundary(
                     Some((_, RootMode::Ro)) if access == PathAccess::Write => {
                         denied = Some(PermissionRuleDenied {
                             rule_id: None,
-                            message:
-                                "the target is inside a read-only external root; run \
-                                 `rsia permissions add --allow-path <dir> --write` to authorize writes"
-                                    .to_owned(),
-                            kind: DenialKind::Other,
+                            message: "the target is inside a read-only external root".to_owned(),
+                            kind: DenialKind::Boundary {
+                                reason: BoundaryReason::ReadOnlyExternalRoot,
+                            },
                         });
                     }
                     // An `Rw` root authorizes the write; a rule already
@@ -333,7 +334,9 @@ fn boundary(
                                     "the target is outside the workspace and no permission rule \
                                      allows it"
                                         .to_owned(),
-                                kind: DenialKind::Other,
+                                kind: DenialKind::Boundary {
+                                    reason: BoundaryReason::ExternalDenied,
+                                },
                             });
                         }
                     },

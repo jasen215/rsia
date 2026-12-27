@@ -1229,6 +1229,13 @@ async fn an_external_read_gets_a_one_shot_mount_and_audits_without_content() {
 
     let requested = next_method(&mut fixture.inbound, "approval.requested").await;
     let payload = &requested.params["payload"];
+    assert_eq!(payload["display"]["action"], "read_file", "{payload}");
+    let canonical_note = std::fs::canonicalize(&note).expect("the canonical note path");
+    assert_eq!(
+        payload["display"]["target"],
+        canonical_note.display().to_string(),
+        "{payload}"
+    );
     assert_eq!(payload["can_remember"], true, "{payload}");
     let suggestions = payload["suggestions"].as_array().expect("suggestions");
     assert_eq!(suggestions.len(), 1, "{payload}");

@@ -25,6 +25,15 @@ use super::store::FsToolConfig;
 use super::types::{FsEditArgs, FsListArgs, FsReadArgs, FsWriteArgs, MAX_WRITE_BYTES};
 use super::write_tool::execute_fs_write;
 
+/// The outside-workspace note every `fs` tool description ends with (spec 301 §2.1).
+const OUTSIDE_WORKSPACE_NOTE: &str = "Paths outside the workspace roots are allowed when the \
+operator's rules permit them; if a call is refused, the refusal carries the next step.";
+/// The `path` property description shared by the three single-file tools.
+const FS_PATH_DESCRIPTION: &str = "Relative to the session cwd or absolute.";
+/// The `fs.list` `path` property description.
+const FS_LIST_PATH_DESCRIPTION: &str = "Relative to the session cwd or absolute; default \
+\".\".";
+
 /// Internal identifier of `fs.read`.
 pub const FS_READ_ID: &str = "fs.read";
 /// Wire name of `fs.read`.
@@ -93,20 +102,22 @@ fn fs_specs() -> &'static [ToolSpec; 4] {
                 ToolSpec::new(
                     ToolId::new(FS_READ_ID).expect("static fs.read id"),
                     FS_READ_NAME,
-                    "Read a file inside a workspace root and report its contents, binary or \
-                     text. Returns at most 2000 lines or about 64 KiB of body, whichever is \
-                     hit first. Normal pages end on line boundaries. Use start_line and \
-                     end_line to read a range; a longer range is clamped to one page. When a \
-                     page is truncated by the limits, the response gives the next start_line \
-                     when one is known. If one line alone exceeds the byte budget, the \
-                     response shows its prefix and names the next line; use shell_exec to \
-                     read the rest of that line.",
+                    format!(
+                        "Read a file and report its contents, binary or text. Returns at most \
+                         2000 lines or about 64 KiB of body, whichever is hit first. Normal pages \
+                         end on line boundaries. Use start_line and end_line to read a range; \
+                         a longer range is clamped to one page. When a page is truncated by the \
+                         limits, the response gives the next start_line when one is known. If \
+                         one line alone exceeds the byte budget, the response shows its prefix \
+                         and names the next line; use shell_exec to read the rest of that line. \
+                         {OUTSIDE_WORKSPACE_NOTE}"
+                    ),
                     serde_json::json!({
                         "type": "object",
                         "properties": {
                             "path": {
                                 "type": "string",
-                                "description": "Path inside a workspace root."
+                                "description": FS_PATH_DESCRIPTION
                             },
                             "start_line": {
                                 "type": "integer",
@@ -128,14 +139,16 @@ fn fs_specs() -> &'static [ToolSpec; 4] {
                 ToolSpec::new(
                     ToolId::new(FS_LIST_ID).expect("static fs.list id"),
                     FS_LIST_NAME,
-                    "List a directory tree inside a workspace root. Use depth to \
-                     bound the traversal and include_hidden to show dot names.",
+                    format!(
+                        "List a directory tree. Use depth to bound the traversal and include_hidden \
+                         to show dot names. {OUTSIDE_WORKSPACE_NOTE}"
+                    ),
                     serde_json::json!({
                         "type": "object",
                         "properties": {
                             "path": {
                                 "type": "string",
-                                "description": "Directory inside a workspace root; default \".\"."
+                                "description": FS_LIST_PATH_DESCRIPTION
                             },
                             "depth": {
                                 "type": "integer",
@@ -156,15 +169,16 @@ fn fs_specs() -> &'static [ToolSpec; 4] {
                 ToolSpec::new(
                     ToolId::new(FS_WRITE_ID).expect("static fs.write id"),
                     FS_WRITE_NAME,
-                    "Write a complete file inside a workspace root, creating it or \
-                     replacing its contents. Read the file first unless create_only \
-                     or force_write applies.",
+                    format!(
+                        "Write a complete file, creating it or replacing its contents. Read the \
+                         file first unless create_only or force_write applies. {OUTSIDE_WORKSPACE_NOTE}"
+                    ),
                     serde_json::json!({
                         "type": "object",
                         "properties": {
                             "path": {
                                 "type": "string",
-                                "description": "Path inside a workspace root."
+                                "description": FS_PATH_DESCRIPTION
                             },
                             "content": {
                                 "type": "string",
@@ -192,15 +206,17 @@ fn fs_specs() -> &'static [ToolSpec; 4] {
                 ToolSpec::new(
                     ToolId::new(FS_EDIT_ID).expect("static fs.edit id"),
                     FS_EDIT_NAME,
-                    "Replace an exact text block in a file inside a workspace root. \
-                     Read the file first; the old text must match exactly once \
-                     unless replace_all is true.",
+                    format!(
+                        "Replace an exact text block in a file. Read the file first; the old \
+                         text must match exactly once unless replace_all is true. \
+                         {OUTSIDE_WORKSPACE_NOTE}"
+                    ),
                     serde_json::json!({
                         "type": "object",
                         "properties": {
                             "path": {
                                 "type": "string",
-                                "description": "Path inside a workspace root."
+                                "description": FS_PATH_DESCRIPTION
                             },
                             "old": {
                                 "type": "string",

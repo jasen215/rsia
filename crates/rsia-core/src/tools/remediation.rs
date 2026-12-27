@@ -1,6 +1,24 @@
-//! The static next step attached to a tool failure (spec 211).
+//! The static next step attached to a tool failure (spec 211, 301).
 
 use rsia_protocol::ErrorCode;
+
+/// A path refused for a hardline reason: no rule, session grant, or operator
+/// decision can authorize it (spec 301 §3.1).
+pub(crate) const HARDLINE_REMEDIATION: &str =
+    "This path is never authorizable. Do not retry, and do not ask the user for access.";
+
+/// A write into a read-only workspace root (spec 301 §3.1).
+pub(crate) const READ_ONLY_ROOT_REMEDIATION: &str = "This workspace root is read-only, and no path \
+rule can widen it. Ask the user to make the root writable, or write inside a writable root.";
+
+/// A boundary refusal that a path rule can resolve (spec 301 §3.1).
+pub(crate) const NEEDS_RULE_REMEDIATION: &str = "Ask the user to add a path rule: rsia permissions \
+add --allow-path <dir> (add --write for writes).";
+
+/// A path that could not be resolved inside the roots the tool can use; also
+/// the default sentence for `ErrorCode::PathEscaped` (spec 301 §3.1).
+pub(crate) const UNRESOLVABLE_REMEDIATION: &str = "The path could not be resolved inside the \
+roots this tool can use. If the path looks correct, report it to the user instead of retrying.";
 
 /// The next step the model can take after this failure code.
 ///
@@ -20,7 +38,7 @@ pub(crate) fn remediation_for(code: ErrorCode) -> Option<&'static str> {
         ErrorCode::SandboxViolation => {
             Some("Stop this action. Tell the user the sandbox blocked it.")
         }
-        ErrorCode::PathEscaped => Some("Use a path inside the workspace roots."),
+        ErrorCode::PathEscaped => Some(UNRESOLVABLE_REMEDIATION),
         ErrorCode::FileNotRead => Some("Read the file first, then write it."),
         ErrorCode::StaleRead => Some("Read the file again before writing."),
         ErrorCode::CommandBlocked => {
@@ -55,7 +73,10 @@ pub(crate) fn remediation_for(code: ErrorCode) -> Option<&'static str> {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::remediation_for;
+    use super::{
+        HARDLINE_REMEDIATION, NEEDS_RULE_REMEDIATION, READ_ONLY_ROOT_REMEDIATION,
+        UNRESOLVABLE_REMEDIATION, remediation_for,
+    };
     use rsia_protocol::ErrorCode;
 
     const MAPPED: &[ErrorCode] = &[
@@ -101,6 +122,61 @@ mod tests {
             assert!(!text.is_empty(), "{code}");
             assert!(text.is_ascii(), "{code}: {text}");
             assert!(seen.insert(text), "duplicate text for {code}: {text}");
+        }
+    }
+
+    #[test]
+    fn path_escaped_default_sentence_is_the_unresolvable_text() {
+        assert_eq!(
+            remediation_for(ErrorCode::PathEscaped),
+            Some(UNRESOLVABLE_REMEDIATION)
+        );
+        assert_eq!(
+            UNRESOLVABLE_REMEDIATION,
+            "The path could not be resolved inside the roots this tool can use. If the path looks correct, report it to the user instead of retrying."
+        );
+    }
+
+    #[test]
+    fn the_override_sentences_are_non_empty_ascii_and_pairwise_distinct() {
+        let sentences = [
+            UNRESOLVABLE_REMEDIATION,
+            HARDLINE_REMEDIATION,
+            READ_ONLY_ROOT_REMEDIATION,
+            NEEDS_RULE_REMEDIATION,
+        ];
+        for text in sentences {
+            assert!(!text.is_empty());
+            assert!(text.is_ascii(), "{text}");
+        }
+        let unique: BTreeSet<&str> = sentences.into_iter().collect();
+        assert_eq!(unique.len(), 4);
+        assert_eq!(
+            HARDLINE_REMEDIATION,
+            "This path is never authorizable. Do not retry, and do not ask the user for access."
+        );
+        assert_eq!(
+            READ_ONLY_ROOT_REMEDIATION,
+            "This workspace root is read-only, and no path rule can widen it. Ask the user to make the root writable, or write inside a writable root."
+        );
+        assert_eq!(
+            NEEDS_RULE_REMEDIATION,
+            "Ask the user to add a path rule: rsia permissions add --allow-path <dir> (add --write for writes)."
+        );
+    }
+
+    #[test]
+    fn needs_rule_names_only_the_allow_path_cli_shape() {
+        assert!(NEEDS_RULE_REMEDIATION.contains("rsia permissions add --allow-path <dir>"));
+        assert!(NEEDS_RULE_REMEDIATION.contains("--write"));
+        assert!(!NEEDS_RULE_REMEDIATION.contains("--read"));
+        for text in [
+            UNRESOLVABLE_REMEDIATION,
+            HARDLINE_REMEDIATION,
+            READ_ONLY_ROOT_REMEDIATION,
+            NEEDS_RULE_REMEDIATION,
+        ] {
+            assert!(!text.contains("shell"), "{text}");
         }
     }
 

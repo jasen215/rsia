@@ -250,16 +250,29 @@ pub struct PermissionRuleDenied {
     pub rule_id: Option<PermissionRuleId>,
     pub message: String,
     /// Internal reason marker: the gate maps a sensitive-name refusal to
-    /// `PreExecution`; every `Other` refusal keeps its existing mapping.
+    /// `PreExecution` and a boundary refusal to its fixed next step; every
+    /// `Other` refusal keeps its existing mapping.
     pub kind: DenialKind,
 }
 
-/// Which boundary a refusal blames (spec 306 §3.1).
+/// Which workspace or external boundary refused the call (spec 301 §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundaryReason {
+    /// A write into a read-only workspace root: no rule can widen it.
+    ReadOnlyWorkspaceRoot,
+    /// A write into a read-only external root: a write rule can resolve it.
+    ReadOnlyExternalRoot,
+    /// The `[permissions].external = "deny"` default without a covering rule.
+    ExternalDenied,
+}
+
+/// Which boundary a refusal blames (spec 306 §3.1, 301 §3.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DenialKind {
-    /// Any pre-existing refusal (a `Deny` rule, a read-only root, or an
-    /// external boundary) that keeps its prior mapping.
+    /// Any pre-existing refusal (a `Deny` rule) that keeps its prior mapping.
     Other,
+    /// A boundary refusal: the gate picks its fixed next step from the reason.
+    Boundary { reason: BoundaryReason },
     /// The target is outside every workspace root and matches the global
     /// sensitive-name list (spec 306 §3.2.2).
     SensitiveNameOutsideWorkspace {
