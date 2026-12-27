@@ -17,8 +17,8 @@ use rsia_channel::{
 use rsia_core::config::BotCredential;
 use rsia_core::tools::policy::{
     ApprovalDenyReason, ApprovalNotice, ApprovalOutcome, ApprovalRequest, ApprovalRequestMeta,
-    ApprovalRoute, ApprovalSender, ApprovalSuggestion, ChannelApprovalDelivery, PolicyClock,
-    RouteError,
+    ApprovalResolution, ApprovalRoute, ApprovalSender, ApprovalSuggestion, ChannelApprovalDelivery,
+    PolicyClock, RouteError,
 };
 
 use rsia_core::tools::output::default_policy;
@@ -1388,7 +1388,7 @@ async fn begin<C: PolicyClock + 'static>(
     route: ApprovalRoute,
     meta: ApprovalRequestMeta,
     clock: C,
-) -> (ApprovalId, JoinHandle<ApprovalOutcome>) {
+) -> (ApprovalId, JoinHandle<ApprovalResolution>) {
     let request = approval_request(harness, session, route, meta);
     let broker = Arc::clone(harness.fixture.runtime.approvals.broker());
     let abort = Arc::new(AbortCell::new());
@@ -1578,12 +1578,70 @@ async fn channel_approval_denies_and_continues() {
 
     answer(&harness, &format!("/deny {token}"), "evt-deny-1").await;
 
-    let outcome = handle.await.expect("the waiter did not panic");
-    assert_eq!(outcome, ApprovalOutcome::Denied(ApprovalDenyReason::Denied));
+    let resolution = handle.await.expect("the waiter did not panic");
+    assert_eq!(
+        resolution.outcome(),
+        &ApprovalOutcome::Denied(ApprovalDenyReason::Denied)
+    );
+    assert_eq!(resolution.user_reason(), None);
     assert_eq!(
         harness.outbox_bodies().last().map(String::as_str),
         Some("Denied")
     );
+}
+
+#[tokio::test]
+async fn a_channel_deny_with_a_reason_reaches_the_resolution() {
+    let harness = IngressHarness::new(vec![text_turn()]);
+    harness.bind("pa", "alice");
+    let session = accepted(
+        harness
+            .ingest(harness.text_event("pa", "alice", "hello", "evt-deny-reason"))
+            .await,
+    );
+    let (_, handle) = begin(
+        &harness,
+        session,
+        direct_route("alice"),
+        ApprovalRequestMeta::default(),
+        FrozenClock,
+    )
+    .await;
+    let token = last_prompt_token(&harness);
+
+    answer(
+        &harness,
+        &format!("/deny {token} do not delete this directory"),
+        "evt-deny-reason-1",
+    )
+    .await;
+
+    let resolution = handle.await.expect("the waiter did not panic");
+    assert_eq!(
+        resolution.outcome(),
+        &ApprovalOutcome::Denied(ApprovalDenyReason::Denied)
+    );
+    assert_eq!(
+        resolution.user_reason(),
+        Some("do not delete this directory")
+    );
+    assert_eq!(
+        harness.outbox_bodies().last().map(String::as_str),
+        Some("Denied")
+    );
+
+    for event in harness.fixture.events() {
+        let text = serde_json::to_string(&event.event).expect("serializable event");
+        assert!(
+            !text.contains("do not delete this directory"),
+            "free text leaked into an event: {text}"
+        );
+        if let SessionEvent::Approval { status, reason, .. } = event.event
+            && status == ApprovalStatus::Denied
+        {
+            assert_eq!(reason.as_deref(), Some("denied"));
+        }
+    }
 }
 
 #[tokio::test]
@@ -1607,7 +1665,9 @@ async fn channel_approval_times_out() {
         .approvals
         .broker()
         .request(request, &ImmediateClock, &AbortCell::new())
-        .await;
+        .await
+        .into_parts()
+        .0;
 
     assert_eq!(
         outcome,
@@ -1661,7 +1721,9 @@ async fn degraded_channel_fails_closed() {
     let outcome = hub
         .broker()
         .request(request, &FrozenClock, &AbortCell::new())
-        .await;
+        .await
+        .into_parts()
+        .0;
     assert_eq!(
         outcome,
         ApprovalOutcome::Denied(ApprovalDenyReason::RouteFailed)
@@ -1709,7 +1771,11 @@ async fn client_and_channel_first_answer_wins() {
         .await
         .expect("the client answer is accepted");
 
-    let outcome = handle.await.expect("the waiter did not panic");
+    let outcome = handle
+        .await
+        .expect("the waiter did not panic")
+        .into_parts()
+        .0;
     assert!(matches!(outcome, ApprovalOutcome::Allowed { .. }));
     assert!(
         harness
@@ -1795,7 +1861,11 @@ async fn group_member_approve_is_ignored() {
         )
         .await
         .expect("the owner command is decided");
-    let outcome = handle.await.expect("the waiter did not panic");
+    let outcome = handle
+        .await
+        .expect("the waiter did not panic")
+        .into_parts()
+        .0;
     assert!(matches!(outcome, ApprovalOutcome::Allowed { .. }));
     assert_eq!(
         harness.outbox_bodies().last().map(String::as_str),
@@ -1829,7 +1899,11 @@ async fn always_writes_a_project_rule() {
 
     answer(&harness, &format!("/always {token}"), "evt-always-1").await;
 
-    let outcome = handle.await.expect("the waiter did not panic");
+    let outcome = handle
+        .await
+        .expect("the waiter did not panic")
+        .into_parts()
+        .0;
     match outcome {
         ApprovalOutcome::Allowed { grant } => {
             assert!(grant.remember, "always answers with remember=true");
@@ -2155,7 +2229,11 @@ async fn channel_approval_mounts_an_external_root_for_the_call() {
 
     answer(&harness, &format!("/approve {token}"), "evt-external-1").await;
 
-    let outcome = handle.await.expect("the waiter did not panic");
+    let outcome = handle
+        .await
+        .expect("the waiter did not panic")
+        .into_parts()
+        .0;
     let grant = match outcome {
         ApprovalOutcome::Allowed { grant } => grant,
         other => panic!("expected an allow, got {other:?}"),

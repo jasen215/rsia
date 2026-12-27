@@ -3,8 +3,9 @@
 //! Only a whitelist of `/`-prefixed first tokens is a command; any other text,
 //! including an unknown slash command, stays a normal message. Commands never
 //! produce a turn, so `/stop` and `/status` keep working while a turn runs and
-//! the queue is full. The `/approve` family additionally requires exactly one
-//! non-empty token; a bare `/approve` stays ordinary text.
+//! the queue is full. `/approve` and `/always` require exactly one non-empty
+//! token; `/deny` takes the token first and treats any following words as the
+//! denial reason (spec 304 §2.1). A bare `/approve` stays ordinary text.
 
 use rsia_protocol::{DomainError, ErrorCode, ModelSourceView, SessionModelView};
 
@@ -25,8 +26,11 @@ pub enum ControlCommand {
     ModelUsage,
     /// Allow the approval `token` names once.
     Approve { token: String },
-    /// Deny the approval `token` names.
-    Deny { token: String },
+    /// Deny the approval `token` names, with optional free-text words after it.
+    Deny {
+        token: String,
+        reason: Option<String>,
+    },
     /// Persist the offered project rule and allow the approval `token` names.
     Always { token: String },
 }
@@ -58,7 +62,8 @@ pub const HELP_REPLY: &str = "/stop stop the current task\n/new start a new sess
                               /status show the current status\n\
                               /model list aliases or switch this session's model\n\
                               /approve allow an approval once\n\
-                              /deny deny an approval\n/always always allow and write the project rule\n\
+                              /deny <token> [reason] deny an approval\n\
+                              /always always allow and write the project rule\n\
                               /help show this help\nSend a message to chat";
 
 /// `/model` with more than one token.
@@ -78,8 +83,10 @@ pub const MODEL_FAILED_REPLY: &str = "Could not change the model; try again.";
 
 /// Parse a command when the trimmed text's first token is exactly one of the
 /// command words. The control commands ignore extra tokens, except `/model`,
-/// which reads one token; the `/approve` family requires exactly one non-empty
-/// token and is `None` otherwise, so the caller treats it as ordinary text.
+/// which reads one token. `/approve` and `/always` require exactly one
+/// non-empty token and are `None` otherwise, so the caller treats them as
+/// ordinary text; `/deny` takes the token first and joins any following words
+/// as the denial reason (spec 304 §2.1).
 #[must_use]
 pub fn parse(text: &str) -> Option<ControlCommand> {
     let mut tokens = text.split_whitespace();
@@ -90,10 +97,22 @@ pub fn parse(text: &str) -> Option<ControlCommand> {
         "/help" => Some(ControlCommand::Help),
         "/model" => Some(model_command(tokens)),
         "/approve" => approval_token(tokens).map(|token| ControlCommand::Approve { token }),
-        "/deny" => approval_token(tokens).map(|token| ControlCommand::Deny { token }),
+        "/deny" => deny_command(tokens),
         "/always" => approval_token(tokens).map(|token| ControlCommand::Always { token }),
         _ => None,
     }
+}
+
+/// `/deny <token> [reason...]`: the first token is required and the rest join
+/// with single spaces; no trailing words means no reason.
+fn deny_command<'a>(mut tokens: impl Iterator<Item = &'a str>) -> Option<ControlCommand> {
+    let token = tokens.next()?;
+    let words: Vec<&str> = tokens.collect();
+    let reason = (!words.is_empty()).then(|| words.join(" "));
+    Some(ControlCommand::Deny {
+        token: token.to_string(),
+        reason,
+    })
 }
 
 /// Zero tokens list aliases, one token switches by alias, more is usage.
@@ -224,9 +243,10 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        ControlCommand, MODEL_FAILED_REPLY, MODEL_PINNED_REPLY, MODEL_UNAVAILABLE_REPLY,
-        aliases_reply, model_source_label, model_switch_failure_reply, model_switch_reply,
-        new_session_reply, parse, short_session, starts_with_command, unknown_alias_reply,
+        ControlCommand, HELP_REPLY, MODEL_FAILED_REPLY, MODEL_PINNED_REPLY,
+        MODEL_UNAVAILABLE_REPLY, aliases_reply, model_source_label, model_switch_failure_reply,
+        model_switch_reply, new_session_reply, parse, short_session, starts_with_command,
+        unknown_alias_reply,
     };
 
     #[test]
@@ -274,7 +294,8 @@ mod tests {
         assert_eq!(
             parse("/deny a1b2 "),
             Some(ControlCommand::Deny {
-                token: "a1b2".into()
+                token: "a1b2".into(),
+                reason: None,
             })
         );
         assert_eq!(
@@ -285,6 +306,55 @@ mod tests {
         );
         assert_eq!(parse("/approve"), None);
         assert_eq!(parse("/approve a b"), None, "exactly one token");
+    }
+
+    #[test]
+    fn deny_parses_a_token_and_an_optional_joined_reason() {
+        assert_eq!(
+            parse("/deny a1b2"),
+            Some(ControlCommand::Deny {
+                token: "a1b2".into(),
+                reason: None,
+            })
+        );
+        assert_eq!(
+            parse("/deny a1b2 do not delete this directory"),
+            Some(ControlCommand::Deny {
+                token: "a1b2".into(),
+                reason: Some("do not delete this directory".into()),
+            })
+        );
+        assert_eq!(
+            parse("/deny a1b2 one two"),
+            Some(ControlCommand::Deny {
+                token: "a1b2".into(),
+                reason: Some("one two".into()),
+            })
+        );
+        assert_eq!(
+            parse("/deny   a1b2   "),
+            Some(ControlCommand::Deny {
+                token: "a1b2".into(),
+                reason: None,
+            })
+        );
+        assert_eq!(parse("/deny"), None);
+    }
+
+    #[test]
+    fn approve_and_always_still_need_exactly_one_token() {
+        assert_eq!(parse("/approve a1b2 extra"), None);
+        assert_eq!(parse("/always a1b2 extra"), None);
+        assert_eq!(parse("/approve"), None);
+        assert!(starts_with_command("/deny x y"));
+    }
+
+    #[test]
+    fn help_documents_the_deny_reason_form() {
+        assert!(
+            HELP_REPLY.contains("/deny <token> [reason]"),
+            "{HELP_REPLY}"
+        );
     }
 
     #[test]

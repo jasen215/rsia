@@ -146,6 +146,8 @@ async fn begin_pending(
         broker
             .request(request, clock.as_ref(), abort.as_ref())
             .await
+            .into_parts()
+            .0
     });
     let approval_id = timeout(Duration::from_secs(5), async {
         loop {

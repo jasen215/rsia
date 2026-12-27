@@ -3,13 +3,13 @@
 
 mod support;
 
-use rsia_core::tools::policy::approval_key;
+use rsia_core::tools::policy::{ApprovalKey, approval_key};
 use rsia_core::tools::shell::ExecutionBackend;
 use rsia_extension::ToolId;
-use rsia_protocol::ApprovalPolicy;
+use rsia_protocol::{AgentId, ApprovalPolicy, SessionId, TurnId};
 use serde_json::json;
 
-use support::policy::{policy, turn_context};
+use support::policy::{fixture, policy, register_followup, turn_context};
 
 #[test]
 fn an_approval_for_one_backend_does_not_unlock_another() {
@@ -45,25 +45,29 @@ fn a_changed_cwd_invalidates_a_remembered_approval() {
     );
 }
 
-#[test]
-fn an_answer_after_the_turn_ends_is_kept_for_one_handoff() {
-    use rsia_core::tools::policy::approval::{ApprovalOutcome, Responder};
-    use rsia_protocol::ApprovalDecision;
-    use support::policy::{fixture, pending_request};
-
+/// A broker with the session, agent, and approval key for one handoff.
+fn handoff_fixture() -> (
+    rsia_core::tools::policy::ApprovalBroker,
+    SessionId,
+    AgentId,
+    ApprovalKey,
+) {
     let (broker, _sender, session, agent) = fixture();
     let ctx = turn_context();
     let policy = policy(ApprovalPolicy::Ask, Vec::new());
     let tool = ToolId::new("shell.exec").expect("tool id");
     let args = json!({"argv": ["true"]});
     let key = approval_key(&ctx, &policy, &tool, &args);
-    let mut request = pending_request(session, agent.clone());
-    request.history.key = Some(key);
-    let approval_id = request.approval_id;
-    let turn_id = request.turn_id;
-    broker.register(request).expect("a pending approval");
+    (broker, session, agent, key)
+}
 
-    broker.end_turn(turn_id);
+#[test]
+fn an_answer_after_the_turn_ends_is_kept_for_one_handoff() {
+    use rsia_core::tools::policy::approval::{ApprovalOutcome, Responder};
+    use rsia_protocol::ApprovalDecision;
+
+    let (broker, session, agent, key) = handoff_fixture();
+    let approval_id = register_followup(&broker, session, agent.clone(), key, TurnId::new());
     broker
         .respond(
             Responder {
@@ -77,8 +81,39 @@ fn an_answer_after_the_turn_ends_is_kept_for_one_handoff() {
         .expect("the answer is accepted");
     assert!(matches!(
         broker.take_followup(session, key),
-        Some(ApprovalOutcome::Allowed { .. })
+        Some(resolution) if matches!(resolution.outcome(), ApprovalOutcome::Allowed { .. })
     ));
+    assert!(
+        broker.take_followup(session, key).is_none(),
+        "a handoff is consumed once"
+    );
+}
+
+#[test]
+fn a_deny_with_a_reason_after_the_turn_ends_keeps_its_reason() {
+    use rsia_core::tools::policy::ApprovalDenyReason;
+    use rsia_core::tools::policy::approval::{ApprovalOutcome, Responder};
+
+    let (broker, session, agent, key) = handoff_fixture();
+    let approval_id = register_followup(&broker, session, agent.clone(), key, TurnId::new());
+    broker
+        .respond_deny_with_reason(
+            Responder {
+                session_id: session,
+                agent_id: agent,
+            },
+            approval_id,
+            Some("do not delete dist".to_owned()),
+        )
+        .expect("the answer is accepted");
+    let resolution = broker
+        .take_followup(session, key)
+        .expect("the handoff is kept");
+    assert_eq!(
+        resolution.outcome(),
+        &ApprovalOutcome::Denied(ApprovalDenyReason::Denied)
+    );
+    assert_eq!(resolution.user_reason(), Some("do not delete dist"));
     assert!(
         broker.take_followup(session, key).is_none(),
         "a handoff is consumed once"

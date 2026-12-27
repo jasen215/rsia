@@ -185,12 +185,22 @@ fn a_non_rememberable_tool_requirement_wins_the_combination() {
 fn three_denials_then_the_fourth_message_carries_the_breaker() {
     let breaker = DenialBreaker::new();
     let session = SessionId::new();
-    assert!(!denial_message(breaker.record_denied(session).streak).contains("report the blocker"));
-    assert!(!denial_message(breaker.record_denied(session).streak).contains("report the blocker"));
-    assert!(!denial_message(breaker.record_denied(session).streak).contains("report the blocker"));
-    assert!(denial_message(breaker.record_denied(session).streak).contains("report the blocker"));
+    assert!(
+        !denial_message(breaker.record_denied(session).streak, None).contains("report the blocker")
+    );
+    assert!(
+        !denial_message(breaker.record_denied(session).streak, None).contains("report the blocker")
+    );
+    assert!(
+        !denial_message(breaker.record_denied(session).streak, None).contains("report the blocker")
+    );
+    assert!(
+        denial_message(breaker.record_denied(session).streak, None).contains("report the blocker")
+    );
     breaker.record_allowed(session);
-    assert!(!denial_message(breaker.record_denied(session).streak).contains("report the blocker"));
+    assert!(
+        !denial_message(breaker.record_denied(session).streak, None).contains("report the blocker")
+    );
 }
 
 #[test]

@@ -37,6 +37,25 @@ use rsia_storage::{DataPaths, Overrides, Platform, PlatformEnv, resolve_with};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+/// The fixed timestamp of [`FrozenPolicyClock`].
+const FROZEN_CLOCK_MILLIS: i64 = 1_793_232_000_000;
+
+/// A policy clock frozen at [`FROZEN_CLOCK_MILLIS`] whose sleep never resolves.
+pub struct FrozenPolicyClock;
+
+impl rsia_core::tools::policy::PolicyClock for FrozenPolicyClock {
+    fn now(&self) -> rsia_protocol::Timestamp {
+        rsia_protocol::Timestamp::from_millis(FROZEN_CLOCK_MILLIS)
+    }
+
+    fn sleep_until(
+        &self,
+        _deadline: rsia_protocol::Timestamp,
+    ) -> rsia_extension::SeamFuture<'_, ()> {
+        Box::pin(std::future::pending::<()>())
+    }
+}
+
 /// The longest wait for any daemon output before the fixture fails.
 ///
 /// One constant backs the ready line and every response read.

@@ -18,9 +18,9 @@ use rsia_core::context::turn_context::{
 };
 use rsia_core::domain::SessionBinding;
 use rsia_core::tools::policy::{
-    ApprovalBroker, ApprovalGrant, ApprovalHistoryFacts, ApprovalNotice, ApprovalRequest,
-    ApprovalRoute, ApprovalRouter, ApprovalSender, DispatchBudget, Responder, RouteError,
-    ToolPolicy,
+    ApprovalBroker, ApprovalGrant, ApprovalHistoryFacts, ApprovalKey, ApprovalNotice,
+    ApprovalRequest, ApprovalRoute, ApprovalRouter, ApprovalSender, DispatchBudget, Responder,
+    RouteError, ToolPolicy,
 };
 use rsia_extension::{
     Capability, InstructionFile, InstructionScope, InstructionSnapshot, SkillEntry, SkillScope,
@@ -211,6 +211,16 @@ pub fn policy_at(root: SessionId, hash: BlobRef, approval_policy: ApprovalPolicy
     )
 }
 
+/// One queued synchronous answer for [`RecordingSender`].
+enum QueuedAnswer {
+    /// A plain allow or deny with the remember flag.
+    Plain(ApprovalDecision, bool),
+    /// An answer carrying a full grant.
+    Grant(ApprovalDecision, ApprovalGrant),
+    /// A deny carrying a free-text reason.
+    DenyWithReason(String),
+}
+
 /// A recording approval sender that captures every routed payload and can
 /// answer requests synchronously.
 ///
@@ -227,8 +237,7 @@ pub struct RecordingSender {
     fail: Mutex<Option<RouteError>>,
     broker: Mutex<Option<Weak<ApprovalBroker>>>,
     responder: Mutex<Option<Responder>>,
-    answers: Mutex<VecDeque<(ApprovalDecision, bool)>>,
-    grants: Mutex<VecDeque<(ApprovalDecision, ApprovalGrant)>>,
+    answers: Mutex<VecDeque<QueuedAnswer>>,
 }
 
 impl RecordingSender {
@@ -251,12 +260,26 @@ impl RecordingSender {
 
     /// Queues an answer consumed synchronously by the next `send_requested`.
     pub fn answer_next(&self, decision: ApprovalDecision, remember: bool) {
-        self.answers.lock().unwrap().push_back((decision, remember));
+        self.answers
+            .lock()
+            .unwrap()
+            .push_back(QueuedAnswer::Plain(decision, remember));
     }
 
     /// Queues a full grant consumed synchronously by the next request.
     pub fn answer_next_grant(&self, decision: ApprovalDecision, grant: ApprovalGrant) {
-        self.grants.lock().unwrap().push_back((decision, grant));
+        self.answers
+            .lock()
+            .unwrap()
+            .push_back(QueuedAnswer::Grant(decision, grant));
+    }
+
+    /// Queues a deny carrying a free-text reason consumed by the next request.
+    pub fn answer_next_deny_with_reason(&self, reason: &str) {
+        self.answers
+            .lock()
+            .unwrap()
+            .push_back(QueuedAnswer::DenyWithReason(reason.to_owned()));
     }
 
     /// Answers the most recently recorded request; a no-op when none exists or
@@ -272,12 +295,23 @@ impl RecordingSender {
     }
 
     /// Resolves `approval_id` through the wired broker when possible.
-    fn answer(&self, approval_id: Option<ApprovalId>, decision: ApprovalDecision, remember: bool) {
+    fn with_broker(
+        &self,
+        approval_id: Option<ApprovalId>,
+        apply: impl FnOnce(&ApprovalBroker, Responder, ApprovalId),
+    ) {
         let broker = self.broker.lock().unwrap().as_ref().and_then(Weak::upgrade);
         let responder = self.responder.lock().unwrap().clone();
         if let (Some(id), Some(broker), Some(responder)) = (approval_id, broker, responder) {
-            let _ = broker.respond(responder, id, decision, remember);
+            apply(&broker, responder, id);
         }
+    }
+
+    /// Resolves `approval_id` through the wired broker when possible.
+    fn answer(&self, approval_id: Option<ApprovalId>, decision: ApprovalDecision, remember: bool) {
+        self.with_broker(approval_id, |broker, responder, id| {
+            let _ = broker.respond(responder, id, decision, remember);
+        });
     }
 
     /// Resolves `approval_id` through the wired broker with a full grant.
@@ -287,11 +321,16 @@ impl RecordingSender {
         decision: ApprovalDecision,
         grant: ApprovalGrant,
     ) {
-        let broker = self.broker.lock().unwrap().as_ref().and_then(Weak::upgrade);
-        let responder = self.responder.lock().unwrap().clone();
-        if let (Some(id), Some(broker), Some(responder)) = (approval_id, broker, responder) {
+        self.with_broker(approval_id, |broker, responder, id| {
             let _ = broker.respond_grant(responder, id, decision, grant);
-        }
+        });
+    }
+
+    /// Resolves `approval_id` through the wired broker as a reasoned deny.
+    fn answer_deny_with_reason(&self, approval_id: Option<ApprovalId>, reason: String) {
+        self.with_broker(approval_id, |broker, responder, id| {
+            let _ = broker.respond_deny_with_reason(responder, id, Some(reason));
+        });
     }
 }
 
@@ -309,10 +348,18 @@ impl ApprovalSender for RecordingSender {
             .lock()
             .unwrap()
             .push((route.clone(), payload.clone()));
-        if let Some((decision, grant)) = self.grants.lock().unwrap().pop_front() {
-            self.answer_grant(Some(payload.approval_id), decision, grant);
-        } else if let Some((decision, remember)) = self.answers.lock().unwrap().pop_front() {
-            self.answer(Some(payload.approval_id), decision, remember);
+        if let Some(answer) = self.answers.lock().unwrap().pop_front() {
+            match answer {
+                QueuedAnswer::Plain(decision, remember) => {
+                    self.answer(Some(payload.approval_id), decision, remember);
+                }
+                QueuedAnswer::Grant(decision, grant) => {
+                    self.answer_grant(Some(payload.approval_id), decision, grant);
+                }
+                QueuedAnswer::DenyWithReason(reason) => {
+                    self.answer_deny_with_reason(Some(payload.approval_id), reason);
+                }
+            }
         }
         Ok(())
     }
@@ -371,6 +418,24 @@ pub fn pending_request(session: SessionId, agent: AgentId) -> ApprovalRequest {
         cwd: PathBuf::from("/ws"),
         execution: None,
     }
+}
+
+/// Registers a pending request carrying `key`, ends its turn, and leaves it
+/// for a followup answer.
+pub fn register_followup(
+    broker: &ApprovalBroker,
+    session: SessionId,
+    agent: AgentId,
+    key: ApprovalKey,
+    turn_id: TurnId,
+) -> ApprovalId {
+    let mut request = pending_request(session, agent);
+    request.history.key = Some(key);
+    request.turn_id = turn_id;
+    let approval_id = request.approval_id;
+    broker.register(request).expect("a pending approval");
+    broker.end_turn(turn_id);
+    approval_id
 }
 
 /// A ready-to-register approval request for `child`, owned by `root`.
