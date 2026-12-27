@@ -1,8 +1,12 @@
 #![allow(dead_code, unused_imports)]
 use rsia_protocol::methods::views::{
     BridgeStatusView, EnforcementView, HostCapabilityState, HostSshStatusView, McpServerState,
-    McpServerStatusView, NetworkEgressView, NetworkProxyStatusView, SandboxBackendView,
-    SandboxDimensionsView, SandboxPreferenceView, SandboxStatusView, ScratchTmpView,
+    McpServerStatusView, NetworkEgressView, NetworkProxyStatusView, PolicyIntegrityView,
+    PolicyNarrowingReasonView, SandboxBackendView, SandboxDimensionsView, SandboxPreferenceView,
+    SandboxStatusView, ScratchTmpView, SecurityPolicyView,
+};
+use rsia_protocol::security::{
+    EvaluatorVersion, PolicyEpoch, PolicyNarrowingReason, SecuritySnapshot,
 };
 use rsia_protocol::{
     ApprovalPolicy, SandboxMode, SecurityStatusView, SessionPostureView, Timestamp, WorkspaceTrust,
@@ -10,18 +14,7 @@ use rsia_protocol::{
 
 #[test]
 fn the_sandbox_field_is_omitted_when_absent() {
-    let view = SecurityStatusView {
-        execution: None,
-        host_ssh: None,
-        engaged: false,
-        scope: rsia_protocol::EstopScope::Global,
-        since: None,
-        reason: None,
-        sandbox: None,
-        mcp: None,
-        permissions: None,
-        posture: None,
-    };
+    let view = absent_status();
     assert!(!serde_json::to_string(&view).unwrap().contains("sandbox"));
 }
 
@@ -148,18 +141,7 @@ fn an_absent_bridge_is_not_serialized() {
 
 #[test]
 fn the_mcp_field_is_omitted_when_absent_and_serializes_snake_case_when_present() {
-    let absent = SecurityStatusView {
-        execution: None,
-        host_ssh: None,
-        engaged: false,
-        scope: rsia_protocol::EstopScope::Global,
-        since: None,
-        reason: None,
-        sandbox: None,
-        mcp: None,
-        permissions: None,
-        posture: None,
-    };
+    let absent = absent_status();
     assert!(!serde_json::to_string(&absent).unwrap().contains("mcp"));
 
     let present = SecurityStatusView {
@@ -200,18 +182,7 @@ fn a_server_needing_login_serializes_as_auth_required() {
 
 #[test]
 fn posture_is_omitted_when_absent() {
-    let view = SecurityStatusView {
-        execution: None,
-        host_ssh: None,
-        engaged: false,
-        scope: rsia_protocol::EstopScope::Global,
-        since: None,
-        reason: None,
-        sandbox: None,
-        mcp: None,
-        permissions: None,
-        posture: None,
-    };
+    let view = absent_status();
     assert!(!serde_json::to_string(&view).unwrap().contains("posture"));
 }
 
@@ -227,6 +198,10 @@ fn posture_roundtrips_the_frozen_values() {
         sandbox: None,
         mcp: None,
         permissions: None,
+        policy: None,
+        policy_epoch: None,
+        evaluator_version: None,
+        policy_integrity: None,
         posture: Some(SessionPostureView {
             execution: None,
             profile: "workspace-write".into(),
@@ -257,6 +232,10 @@ fn posture_reports_the_frozen_trust_and_old_payloads_default_untrusted() {
         sandbox: None,
         mcp: None,
         permissions: None,
+        policy: None,
+        policy_epoch: None,
+        evaluator_version: None,
+        policy_integrity: None,
         posture: Some(SessionPostureView {
             execution: None,
             profile: "read-only".into(),
@@ -296,6 +275,10 @@ fn posture_omits_workspace_write_authorization_fields() {
         sandbox: None,
         mcp: None,
         permissions: None,
+        policy: None,
+        policy_epoch: None,
+        evaluator_version: None,
+        policy_integrity: None,
         posture: Some(SessionPostureView {
             execution: None,
             profile: "workspace-write".into(),
@@ -337,18 +320,7 @@ fn unknown_workspace_write_authorization_fields_are_ignored() {
 
 #[test]
 fn host_ssh_is_omitted_when_absent_and_uses_snake_case_when_present() {
-    let absent = SecurityStatusView {
-        execution: None,
-        host_ssh: None,
-        engaged: false,
-        scope: rsia_protocol::EstopScope::Global,
-        since: None,
-        reason: None,
-        sandbox: None,
-        mcp: None,
-        permissions: None,
-        posture: None,
-    };
+    let absent = absent_status();
     let json = serde_json::to_value(&absent).unwrap();
     assert!(json.get("host_ssh").is_none(), "{json}");
 
@@ -369,4 +341,206 @@ fn host_ssh_is_omitted_when_absent_and_uses_snake_case_when_present() {
 
     let round: SecurityStatusView = serde_json::from_value(json).unwrap();
     assert_eq!(round, present);
+}
+
+fn absent_status() -> SecurityStatusView {
+    SecurityStatusView {
+        execution: None,
+        host_ssh: None,
+        engaged: false,
+        scope: rsia_protocol::EstopScope::Global,
+        since: None,
+        reason: None,
+        sandbox: None,
+        mcp: None,
+        permissions: None,
+        policy: None,
+        policy_epoch: None,
+        evaluator_version: None,
+        policy_integrity: None,
+        posture: None,
+    }
+}
+
+fn projected_snapshot() -> SecuritySnapshot {
+    serde_json::from_str(include_str!("contract/security/security_snapshot.json"))
+        .expect("the 315.1 snapshot golden is a valid snapshot")
+}
+
+fn projected_status() -> SecurityStatusView {
+    let mut view = absent_status();
+    view.policy = Some(SecurityPolicyView {
+        snapshot: projected_snapshot(),
+        narrowed_reasons: vec![
+            PolicyNarrowingReasonView::Ceiling,
+            PolicyNarrowingReasonView::Origin,
+            PolicyNarrowingReasonView::Trust,
+            PolicyNarrowingReasonView::PresetOrRule,
+            PolicyNarrowingReasonView::ReadScopeFallback,
+        ],
+    });
+    view.policy_epoch = Some(PolicyEpoch(3));
+    view.evaluator_version = Some(EvaluatorVersion(1));
+    view.policy_integrity = Some(PolicyIntegrityView::Match);
+    view
+}
+
+#[test]
+fn omitting_the_projection_keeps_the_frozen_old_payload_bytes() {
+    let golden = include_str!("contract/methods/security.status/ok.json").trim();
+    assert_eq!(serde_json::to_string(&absent_status()).unwrap(), golden);
+}
+
+#[test]
+fn an_old_status_payload_without_projection_still_deserializes() {
+    let view: SecurityStatusView =
+        serde_json::from_value(serde_json::json!({"engaged": false, "scope": "global"})).unwrap();
+    assert_eq!(view.policy, None);
+    assert_eq!(view.policy_epoch, None);
+    assert_eq!(view.evaluator_version, None);
+    assert_eq!(view.policy_integrity, None);
+}
+
+#[test]
+fn projection_fields_roundtrip_the_frozen_names() {
+    let view = projected_status();
+    let json = serde_json::to_value(&view).unwrap();
+    assert_eq!(json["policy"]["narrowed_reasons"][0], "ceiling");
+    assert_eq!(json["policy"]["narrowed_reasons"][1], "origin");
+    assert_eq!(json["policy"]["narrowed_reasons"][2], "trust");
+    assert_eq!(json["policy"]["narrowed_reasons"][3], "preset_or_rule");
+    assert_eq!(json["policy"]["narrowed_reasons"][4], "read_scope_fallback");
+    assert_eq!(json["policy_integrity"], "match");
+    assert_eq!(json["policy_epoch"], 3);
+    assert_eq!(json["evaluator_version"], 1);
+    let round: SecurityStatusView = serde_json::from_value(json).unwrap();
+    assert_eq!(round, view);
+}
+
+#[test]
+fn an_unknown_narrowing_reason_stays_unknown_without_rejecting_the_payload() {
+    let mut json = serde_json::to_value(projected_status()).unwrap();
+    json["policy"]["narrowed_reasons"] = serde_json::json!(["ceiling", "future_reason", "trust"]);
+    let view: SecurityStatusView = serde_json::from_value(json).unwrap();
+    let policy = view.policy.expect("policy survives an unknown reason");
+    assert_eq!(
+        policy.narrowed_reasons,
+        vec![
+            PolicyNarrowingReasonView::Ceiling,
+            PolicyNarrowingReasonView::Unknown,
+            PolicyNarrowingReasonView::Trust,
+        ]
+    );
+    assert_eq!(policy.snapshot, projected_snapshot());
+}
+
+#[test]
+fn an_unknown_integrity_value_stays_unknown() {
+    let cases = [
+        ("match", PolicyIntegrityView::Match),
+        ("mismatch", PolicyIntegrityView::Mismatch),
+        ("new", PolicyIntegrityView::New),
+        ("future_integrity", PolicyIntegrityView::Unknown),
+    ];
+    for (raw, expected) in cases {
+        let mut json = serde_json::to_value(projected_status()).unwrap();
+        json["policy_integrity"] = serde_json::json!(raw);
+        let view: SecurityStatusView = serde_json::from_value(json).unwrap();
+        assert_eq!(view.policy_integrity, Some(expected), "{raw}");
+    }
+    let mut json = serde_json::to_value(projected_status()).unwrap();
+    json["policy_integrity"] = serde_json::Value::Null;
+    let view: SecurityStatusView = serde_json::from_value(json).unwrap();
+    assert_eq!(view.policy_integrity, None);
+    let mut json = serde_json::to_value(projected_status()).unwrap();
+    json.as_object_mut().unwrap().remove("policy_integrity");
+    let view: SecurityStatusView = serde_json::from_value(json).unwrap();
+    assert_eq!(view.policy_integrity, None);
+}
+
+#[test]
+fn the_projection_golden_is_byte_stable_and_round_trips() {
+    let golden = include_str!("contract/methods/security.status/ok-projection.json");
+    let wire = format!("{}\n", serde_json::to_string(&projected_status()).unwrap());
+    assert_eq!(wire, golden);
+    let round: SecurityStatusView = serde_json::from_str(golden).unwrap();
+    assert_eq!(round, projected_status());
+}
+
+#[test]
+fn policy_view_carries_only_the_snapshot_and_narrowed_reasons() {
+    let json = serde_json::to_value(projected_status()).unwrap();
+    let keys: std::collections::BTreeSet<&str> = json["policy"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        std::collections::BTreeSet::from(["snapshot", "narrowed_reasons"])
+    );
+    assert!(json.get("surfaces").is_none());
+}
+
+#[test]
+fn the_reason_view_maps_each_contract_variant_one_to_one() {
+    let cases = [
+        (
+            PolicyNarrowingReason::Ceiling,
+            PolicyNarrowingReasonView::Ceiling,
+        ),
+        (
+            PolicyNarrowingReason::Origin,
+            PolicyNarrowingReasonView::Origin,
+        ),
+        (
+            PolicyNarrowingReason::Trust,
+            PolicyNarrowingReasonView::Trust,
+        ),
+        (
+            PolicyNarrowingReason::PresetOrRule,
+            PolicyNarrowingReasonView::PresetOrRule,
+        ),
+        (
+            PolicyNarrowingReason::ReadScopeFallback,
+            PolicyNarrowingReasonView::ReadScopeFallback,
+        ),
+    ];
+    for (contract, view) in cases {
+        assert_eq!(PolicyNarrowingReasonView::from(contract), view);
+    }
+    let ordered: Vec<PolicyNarrowingReasonView> = [
+        PolicyNarrowingReason::Ceiling,
+        PolicyNarrowingReason::Origin,
+        PolicyNarrowingReason::Trust,
+        PolicyNarrowingReason::PresetOrRule,
+        PolicyNarrowingReason::ReadScopeFallback,
+    ]
+    .into_iter()
+    .map(PolicyNarrowingReasonView::from)
+    .collect();
+    assert_eq!(
+        ordered,
+        vec![
+            PolicyNarrowingReasonView::Ceiling,
+            PolicyNarrowingReasonView::Origin,
+            PolicyNarrowingReasonView::Trust,
+            PolicyNarrowingReasonView::PresetOrRule,
+            PolicyNarrowingReasonView::ReadScopeFallback,
+        ]
+    );
+}
+
+#[test]
+fn a_new_payload_still_deserializes_into_an_older_client_shape() {
+    #[derive(serde::Deserialize)]
+    struct OldStatus {
+        engaged: bool,
+        scope: rsia_protocol::EstopScope,
+    }
+    let json = serde_json::to_value(projected_status()).unwrap();
+    let old: OldStatus = serde_json::from_value(json).unwrap();
+    assert!(!old.engaged);
+    assert_eq!(old.scope, rsia_protocol::EstopScope::Global);
 }

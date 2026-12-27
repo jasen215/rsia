@@ -41,12 +41,12 @@ fn doctor_daemon_with(
     egress: Option<&str>,
     enforcement: &str,
 ) -> RunningDaemon {
-    doctor_daemon_full(mcp, egress, enforcement, &[])
+    doctor_daemon_full(mcp, egress, enforcement, &[], None)
 }
 
 /// A daemon whose `daemon.health` reports these workspaces as over budget.
 fn doctor_daemon_with_over_budget(over: &[&str]) -> RunningDaemon {
-    doctor_daemon_full(None, None, "full", over)
+    doctor_daemon_full(None, None, "full", over, None)
 }
 
 fn doctor_daemon_full(
@@ -54,6 +54,7 @@ fn doctor_daemon_full(
     egress: Option<&str>,
     enforcement: &str,
     over_budget: &[&str],
+    projection: Option<Value>,
 ) -> RunningDaemon {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -90,6 +91,13 @@ fn doctor_daemon_full(
     if let Some(mcp) = mcp {
         payload["mcp"] = mcp;
     }
+    if let (Some(extra), Some(target)) = (projection, payload.as_object_mut())
+        && let Some(extra) = extra.as_object()
+    {
+        for (key, value) in extra {
+            target.insert(key.clone(), value.clone());
+        }
+    }
     script.on("security.status", move |_, _| Reply::Value(payload.clone()));
     // The scheduler is absent from this fake daemon. Answer at once instead of
     // leaving `cron.status` unscripted, so the check reports its unavailable
@@ -105,6 +113,12 @@ fn doctor_daemon_full(
 /// A daemon whose sandbox is only `partial`, reporting `egress`.
 fn doctor_daemon_with_egress(egress: &str, enforcement: &str) -> RunningDaemon {
     doctor_daemon_with(None, Some(egress), enforcement)
+}
+
+/// A daemon whose `security.status` carries the given projection fields on top
+/// of a `full` sandbox (spec 315.5).
+fn doctor_daemon_with_projection(projection: Value) -> RunningDaemon {
+    doctor_daemon_full(None, None, "full", &[], Some(projection))
 }
 
 /// A daemon that answers `credential.status` with `entries`.
@@ -1707,6 +1721,10 @@ security_profile = \"read-only\"
         detail.contains("sandbox=unknown egress=unknown"),
         "{detail}"
     );
+    assert!(
+        detail.contains("epoch=unavailable evaluator=unavailable integrity=unavailable"),
+        "{detail}"
+    );
 }
 
 #[tokio::test]
@@ -1721,4 +1739,63 @@ async fn the_security_row_is_in_the_json_report() {
         "{json}"
     );
     assert!(detail.contains("approval=ask"), "{json}");
+}
+
+#[tokio::test]
+async fn doctor_reports_projection_tokens_from_a_new_daemon() {
+    let daemon = doctor_daemon_with_projection(json!({
+        "policy_epoch": 3,
+        "evaluator_version": 1,
+        "policy_integrity": "match"
+    }));
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "security");
+    assert_eq!(check["status"], "ok", "{json}");
+    let detail = check["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("epoch=3 evaluator=1 integrity=match"),
+        "{detail}"
+    );
+    assert_eq!(json_check(&json, "sandbox")["status"], "ok", "{json}");
+}
+
+#[tokio::test]
+async fn doctor_reports_unavailable_projection_tokens_for_an_old_daemon() {
+    let daemon = doctor_daemon(None);
+    let json = run_doctor_json(&daemon).await;
+    let check = json_check(&json, "security");
+    assert_eq!(check["status"], "ok", "{json}");
+    let detail = check["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("epoch=unavailable evaluator=unavailable integrity=unavailable"),
+        "{detail}"
+    );
+}
+
+#[tokio::test]
+async fn doctor_keeps_existing_statuses_and_exit_code_when_projection_is_absent() {
+    let daemon = doctor_daemon(None);
+    let root = daemon.root();
+    let output = run_binary(&["doctor", "--json", "--root", root.to_str().unwrap()]).await;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let security = json_check(&json, "security");
+    assert_eq!(security["status"], "ok", "{json}");
+    let security_detail = security["detail"].as_str().unwrap();
+    assert!(
+        security_detail.starts_with(
+            "profile=workspace-write max=workspace-write approval=ask sandbox=bubblewrap egress=unknown credentials="
+        ),
+        "{security_detail}"
+    );
+    let sandbox = json_check(&json, "sandbox");
+    assert_eq!(sandbox["status"], "ok", "{json}");
+    let sandbox_detail = sandbox["detail"].as_str().unwrap();
+    assert!(sandbox_detail.starts_with("full (bubblewrap); shell only"));
+    let _ = daemon;
 }

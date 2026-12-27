@@ -116,6 +116,10 @@ pub struct DaemonShared {
     pub channel: Option<Arc<crate::channel::service::ChannelService>>,
     /// The cron runtime, absent when the process has no registry.
     pub cron: Option<Arc<crate::CronService>>,
+    /// The 315.3 security publication: one process-wide epoch, grant
+    /// snapshot, and per-subject publish records (315.5 D1). Starts empty at
+    /// epoch 0; 317.x publishes into this instance.
+    pub security_publication: Arc<rsia_core::security::SecurityPublication>,
 }
 
 /// Build the process state unit tests read, with no provider configured.
@@ -232,6 +236,7 @@ pub(crate) fn test_shared_with_hub(
         mcp,
         channel: None,
         cron: None,
+        security_publication: Arc::new(rsia_core::security::SecurityPublication::new()),
     }
 }
 

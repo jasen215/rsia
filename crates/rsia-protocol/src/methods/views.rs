@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::security::{EvaluatorVersion, PolicyEpoch, PolicyNarrowingReason, SecuritySnapshot};
 use crate::{
     AgentId, AttachmentId, AuditId, BlobRef, MessageId, PresetId, SandboxMode, SessionId,
     Timestamp, TurnId, WorkspaceId,
@@ -509,6 +510,71 @@ pub struct SecurityStatusView {
     /// query named a session that has frozen a turn (spec 240.1 §3.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posture: Option<SessionPostureView>,
+    /// Session-level policy projection; omitted until 315.3 has published a
+    /// policy for the subject (spec 315.5 §3.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<SecurityPolicyView>,
+    /// The daemon publication epoch, the single top-level authority; `0`
+    /// means no policy has been published yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_epoch: Option<PolicyEpoch>,
+    /// The daemon's current evaluator version, the single top-level authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluator_version: Option<EvaluatorVersion>,
+    /// Policy store integrity for display; the verdict itself is 315.4's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_integrity: Option<PolicyIntegrityView>,
+}
+
+/// The session-level policy projection (spec 315.5 §3.1). It reuses 315.1's
+/// `SecuritySnapshot` only: `SecuritySnapshotView` is not used on the wire
+/// because its `narrowed_reasons` rejects unknown values as a whole payload
+/// and its `surface_reports` would duplicate a top-level list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityPolicyView {
+    pub snapshot: SecuritySnapshot,
+    pub narrowed_reasons: Vec<PolicyNarrowingReasonView>,
+}
+
+/// A narrowing reason as read from the wire. An unknown value is kept as
+/// `Unknown` and fails closed so a newly added reason does not break an older
+/// client's deserialization. Writes never produce `Unknown`: 315.2's compiler
+/// and 315.3's publication check still use the 315.1 contract enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyNarrowingReasonView {
+    Ceiling,
+    Origin,
+    Trust,
+    PresetOrRule,
+    ReadScopeFallback,
+    /// A reason this client does not know; keeps the projection readable and fails closed.
+    #[serde(other)]
+    Unknown,
+}
+
+impl From<PolicyNarrowingReason> for PolicyNarrowingReasonView {
+    fn from(reason: PolicyNarrowingReason) -> Self {
+        match reason {
+            PolicyNarrowingReason::Ceiling => Self::Ceiling,
+            PolicyNarrowingReason::Origin => Self::Origin,
+            PolicyNarrowingReason::Trust => Self::Trust,
+            PolicyNarrowingReason::PresetOrRule => Self::PresetOrRule,
+            PolicyNarrowingReason::ReadScopeFallback => Self::ReadScopeFallback,
+        }
+    }
+}
+
+/// The policy store integrity verdict for display (spec 315.5 §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyIntegrityView {
+    Match,
+    Mismatch,
+    New,
+    /// A value this client does not know; keeps the status readable and fails closed.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Which execution backend serves a connection (spec 268 §8).

@@ -132,6 +132,7 @@ impl Env {
             mcp: rsia_daemon::McpHost::inactive(Arc::clone(&log)),
             channel: None,
             cron: None,
+            security_publication: Arc::new(rsia_core::security::SecurityPublication::new()),
         });
         Self {
             workspace: temp_root(),
