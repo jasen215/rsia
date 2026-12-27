@@ -39,6 +39,7 @@ pub mod memory;
 mod model_display;
 pub mod model_limits;
 pub mod permissions;
+pub mod permissions_suggest;
 pub mod power;
 pub mod provider;
 pub mod provider_test;
@@ -116,6 +117,7 @@ pub use memory::{MemoryLoadError, MemoryStore, MemoryTool};
 pub use permissions::{
     PermError, PermissionService, SESSION_GRANT_LIMIT, SessionGrantLimit, TurnPermissionEvaluator,
 };
+pub use permissions_suggest::RulesSuggestHandler;
 pub use provider::DaemonDiagnostics;
 pub use provider_test::{ProviderTestHandler, TestCache};
 pub use publication::handlers::{ConfigApplyHandler, ConfigGetHandler, ConfigStatusHandler};

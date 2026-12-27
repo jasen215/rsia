@@ -149,7 +149,7 @@ fn static_choices_filter_by_case_insensitive_prefix() {
     );
     assert_eq!(
         rsia_command::argument_completions("/permissions ", 13),
-        ["list", "add", "revoke"]
+        ["list", "add", "revoke", "suggest"]
     );
     assert_eq!(
         rsia_command::argument_completions("/permissions re", 15),

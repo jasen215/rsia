@@ -272,7 +272,10 @@ fn permissions_help_names_the_cli_command() {
     let text = help(&["permissions", "--help"]);
     assert!(text.contains("Usage: rsia permissions"), "{text}");
     assert!(
-        text.contains("list") && text.contains("add") && text.contains("revoke"),
+        text.contains("list")
+            && text.contains("add")
+            && text.contains("revoke")
+            && text.contains("suggest"),
         "{text}"
     );
 }
@@ -305,6 +308,7 @@ fn permissions_help_matches_the_parser_grammar() {
         ),
         ("list", &["--scope", "--session"][..]),
         ("revoke", &["--all", "--scope", "--session"][..]),
+        ("suggest", &["--days", "--min-count", "--limit"][..]),
     ] {
         let text = help(&["permissions", subcommand, "--help"]);
         for flag in flags {

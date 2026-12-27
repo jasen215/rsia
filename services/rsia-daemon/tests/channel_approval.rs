@@ -1945,18 +1945,153 @@ async fn always_writes_a_project_rule() {
             SessionEvent::Approval {
                 approval_id,
                 status,
+                suggestions,
                 ..
-            } => Some((approval_id, status)),
+            } => Some((approval_id, status, suggestions)),
             _ => None,
         })
         .collect();
     assert_eq!(approvals.len(), 1, "{approvals:?}");
     assert_eq!(approvals[0].1, ApprovalStatus::Approved);
+    assert_eq!(
+        approvals[0].2,
+        vec![PermissionMatcherView::CommandPrefix {
+            argv: vec!["ls".to_owned()]
+        }]
+    );
     assert!(
         log.contains(&format!("approval={}", approvals[0].0)),
         "{log}"
     );
     assert!(log.contains("key=-"), "{log}");
+    assert!(
+        harness
+            .fixture
+            .runtime
+            .approvals
+            .broker()
+            .pending_meta(
+                rsia_core::tools::policy::Responder {
+                    session_id: session,
+                    agent_id: harness.fixture.agent.clone(),
+                },
+                approvals[0].0,
+            )
+            .is_none(),
+        "the answer drains the pending record"
+    );
+}
+
+#[tokio::test]
+async fn a_channel_approve_carries_suggestions_and_a_deny_carries_none() {
+    let harness = IngressHarness::new(vec![text_turn()]);
+    harness.bind("pa", "alice");
+    let session = accepted(
+        harness
+            .ingest(harness.text_event("pa", "alice", "hello", "evt-channel-suggest"))
+            .await,
+    );
+    let meta = ApprovalRequestMeta {
+        rememberable: true,
+        rule_resolvable: true,
+        session_rememberable: true,
+        suggestions: vec![ApprovalSuggestion {
+            scope: CoreScope::Project,
+            matcher: PermissionMatcher::CommandPrefix {
+                argv: vec!["ls".to_string()],
+            },
+            summary: "always allow ls (this project)".to_string(),
+        }],
+    };
+    let (approval_id, handle) = begin(
+        &harness,
+        session,
+        direct_route("alice"),
+        meta.clone(),
+        FrozenClock,
+    )
+    .await;
+    let token = last_prompt_token(&harness);
+    answer(
+        &harness,
+        &format!("/approve {token}"),
+        "evt-channel-suggest-1",
+    )
+    .await;
+    let outcome = handle.await.expect("the waiter did not panic");
+    assert!(matches!(outcome.outcome(), ApprovalOutcome::Allowed { .. }));
+    let events: Vec<_> = harness
+        .fixture
+        .store
+        .read_from(session, 0, 4096)
+        .expect("the session log")
+        .into_iter()
+        .filter_map(|event| match event.event {
+            SessionEvent::Approval {
+                approval_id,
+                status,
+                suggestions,
+                ..
+            } => Some((approval_id, status, suggestions)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].0, approval_id);
+    assert_eq!(events[0].1, ApprovalStatus::Approved);
+    assert_eq!(
+        events[0].2,
+        vec![PermissionMatcherView::CommandPrefix {
+            argv: vec!["ls".to_owned()]
+        }]
+    );
+    assert!(
+        harness
+            .fixture
+            .runtime
+            .approvals
+            .broker()
+            .pending_meta(
+                rsia_core::tools::policy::Responder {
+                    session_id: session,
+                    agent_id: harness.fixture.agent.clone(),
+                },
+                approval_id,
+            )
+            .is_none(),
+        "no second pending_meta lookup is needed after the answer"
+    );
+
+    let second = accepted(
+        harness
+            .ingest(harness.text_event("pa", "alice", "hello again", "evt-channel-deny"))
+            .await,
+    );
+    let (deny_id, handle) = begin(&harness, second, direct_route("alice"), meta, FrozenClock).await;
+    let token = last_prompt_token(&harness);
+    answer(&harness, &format!("/deny {token}"), "evt-channel-deny-1").await;
+    let outcome = handle.await.expect("the waiter did not panic");
+    assert!(matches!(outcome.outcome(), ApprovalOutcome::Denied(_)));
+    let events: Vec<_> = harness
+        .fixture
+        .store
+        .read_from(second, 0, 4096)
+        .expect("the session log")
+        .into_iter()
+        .filter_map(|event| match event.event {
+            SessionEvent::Approval {
+                approval_id,
+                status,
+                suggestions,
+                ..
+            } => Some((approval_id, status, suggestions)),
+            _ => None,
+        })
+        .collect();
+    let denied = events.last().expect("the deny event");
+    assert_eq!(denied.0, deny_id);
+    assert_eq!(denied.1, ApprovalStatus::Denied);
+    assert!(denied.2.is_empty(), "{events:?}");
 }
 
 #[tokio::test]

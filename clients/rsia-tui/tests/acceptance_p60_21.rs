@@ -49,7 +49,7 @@ async fn copy_lists_its_choices_and_tab_accepts_one() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn permissions_lists_its_three_subcommands() {
+async fn permissions_lists_its_four_subcommands() {
     let mut harness = started().await;
     harness.type_text("/permissions ").await;
     harness
@@ -58,6 +58,7 @@ async fn permissions_lists_its_three_subcommands() {
                 frame.text.contains("› list")
                     && frame.text.contains("  add")
                     && frame.text.contains("  revoke")
+                    && frame.text.contains("  suggest")
             })
         })
         .await;

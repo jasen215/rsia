@@ -147,7 +147,7 @@ fn ac1_usage_is_exact() {
             "/status",
             "/model [alias]",
             "/config",
-            "/permissions list|add|revoke ...",
+            "/permissions list|add|revoke|suggest ...",
             "/quit",
             "/copy [message|code]",
             "/attach <path>",
@@ -184,7 +184,7 @@ fn argument_choices_match_the_hint_and_the_two_enumerations() {
     }
     assert_eq!(
         find("permissions").unwrap().argument_choices,
-        ["list", "add", "revoke"]
+        ["list", "add", "revoke", "suggest"]
     );
     assert_eq!(find("copy").unwrap().argument_choices, ["message", "code"]);
     assert_eq!(

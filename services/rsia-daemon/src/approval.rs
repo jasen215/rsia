@@ -20,10 +20,10 @@ use rsia_core::tools::policy::{
 use rsia_protocol::{
     Ack, ApprovalDecidedPayload, ApprovalDecision, ApprovalGrantScope, ApprovalId, ApprovalKind,
     ApprovalRequestedPayload, ApprovalRespondParams, ApprovalStatus, Capability, ChannelId,
-    DomainError, ErrorCode, ErrorObject, EventId, NotificationEnvelope, PeerId,
-    PermissionMatcherView, PermissionRuleView, PermissionScope as WireScope, ProtocolVersion,
-    RootMode, RuleFileErrorView, RulesAddParams, RulesListParams, RulesListResult,
-    RulesRevokeParams, RulesRevokeResult, SessionEvent, SessionGrantView, SessionId, WorkspaceId,
+    DomainError, ErrorCode, ErrorObject, EventId, NotificationEnvelope, PeerId, PermissionRuleView,
+    PermissionScope as WireScope, ProtocolVersion, RootMode, RuleFileErrorView, RulesAddParams,
+    RulesListParams, RulesListResult, RulesRevokeParams, RulesRevokeResult, SessionEvent,
+    SessionGrantView, SessionId, WorkspaceId,
 };
 use serde_json::Value;
 
@@ -559,6 +559,7 @@ impl Handler for ApprovalRespondHandler {
                             &history,
                             ApprovalStatus::Denied,
                             Some("denied"),
+                            &meta,
                         );
                         Ok(())
                     }
@@ -738,7 +739,7 @@ impl ApprovalRespondHandler {
                     &render_one_shot(&one_shot),
                     scope_name(scope),
                 );
-                self.record_decision(approval_id, history, ApprovalStatus::Approved, None);
+                self.record_decision(approval_id, history, ApprovalStatus::Approved, None, meta);
                 Ok(())
             }
             Err(error) => {
@@ -787,7 +788,13 @@ impl ApprovalRespondHandler {
                         "-",
                         scope_name(scope),
                     );
-                    self.record_decision(approval_id, history, ApprovalStatus::Approved, None);
+                    self.record_decision(
+                        approval_id,
+                        history,
+                        ApprovalStatus::Approved,
+                        None,
+                        meta,
+                    );
                 }
                 if matches!(error, PermError::Io(_)) {
                     self.runtime.log.warn(&format!(
@@ -864,7 +871,7 @@ impl ApprovalRespondHandler {
                     &render_one_shot(&one_shot),
                     "session",
                 );
-                self.record_decision(approval_id, history, ApprovalStatus::Approved, None);
+                self.record_decision(approval_id, history, ApprovalStatus::Approved, None, meta);
                 Ok(())
             }
             Err(_limit) => {
@@ -919,7 +926,7 @@ impl ApprovalRespondHandler {
             },
         ))?;
         self.audit(approval_id, history, "allow", "-", "-", "skipped", "-", "-");
-        self.record_decision(approval_id, history, ApprovalStatus::Approved, None);
+        self.record_decision(approval_id, history, ApprovalStatus::Approved, None, meta);
         Ok(())
     }
 
@@ -953,7 +960,7 @@ impl ApprovalRespondHandler {
             &rendered,
             "once",
         );
-        self.record_decision(approval_id, history, ApprovalStatus::Approved, None);
+        self.record_decision(approval_id, history, ApprovalStatus::Approved, None, meta);
         Ok(())
     }
 
@@ -992,6 +999,7 @@ impl ApprovalRespondHandler {
         history: &ApprovalHistoryFacts,
         status: ApprovalStatus,
         reason: Option<&str>,
+        meta: &ApprovalRequestMeta,
     ) {
         let key = history.key.as_ref().map(|key| key.hex());
         approval_history::append(
@@ -1006,6 +1014,7 @@ impl ApprovalRespondHandler {
                 rule_ids: &history.rule_ids,
                 reason,
                 targets: &history.targets,
+                suggestions: &meta.suggestions,
             },
         );
     }
@@ -1045,24 +1054,6 @@ impl ApprovalRespondHandler {
     }
 }
 
-fn matcher_view(matcher: &PermissionMatcher) -> PermissionMatcherView {
-    match matcher {
-        PermissionMatcher::Tool { tool_id } => PermissionMatcherView::Tool {
-            tool_id: tool_id.as_str().to_owned(),
-        },
-        PermissionMatcher::CommandPrefix { argv } => {
-            PermissionMatcherView::CommandPrefix { argv: argv.clone() }
-        }
-        PermissionMatcher::Path { path, access } => PermissionMatcherView::Path {
-            path: path.to_string_lossy().into_owned(),
-            access: match access {
-                PathAccess::Read => rsia_protocol::PathAccess::Read,
-                PathAccess::Write => rsia_protocol::PathAccess::Write,
-            },
-        },
-    }
-}
-
 /// Persist the rule one offered suggestion names (spec 45.2 §3.6).
 ///
 /// This is the single write path `approval.respond` and a channel `/always`
@@ -1079,7 +1070,7 @@ fn persist_offered_rule(
     let request = RulesAddParams {
         scope,
         effect: rsia_protocol::PermissionEffect::Allow,
-        matcher: matcher_view(&suggestion.matcher),
+        matcher: crate::permissions::wire_matcher(&suggestion.matcher),
         note: None,
         expires_at: None,
     };
@@ -1231,7 +1222,7 @@ fn scope_name(scope: WireScope) -> &'static str {
 }
 
 /// The session and workspace a rule method needs.
-fn attached_workspace(
+pub(crate) fn attached_workspace(
     runtime: &TurnRuntime,
     conn: &ConnectionContext,
 ) -> Result<(SessionId, WorkspaceId), ErrorObject> {
@@ -1302,7 +1293,7 @@ fn session_grant_views(grants: Vec<rsia_core::permissions::SessionGrant>) -> Vec
             rule_id: grant.rule_id,
             session_id: grant.key.approval_root,
             summary: rsia_core::permissions::render_matcher(&grant.key.matcher),
-            matcher: matcher_view(&grant.key.matcher),
+            matcher: crate::permissions::wire_matcher(&grant.key.matcher),
             created_at: grant.created_at,
         })
         .collect()

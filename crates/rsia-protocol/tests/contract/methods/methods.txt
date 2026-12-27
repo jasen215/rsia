@@ -43,6 +43,7 @@ approval.respond	command	ApprovalRespondParams	Ack
 approval.rules.list	query	RulesListParams	RulesListResult
 approval.rules.add	command	RulesAddParams	PermissionRuleView
 approval.rules.revoke	command	RulesRevokeParams	RulesRevokeResult
+approval.rules.suggest	query	RulesSuggestParams	RulesSuggestResult
 audit.query	query	AuditFilter	Page<AuditRecord>
 skills.list	query	NoParams	SkillsList
 channel.status	query	NoParams	ChannelStatusView

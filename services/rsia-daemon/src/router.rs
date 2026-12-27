@@ -714,6 +714,12 @@ impl Router {
                 Arc::new(crate::approval::RulesRevokeHandler::new(Arc::clone(turn))),
             );
             methods.insert(
+                "approval.rules.suggest",
+                Arc::new(crate::permissions_suggest::RulesSuggestHandler::new(
+                    Arc::clone(turn),
+                )),
+            );
+            methods.insert(
                 "shell.user_exec",
                 Arc::new(crate::shell_user::UserShellExecHandler::new(Arc::clone(
                     turn,

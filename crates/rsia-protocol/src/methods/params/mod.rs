@@ -170,7 +170,9 @@ fn invalid_field(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::methods::permissions::{RulesAddParams, RulesListParams, RulesRevokeParams};
+    use crate::methods::permissions::{
+        RulesAddParams, RulesListParams, RulesRevokeParams, RulesSuggestParams,
+    };
     use crate::methods::shell::{ShellUserCancelParams, ShellUserExecParams};
 
     fn check<P: Params>() {
@@ -220,6 +222,7 @@ mod tests {
         check::<RulesListParams>();
         check::<RulesAddParams>();
         check::<RulesRevokeParams>();
+        check::<RulesSuggestParams>();
         check::<AuditFilter>();
         check::<ChannelBindingsParams>();
         check::<ChannelBindingSetMemoryParams>();

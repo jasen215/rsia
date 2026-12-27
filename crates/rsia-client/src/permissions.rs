@@ -9,9 +9,11 @@
 //! modal. `/permissions add --scope user` is the one in-TUI path that writes a
 //! user rule; `list`, `add`, and `revoke` otherwise behave like the CLI.
 
+use rsia_protocol::shell_quote::quote_word;
 use rsia_protocol::{
     PermissionEffect, PermissionMatcherView, PermissionRuleId, PermissionScope, RulesAddParams,
-    RulesListParams, RulesListResult, RulesRevokeParams, SessionId,
+    RulesListParams, RulesListResult, RulesRevokeParams, RulesSuggestParams, RulesSuggestResult,
+    SessionId,
 };
 
 /// The command body every parse error carries, without a frontend prefix.
@@ -20,7 +22,8 @@ pub const USAGE_ARGS: &str = "list [--scope project|user] | \
      add [--scope project|user] [--effect allow|ask|deny] --allow-path <path> [--write] | \
      add [--scope project|user] [--effect allow|ask|deny] --tool <tool_id> | \
      revoke <id|last> [--scope project|user] | revoke --all --scope project|user | \
-     list|revoke --all --session <id>";
+     list|revoke --all --session <id> | \
+     suggest [--days <n>] [--min-count <n>] [--limit <n>]";
 
 /// The usage line for one frontend, for example `rsia permissions ...` or
 /// `/permissions ...`.
@@ -59,6 +62,15 @@ pub enum PermissionsRequest {
         /// Revoke every session grant of this approval root.
         session: Option<SessionId>,
     },
+    /// Read rule candidates mined from the approval history.
+    Suggest {
+        /// Look back this many days, or the protocol default.
+        days: Option<u32>,
+        /// Only candidates approved at least this many times.
+        min_count: Option<u32>,
+        /// Return at most this many candidates.
+        limit: Option<u32>,
+    },
 }
 
 impl PermissionsRequest {
@@ -69,13 +81,14 @@ impl PermissionsRequest {
             Self::List { .. } => "approval.rules.list",
             Self::Add { .. } => "approval.rules.add",
             Self::Revoke { .. } => "approval.rules.revoke",
+            Self::Suggest { .. } => "approval.rules.suggest",
         }
     }
 
     /// Whether the request mutates the rule store and needs an idempotency key.
     #[must_use]
     pub fn is_mutation(&self) -> bool {
-        !matches!(self, Self::List { .. })
+        matches!(self, Self::Add { .. } | Self::Revoke { .. })
     }
 
     /// The protocol params for this request.
@@ -112,6 +125,15 @@ impl PermissionsRequest {
                 all: Some(*all),
                 session: *session,
             }),
+            Self::Suggest {
+                days,
+                min_count,
+                limit,
+            } => serde_json::to_value(RulesSuggestParams {
+                days: *days,
+                min_count: *min_count,
+                limit: *limit,
+            }),
         }
     }
 }
@@ -127,6 +149,7 @@ pub fn parse_permissions_args(args: &[String]) -> Result<PermissionsRequest, Str
         Some("list") => parse_list(&args[1..]),
         Some("add") => parse_add(&args[1..]),
         Some("revoke") => parse_revoke(&args[1..]),
+        Some("suggest") => parse_suggest(&args[1..]),
         _ => Err(USAGE_ARGS.to_string()),
     }
 }
@@ -239,6 +262,29 @@ fn parse_add(args: &[String]) -> Result<PermissionsRequest, String> {
         }
         _ => Err(USAGE_ARGS.to_string()),
     }
+}
+
+fn parse_suggest(args: &[String]) -> Result<PermissionsRequest, String> {
+    let mut days = None;
+    let mut min_count = None;
+    let mut limit = None;
+    let mut index = 0;
+    while index < args.len() {
+        let slot = match args[index].as_str() {
+            "--days" => &mut days,
+            "--min-count" => &mut min_count,
+            "--limit" => &mut limit,
+            _ => return Err(USAGE_ARGS.to_string()),
+        };
+        let raw = value(args, index)?;
+        *slot = Some(raw.parse::<u32>().map_err(|_| USAGE_ARGS.to_string())?);
+        index += 2;
+    }
+    Ok(PermissionsRequest::Suggest {
+        days,
+        min_count,
+        limit,
+    })
 }
 
 fn parse_revoke(args: &[String]) -> Result<PermissionsRequest, String> {
@@ -418,6 +464,80 @@ pub const fn effect_word(effect: PermissionEffect) -> &'static str {
         PermissionEffect::Ask => "ask",
         PermissionEffect::Deny => "deny",
     }
+}
+
+/// The header line for a non-empty `rsia permissions suggest` result.
+#[must_use]
+pub fn suggestion_header(days: u32, min_count: u32) -> String {
+    format!("permission rule candidates (last {days} days, min count {min_count}):")
+}
+
+/// The notice when the approval history yields no candidates.
+#[must_use]
+pub fn no_candidates_row(days: u32, min_count: u32) -> String {
+    format!("no permission rule candidates found (last {days} days, min count {min_count})")
+}
+
+/// The `(days, min_count)` a suggest header shows, with protocol defaults.
+#[must_use]
+pub fn suggest_labels(days: Option<u32>, min_count: Option<u32>) -> (u32, u32) {
+    let params = RulesSuggestParams {
+        days,
+        min_count,
+        limit: None,
+    };
+    (params.days(), params.min_count())
+}
+
+/// The copyable `rsia permissions add` command for one candidate matcher.
+fn add_command(frontend: &str, matcher: &PermissionMatcherView) -> String {
+    let scope = scope_word(PermissionScope::Project);
+    match matcher {
+        PermissionMatcherView::Tool { tool_id } => {
+            format!(
+                "{frontend} add --scope {scope} --tool {}",
+                quote_word(tool_id)
+            )
+        }
+        PermissionMatcherView::CommandPrefix { argv } => {
+            let words = argv
+                .iter()
+                .map(|word| quote_word(word))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("{frontend} add --scope {scope} -- {words}")
+        }
+        PermissionMatcherView::Path { path, access } => {
+            let write = match access {
+                rsia_protocol::PathAccess::Read => "",
+                rsia_protocol::PathAccess::Write => " --write",
+            };
+            format!(
+                "{frontend} add --scope {scope} --allow-path {}{write}",
+                quote_word(path)
+            )
+        }
+    }
+}
+
+/// Render one candidate as a summary line and its add command line.
+#[must_use]
+pub fn candidate_rows(result: &RulesSuggestResult, frontend: &str) -> Vec<String> {
+    let mut rows = Vec::with_capacity(result.candidates.len() * 2);
+    for (index, candidate) in result.candidates.iter().enumerate() {
+        rows.push(format!(
+            "  {}. {}   approved {}x; last {}",
+            index + 1,
+            render_matcher(&candidate.matcher),
+            candidate.count,
+            candidate.last_seen.rfc3339_utc()
+        ));
+        rows.push(format!(
+            "     {}",
+            add_command(frontend, &candidate.matcher)
+        ));
+    }
+    rows
 }
 
 /// A secret-free one-line rendering of a matcher.
@@ -864,6 +984,243 @@ mod tests {
                 tool_id: "mcp__x__y".to_string(),
             }),
             "tool mcp__x__y"
+        );
+    }
+
+    fn suggest_result(
+        candidates: Vec<(PermissionMatcherView, u32, Timestamp)>,
+    ) -> rsia_protocol::RulesSuggestResult {
+        rsia_protocol::RulesSuggestResult {
+            candidates: candidates
+                .into_iter()
+                .map(
+                    |(matcher, count, last_seen)| rsia_protocol::RuleSuggestionCandidateView {
+                        matcher,
+                        count,
+                        last_seen,
+                    },
+                )
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn suggest_parses_flags_and_keeps_defaults_none() {
+        assert_eq!(
+            parse_permissions_args(&args(&["suggest"])),
+            Ok(PermissionsRequest::Suggest {
+                days: None,
+                min_count: None,
+                limit: None,
+            })
+        );
+        assert_eq!(
+            parse_permissions_args(&args(&[
+                "suggest",
+                "--days",
+                "7",
+                "--min-count",
+                "2",
+                "--limit",
+                "5"
+            ])),
+            Ok(PermissionsRequest::Suggest {
+                days: Some(7),
+                min_count: Some(2),
+                limit: Some(5),
+            })
+        );
+        for argv in [
+            vec!["suggest", "--days"],
+            vec!["suggest", "--days", "abc"],
+            vec!["suggest", "--scope", "project"],
+            vec!["suggest", "extra"],
+            vec!["suggest", "--bogus"],
+        ] {
+            assert_eq!(
+                parse_permissions_args(&args(&argv)),
+                Err(USAGE_ARGS.to_string()),
+                "{argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn suggest_is_a_read_only_query() {
+        let default = PermissionsRequest::Suggest {
+            days: None,
+            min_count: None,
+            limit: None,
+        };
+        assert_eq!(default.method(), "approval.rules.suggest");
+        assert!(!default.is_mutation());
+        assert_eq!(default.params().expect("params"), serde_json::json!({}));
+        let set = PermissionsRequest::Suggest {
+            days: Some(7),
+            min_count: Some(2),
+            limit: Some(5),
+        };
+        assert_eq!(
+            set.params().expect("params"),
+            serde_json::json!({"days": 7, "min_count": 2, "limit": 5})
+        );
+    }
+
+    #[test]
+    fn usage_lists_the_suggest_verb() {
+        assert!(
+            USAGE_ARGS.contains("suggest [--days <n>] [--min-count <n>] [--limit <n>]"),
+            "{USAGE_ARGS}"
+        );
+        assert!(usage("rsia permissions").starts_with("rsia permissions list"));
+        assert!(usage("rsia permissions").contains("suggest"));
+    }
+
+    #[test]
+    fn add_command_renders_all_four_matcher_forms() {
+        assert_eq!(
+            add_command(
+                "rsia permissions",
+                &PermissionMatcherView::Tool {
+                    tool_id: "mcp__docs__search".into()
+                }
+            ),
+            "rsia permissions add --scope project --tool mcp__docs__search"
+        );
+        assert_eq!(
+            add_command(
+                "rsia permissions",
+                &PermissionMatcherView::CommandPrefix {
+                    argv: vec!["cargo".into(), "test".into()]
+                }
+            ),
+            "rsia permissions add --scope project -- cargo test"
+        );
+        assert_eq!(
+            add_command(
+                "rsia permissions",
+                &PermissionMatcherView::Path {
+                    path: "/repo/docs".into(),
+                    access: rsia_protocol::PathAccess::Read,
+                }
+            ),
+            "rsia permissions add --scope project --allow-path /repo/docs"
+        );
+        assert_eq!(
+            add_command(
+                "rsia permissions",
+                &PermissionMatcherView::Path {
+                    path: "/repo/out".into(),
+                    access: rsia_protocol::PathAccess::Write,
+                }
+            ),
+            "rsia permissions add --scope project --allow-path /repo/out --write"
+        );
+        assert_eq!(
+            add_command(
+                "/permissions",
+                &PermissionMatcherView::Tool {
+                    tool_id: "mcp__docs__search".into()
+                }
+            ),
+            "/permissions add --scope project --tool mcp__docs__search"
+        );
+    }
+
+    #[test]
+    fn add_command_quotes_unsafe_tokens_and_paths() {
+        assert_eq!(
+            add_command(
+                "rsia permissions",
+                &PermissionMatcherView::CommandPrefix {
+                    argv: vec![
+                        "my script".into(),
+                        "it's".into(),
+                        "a;b".into(),
+                        "$(touch x)".into(),
+                    ]
+                }
+            ),
+            "rsia permissions add --scope project -- 'my script' 'it'\\''s' 'a;b' '$(touch x)'"
+        );
+        assert_eq!(
+            add_command(
+                "rsia permissions",
+                &PermissionMatcherView::Path {
+                    path: "/a b/it's;$(x)".into(),
+                    access: rsia_protocol::PathAccess::Read,
+                }
+            ),
+            "rsia permissions add --scope project --allow-path '/a b/it'\\''s;$(x)'"
+        );
+    }
+
+    #[test]
+    fn candidate_rows_render_summary_count_time_and_command() {
+        let result = suggest_result(vec![
+            (
+                PermissionMatcherView::CommandPrefix {
+                    argv: vec!["cargo".into(), "test".into()],
+                },
+                5,
+                Timestamp::from_millis(0),
+            ),
+            (
+                PermissionMatcherView::Path {
+                    path: "/repo/docs".into(),
+                    access: rsia_protocol::PathAccess::Read,
+                },
+                3,
+                Timestamp::from_millis(0),
+            ),
+            (
+                PermissionMatcherView::Tool {
+                    tool_id: "mcp__docs__search".into(),
+                },
+                2,
+                Timestamp::from_millis(0),
+            ),
+        ]);
+        let rows = candidate_rows(&result, "rsia permissions");
+        assert_eq!(rows.len(), 6);
+        assert_eq!(
+            rows[0],
+            "  1. command_prefix [\"cargo\",\"test\"]   approved 5x; last 1970-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            rows[1],
+            "     rsia permissions add --scope project -- cargo test"
+        );
+        assert!(
+            rows[2].starts_with("  2. path /repo/docs (read)"),
+            "{}",
+            rows[2]
+        );
+        assert!(
+            rows[4].starts_with("  3. tool mcp__docs__search"),
+            "{}",
+            rows[4]
+        );
+        let tui = candidate_rows(&result, "/permissions");
+        assert_eq!(
+            tui[1],
+            "     /permissions add --scope project -- cargo test"
+        );
+    }
+
+    #[test]
+    fn header_and_empty_notice_use_the_effective_window() {
+        assert_eq!(
+            suggestion_header(30, 3),
+            "permission rule candidates (last 30 days, min count 3):"
+        );
+        assert_eq!(
+            no_candidates_row(30, 3),
+            "no permission rule candidates found (last 30 days, min count 3)"
+        );
+        assert_eq!(
+            no_candidates_row(7, 2),
+            "no permission rule candidates found (last 7 days, min count 2)"
         );
     }
 }

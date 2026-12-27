@@ -10,7 +10,8 @@ use std::time::Duration;
 use rsia_daemon::{ConnectionContext, Handler, RequestMeta};
 use rsia_extension::{ToolCall, ToolId};
 use rsia_protocol::{
-    ApprovalId, ApprovalStatus, ErrorObject, MessageRole, Notification, SessionEvent, ToolCallId,
+    ApprovalId, ApprovalStatus, ErrorObject, MessageRole, Notification, PermissionMatcherView,
+    SessionEvent, ToolCallId,
 };
 use rsia_testkit::ScriptedTurn;
 use serde_json::{Value, json};
@@ -341,4 +342,145 @@ async fn timeout_is_expired_not_denied() {
         "{log}"
     );
     assert!(!log.contains("approval.audit event=denied"), "{log}");
+}
+
+fn approval_suggestions(fixture: &Fixture) -> Vec<(ApprovalStatus, Vec<PermissionMatcherView>)> {
+    fixture
+        .events()
+        .into_iter()
+        .filter_map(|event| match event.event {
+            SessionEvent::Approval {
+                status,
+                suggestions,
+                ..
+            } => Some((status, suggestions)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_client_allow_carries_the_offered_suggestion_on_the_approved_event() {
+    let (outside, call) = external_read_call();
+    let mut fixture = Fixture::new(tool_turn(call));
+    let conn = accepting_conn(&fixture).await;
+    let approval_id = start_read(&mut fixture, &conn).await;
+    respond(&fixture, &conn, approval_id, "allow")
+        .await
+        .expect("the allow is accepted");
+    let _ = next_method(&mut fixture, "turn.finished").await;
+
+    let events = approval_suggestions(&fixture);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0].0, ApprovalStatus::Pending);
+    assert!(events[0].1.is_empty(), "pending carries no suggestions");
+    assert_eq!(events[1].0, ApprovalStatus::Approved);
+    assert_eq!(events[1].1.len(), 1, "{events:?}");
+    match &events[1].1[0] {
+        PermissionMatcherView::Path { path, access } => {
+            assert_eq!(access, &rsia_protocol::PathAccess::Read);
+            assert_eq!(
+                std::path::Path::new(path),
+                outside.path().canonicalize().expect("the dir resolves")
+            );
+        }
+        other => panic!("expected a read path suggestion, got {other:?}"),
+    }
+    let log = log_text(&fixture);
+    let decided = log
+        .lines()
+        .find(|line| line.contains("approval.audit event=decided"))
+        .expect("a decided line");
+    assert!(!decided.contains("suggestion="), "{decided}");
+}
+
+#[tokio::test]
+async fn a_client_deny_writes_no_suggestions() {
+    let (_outside, call) = external_read_call();
+    let mut fixture = Fixture::new(tool_turn(call));
+    let conn = accepting_conn(&fixture).await;
+    let approval_id = start_read(&mut fixture, &conn).await;
+    respond(&fixture, &conn, approval_id, "deny")
+        .await
+        .expect("the deny is accepted");
+    let _ = next_method(&mut fixture, "turn.finished").await;
+
+    let events = approval_suggestions(&fixture);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[1].0, ApprovalStatus::Denied);
+    assert!(
+        events[0].1.is_empty() && events[1].1.is_empty(),
+        "{events:?}"
+    );
+}
+
+struct FrozenClock;
+
+impl rsia_core::tools::policy::PolicyClock for FrozenClock {
+    fn now(&self) -> rsia_protocol::Timestamp {
+        rsia_protocol::Timestamp::from_millis(1)
+    }
+
+    fn sleep_until(
+        &self,
+        _deadline: rsia_protocol::Timestamp,
+    ) -> rsia_extension::SeamFuture<'_, ()> {
+        Box::pin(std::future::pending::<()>())
+    }
+}
+
+#[tokio::test]
+async fn an_approval_without_rememberable_suggestions_stays_empty() {
+    use std::sync::Arc;
+
+    use rsia_core::tools::policy::{ApprovalOutcome, ApprovalRequest, ApprovalRequestMeta};
+    use rsia_core::turn::AbortCell;
+    use support::method_fixture::pending_request;
+
+    let fixture = Fixture::new(vec![]);
+    let conn = accepting_conn(&fixture).await;
+    fixture
+        .approvals
+        .router()
+        .register_approver(fixture.session, 1);
+    let request = ApprovalRequest {
+        meta: ApprovalRequestMeta::none(),
+        ..pending_request(fixture.session, fixture.agent.clone())
+    };
+    let broker = Arc::clone(fixture.approvals.broker());
+    let clock = Arc::new(FrozenClock);
+    let abort = Arc::new(AbortCell::new());
+    let wait = tokio::spawn(async move {
+        broker
+            .request(request, clock.as_ref(), abort.as_ref())
+            .await
+    });
+    let approval_id = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(view) = fixture
+                .approvals
+                .broker()
+                .pending_views(fixture.session)
+                .first()
+            {
+                return view.approval_id;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the approval registers");
+    respond(&fixture, &conn, approval_id, "allow")
+        .await
+        .expect("the allow is accepted");
+    let outcome = timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("the wait resolves")
+        .expect("no panic");
+    assert!(matches!(outcome.outcome(), ApprovalOutcome::Allowed { .. }));
+
+    let events = approval_suggestions(&fixture);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].0, ApprovalStatus::Approved);
+    assert!(events[0].1.is_empty(), "{events:?}");
 }

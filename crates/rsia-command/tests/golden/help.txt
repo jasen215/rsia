@@ -6,7 +6,7 @@ commands
   /status  show session status
   /model [alias]  switch model by alias, or open the picker
   /config  show configuration status
-  /permissions list|add|revoke ...  list, add, or revoke permission rules
+  /permissions list|add|revoke|suggest ...  list, add, revoke, or suggest permission rules
   /quit  exit the client  (aliases: /exit)
   /copy [message|code]  copy a message or its last code block
   /attach <path>  attach a local file to the next message

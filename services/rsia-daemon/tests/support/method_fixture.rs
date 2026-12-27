@@ -934,6 +934,7 @@ impl Fixture {
         let runtime = Arc::new(TurnRuntime {
             context,
             events,
+            event_log: Arc::clone(&store),
             session_models,
             session_efforts,
             writer: Arc::clone(&writer),

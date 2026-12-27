@@ -248,3 +248,97 @@ fn a_list_without_session_grants_omits_the_field() {
     let json = serde_json::to_value(&list).expect("the result serializes");
     assert!(json.get("session_grants").is_none());
 }
+
+#[test]
+fn rules_suggest_params_defaults_and_bounds() {
+    use rsia_protocol::methods::permissions::{
+        DEFAULT_SUGGEST_DAYS, DEFAULT_SUGGEST_LIMIT, DEFAULT_SUGGEST_MIN_COUNT, RulesSuggestParams,
+    };
+    let defaults: RulesSuggestParams = validate_params(&json!({})).expect("defaults parse");
+    assert_eq!(defaults.days(), DEFAULT_SUGGEST_DAYS);
+    assert_eq!(defaults.min_count(), DEFAULT_SUGGEST_MIN_COUNT);
+    assert_eq!(defaults.limit(), DEFAULT_SUGGEST_LIMIT);
+    assert_eq!(
+        (defaults.days(), defaults.min_count(), defaults.limit()),
+        (30, 3, 20)
+    );
+
+    for params in [
+        json!({"days": 0}),
+        json!({"days": 91}),
+        json!({"min_count": 0}),
+        json!({"limit": 51}),
+    ] {
+        let error = validate_params::<RulesSuggestParams>(&params)
+            .expect_err("an out-of-range value is refused");
+        assert_eq!(error.code, ErrorCode::Validation_, "{params}");
+    }
+
+    let boundary: RulesSuggestParams =
+        validate_params(&json!({"days": 90, "min_count": 1, "limit": 50}))
+            .expect("the upper and lower boundaries are accepted");
+    assert_eq!(boundary.days(), 90);
+    assert_eq!(boundary.min_count(), 1);
+    assert_eq!(boundary.limit(), 50);
+
+    let zero_limit: RulesSuggestParams = validate_params(&json!({"limit": 0}))
+        .expect("limit zero is legal and returns no candidates");
+    assert_eq!(zero_limit.limit(), 0);
+
+    let error = validate_params::<RulesSuggestParams>(&json!({"bogus": 1}))
+        .expect_err("unknown fields are refused");
+    assert_eq!(error.code, ErrorCode::InvalidParams);
+    assert_eq!(error.details.as_ref().unwrap()["path"], "params.bogus");
+}
+
+#[test]
+fn rules_suggest_method_is_a_query() {
+    use rsia_protocol::methods::MethodKind;
+    let suggest = Method::find("approval.rules.suggest").expect("suggest method");
+    assert_eq!(suggest.kind, MethodKind::Query);
+    assert_eq!(suggest.params_type, "RulesSuggestParams");
+    assert_eq!(suggest.result_type, "RulesSuggestResult");
+}
+
+#[test]
+fn rules_suggest_result_round_trips_without_summary() {
+    use rsia_protocol::methods::permissions::{RuleSuggestionCandidateView, RulesSuggestResult};
+    let result = RulesSuggestResult {
+        candidates: vec![
+            RuleSuggestionCandidateView {
+                matcher: PermissionMatcherView::Tool {
+                    tool_id: "mcp__docs__search".into(),
+                },
+                count: 3,
+                last_seen: Timestamp::from_millis(10),
+            },
+            RuleSuggestionCandidateView {
+                matcher: PermissionMatcherView::CommandPrefix {
+                    argv: vec!["cargo".into(), "test".into()],
+                },
+                count: 5,
+                last_seen: Timestamp::from_millis(20),
+            },
+            RuleSuggestionCandidateView {
+                matcher: PermissionMatcherView::Path {
+                    path: "/repo/docs".into(),
+                    access: rsia_protocol::PathAccess::Read,
+                },
+                count: 7,
+                last_seen: Timestamp::from_millis(30),
+            },
+        ],
+    };
+    let json = serde_json::to_value(&result).expect("result serializes");
+    let back: RulesSuggestResult = serde_json::from_value(json.clone()).expect("round trip");
+    assert_eq!(back, result);
+    for candidate in json["candidates"].as_array().expect("candidates") {
+        let keys: Vec<&str> = candidate
+            .as_object()
+            .expect("candidate object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert!(!keys.contains(&"summary"), "{candidate}");
+    }
+}

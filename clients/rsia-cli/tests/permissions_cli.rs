@@ -417,3 +417,285 @@ fn the_old_command_exits_two_without_connecting() {
         "{stderr}"
     );
 }
+
+fn suggest_result(candidates: Vec<Value>) -> Value {
+    json!({"candidates": candidates})
+}
+
+fn candidates_four() -> Vec<Value> {
+    vec![
+        json!({
+            "matcher": {"type": "path", "path": "/Users/alice/repo/shared-docs", "access": "read"},
+            "count": 7,
+            "last_seen": 1_793_232_000_000i64
+        }),
+        json!({
+            "matcher": {"type": "command_prefix", "argv": ["cargo", "test"]},
+            "count": 5,
+            "last_seen": 1_793_232_000_000i64
+        }),
+        json!({
+            "matcher": {"type": "path", "path": "/Users/alice/out", "access": "write"},
+            "count": 4,
+            "last_seen": 1_793_232_000_000i64
+        }),
+        json!({
+            "matcher": {"type": "tool", "tool_id": "mcp__docs__search"},
+            "count": 3,
+            "last_seen": 1_793_232_000_000i64
+        }),
+    ]
+}
+
+fn suggest_daemon(result: Value, add: Option<Value>) -> (FakeDaemon, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("a temp root");
+    write_catalog(dir.path());
+    let mut script = base_script();
+    script.on("approval.rules.suggest", move |_, _| {
+        Reply::Value(result.clone())
+    });
+    if let Some(add) = add {
+        script.on("approval.rules.add", move |_, _| Reply::Value(add.clone()));
+    }
+    (script.start(dir.path()), dir)
+}
+
+#[tokio::test]
+async fn suggest_sends_days_min_count_and_limit_without_idempotency_key() {
+    let (daemon, _dir) = suggest_daemon(suggest_result(candidates_four()), None);
+    let out = run_at(
+        &daemon.root(),
+        &[
+            "permissions",
+            "suggest",
+            "--days",
+            "7",
+            "--min-count",
+            "2",
+            "--limit",
+            "5",
+        ],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let requests = daemon.requests_named("approval.rules.suggest");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].params.get("days"),
+        Some(&json!(7)),
+        "{}",
+        requests[0].params
+    );
+    assert_eq!(requests[0].params.get("min_count"), Some(&json!(2)));
+    assert_eq!(requests[0].params.get("limit"), Some(&json!(5)));
+    assert!(requests[0].params.get("idempotency_key").is_none());
+
+    let text = stdout(&out);
+    let mut lines = text.lines();
+    assert_eq!(
+        lines.next(),
+        Some("permission rule candidates (last 7 days, min count 2):")
+    );
+    assert!(
+        text.contains("1. path /Users/alice/repo/shared-docs (read)   approved 7x; last "),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "rsia permissions add --scope project --allow-path /Users/alice/repo/shared-docs"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("rsia permissions add --scope project -- cargo test"),
+        "{text}"
+    );
+    assert!(
+        text.contains("rsia permissions add --scope project --allow-path /Users/alice/out --write"),
+        "{text}"
+    );
+    assert!(
+        text.contains("rsia permissions add --scope project --tool mcp__docs__search"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn suggest_json_prints_the_result_envelope() {
+    let result = suggest_result(candidates_four());
+    let (daemon, _dir) = suggest_daemon(result.clone(), None);
+    let out = run_at(&daemon.root(), &["permissions", "--json", "suggest"]).await;
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let envelope: Value = serde_json::from_str(&stdout(&out)).expect("one JSON envelope");
+    assert_eq!(envelope["data"], result);
+    assert!(
+        !stdout(&out).contains("permission rule candidates"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[tokio::test]
+async fn suggest_with_no_candidates_prints_the_notice_and_exits_zero() {
+    let (daemon, _dir) = suggest_daemon(suggest_result(Vec::new()), None);
+    let out = run_at(&daemon.root(), &["permissions", "suggest"]).await;
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "no permission rule candidates found (last 30 days, min count 3)\n"
+    );
+}
+
+#[tokio::test]
+async fn suggest_rejects_bad_flags_with_exit_two() {
+    let (daemon, _dir) = suggest_daemon(suggest_result(Vec::new()), None);
+    for argv in [
+        vec!["permissions", "suggest", "--scope", "project"],
+        vec!["permissions", "suggest", "--days", "abc"],
+        vec!["permissions", "suggest", "--days"],
+        vec!["permissions", "suggest", "extra"],
+    ] {
+        let out = run_at(&daemon.root(), &argv).await;
+        assert_eq!(out.status.code(), Some(2), "{argv:?}");
+        assert!(
+            stderr(&out).starts_with("usage: rsia permissions"),
+            "{}",
+            stderr(&out)
+        );
+    }
+    assert!(daemon.requests_named("approval.rules.suggest").is_empty());
+}
+
+#[tokio::test]
+async fn suggest_writes_no_rules_and_no_files() {
+    let (daemon, dir) = suggest_daemon(suggest_result(candidates_four()), None);
+    let out = run_at(&daemon.root(), &["permissions", "suggest"]).await;
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(daemon.requests_named("approval.rules.add").is_empty());
+    let mut methods: Vec<String> = daemon
+        .requests()
+        .into_iter()
+        .map(|request| request.method)
+        .collect();
+    methods.sort();
+    methods.dedup();
+    for method in &methods {
+        assert!(
+            matches!(
+                method.as_str(),
+                "daemon.capabilities"
+                    | "client.capabilities"
+                    | "session.create"
+                    | "session.attach"
+                    | "session.delete"
+                    | "approval.rules.suggest"
+            ),
+            "unexpected method {method}"
+        );
+    }
+    let mut stack = vec![dir.path().to_path_buf()];
+    while let Some(path) = stack.pop() {
+        for entry in std::fs::read_dir(&path).expect("read dir") {
+            let entry = entry.expect("entry");
+            if entry.file_type().expect("type").is_dir() {
+                stack.push(entry.path());
+            } else {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                assert!(
+                    name != "PERMISSIONS.toml" && name != "permissions.toml",
+                    "unexpected rule file {name}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn printed_add_commands_round_trip_through_a_real_shell() {
+    let candidates = vec![
+        json!({
+            "matcher": {"type": "tool", "tool_id": "mcp__docs__search"},
+            "count": 3,
+            "last_seen": 1_793_232_000_000i64
+        }),
+        json!({
+            "matcher": {"type": "command_prefix", "argv": ["my script", "it's", "a;b", "$(touch x)"]},
+            "count": 3,
+            "last_seen": 1_793_232_000_000i64
+        }),
+        json!({
+            "matcher": {"type": "path", "path": "/repo/my docs", "access": "read"},
+            "count": 3,
+            "last_seen": 1_793_232_000_000i64
+        }),
+        json!({
+            "matcher": {"type": "path", "path": "/repo/out;$(touch x)", "access": "write"},
+            "count": 3,
+            "last_seen": 1_793_232_000_000i64
+        }),
+    ];
+    let add_reply = added(PermissionRuleId::new(), PermissionScope::Project);
+    let (daemon, dir) = suggest_daemon(suggest_result(candidates.clone()), Some(add_reply));
+    let out = run_at(&daemon.root(), &["permissions", "suggest"]).await;
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+
+    let bin_dir = tempfile::tempdir().expect("a temp bin dir");
+    let wrapper = bin_dir.path().join("rsia");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexec \"{}\" --root \"{}\" \"$@\"\n",
+            BIN,
+            daemon.root().display()
+        ),
+    )
+    .expect("write wrapper");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod wrapper");
+    let path = format!(
+        "{}:{}",
+        bin_dir.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let commands: Vec<String> = stdout(&out)
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("rsia permissions add ")
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(commands.len(), 4, "{}", stdout(&out));
+    let cwd = dir.path().to_path_buf();
+    for (index, command) in commands.iter().enumerate() {
+        let script = format!("rsia permissions add {command}");
+        let path = path.clone();
+        let cwd = cwd.clone();
+        let status = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&script)
+                .env("PATH", &path)
+                .current_dir(&cwd)
+                .status()
+                .expect("run the printed command")
+        })
+        .await
+        .expect("join");
+        assert!(status.success(), "command {index} failed: {command}");
+    }
+    assert!(
+        !dir.path().join("x").exists(),
+        "a quoted command substitution must not run"
+    );
+
+    let adds = daemon.requests_named("approval.rules.add");
+    assert_eq!(adds.len(), 4, "{adds:?}");
+    for (request, candidate) in adds.iter().zip(candidates.iter()) {
+        assert_eq!(request.params["scope"], "project");
+        assert_eq!(request.params["effect"], "allow");
+        assert_eq!(request.params["matcher"], candidate["matcher"]);
+    }
+}

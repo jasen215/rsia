@@ -14,16 +14,16 @@
 
 use rsia_client::attachment::{PreparedAttachment, prepare_path};
 use rsia_client::permissions::{
-    PermissionsRequest, added_row, parse_permissions_args, revoked_row, rule_rows,
-    session_grant_rows,
+    PermissionsRequest, added_row, candidate_rows, no_candidates_row, parse_permissions_args,
+    revoked_row, rule_rows, session_grant_rows, suggest_labels,
 };
 use rsia_client::{ClientError, ResumeStatus};
 use rsia_command::ParsedCommand;
 use rsia_protocol::{
     AgentId, ClientId, ConfigModelsParams, ConfigStatusView, Cursor, EFFORT_LEVELS, ErrorCode,
     ModelCatalogView, Page, PermissionRuleView, RulesListResult, RulesRevokeResult,
-    SessionCreateParams, SessionHandle, SessionId, SessionListParams, SessionSummary,
-    WorkspaceTrust,
+    RulesSuggestResult, SessionCreateParams, SessionHandle, SessionId, SessionListParams,
+    SessionSummary, WorkspaceTrust,
 };
 use rsia_ui_model::{UiBlock, UiNodeKind};
 use serde_json::{Value, json};
@@ -285,7 +285,7 @@ async fn execute_trust(
     })
 }
 
-/// `/permissions list|add|revoke`: the one in-TUI rule surface.
+/// `/permissions list|add|revoke|suggest`: the one in-TUI rule surface.
 ///
 /// `list` renders one line per rule; `add` and `revoke` report one line. The
 /// approval modal's `a` remains the only project-layer writer from a decision;
@@ -352,6 +352,21 @@ async fn execute_permissions(
             })?;
             Ok(CommandEffect::AppendCard(LocalCard {
                 lines: vec![revoked_row(result.revoked)],
+                anchor_seq: None,
+            }))
+        }
+        PermissionsRequest::Suggest {
+            days, min_count, ..
+        } => {
+            let result: RulesSuggestResult = serde_json::from_value(value).map_err(|error| {
+                CommandError::Unavailable(format!("permissions failed: {error}"))
+            })?;
+            if result.candidates.is_empty() {
+                let (days, min_count) = suggest_labels(days, min_count);
+                return Ok(CommandEffect::Notice(no_candidates_row(days, min_count)));
+            }
+            Ok(CommandEffect::AppendCard(LocalCard {
+                lines: candidate_rows(&result, "/permissions"),
                 anchor_seq: None,
             }))
         }

@@ -28,7 +28,7 @@ fn ac4_help_lists_every_command_with_usage_and_aliases() {
     assert!(
         lines
             .iter()
-            .any(|line| line.contains("/permissions list|add|revoke ..."))
+            .any(|line| line.contains("/permissions list|add|revoke|suggest ..."))
     );
     assert!(lines.iter().any(|line| line.contains("/effort")));
     assert!(lines.iter().any(|line| line.contains("/attach <path>")));

@@ -35,7 +35,7 @@ use super::params::{
 };
 use super::permissions::{
     PermissionRuleView, RulesAddParams, RulesListParams, RulesListResult, RulesRevokeParams,
-    RulesRevokeResult,
+    RulesRevokeResult, RulesSuggestParams, RulesSuggestResult,
 };
 use super::shell::{
     ShellUserCancelParams, ShellUserCancelView, ShellUserExecParams, ShellUserExecView,
@@ -435,6 +435,14 @@ impl Method {
             "RulesRevokeParams",
             RulesRevokeResult,
             "RulesRevokeResult"
+        ),
+        method!(
+            "approval.rules.suggest",
+            Query,
+            RulesSuggestParams,
+            "RulesSuggestParams",
+            RulesSuggestResult,
+            "RulesSuggestResult"
         ),
         method!(
             "audit.query",
