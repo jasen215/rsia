@@ -39,19 +39,52 @@ pub fn read_file_beneath(
     request: &ReadRequest,
     cancel: &CancelToken,
 ) -> Result<ReadOutcome, FsError> {
+    read_file_beneath_with(root, relative, request, cancel, true)
+}
+
+/// Reads `relative` beneath `root` refusing a final-component symlink.
+///
+/// Used only for the full-disk read view, whose parent-directory capability
+/// root narrows the resolve/open race to the final component (spec 309 §2.1).
+/// The final component is opened with `O_NOFOLLOW` through `openat(2)` on a
+/// handle for `root`, so a symlink swapped in after canonicalization fails
+/// with `ELOOP` instead of being followed by `cap-std`'s userspace resolver.
+///
+/// # Errors
+///
+/// Same as [`read_file_beneath`]. A final component that is a symbolic link
+/// fails the open with `ELOOP`, mapped to [`FsError::PathEscaped`].
+pub fn read_file_beneath_nofollow(
+    root: &Path,
+    relative: &Path,
+    request: &ReadRequest,
+    cancel: &CancelToken,
+) -> Result<ReadOutcome, FsError> {
+    read_file_beneath_with(root, relative, request, cancel, false)
+}
+
+fn read_file_beneath_with(
+    root: &Path,
+    relative: &Path,
+    request: &ReadRequest,
+    cancel: &CancelToken,
+    follow_final: bool,
+) -> Result<ReadOutcome, FsError> {
     super::validate_range(request)?;
     let hooks = ReadHooks {
         after_identity: &noop_identity,
         after_chunk: &noop_chunk,
     };
-    match attempt(root, relative, request, cancel, &hooks) {
+    match attempt(root, relative, request, cancel, &hooks, follow_final) {
         Ok(outcome) => Ok(outcome),
         Err(Failure::Fatal(error)) => Err(error),
-        Err(Failure::Unstable) => match attempt(root, relative, request, cancel, &hooks) {
-            Ok(outcome) => Ok(outcome),
-            Err(Failure::Fatal(error)) => Err(error),
-            Err(Failure::Unstable) => Err(engine::unstable(&request.path)),
-        },
+        Err(Failure::Unstable) => {
+            match attempt(root, relative, request, cancel, &hooks, follow_final) {
+                Ok(outcome) => Ok(outcome),
+                Err(Failure::Fatal(error)) => Err(error),
+                Err(Failure::Unstable) => Err(engine::unstable(&request.path)),
+            }
+        }
     }
 }
 
@@ -61,8 +94,9 @@ fn attempt(
     request: &ReadRequest,
     cancel: &CancelToken,
     hooks: &ReadHooks<'_>,
+    follow_final: bool,
 ) -> Attempt<ReadOutcome> {
-    let file = open_beneath(root, relative)?;
+    let file = open_beneath(root, relative, follow_final)?;
     let stamp = FileStamp::from_file(&file)
         .map_err(|error| Failure::Fatal(resolution_failure(root, relative, &error)))?;
     engine::read_open_handle(file, stamp, request, cancel, hooks)
@@ -74,7 +108,7 @@ fn attempt(
 /// describe a different file than the one opened. The non-blocking flag keeps a
 /// named pipe from parking the call; the handle is rejected as non-regular
 /// right after the open.
-fn open_beneath(root: &Path, relative: &Path) -> Attempt<File> {
+fn open_beneath(root: &Path, relative: &Path, follow_final: bool) -> Attempt<File> {
     // An empty relative path names the root itself, which is always a
     // directory. `cap-std` reports that as ENOENT, so reject it here where the
     // failure still means what spec 49 §3.2 requires: a directory is not a
@@ -82,6 +116,34 @@ fn open_beneath(root: &Path, relative: &Path) -> Attempt<File> {
     if relative.as_os_str().is_empty() {
         return Err(Failure::Fatal(engine::non_regular()));
     }
+    #[cfg(unix)]
+    let file = if follow_final {
+        open_following(root, relative)?
+    } else {
+        // A full-disk read uses the canonical parent directory as a temporary
+        // capability root. That narrows the resolve/open race to the final
+        // component, at the cost of holding read access to the whole parent
+        // directory for the call. `cap-std`'s macOS resolver follows a final
+        // symlink itself even when `O_NOFOLLOW` is set, so open the final
+        // component directly on the parent handle.
+        open_final_nofollow(root, relative)?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let _ = follow_final;
+        open_following(root, relative)?
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| Failure::Fatal(resolution_failure(root, relative, &error)))?;
+    if !metadata.file_type().is_file() {
+        return Err(Failure::Fatal(engine::non_regular()));
+    }
+    Ok(file)
+}
+
+/// Opens `relative` beneath `root` through `cap-std`, following symlinks.
+fn open_following(root: &Path, relative: &Path) -> Attempt<File> {
     let dir = Dir::open_ambient_dir(root, ambient_authority())
         .map_err(|error| Failure::Fatal(resolution_failure(root, relative, &error)))?;
     let mut options = cap_std::fs::OpenOptions::new();
@@ -90,19 +152,35 @@ fn open_beneath(root: &Path, relative: &Path) -> Attempt<File> {
     {
         use cap_std::fs::OpenOptionsExt as _;
 
-        options.custom_flags(NONBLOCK_FLAG);
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
     }
-    let file = dir
+    Ok(dir
         .open_with(relative, &options)
         .map_err(|error| Failure::Fatal(resolution_failure(root, relative, &error)))?
-        .into_std();
-    let metadata = file
-        .metadata()
+        .into_std())
+}
+
+/// Opens the single final component `relative` beneath `root` with `O_NOFOLLOW`.
+#[cfg(unix)]
+fn open_final_nofollow(root: &Path, relative: &Path) -> Attempt<File> {
+    use std::os::fd::AsFd as _;
+
+    let parent = File::open(root)
         .map_err(|error| Failure::Fatal(resolution_failure(root, relative, &error)))?;
-    if !metadata.file_type().is_file() {
-        return Err(Failure::Fatal(engine::non_regular()));
-    }
-    Ok(file)
+    let fd = rustix::fs::openat(
+        parent.as_fd(),
+        relative,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|error| {
+        let error: io::Error = error.into();
+        Failure::Fatal(resolution_failure(root, relative, &error))
+    })?;
+    Ok(File::from(fd))
 }
 
 /// Maps a capability resolution failure.
@@ -124,11 +202,6 @@ fn resolution_failure(root: &Path, relative: &Path, error: &io::Error) -> FsErro
 fn noop_identity() {}
 
 fn noop_chunk(_: u64) {}
-
-#[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
-const NONBLOCK_FLAG: i32 = 0o4000; // O_NONBLOCK
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-const NONBLOCK_FLAG: i32 = 0x0004; // O_NONBLOCK
 
 #[cfg(test)]
 mod tests {

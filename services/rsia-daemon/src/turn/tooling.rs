@@ -252,6 +252,9 @@ pub struct TurnTooling {
     group_scope: Option<GroupToolScope>,
     /// The facts every group tool decision is logged with.
     group_audit: Option<GroupAuditFacts>,
+    /// The frozen read scope allows external reads without an approval
+    /// (spec 309 §3.3); derived once from `ReadScope::is_full_disk`.
+    full_disk_read: bool,
     _registration: rsia_extension::Registration,
     /// The turn's network approval seam; dropping it clears the proxy's.
     _network_approver: Option<NetworkApproverGuard>,
@@ -415,6 +418,7 @@ impl TurnTooling {
                 permissions: Some(self.permissions.as_ref()),
                 workspace_roots: &self.roots,
                 add_dirs: &self.add_dirs,
+                full_disk_read: self.full_disk_read,
             };
             let outcome = self.gate.invoke(invocation, &deps, abort).await;
             if let ToolGateOutcome::Failed(failure) = &outcome {
@@ -738,6 +742,7 @@ pub async fn build_turn_tooling(
         approval_denied: deps.approval_denied,
         group_scope: deps.group_scope.cloned(),
         group_audit: deps.group_audit.cloned(),
+        full_disk_read: deps.sandbox.config().read_scope.is_full_disk(),
         _network_approver: shell.network_approver,
         _registration: registration,
         _mcp_registration: mcp_registration,

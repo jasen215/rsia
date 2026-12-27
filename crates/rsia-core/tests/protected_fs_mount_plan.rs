@@ -520,6 +520,7 @@ fn the_private_temp_bind_lands_after_every_protected_mask() {
             workspace_roots: Vec::new(),
             temp_root: exec_dir.path().to_path_buf(),
             mode: rsia_protocol::SandboxMode::WorkspaceWrite,
+            read_scope: rsia_protocol::security::ReadScope::Scoped,
             tool: None,
         },
         exec_dir.path().to_path_buf(),
@@ -899,6 +900,7 @@ mod linux_probe {
                 workspace_roots: Vec::new(),
                 temp_root: exec_dir.path().to_path_buf(),
                 mode: rsia_protocol::SandboxMode::WorkspaceWrite,
+                read_scope: rsia_protocol::security::ReadScope::Scoped,
                 tool: None,
             },
             &rsia_extension::SandboxRequest::new(

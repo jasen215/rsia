@@ -33,6 +33,7 @@ use rsia_daemon::approval::ApprovalHub;
 use rsia_daemon::turn::{ToolingDeps, ToolingError, build_turn_tooling};
 use rsia_daemon::{McpHost, MemoryStore, TodoWriteStore, WorkspaceLeases};
 use rsia_extension::{Capability, ModuleId, ToolCall, ToolError, ToolId, ToolSource, ToolSpec};
+use rsia_protocol::security::ReadScope;
 use rsia_protocol::{
     ApprovalDecidedPayload, ApprovalPolicy, ApprovalRequestedPayload, BotId, ChannelId,
     ConversationKey, ErrorCode, PeerId, SessionEvent, TargetKind, Timestamp, ToolCallId,
@@ -1215,6 +1216,92 @@ async fn a_fs_read_call_returns_the_file_text() {
         }
         other => panic!("expected Executed, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_full_disk_turn_reads_an_external_file_and_logs_one_external_read() {
+    let outside = tempfile::tempdir().expect("the external tempdir");
+    let target = outside.path().join("external.txt");
+    std::fs::write(&target, b"outside").expect("the external file is writable");
+    let harness = Harness::new(vec![
+        Capability::FsRead,
+        Capability::FsWrite,
+        Capability::CodeExecute,
+    ])
+    .with_sandbox_snapshot(SandboxConfig {
+        read_scope: ReadScope::FullDisk,
+        ..SandboxConfig::default()
+    });
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+    let inv = invocation(
+        &tooling,
+        ctx,
+        "fs_read",
+        json!({"path": target.to_string_lossy()}),
+    );
+    match tooling.invoke(&inv, &abort).await {
+        ToolGateOutcome::Executed(result) => {
+            assert!(!result.is_error, "{}", result.output);
+            assert!(result.output.contains("outside"), "{}", result.output);
+        }
+        other => panic!("expected Executed, got {other:?}"),
+    }
+
+    harness.fixture.log.flush();
+    let log = std::fs::read_to_string(harness.fixture.log.path()).expect("the daemon log");
+    let lines: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("sandbox.audit kind=external_read"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    let canonical = std::fs::canonicalize(&target).expect("the canonical external path");
+    assert!(
+        lines[0].contains(&format!(
+            "sandbox.audit kind=external_read turn={} session={} read_scope=full_disk path={}",
+            ctx.turn_id(),
+            ctx.session_id(),
+            canonical.display()
+        )),
+        "{}",
+        lines[0]
+    );
+}
+
+#[tokio::test]
+async fn a_scoped_turn_still_requires_approval_for_an_external_read() {
+    let outside = tempfile::tempdir().expect("the external tempdir");
+    let target = outside.path().join("external.txt");
+    std::fs::write(&target, b"outside").expect("the external file is writable");
+    let harness = Harness::new(vec![
+        Capability::FsRead,
+        Capability::FsWrite,
+        Capability::CodeExecute,
+    ]);
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+    let inv = invocation(
+        &tooling,
+        ctx,
+        "fs_read",
+        json!({"path": target.to_string_lossy()}),
+    );
+    let outcome = tooling.invoke(&inv, &abort).await;
+    assert!(
+        matches!(
+            outcome,
+            ToolGateOutcome::Failed(ref failure) if failure.code == ErrorCode::ApprovalDenied
+        ),
+        "got {outcome:?}"
+    );
+    harness.fixture.log.flush();
+    let log = std::fs::read_to_string(harness.fixture.log.path()).expect("the daemon log");
+    assert!(
+        !log.contains("sandbox.audit kind=external_read"),
+        "a refused read must not audit an external read: {log}"
+    );
 }
 
 #[tokio::test]

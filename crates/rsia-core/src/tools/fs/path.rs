@@ -150,17 +150,34 @@ impl FsRoots {
     /// behind an escaping parent reports [`FsError::PathEscaped`] rather than
     /// [`FsError::NotFound`].
     pub fn resolve(&self, cwd: &Path, input: &str) -> Result<ResolvedPath, FsError> {
+        self.resolve_read(cwd, input, false)
+    }
+
+    /// Resolves `input` for a read, optionally allowing a canonical path
+    /// outside every frozen root (spec 309 §2.1).
+    ///
+    /// With `allow_external` false this is identical to [`Self::resolve`].
+    /// With it true a canonical path is accepted wherever it lives, and a
+    /// missing path reports [`FsError::NotFound`] instead of `PathEscaped`
+    /// when its nearest existing ancestor exists. Hard denies (credentials,
+    /// data roots, system directories, sensitive names) stay at the gate.
+    pub fn resolve_read(
+        &self,
+        cwd: &Path,
+        input: &str,
+        allow_external: bool,
+    ) -> Result<ResolvedPath, FsError> {
         let candidate = self.normalized_candidate(cwd, input)?;
 
         match fs::canonicalize(&candidate) {
-            Ok(canonical) if self.contains(&canonical) => Ok(ResolvedPath {
+            Ok(canonical) if allow_external || self.contains(&canonical) => Ok(ResolvedPath {
                 canonical,
                 exists: true,
             }),
             Ok(_) => Err(FsError::PathEscaped {
                 path: input.to_owned(),
             }),
-            Err(error) => self.failure(input, &candidate, &error),
+            Err(error) => self.failure(input, &candidate, &error, allow_external),
         }
     }
 
@@ -483,9 +500,10 @@ impl FsRoots {
         input: &str,
         candidate: &Path,
         error: &std::io::Error,
+        allow_external: bool,
     ) -> Result<ResolvedPath, FsError> {
         match error.kind() {
-            std::io::ErrorKind::NotFound => self.classify_missing(input, candidate),
+            std::io::ErrorKind::NotFound => self.classify_missing(input, candidate, allow_external),
             std::io::ErrorKind::PermissionDenied => Err(FsError::Forbidden {
                 path: input.to_owned(),
             }),
@@ -497,8 +515,14 @@ impl FsRoots {
     }
 
     /// Classifies a missing candidate through its nearest existing ancestor.
-    fn classify_missing(&self, input: &str, candidate: &Path) -> Result<ResolvedPath, FsError> {
-        let inside = nearest_existing(candidate).is_some_and(|ancestor| self.contains(&ancestor));
+    fn classify_missing(
+        &self,
+        input: &str,
+        candidate: &Path,
+        allow_external: bool,
+    ) -> Result<ResolvedPath, FsError> {
+        let inside = allow_external
+            || nearest_existing(candidate).is_some_and(|ancestor| self.contains(&ancestor));
         if inside {
             Err(FsError::NotFound {
                 path: input.to_owned(),

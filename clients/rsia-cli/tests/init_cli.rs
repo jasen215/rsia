@@ -664,12 +664,19 @@ async fn a_fresh_root_ends_ready_and_writes_the_identity_files() {
         "{config}"
     );
     assert!(config.contains("[cron]"), "{config}");
+    assert!(config.contains("[sandbox.fs]"), "{config}");
+    assert!(config.contains("read_scope = \"scoped\""), "{config}");
+    assert!(!config.contains("full_disk"), "{config}");
     let document: toml_edit::DocumentMut = config.parse().expect("config.toml parses");
     let zone = document["cron"]["time_zone"]
         .as_str()
         .expect("[cron].time_zone is a string");
     assert!(!zone.is_empty(), "the default zone is non-empty");
     assert!(jiff::tz::TimeZone::get(zone).is_ok(), "{zone}");
+    assert_eq!(
+        document["sandbox"]["fs"]["read_scope"].as_str(),
+        Some("scoped")
+    );
     assert_eq!(
         std::fs::read_to_string(fx.root().join("USER.md")).unwrap(),
         "# User\n"

@@ -1592,3 +1592,56 @@ async fn skill_runner_smoke_macos() {
         }
     }
 }
+
+#[tokio::test]
+async fn full_disk_reads_a_sibling_directory_and_etc_hosts_but_not_data_secrets() {
+    require_seatbelt();
+    use rsia_protocol::security::ReadScope;
+
+    let config = SandboxConfig {
+        read_scope: ReadScope::FullDisk,
+        ..SandboxConfig::default()
+    };
+    let fixture = fixture_with_config(Platform::MacOs, config);
+    let sibling = fixture.root.path().join("sibling");
+    std::fs::create_dir_all(&sibling).unwrap();
+    let sibling_file = sibling.join("file.txt");
+    std::fs::write(&sibling_file, b"sibling-content\n").unwrap();
+    std::fs::create_dir_all(fixture.data.join("secrets")).unwrap();
+    let secret = fixture.data.join("secrets/secret.txt");
+    std::fs::write(&secret, b"top-secret\n").unwrap();
+
+    let session = session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let sibling_text = sibling_file.display().to_string();
+    let read_sibling = run(&session, &["/bin/cat", &sibling_text], &fixture.workspace).await;
+    assert_eq!(
+        read_sibling.status,
+        0,
+        "{:?}",
+        String::from_utf8_lossy(&read_sibling.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&read_sibling.stdout).contains("sibling-content"),
+        "the sibling file must be readable under full_disk"
+    );
+    let read_hosts = run(&session, &["/bin/cat", "/etc/hosts"], &fixture.workspace).await;
+    assert_eq!(
+        read_hosts.status,
+        0,
+        "{}",
+        String::from_utf8_lossy(&read_hosts.stderr)
+    );
+
+    let secret_text = secret.display().to_string();
+    let read_secret = run(&session, &["/bin/cat", &secret_text], &fixture.workspace).await;
+    assert_os_permission_denied(&read_secret, "read the data secrets root");
+    let outside_write = sibling.join("new.txt");
+    let touch = run(
+        &session,
+        &["/usr/bin/touch", &outside_write.display().to_string()],
+        &fixture.workspace,
+    )
+    .await;
+    assert_os_permission_denied(&touch, "write outside the workspace");
+    assert!(!outside_write.exists(), "full_disk must not grant writes");
+}

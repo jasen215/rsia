@@ -16,7 +16,7 @@ use engine::Failure;
 mod beneath;
 mod engine;
 
-pub use beneath::read_file_beneath;
+pub use beneath::{read_file_beneath, read_file_beneath_nofollow};
 
 /// Summary returned in place of the content of a binary file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

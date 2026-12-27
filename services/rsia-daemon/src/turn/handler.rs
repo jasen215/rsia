@@ -49,6 +49,7 @@ use crate::turn::provider_adapter::{ResolvedProvider, TurnProvider};
 use crate::turn::route::{CredentialState, RouteSlot, RouteState, RoutingProvider};
 use crate::turn::run::{TurnInput as RuntimeTurnInput, TurnPorts, run_turn};
 use crate::turn::runtime::TurnRuntime;
+use crate::turn::tooling_hooks::turn_read_scope;
 use crate::turn::{
     DaemonCompaction, DaemonEventSink, DaemonLogSink, DaemonNoticeSink, DaemonProvider,
     DaemonSessionStore, QueuedInput, TeeNotifier, ToolingDeps, ToolingError, TurnInputQueue,
@@ -1331,7 +1332,10 @@ impl TurnStartHandler {
             // every other failure after `finalize`: returning early would leave no
             // `TurnEnd` and no terminal notice, and a retry could open a second
             // durable turn.
-            let sandbox_service = match self.runtime.sandbox_for(session) {
+            // The turn-start frozen snapshot producer is not wired yet (spec
+            // 309 §1.6 P-4), so the read scope fails closed to `scoped` (AC-7).
+            let read_scope = turn_read_scope(None);
+            let sandbox_service = match self.runtime.sandbox_for_scope(session, read_scope) {
                 Ok(service) => service,
                 Err(error) => {
                     self.runtime.log.line_scrubbed(

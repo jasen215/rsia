@@ -39,10 +39,14 @@ pub fn execute_fs_list(
         return Err(ToolError::Cancelled);
     }
     let input = args.path.as_deref().unwrap_or(".");
-    let resolved = match config.roots.resolve(&config.cwd, input) {
+    let resolved = match config
+        .roots
+        .resolve_read(&config.cwd, input, config.full_disk_read)
+    {
         Ok(resolved) => resolved,
         Err(error) => return Ok(error.into_tool_result(call_id)),
     };
+    let external = config.full_disk_read && !config.roots.contains(&resolved.canonical);
     let request = ListRequest {
         root: resolved.canonical,
         depth,
@@ -66,6 +70,9 @@ pub fn execute_fs_list(
     policy.source = SourceKind::Structured;
     let processed = process(output.text.as_bytes(), &output.capture, &limits, &policy)
         .map_err(|_| ToolError::InternalError)?;
+    if external {
+        config.audit_external_read(request.root.to_string_lossy().into_owned());
+    }
     Ok(ToolResult::new(call_id, processed.text, false).with_output_meta(processed.meta))
 }
 

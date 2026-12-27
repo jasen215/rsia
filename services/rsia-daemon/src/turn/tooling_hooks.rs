@@ -12,7 +12,8 @@ use rsia_core::host_ssh::audit::HostAuditRecord;
 use rsia_core::permissions::EffectiveRoots;
 use rsia_core::sandbox::{SandboxAuditEvent, SandboxAuditSink, SandboxUnavailableDiagnosis};
 use rsia_core::tools::fs::{
-    FS_EDIT_ID, FS_LIST_ID, FS_READ_ID, FsEditArgs, FsListArgs, FsReadArgs,
+    ExternalReadEvent, ExternalReadSink, FS_EDIT_ID, FS_LIST_ID, FS_READ_ID, FsEditArgs,
+    FsListArgs, FsReadArgs,
 };
 use rsia_core::tools::git::{GIT_FETCH_ID, GitFetchPreExecution};
 use rsia_core::tools::policy::{
@@ -26,6 +27,7 @@ use rsia_core::tools::shell::{
 use rsia_core::tools::ssh::{SSH_EXEC_ID, SshAuditSink, SshExecPreExecution};
 use rsia_core::turn::{Clock, Meter};
 use rsia_extension::{CancelToken, SeamFuture, ToolCall, ToolId, ToolSpec};
+use rsia_protocol::security::{EffectiveSecurityPolicy, ReadScope};
 use rsia_protocol::{
     ApprovalStatus, Budget, GroupToolProfile, LogSource, PeerId, SessionId, Timestamp, ToolCallId,
     TurnId, TurnUsage, UserShellRunId,
@@ -483,6 +485,34 @@ fn session_field(session: Option<SessionId>) -> String {
         .unwrap_or_else(|| "-".to_owned())
 }
 
+/// The read scope one turn runs under.
+///
+/// The turn-start snapshot producer is not wired yet (spec 309 §1.6 P-4), so
+/// a missing frozen policy fails closed to `scoped` (AC-7). Once that producer
+/// lands, its caller passes the turn's frozen `EffectiveSecurityPolicy`.
+pub(crate) fn turn_read_scope(policy: Option<&EffectiveSecurityPolicy>) -> ReadScope {
+    policy.map_or(ReadScope::Scoped, |policy| policy.read_scope)
+}
+
+/// Writes one `external_read` line for a successful external fs read.
+pub(crate) struct DaemonExternalReadSink {
+    pub(crate) log: Arc<DaemonLog>,
+    pub(crate) turn_id: Option<TurnId>,
+    pub(crate) session_id: SessionId,
+}
+
+impl ExternalReadSink for DaemonExternalReadSink {
+    fn record(&self, event: ExternalReadEvent) {
+        self.log.line(&format!(
+            "sandbox.audit kind=external_read {} session={} read_scope={} path={}",
+            turn_fields(self.turn_id, None),
+            session_field(Some(self.session_id)),
+            event.read_scope.as_str(),
+            event.canonical
+        ));
+    }
+}
+
 /// The profile suffix shared by both audit sinks; omitted when unknown.
 fn profile_suffix(profile: Option<&str>) -> String {
     profile
@@ -582,14 +612,21 @@ mod tests {
     use rsia_core::sandbox::{
         BackendPreference, SandboxAuditEvent, SandboxAuditKind, SandboxBackend,
     };
+    use rsia_core::tools::fs::{ExternalReadEvent, ExternalReadSink};
     use rsia_core::tools::policy::{ApprovalDeniedFacts, ApprovalRequestFacts, PolicyObserver};
     use rsia_core::turn::Clock;
     use rsia_core::{EventStore, StorageError};
+    use rsia_protocol::security::{
+        Action, EffectiveSecurityPolicy, ReadScope, ResourcePolicy, SourceTrust,
+    };
     use rsia_protocol::{
-        ApprovalId, ApprovalStatus, Event, SessionEvent, SessionId, Timestamp, TurnId,
+        ApprovalId, ApprovalPolicy, ApprovalStatus, Event, SandboxMode, SessionEvent, SessionId,
+        Timestamp, TurnId, WorkspaceTrust,
     };
 
-    use super::{DaemonPolicyObserver, sandbox_audit_line};
+    use super::{
+        DaemonExternalReadSink, DaemonPolicyObserver, sandbox_audit_line, turn_read_scope,
+    };
     use crate::log::DaemonLog;
     use crate::permissions::ApprovalMetrics;
     use crate::session_events::SessionEventWriter;
@@ -793,6 +830,59 @@ mod tests {
         };
         assert!(
             !sandbox_audit_line(&event, None, None, Some(SessionId::new())).contains("profile=")
+        );
+    }
+
+    #[test]
+    fn a_missing_frozen_policy_fails_closed_to_scoped() {
+        assert_eq!(turn_read_scope(None), ReadScope::Scoped);
+    }
+
+    #[test]
+    fn a_frozen_policy_read_scope_is_returned() {
+        let policy = EffectiveSecurityPolicy {
+            profile: SandboxMode::WorkspaceWrite,
+            source: SourceTrust::LocalInteractive,
+            trust: WorkspaceTrust::Trusted,
+            read_scope: ReadScope::FullDisk,
+            actions: vec![Action::FsRead],
+            resources: ResourcePolicy {
+                workspace_roots: Vec::new(),
+                denied_paths: Vec::new(),
+            },
+            approval: ApprovalPolicy::Ask,
+        };
+        assert_eq!(turn_read_scope(Some(&policy)), ReadScope::FullDisk);
+    }
+
+    #[test]
+    fn an_external_read_sink_logs_one_sandbox_audit_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = std::sync::Arc::new(DaemonLog::open(dir.path()).unwrap());
+        let turn = TurnId::new();
+        let session = SessionId::new();
+        let sink = DaemonExternalReadSink {
+            log: std::sync::Arc::clone(&log),
+            turn_id: Some(turn),
+            session_id: session,
+        };
+        sink.record(ExternalReadEvent {
+            read_scope: ReadScope::FullDisk,
+            canonical: "/tmp/outside.txt".to_owned(),
+        });
+        log.flush();
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        let lines: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("sandbox.audit kind=external_read"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        assert!(
+            lines[0].contains(&format!(
+                "sandbox.audit kind=external_read turn={turn} session={session} read_scope=full_disk path=/tmp/outside.txt"
+            )),
+            "{}",
+            lines[0]
         );
     }
 }

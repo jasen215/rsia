@@ -15,6 +15,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use rsia_protocol::security::ReadScope;
 use rsia_protocol::{RootMode, SandboxMode};
 use thiserror::Error;
 
@@ -123,6 +124,8 @@ pub struct RuleSet {
     pub temp_root: PathBuf,
     /// The sandbox mode this ruleset was built for.
     pub mode: SandboxMode,
+    /// The read scope the profile must enforce (spec 309 §2.1).
+    pub read_scope: ReadScope,
     /// The canonical `rsia` executable that hosts the credential client,
     /// when one was resolved.
     pub tool: Option<PathBuf>,
@@ -294,6 +297,7 @@ impl RuleSet {
             workspace_roots: canonical_workspace_roots,
             temp_root: writable::exec_base(&paths.data_root),
             mode,
+            read_scope: config.read_scope,
             tool,
         })
     }

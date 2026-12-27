@@ -204,6 +204,9 @@ pub struct PermissionFacts<'a> {
     pub paths: &'a [ClassifiedPath],
     /// `fs.write` demands a forced write approval.
     pub force_write: bool,
+    /// The frozen read scope allows ordinary reads outside the workspace
+    /// (spec 309 §3.3); derived once from `ReadScope::is_full_disk`.
+    pub full_disk_read: bool,
     /// Shell risk findings that gate the call.
     pub risk_kinds: &'a [RiskKind],
     /// The live session grants the approval root holds (spec 142 §3.5).

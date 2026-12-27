@@ -114,6 +114,7 @@ fn facts_with(
         risk_kinds: &[],
         session_grants: grants,
         workspace_roots: &[],
+        full_disk_read: false,
     }
 }
 
@@ -132,6 +133,7 @@ fn facts_for(tokens: &[&str], grants: &[SessionGrant]) -> PermissionFacts<'stati
 fn facts_always(tokens: &[&str]) -> PermissionFacts<'static> {
     PermissionFacts {
         always_ask: true,
+        full_disk_read: false,
         ..facts_for(tokens, &[])
     }
 }
@@ -151,6 +153,7 @@ fn facts_with_external_path(tokens: &[&str]) -> PermissionFacts<'static> {
     );
     PermissionFacts {
         paths: path,
+        full_disk_read: false,
         ..facts_for(tokens, &[])
     }
 }
@@ -197,6 +200,7 @@ fn a_path_session_grant_cannot_open_an_outside_sensitive_name() {
         paths: path,
         workspace_roots: &[],
         session_grants: leaked_grants(&[grant]),
+        full_disk_read: false,
         ..facts_for(&["x"], &[])
     };
     let decision = evaluate(&facts, &snapshot(), defaults());

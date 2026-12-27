@@ -58,7 +58,12 @@ pub fn config_toml(content: &ConfigContent<'_>) -> String {
          {name}\
          workspace_mode = \"follow\"\n\
          default_preset_id = \"{preset_id}\"\n\
-         {cron_comment_block}time_zone = \"{time_zone}\"\n",
+         {cron_comment_block}time_zone = \"{time_zone}\"\n\
+         \n\
+         [sandbox.fs]\n\
+         # Read scope: scoped (default; system baseline, toolchains, workspace, explicit extra_read_paths)\n\
+         # Full-disk read is explicit opt-in and keeps credential and sensitive-path hard denies\n\
+         read_scope = \"scoped\"\n",
         provider = content.provider_id,
         model = content.model,
         base_url = content.base_url,
@@ -135,6 +140,11 @@ default_preset_id = \"01JCE7Y8Z6QK4M2N8V3T5B9X20\"
 [cron]
 # default time_zone (an IANA name) for cron jobs that omit one; changing it only affects jobs created afterwards
 time_zone = \"Asia/Shanghai\"
+
+[sandbox.fs]
+# Read scope: scoped (default; system baseline, toolchains, workspace, explicit extra_read_paths)
+# Full-disk read is explicit opt-in and keeps credential and sensitive-path hard denies
+read_scope = \"scoped\"
 "
         );
     }
@@ -164,6 +174,36 @@ time_zone = \"Asia/Shanghai\"
         let text = config_toml(&content);
         assert!(!text.contains("name ="), "{text}");
         assert!(text.contains("[agents.agent-a]"), "{text}");
+    }
+
+    #[test]
+    fn config_toml_writes_only_the_scoped_default() {
+        let text = config_toml(&config(None));
+        assert!(text.contains("[sandbox.fs]\n"), "{text}");
+        assert!(text.contains("read_scope = \"scoped\"\n"), "{text}");
+        assert!(!text.contains("full_disk"), "{text}");
+        assert!(!text.contains("scratch_tmp"), "{text}");
+        assert!(!text.contains("on_denied"), "{text}");
+    }
+
+    #[test]
+    fn the_init_document_parses_to_scoped() {
+        use rsia_protocol::security::ReadScope;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            config_toml(&config(Some("keychain:moonshot"))),
+        )
+        .expect("config.toml");
+        let deployment =
+            rsia_provider::config::load_deployment(dir.path()).expect("the init document parses");
+        let sandbox = deployment
+            .sandbox
+            .expect("the init document carries [sandbox]")
+            .resolve()
+            .expect("the sandbox table resolves");
+        assert_eq!(sandbox.read_scope, ReadScope::Scoped);
     }
 
     #[test]

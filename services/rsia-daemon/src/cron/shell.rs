@@ -30,6 +30,7 @@ use rsia_extension::{
     CallCtx, CancelToken, Limits, Sandbox, SandboxError, SandboxOrigin, SandboxOutput,
     SandboxRequest,
 };
+use rsia_protocol::security::ReadScope;
 use rsia_protocol::{CronJobId, RootMode, SandboxMode, Timestamp};
 use rsia_storage::DataPaths;
 
@@ -168,7 +169,14 @@ impl SandboxGateway for SystemSandboxGateway {
         job_id: CronJobId,
     ) -> Pin<Box<dyn Future<Output = Result<PreparedShellSandbox, String>> + Send + 'a>> {
         Box::pin(async move {
-            let config = self.sandbox.config().clone();
+            // Cron is a non-local origin and always runs with the scoped read
+            // view (spec 309 §1.6 P-2 / D-3), regardless of the process default.
+            let process_config = self.sandbox.config();
+            let sandbox = self
+                .sandbox
+                .for_config_with_read_scope(process_config, ReadScope::Scoped);
+            let mut config = process_config.clone();
+            config.read_scope = ReadScope::Scoped;
             let proxy: Option<Arc<dyn rsia_core::sandbox::proxy::SessionProxy>> =
                 if config.network_egress == NetworkEgress::Proxy {
                     let policy = config.policy.as_ref().ok_or("sandbox_unavailable")?;
@@ -185,8 +193,7 @@ impl SandboxGateway for SystemSandboxGateway {
                 mode: RootMode::Rw,
                 primary: true,
             }];
-            let session = self
-                .sandbox
+            let session = sandbox
                 .prepare_with_proxy(
                     &roots,
                     SandboxMode::WorkspaceWrite,

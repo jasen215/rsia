@@ -383,6 +383,7 @@ pub struct FakeDeps {
     workspace_roots: Vec<WorkspaceRoot>,
     snapshot_reads: Option<Arc<AtomicUsize>>,
     hook_fact_calls: Option<Arc<AtomicUsize>>,
+    full_disk_read: bool,
 }
 
 impl FakeDeps {
@@ -413,6 +414,13 @@ impl FakeDeps {
     #[must_use]
     pub fn with_permissions(mut self, permissions: Box<dyn PermissionEvaluator>) -> Self {
         self.permissions = Some(permissions);
+        self
+    }
+
+    /// Sets the frozen full-disk read flag on the gate facts.
+    #[must_use]
+    pub fn with_full_disk_read(mut self, value: bool) -> Self {
+        self.full_disk_read = value;
         self
     }
 
@@ -457,6 +465,7 @@ impl FakeDeps {
             permissions: self.permissions.as_deref(),
             workspace_roots: &self.workspace_roots,
             add_dirs: &[],
+            full_disk_read: self.full_disk_read,
         }
     }
 
@@ -490,6 +499,7 @@ impl FakeDeps {
                 permissions: self.permissions.as_deref(),
                 workspace_roots: &self.workspace_roots,
                 add_dirs: &[],
+                full_disk_read: self.full_disk_read,
             };
             self.gate.invoke(&inv, &deps, abort).await
         })
@@ -549,6 +559,7 @@ pub fn fake_deps_with_paths(roots: Vec<WorkspaceRoot>) -> FakeDeps {
         workspace_roots: roots,
         snapshot_reads: None,
         hook_fact_calls: None,
+        full_disk_read: false,
     }
 }
 

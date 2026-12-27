@@ -1145,6 +1145,7 @@ async fn ac7_failures_close_without_host_fallback_or_residue() {
             workspace_roots: Vec::new(),
             temp_root: exec_dir.clone(),
             mode: SandboxMode::WorkspaceWrite,
+            read_scope: rsia_protocol::security::ReadScope::Scoped,
             tool: None,
         },
         pf.fixture.data.clone(),
@@ -1318,6 +1319,7 @@ fn approved_reopen_argv_is_accepted_by_real_bwrap() {
         workspace_roots: Vec::new(),
         temp_root: data_root.path().to_path_buf(),
         mode: SandboxMode::WorkspaceWrite,
+        read_scope: rsia_protocol::security::ReadScope::Scoped,
         tool: None,
     };
     let request = rsia_extension::SandboxRequest::new(

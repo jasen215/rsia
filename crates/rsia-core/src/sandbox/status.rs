@@ -67,16 +67,17 @@ pub fn unprobed_view(config: &SandboxConfig, generated_at: Timestamp) -> Sandbox
         network_egress: Some(egress_view(config.network_egress)),
         network_proxy: None,
         scratch_tmp: Some(scratch_view(config.scratch_tmp)),
+        read_scope: Some(config.read_scope),
         probed_at: generated_at,
     }
 }
 
-/// Build the wire view of one probe report under a scratch policy.
+/// Build the wire view of one probe report under `config`.
 ///
-/// The report carries no scratch policy, so the caller supplies the one its
-/// configuration chose; every field of the view is then set here.
+/// The report carries no scratch policy or read scope, so the caller supplies
+/// the configuration; every field of the view is then set here.
 #[must_use]
-pub fn view_of(report: &ProbeReport, scratch: ScratchTmp) -> SandboxStatusView {
+pub fn view_of(report: &ProbeReport, config: &SandboxConfig) -> SandboxStatusView {
     let mut reasons = attempt_reasons(report);
     reasons.push(COVERS_SHELL_ONLY.to_owned());
     SandboxStatusView {
@@ -95,7 +96,8 @@ pub fn view_of(report: &ProbeReport, scratch: ScratchTmp) -> SandboxStatusView {
                 ready: bridge.ready,
             }),
         }),
-        scratch_tmp: Some(scratch_view(scratch)),
+        scratch_tmp: Some(scratch_view(config.scratch_tmp)),
+        read_scope: Some(config.read_scope),
         probed_at: report.probed_at,
     }
 }

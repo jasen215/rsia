@@ -33,5 +33,5 @@ workspace = true
 same-file = "1"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process", "net"] }
+rustix = { version = "1", features = ["fs", "process", "net"] }
 libc = "0.2"

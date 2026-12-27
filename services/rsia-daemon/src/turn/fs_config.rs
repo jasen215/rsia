@@ -14,7 +14,7 @@ use crate::file_change::DaemonFileChangeSink;
 use crate::workspace_lease::RootLease;
 
 use super::tooling::ToolingDeps;
-use super::tooling_hooks::DaemonPolicyClock;
+use super::tooling_hooks::{DaemonExternalReadSink, DaemonPolicyClock};
 
 /// The inputs one turn's fs construction reads.
 pub(super) struct FsSetup<'a> {
@@ -64,6 +64,12 @@ pub(super) fn build(setup: FsSetup<'_>) -> BuiltFs {
         )),
         write_locks: Arc::clone(deps.write_locks),
         missing_baseline_is_stale: role == PromptRole::Subagent,
+        full_disk_read: deps.sandbox.config().read_scope.is_full_disk(),
+        external_read_audit: Arc::new(DaemonExternalReadSink {
+            log: Arc::clone(deps.log),
+            turn_id: Some(context.turn_id()),
+            session_id: context.session_id(),
+        }),
     };
     let hook = FsWritePolicyHook::from_config(&config);
     BuiltFs {
