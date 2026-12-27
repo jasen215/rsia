@@ -14,7 +14,7 @@ use tracing::warn;
 
 use super::coverage::merge_coverage;
 use super::error::FsError;
-use super::read::{ReadOutcome, ReadRequest, read_file_beneath};
+use super::read::{ReadOutcome, ReadRequest, read_file_beneath, read_file_beneath_nofollow};
 use super::secret::is_secret_file;
 use super::store::FsToolConfig;
 use super::types::{CoverageInput, DEFAULT_MAX_CAPTURE_BYTES, FsReadArgs, ReadRecord};
@@ -38,16 +38,15 @@ pub fn execute_fs_read(
     ctx: &CallCtx<'_>,
 ) -> Result<ToolResult, ToolError> {
     let capture = DEFAULT_MAX_CAPTURE_BYTES;
-    let resolved = match config.roots.resolve(&config.cwd, &args.path) {
+    let resolved = match config
+        .roots
+        .resolve_read(&config.cwd, &args.path, config.full_disk_read)
+    {
         Ok(resolved) => resolved,
         Err(error) => return Ok(error.into_tool_result(call_id)),
     };
-    let Some((root, relative)) = config.roots.root_and_relative(&resolved.canonical) else {
-        return Ok(FsError::PathEscaped {
-            path: args.path.clone(),
-        }
-        .into_tool_result(call_id));
-    };
+    let owning = config.roots.root_and_relative(&resolved.canonical);
+    let external = owning.is_none();
     let canonical_path = resolved.canonical.to_string_lossy().into_owned();
     let start_line = args.start_line.unwrap_or(1);
     let page_end = start_line.saturating_add((DEFAULT_MAX_LINES - 1) as u32);
@@ -61,7 +60,7 @@ pub fn execute_fs_read(
         range_requested,
         max_capture_bytes: capture,
     };
-    let outcome = match read_file_beneath(root, &relative, &request, ctx.cancel) {
+    let outcome = match read_resolved(owning, &request, ctx.cancel) {
         Ok(outcome) => outcome,
         Err(FsError::Cancelled) => return Err(ToolError::Cancelled),
         Err(error) => return Ok(error.into_tool_result(call_id)),
@@ -73,6 +72,9 @@ pub fn execute_fs_read(
             args.path, outcome.file_bytes, binary.media_type, outcome.content_hash
         );
         persist_binary(config, &canonical_path, &outcome);
+        if external {
+            config.audit_external_read(canonical_path);
+        }
         return Ok(ToolResult::new(call_id, summary, false));
     }
 
@@ -95,7 +97,38 @@ pub fn execute_fs_read(
         .map_err(|_| ToolError::InternalError)?;
 
     persist_text(config, &canonical_path, &outcome, &processed.meta);
+    if external {
+        config.audit_external_read(canonical_path);
+    }
     Ok(ToolResult::new(call_id, processed.text, false).with_output_meta(processed.meta))
+}
+
+/// Reads an already-resolved path through the root that owns it.
+///
+/// An external path (only reachable under the full-disk view) uses its
+/// canonical parent directory as a temporary capability root. That root
+/// narrows the race between `canonicalize` and `open` to the final component,
+/// at the cost that one call may read anything in that parent directory (wider
+/// than a single-file root). It is not added to `EffectiveRoots`, writes
+/// nothing to disk, and enables `O_NOFOLLOW` only for this path.
+fn read_resolved(
+    owning: Option<(&std::path::Path, std::path::PathBuf)>,
+    request: &ReadRequest,
+    cancel: &rsia_extension::CancelToken,
+) -> Result<ReadOutcome, FsError> {
+    match owning {
+        Some((root, relative)) => read_file_beneath(root, &relative, request, cancel),
+        None => {
+            let (Some(parent), Some(name)) = (request.path.parent(), request.path.file_name())
+            else {
+                return Err(FsError::invalid_params(
+                    "path",
+                    "must name a file below a directory",
+                ));
+            };
+            read_file_beneath_nofollow(parent, std::path::Path::new(name), request, cancel)
+        }
+    }
 }
 
 /// Records a binary read: no ranges, never complete.

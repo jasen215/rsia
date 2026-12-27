@@ -288,6 +288,7 @@ mod tests {
                 network_egress: Some(egress),
                 network_proxy: None,
                 scratch_tmp: None,
+                read_scope: None,
                 probed_at: Timestamp::from_millis(0),
             }),
             mcp: None,

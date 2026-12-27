@@ -236,6 +236,8 @@ fn collect_keys(value: &Value, keys: &mut BTreeSet<String>) {
 fn policy_enum_wire_names_are_frozen() {
     assert_wire(ReadScope::Scoped, "scoped");
     assert_wire(ReadScope::FullDisk, "full_disk");
+    assert_eq!(ReadScope::Scoped.as_str(), "scoped");
+    assert_eq!(ReadScope::FullDisk.as_str(), "full_disk");
     assert_wire(SourceTrust::LocalInteractive, "local_interactive");
     assert_wire(SourceTrust::Subagent, "subagent");
     assert_wire(SourceTrust::NonLocal, "non_local");

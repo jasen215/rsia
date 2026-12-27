@@ -140,6 +140,9 @@ pub struct GateDeps<'a> {
     pub workspace_roots: &'a [WorkspaceRoot],
     /// The one-shot roots the turn may mount for every call (`--add-dir`).
     pub add_dirs: &'a [OneShotRoot],
+    /// The frozen read scope allows external reads without an approval
+    /// (spec 309 §3.3); derived once from `ReadScope::is_full_disk`.
+    pub full_disk_read: bool,
 }
 
 /// Everything the gate decided before approval for one invocation.
@@ -355,6 +358,7 @@ impl ToolGate {
                     command: verdict.command.as_deref(),
                     paths: &classified,
                     force_write,
+                    full_disk_read: deps.full_disk_read,
                     risk_kinds: &risk_kinds,
                     session_grants: &grants,
                     workspace_roots: &canonical_workspace,

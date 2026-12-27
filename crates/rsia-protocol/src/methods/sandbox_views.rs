@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Timestamp;
+use crate::security::ReadScope;
 
 /// The backend the deployment asked the probe to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -196,6 +197,9 @@ pub struct SandboxStatusView {
     /// The host scratch policy. Absent in payloads written before feature 178.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scratch_tmp: Option<ScratchTmpView>,
+    /// The effective read scope. Absent in payloads written before feature 309.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_scope: Option<ReadScope>,
     /// When the probe ran.
     pub probed_at: Timestamp,
 }

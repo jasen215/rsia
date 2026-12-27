@@ -354,6 +354,7 @@ fn a_command_prefix_rule_matches_the_hooks_expanded_argv() {
         risk_kinds: &[],
         session_grants: &[],
         workspace_roots: &[],
+        full_disk_read: false,
     };
     assert!(matches!(
         evaluate(&with_command, &snapshot, defaults),
@@ -363,6 +364,7 @@ fn a_command_prefix_rule_matches_the_hooks_expanded_argv() {
     // Without the published argv the same rule can never match.
     let without_command = PermissionFacts {
         command: None,
+        full_disk_read: false,
         ..with_command
     };
     assert_eq!(

@@ -1661,3 +1661,129 @@ fn workspace_roots_are_recorded_and_stay_inside_read() {
     }
     assert!(!set.write.contains(&ro));
 }
+
+#[test]
+fn ruleset_carries_the_config_read_scope() {
+    let (root, rw, _, env) = fixture();
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let paths = paths_for(&root);
+    let full = SandboxConfig {
+        read_scope: rsia_protocol::security::ReadScope::FullDisk,
+        ..SandboxConfig::default()
+    };
+    assert_eq!(
+        RuleSet::build(&full, &roots, SandboxMode::WorkspaceWrite, &paths, &env)
+            .unwrap()
+            .read_scope,
+        rsia_protocol::security::ReadScope::FullDisk
+    );
+    assert_eq!(
+        RuleSet::build(
+            &SandboxConfig::default(),
+            &roots,
+            SandboxMode::WorkspaceWrite,
+            &paths,
+            &env
+        )
+        .unwrap()
+        .read_scope,
+        rsia_protocol::security::ReadScope::Scoped
+    );
+    assert_eq!(
+        RuleSet::build_with_external(
+            &full,
+            &roots,
+            &[],
+            SandboxMode::WorkspaceWrite,
+            &paths,
+            &env,
+            None
+        )
+        .unwrap()
+        .read_scope,
+        rsia_protocol::security::ReadScope::FullDisk
+    );
+}
+
+#[test]
+fn ruleset_access_and_deny_sets_are_unchanged_by_full_disk() {
+    let (root, rw, _, env) = fixture();
+    let home = env.home.clone();
+    let data = root.path().join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    for file in [
+        ".ssh/id_ed25519",
+        ".aws/credentials",
+        ".netrc",
+        ".cargo/credentials.toml",
+    ] {
+        let path = home.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"secret").unwrap();
+    }
+    std::fs::create_dir_all(data.join("secrets")).unwrap();
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let paths = paths_for(&root);
+    let scoped = RuleSet::build(
+        &SandboxConfig::default(),
+        &roots,
+        SandboxMode::WorkspaceWrite,
+        &paths,
+        &env,
+    )
+    .unwrap();
+    let full = SandboxConfig {
+        read_scope: rsia_protocol::security::ReadScope::FullDisk,
+        ..SandboxConfig::default()
+    };
+    let full = RuleSet::build(&full, &roots, SandboxMode::WorkspaceWrite, &paths, &env).unwrap();
+    assert_eq!(scoped.read, full.read);
+    assert_eq!(scoped.write, full.write);
+    assert_eq!(scoped.deny, full.deny);
+    for path in [
+        std::fs::canonicalize(home.join(".ssh/id_ed25519")).unwrap(),
+        std::fs::canonicalize(home.join(".aws/credentials")).unwrap(),
+        std::fs::canonicalize(home.join(".netrc")).unwrap(),
+        std::fs::canonicalize(home.join(".cargo/credentials.toml")).unwrap(),
+        std::fs::canonicalize(data.join("secrets")).unwrap(),
+    ] {
+        assert_eq!(full.access(&path), PathAccess::Denied, "{path:?}");
+    }
+}
+
+#[test]
+fn probe_canaries_preserve_the_read_scope() {
+    let (root, rw, _, env) = fixture();
+    let dir = root.path().join("data/tmp/probe/nonce");
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["allowed", "denied"] {
+        std::fs::write(dir.join(name), b"").unwrap();
+    }
+    let roots = vec![WorkspaceRoot {
+        path: rw,
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let paths = paths_for(&root);
+    let full = SandboxConfig {
+        read_scope: rsia_protocol::security::ReadScope::FullDisk,
+        ..SandboxConfig::default()
+    };
+    let set = RuleSet::build(&full, &roots, SandboxMode::WorkspaceWrite, &paths, &env).unwrap();
+    let canaries = ProbeCanaries {
+        allowed: dir.join("allowed"),
+        denied: dir.join("denied"),
+    };
+    assert_eq!(
+        set.with_probe_canaries(&canaries).read_scope,
+        rsia_protocol::security::ReadScope::FullDisk
+    );
+}

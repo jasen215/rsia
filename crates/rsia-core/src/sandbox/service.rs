@@ -14,6 +14,7 @@ use rsia_extension::{ProxyEndpoint, Sandbox, SandboxEnforcement};
 use rsia_protocol::BlobRef;
 use rsia_protocol::SandboxMode;
 use rsia_protocol::methods::views::SandboxStatusView;
+use rsia_protocol::security::ReadScope;
 
 use super::backend::{CandidateBuilder, HandleProtected};
 use super::bridge::{AlwaysReadyBridge, BridgeProbe, SystemBridgeProbe, locate_supervisor};
@@ -398,6 +399,25 @@ impl SandboxService {
         Arc::clone(children.entry(hash).or_insert(child))
     }
 
+    /// Returns the service for `config` with `read_scope` injected.
+    ///
+    /// When the configuration already carries `read_scope`, this delegates
+    /// without cloning, so the common scoped path stays allocation-free
+    /// (spec 309 §2.1).
+    #[must_use]
+    pub fn for_config_with_read_scope(
+        self: &Arc<Self>,
+        config: &SandboxConfig,
+        read_scope: ReadScope,
+    ) -> Arc<Self> {
+        if config.read_scope == read_scope {
+            return self.for_config(config);
+        }
+        let mut config = config.clone();
+        config.read_scope = read_scope;
+        self.for_config(&config)
+    }
+
     /// Return the cached session for this workspace and mode, probing on a miss.
     ///
     /// # Errors
@@ -542,7 +562,7 @@ impl SandboxService {
     #[must_use]
     pub fn status_view(&self) -> Option<SandboxStatusView> {
         self.current_report()
-            .map(|report| view_of(&report, self.config.scratch_tmp))
+            .map(|report| view_of(&report, &self.config))
     }
 
     /// The status view for this configuration, probed or not.

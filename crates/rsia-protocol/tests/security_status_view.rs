@@ -6,7 +6,7 @@ use rsia_protocol::methods::views::{
     SandboxStatusView, ScratchTmpView, SecurityPolicyView,
 };
 use rsia_protocol::security::{
-    EvaluatorVersion, PolicyEpoch, PolicyNarrowingReason, SecuritySnapshot,
+    EvaluatorVersion, PolicyEpoch, PolicyNarrowingReason, ReadScope, SecuritySnapshot,
 };
 use rsia_protocol::{
     ApprovalPolicy, SandboxMode, SecurityStatusView, SessionPostureView, Timestamp, WorkspaceTrust,
@@ -36,6 +36,7 @@ fn the_sandbox_field_roundtrips_with_the_frozen_names() {
         network_egress: Some(NetworkEgressView::Allow),
         network_proxy: None,
         scratch_tmp: Some(ScratchTmpView::Allow),
+        read_scope: Some(ReadScope::FullDisk),
         probed_at: Timestamp::from_millis(1_793_232_000_000),
     };
     let json = serde_json::to_value(&view).unwrap();
@@ -43,6 +44,7 @@ fn the_sandbox_field_roundtrips_with_the_frozen_names() {
     assert_eq!(json["enforcement"], "full");
     assert_eq!(json["network_egress"], "allow");
     assert_eq!(json["scratch_tmp"], "allow");
+    assert_eq!(json["read_scope"], "full_disk");
     assert!(json.get("abi").is_none());
     assert_eq!(
         serde_json::from_value::<SandboxStatusView>(json).unwrap(),
@@ -68,6 +70,7 @@ fn an_old_payload_without_network_egress_still_deserializes() {
         network_egress: Some(NetworkEgressView::Deny),
         network_proxy: None,
         scratch_tmp: None,
+        read_scope: None,
         probed_at: Timestamp::from_millis(1_793_232_000_000),
     })
     .unwrap();
@@ -99,6 +102,7 @@ fn the_proxy_status_carries_only_whether_it_is_listening() {
             network_egress: Some(NetworkEgressView::Proxy),
             network_proxy: None,
             scratch_tmp: None,
+            read_scope: None,
             probed_at: Timestamp::from_millis(1_793_232_000_000),
         })
         .unwrap(),

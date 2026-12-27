@@ -199,6 +199,8 @@ async fn an_external_read_rule_reads_and_a_read_only_root_refuses_a_write() {
         notifier: Arc::new(NoopSink),
         write_locks: Arc::new(WriteLocks::new()),
         missing_baseline_is_stale: false,
+        full_disk_read: false,
+        external_read_audit: Arc::new(rsia_core::tools::fs::NoopExternalReadSink),
     };
     let dispatch = FsDispatch {
         fs: Arc::new(FsToolProvider::new(config)),

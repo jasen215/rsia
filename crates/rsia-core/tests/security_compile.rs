@@ -317,6 +317,80 @@ fn explicit_full_disk_limitation_records_read_scope_fallback() {
 }
 
 #[test]
+fn the_producer_default_is_scoped_with_read_scope_not_explicit() {
+    let roots = default_roots();
+    let denied = default_denied();
+    let trust = WorkspaceTrust::Untrusted;
+    let requested = intent(
+        SandboxMode::WorkspaceWrite,
+        ReadScope::Scoped,
+        ApprovalPolicy::Ask,
+    );
+    let inputs = compile_inputs(&requested, &roots, &denied, &trust);
+    assert!(!inputs.read_scope_explicit);
+    let compiled = compile(&inputs).unwrap();
+    assert_eq!(compiled.effective.read_scope, ReadScope::Scoped);
+    assert!(
+        !compiled
+            .narrowed_reasons
+            .contains(&PolicyNarrowingReason::ReadScopeFallback)
+    );
+    assert!(
+        !compiled
+            .narrowed_reasons
+            .contains(&PolicyNarrowingReason::Origin)
+    );
+    assert_eq!(ReadScope::default(), ReadScope::FullDisk);
+}
+
+#[test]
+fn a_scoped_ceiling_falls_back_full_disk_and_records_the_reason() {
+    let roots = default_roots();
+    let denied = default_denied();
+    let trust = WorkspaceTrust::Untrusted;
+    let requested = intent(
+        SandboxMode::WorkspaceWrite,
+        ReadScope::FullDisk,
+        ApprovalPolicy::Ask,
+    );
+    let mut inputs = compile_inputs(&requested, &roots, &denied, &trust);
+    inputs.read_scope_explicit = true;
+    inputs.read_scope_ceiling = ReadScope::Scoped;
+    let compiled = compile(&inputs).unwrap();
+    assert_eq!(compiled.effective.read_scope, ReadScope::Scoped);
+    assert_eq!(
+        compiled.narrowed_reasons,
+        vec![PolicyNarrowingReason::ReadScopeFallback]
+    );
+}
+
+#[test]
+fn non_local_explicit_full_disk_stays_full_disk_without_a_scoped_ceiling() {
+    let roots = default_roots();
+    let denied = default_denied();
+    let trust = WorkspaceTrust::Untrusted;
+    let requested = intent(
+        SandboxMode::WorkspaceWrite,
+        ReadScope::FullDisk,
+        ApprovalPolicy::Ask,
+    );
+    let mut inputs = compile_inputs(&requested, &roots, &denied, &trust);
+    inputs.source = SourceTrust::NonLocal;
+    inputs.read_scope_explicit = true;
+    let compiled = compile(&inputs).unwrap();
+    assert_eq!(compiled.effective.read_scope, ReadScope::FullDisk);
+    assert!(compiled.narrowed_reasons.is_empty());
+
+    inputs.read_scope_ceiling = ReadScope::Scoped;
+    let compiled = compile(&inputs).unwrap();
+    assert_eq!(compiled.effective.read_scope, ReadScope::Scoped);
+    assert_eq!(
+        compiled.narrowed_reasons,
+        vec![PolicyNarrowingReason::ReadScopeFallback]
+    );
+}
+
+#[test]
 fn read_scope_takes_the_narrowest_across_requested_ceiling_and_source() {
     let roots = default_roots();
     let denied = default_denied();

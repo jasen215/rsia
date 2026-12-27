@@ -410,6 +410,7 @@ fn run_gate_with_policy(
         permissions: None,
         workspace_roots: &[],
         add_dirs: &[],
+        full_disk_read: false,
     };
     let ctx = turn_context();
     let spec = spec();
@@ -498,6 +499,7 @@ fn run_gate_with_rule_layer(
         permissions: Some(&permissions),
         workspace_roots: &[],
         add_dirs: &[],
+        full_disk_read: false,
     };
     let ctx = turn_context();
     let spec = spec();
@@ -773,6 +775,7 @@ fn run_gate_with_external_read_rule(outside: &Path, args: serde_json::Value) -> 
         permissions: Some(&permissions),
         workspace_roots: &workspace_roots,
         add_dirs: &[],
+        full_disk_read: false,
     };
     let spec = spec();
     let tool_policy = rsia_core::tools::policy::ToolPolicy::new(
@@ -1056,6 +1059,7 @@ fn run_escalation_gate(
             permissions: Some(&permissions),
             workspace_roots: &workspace_roots,
             add_dirs: &[],
+            full_disk_read: false,
         };
         let mut future = gate.invoke(&inv, &deps, &abort);
         let outcome = match future.as_mut().poll(&mut cx) {
@@ -1076,6 +1080,7 @@ fn run_escalation_gate(
             permissions: Some(&permissions),
             workspace_roots: &workspace_roots,
             add_dirs: &[],
+            full_disk_read: false,
         };
         let mut future = gate.invoke(&inv, &deps, &abort);
         let outcome = match future.as_mut().poll(&mut cx) {

@@ -26,6 +26,7 @@ fn ruleset() -> RuleSet {
         workspace_roots: Vec::new(),
         temp_root: PathBuf::from("/data/tmp"),
         mode: SandboxMode::WorkspaceWrite,
+        read_scope: rsia_protocol::security::ReadScope::Scoped,
         tool: None,
     }
 }
@@ -269,6 +270,7 @@ fn bwrap_does_not_rebind_devices_the_private_dev_already_owns() {
         workspace_roots: Vec::new(),
         temp_root: PathBuf::from("/data/tmp"),
         mode: SandboxMode::WorkspaceWrite,
+        read_scope: rsia_protocol::security::ReadScope::Scoped,
         tool: None,
     };
     let args = bwrap::arguments(
@@ -337,6 +339,52 @@ fn bwrap_masks_the_workspace_parent_before_rebinding_the_root() {
 }
 
 #[test]
+fn linux_bubblewrap_args_are_unchanged_for_a_requested_full_disk() {
+    use rsia_core::security::{CompileInputs, compile};
+    use rsia_protocol::security::{PolicyIntent, ReadScope as PolicyReadScope, SourceTrust};
+    use rsia_protocol::{ApprovalPolicy, RootMode, WorkspaceRootView, WorkspaceTrust};
+
+    let requested = PolicyIntent {
+        profile: SandboxMode::WorkspaceWrite,
+        read_scope: PolicyReadScope::FullDisk,
+        approval: ApprovalPolicy::Ask,
+    };
+    let roots = [WorkspaceRootView {
+        path: "/work/proj".to_owned(),
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let trust = WorkspaceTrust::Trusted;
+    let inputs = CompileInputs {
+        source: SourceTrust::LocalInteractive,
+        requested: &requested,
+        read_scope_explicit: true,
+        ceiling_profile: SandboxMode::DangerFullAccess,
+        trust: &trust,
+        roots: &roots,
+        denied_paths: &[],
+        read_scope_ceiling: PolicyReadScope::Scoped,
+        parent_policy: None,
+    };
+    let compiled = compile(&inputs).expect("the scoped ceiling compiles");
+    assert_eq!(compiled.effective.read_scope, PolicyReadScope::Scoped);
+
+    let mut ruleset = ruleset();
+    ruleset.read_scope = compiled.effective.read_scope;
+    let args = bwrap::arguments(
+        &launcher(Some("0.9.0")),
+        &ruleset,
+        &SandboxRequest::new(vec!["/bin/true".into()], "/work/proj"),
+        "/tmp/rsia-exec",
+        NetworkEgress::Deny,
+    );
+    assert!(
+        adjacent(&args, "--tmpfs", "/work").is_some(),
+        "bubblewrap still masks the workspace parent under a requested full disk"
+    );
+}
+
+#[test]
 fn bwrap_applies_file_denies_after_every_allow() {
     let args = bwrap::arguments(
         &launcher(Some("0.9.0")),
@@ -366,6 +414,7 @@ fn bwrap_reopens_a_read_only_parent_before_its_nested_write_root() {
         workspace_roots: Vec::new(),
         temp_root: PathBuf::from("/data/tmp"),
         mode: SandboxMode::WorkspaceWrite,
+        read_scope: rsia_protocol::security::ReadScope::Scoped,
         tool: None,
     };
     let args = bwrap::arguments(
@@ -403,6 +452,7 @@ fn bwrap_read_only_binds_git_after_every_write_root() {
         workspace_roots: Vec::new(),
         temp_root: PathBuf::from("/data/tmp"),
         mode: SandboxMode::WorkspaceWrite,
+        read_scope: rsia_protocol::security::ReadScope::Scoped,
         tool: None,
     };
     let args = bwrap::arguments(
@@ -427,6 +477,7 @@ fn nested(read: &[&str], write: &[&str]) -> RuleSet {
         workspace_roots: Vec::new(),
         temp_root: PathBuf::from("/data/tmp"),
         mode: SandboxMode::WorkspaceWrite,
+        read_scope: rsia_protocol::security::ReadScope::Scoped,
         tool: None,
     }
 }

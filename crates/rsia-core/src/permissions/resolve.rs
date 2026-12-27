@@ -319,6 +319,10 @@ fn boundary(
                     // returned `Allow` in step 5 when it matched.
                     Some(_) => {}
                     None => match defaults.external {
+                        // The full-disk read view authorizes ordinary external
+                        // reads; hard denies ran in the earlier steps.
+                        ExternalDefault::Ask
+                            if facts.full_disk_read && access == PathAccess::Read => {}
                         ExternalDefault::Ask => {
                             ask = Some(external_ask(facts, access, session_grantable));
                         }

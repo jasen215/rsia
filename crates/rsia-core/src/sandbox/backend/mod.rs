@@ -1042,6 +1042,7 @@ mod tests {
             workspace_roots: Vec::new(),
             temp_root: PathBuf::from("/tmp"),
             mode: SandboxMode::WorkspaceWrite,
+            read_scope: rsia_protocol::security::ReadScope::Scoped,
             tool: None,
         }
     }

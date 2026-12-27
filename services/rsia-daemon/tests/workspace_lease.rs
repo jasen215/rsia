@@ -166,6 +166,8 @@ impl Fixture {
             notifier: Arc::new(NoopSink),
             write_locks: Arc::new(WriteLocks::new()),
             missing_baseline_is_stale: false,
+            full_disk_read: false,
+            external_read_audit: Arc::new(rsia_core::tools::fs::NoopExternalReadSink),
         }
     }
 

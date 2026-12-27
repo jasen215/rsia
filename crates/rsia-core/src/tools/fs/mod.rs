@@ -39,7 +39,10 @@ pub use read::{
 };
 pub use read_tool::{FS_READ_MAX_OUTPUT_BYTES, execute_fs_read};
 pub use sniff::{is_binary_name, media_type_for};
-pub use store::{FsToolConfig, ReadRecordStore, ReadStoreError};
+pub use store::{
+    ExternalReadEvent, ExternalReadSink, FsToolConfig, NoopExternalReadSink, ReadRecordStore,
+    ReadStoreError,
+};
 pub use types::{
     BINARY_SNIFF_BYTES, CoverageInput, DEFAULT_LIST_DEPTH, DEFAULT_MAX_CAPTURE_BYTES, FsEditArgs,
     FsListArgs, FsReadArgs, FsWriteArgs, HASH_BUFFER_BYTES, LIST_ENTRY_LIMIT, MAX_EDIT_FILE_BYTES,

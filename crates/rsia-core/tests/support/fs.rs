@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use rsia_core::domain::WorkspaceRoot;
 use rsia_core::tools::fs::{
-    FileChangeSink, FsReadArgs, FsRoots, FsToolConfig, LeaseError, ReadRecord, ReadRecordStore,
-    ReadStoreError, SinkError, WriteLease, WriteLocks,
+    ExternalReadEvent, ExternalReadSink, FileChangeSink, FsReadArgs, FsRoots, FsToolConfig,
+    LeaseError, NoopExternalReadSink, ReadRecord, ReadRecordStore, ReadStoreError, SinkError,
+    WriteLease, WriteLocks,
 };
 
 use rsia_core::tools::output::default_policy;
@@ -203,6 +204,40 @@ pub fn config_with(root: &std::path::Path, store: Arc<dyn ReadRecordStore>) -> F
         notifier: Arc::new(RecordingSink::default()),
         write_locks: Arc::new(WriteLocks::new()),
         missing_baseline_is_stale: false,
+        full_disk_read: false,
+        external_read_audit: Arc::new(NoopExternalReadSink),
+    }
+}
+
+/// A sink that records every external read event.
+#[derive(Default)]
+pub struct RecordingExternalReadSink {
+    events: Mutex<Vec<ExternalReadEvent>>,
+}
+
+impl RecordingExternalReadSink {
+    /// The recorded events, in call order.
+    pub fn events(&self) -> Vec<ExternalReadEvent> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl ExternalReadSink for RecordingExternalReadSink {
+    fn record(&self, event: ExternalReadEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+/// A full-disk configuration rooted at `root` with a custom external audit sink.
+pub fn config_full_disk(
+    root: &std::path::Path,
+    store: Arc<dyn ReadRecordStore>,
+    sink: Arc<dyn ExternalReadSink>,
+) -> FsToolConfig {
+    FsToolConfig {
+        full_disk_read: true,
+        external_read_audit: sink,
+        ..config_with(root, store)
     }
 }
 

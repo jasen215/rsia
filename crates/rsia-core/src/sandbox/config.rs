@@ -6,6 +6,7 @@ use super::BackendPreference;
 use super::KNOWN_TOOL_IDS;
 use crate::config::ConfigError;
 use rsia_protocol::BlobRef;
+use rsia_protocol::security::ReadScope;
 use serde::{Deserialize, Serialize};
 
 /// The default `require_full_for` entry.
@@ -57,6 +58,8 @@ pub enum ScratchTmp {
 pub struct FsTable {
     /// The host scratch root policy.
     pub scratch_tmp: Option<ScratchTmp>,
+    /// The requested read scope; absent means `scoped` (spec 309 §3.1).
+    pub read_scope: Option<ReadScope>,
 }
 
 /// The `[sandbox.network.policy]` table, also the effective policy shape.
@@ -171,6 +174,11 @@ impl SandboxTable {
             .as_ref()
             .and_then(|fs| fs.scratch_tmp)
             .unwrap_or(defaults.scratch_tmp);
+        let read_scope = self
+            .fs
+            .as_ref()
+            .and_then(|fs| fs.read_scope)
+            .unwrap_or(DEFAULT_READ_SCOPE);
         Ok(SandboxConfig {
             backend: self.backend.unwrap_or(defaults.backend),
             require_full_for,
@@ -186,6 +194,7 @@ impl SandboxTable {
             network_egress,
             policy,
             scratch_tmp,
+            read_scope,
             probe_timeout_ms,
         })
     }
@@ -211,9 +220,20 @@ pub struct SandboxConfig {
     /// Whether the sandbox may write the host scratch roots (spec 178).
     #[serde(default)]
     pub scratch_tmp: ScratchTmp,
+    /// The resolved read scope (spec 309 §3.1); defaults to `scoped` even
+    /// though the enum's own default is `full_disk`.
+    #[serde(default = "default_scoped_read_scope")]
+    pub read_scope: ReadScope,
     /// The per-step probe deadline in milliseconds.
     pub probe_timeout_ms: u64,
 }
+
+fn default_scoped_read_scope() -> ReadScope {
+    DEFAULT_READ_SCOPE
+}
+
+/// The read scope every absent configuration key resolves to (spec 309 §3.1).
+const DEFAULT_READ_SCOPE: ReadScope = ReadScope::Scoped;
 
 impl Default for SandboxConfig {
     fn default() -> Self {
@@ -226,6 +246,7 @@ impl Default for SandboxConfig {
             network_egress: NetworkEgress::Deny,
             policy: None,
             scratch_tmp: ScratchTmp::Deny,
+            read_scope: DEFAULT_READ_SCOPE,
             probe_timeout_ms: DEFAULT_PROBE_TIMEOUT_MS,
         }
     }

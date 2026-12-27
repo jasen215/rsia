@@ -20,6 +20,23 @@ pub enum ReadScope {
     FullDisk,
 }
 
+impl ReadScope {
+    /// The single derivation point `full_disk_read` consumers use (309 §2.1).
+    #[must_use]
+    pub const fn is_full_disk(self) -> bool {
+        matches!(self, Self::FullDisk)
+    }
+
+    /// The fixed `snake_case` wire and audit spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Scoped => "scoped",
+            Self::FullDisk => "full_disk",
+        }
+    }
+}
+
 /// Trusted origin class derived by the control plane, never by model self-report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

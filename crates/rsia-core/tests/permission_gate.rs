@@ -1955,3 +1955,110 @@ fn a_host_git_ssh_remote_stays_every_time_without_a_or_s() {
         assert!(pre.suggestions.is_empty(), "{command}");
     }
 }
+
+#[test]
+fn full_disk_read_outside_the_workspace_does_not_prompt() {
+    let deps = deps_with_defaults(ask_defaults()).with_full_disk_read(true);
+    let abort = AbortCell::new();
+    let pre = deps
+        .pre_approval(&read_outside_invocation(), &abort)
+        .unwrap();
+    assert!(
+        matches!(pre.requirement, ApprovalRequirement::NotRequired { .. }),
+        "full_disk external read must not prompt: {:?}",
+        pre.requirement
+    );
+    assert!(pre.audit.targets.is_empty());
+    assert_eq!(deps.broker.pending_count(session()), 0);
+    assert!(matches!(
+        deps.invoke(read_outside_invocation(), &abort),
+        ToolGateOutcome::Executed(_)
+    ));
+    assert!(deps.observer.requested_rules().is_empty());
+}
+
+#[test]
+fn full_disk_read_keeps_external_deny_and_system_dirs() {
+    let deps = deps_with_defaults(deny_defaults()).with_full_disk_read(true);
+    let abort = AbortCell::new();
+    let failure = deps
+        .pre_approval(&read_outside_invocation(), &abort)
+        .unwrap_err();
+    assert_eq!(failure.code, ErrorCode::Forbidden);
+    assert_eq!(deps.broker.pending_count(session()), 0);
+
+    let hosts = fs_invocation(
+        "fs.read",
+        vec![Capability::FsRead],
+        vec![Capability::FsRead],
+        write_args(Path::new("/etc/hosts")),
+    );
+    let deny_deps = deps_with_defaults(ask_defaults()).with_full_disk_read(true);
+    let failure = deny_deps.pre_approval(&hosts, &abort).unwrap_err();
+    assert!(
+        matches!(failure.code, ErrorCode::Forbidden | ErrorCode::PathEscaped),
+        "unexpected code: {:?}",
+        failure.code
+    );
+    assert_eq!(deny_deps.broker.pending_count(session()), 0);
+
+    let keychain = fs_invocation(
+        "fs.read",
+        vec![Capability::FsRead],
+        vec![Capability::FsRead],
+        write_args(&world().home.join(".ssh/id_ed25519")),
+    );
+    let failure = deny_deps.pre_approval(&keychain, &abort).unwrap_err();
+    assert!(
+        matches!(failure.code, ErrorCode::Forbidden | ErrorCode::PathEscaped),
+        "unexpected code: {:?}",
+        failure.code
+    );
+    assert_eq!(deny_deps.broker.pending_count(session()), 0);
+}
+
+#[test]
+fn full_disk_read_keeps_always_ask_and_ask_rules() {
+    let abort = AbortCell::new();
+    let always = invocation_with_caps_and_always_ask(
+        "fs.read",
+        vec![Capability::FsRead],
+        vec![Capability::FsRead],
+        ApprovalPolicy::Ask,
+        vec!["fs.read".to_owned()],
+        write_args(&world().outside.join("file.txt")),
+    );
+    let deps = deps_with_defaults(ask_defaults()).with_full_disk_read(true);
+    let pre = deps.pre_approval(&always, &abort).unwrap();
+    assert!(matches!(
+        pre.requirement,
+        ApprovalRequirement::Required { .. }
+    ));
+
+    let outside = world().outside.clone();
+    let ask = rule(
+        PermissionEffect::Ask,
+        PermissionMatcher::Path {
+            path: outside,
+            access: PathAccess::Read,
+        },
+    );
+    let snapshot = PermissionSnapshot {
+        project: vec![ask],
+        ..PermissionSnapshot::default()
+    };
+    let deps = fake_deps_with_paths(roots())
+        .with_deny_set(PathDenySet::from_environment(
+            &world().data,
+            Some(&world().home),
+        ))
+        .with_permissions(Box::new(FixedPermissions::new(snapshot, ask_defaults())))
+        .with_full_disk_read(true);
+    let pre = deps
+        .pre_approval(&read_outside_invocation(), &abort)
+        .unwrap();
+    assert!(matches!(
+        pre.requirement,
+        ApprovalRequirement::Required { .. }
+    ));
+}

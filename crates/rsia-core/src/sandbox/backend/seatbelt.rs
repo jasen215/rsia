@@ -209,6 +209,12 @@ fn profile_body(ruleset: &RuleSet, sandbox_tmp: &str, policy: &ProfilePolicy<'_>
     for permission in FIXED_PERMISSIONS {
         push_line(&mut out, permission);
     }
+    if ruleset.read_scope.is_full_disk() {
+        // Policy-level read authorization (309 §4.1): every read is allowed
+        // here; the 306 sensitive-name guard and emit_denies are emitted after
+        // and therefore win (Seatbelt is last-match-wins).
+        push_line(&mut out, "(allow file-read*)");
+    }
     if egress == NetworkEgress::Proxy {
         if let Some(endpoint) = proxy {
             // Seatbelt accepts only `*` or `localhost` as the host here; an
@@ -244,18 +250,23 @@ fn profile_body(ruleset: &RuleSet, sandbox_tmp: &str, policy: &ProfilePolicy<'_>
 
     let mut allowed: Vec<PathBuf> = Vec::new();
     let mut denied_parents: HashSet<PathBuf> = HashSet::new();
-    for root in deepest_first(&ruleset.write) {
-        let Some(parent) = maskable_parent(root, &ruleset.write) else {
-            continue;
-        };
-        if denied_parents.insert(parent.clone()) {
-            push_line(
-                &mut out,
-                &format!(
-                    "(deny file-read* file-write* (subpath \"{}\"))",
-                    quoted(&parent)
-                ),
-            );
+    // A full-disk read scope must not mask the workspace parent: that deny
+    // would refuse reading sibling directories. Writes stay bounded by
+    // `(deny default)` and the write-root allows below.
+    if !ruleset.read_scope.is_full_disk() {
+        for root in deepest_first(&ruleset.write) {
+            let Some(parent) = maskable_parent(root, &ruleset.write) else {
+                continue;
+            };
+            if denied_parents.insert(parent.clone()) {
+                push_line(
+                    &mut out,
+                    &format!(
+                        "(deny file-read* file-write* (subpath \"{}\"))",
+                        quoted(&parent)
+                    ),
+                );
+            }
         }
     }
 
@@ -662,6 +673,7 @@ mod tests {
             workspace_roots: Vec::new(),
             temp_root: std::path::PathBuf::from("/tmp"),
             mode: SandboxMode::WorkspaceWrite,
+            read_scope: rsia_protocol::security::ReadScope::Scoped,
             tool: None,
         }
     }
@@ -689,6 +701,7 @@ mod tests {
             workspace_roots: Vec::new(),
             temp_root: root.path().join("tmp"),
             mode: SandboxMode::ReadOnly,
+            read_scope: rsia_protocol::security::ReadScope::Scoped,
             tool: None,
         };
         let path = write_profile(
@@ -1390,6 +1403,187 @@ mod tests {
             let expected = sensitive_name_denied(Path::new(path)).is_some();
             assert_eq!(hit, expected, "{path}");
         }
+    }
+
+    #[test]
+    fn a_full_disk_profile_allows_all_reads_and_omits_the_writable_parent_mask() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = std::fs::canonicalize(root.path()).unwrap();
+        let rw = parent.join("ws");
+        std::fs::create_dir_all(&rw).unwrap();
+        let rw = std::fs::canonicalize(&rw).unwrap();
+        let mut set = ruleset();
+        set.read = vec![rw.clone()];
+        set.write = vec![rw.clone()];
+        set.workspace_roots = vec![rw.clone()];
+        set.read_scope = rsia_protocol::security::ReadScope::FullDisk;
+        let profile = super::profile(
+            &set,
+            "/tmp/rsia-exec",
+            crate::sandbox::NetworkEgress::Deny,
+            None,
+            false,
+            ScratchTmp::Deny,
+        );
+        assert!(profile.contains("(allow file-read*)\n"), "{profile}");
+        assert!(
+            !profile.contains(&format!(
+                "(deny file-read* file-write* (subpath \"{}\"))",
+                super::quoted(&parent)
+            )),
+            "{profile}"
+        );
+        assert!(profile.contains("(deny default)\n"), "{profile}");
+        assert!(
+            profile.contains(&format!(
+                "(allow file-read* file-write* (subpath \"{}\"))",
+                super::quoted(&rw)
+            )),
+            "{profile}"
+        );
+    }
+
+    #[test]
+    fn a_full_disk_profile_keeps_the_sensitive_guard_and_denies_after_the_allow() {
+        let mut set = ruleset();
+        set.deny.push(DenyPath {
+            path: PathBuf::from("/home/u/.ssh"),
+            kind: DenyKind::Dir,
+        });
+        set.read_scope = rsia_protocol::security::ReadScope::FullDisk;
+        let profile = super::profile(
+            &set,
+            "/tmp/rsia-exec",
+            crate::sandbox::NetworkEgress::Deny,
+            None,
+            false,
+            ScratchTmp::Deny,
+        );
+        let allow = profile
+            .find("(allow file-read*)\n")
+            .expect("full-disk allow");
+        let sensitive = profile
+            .find("(deny file-read* file-write* (require-all (regex ")
+            .expect("file-name deny");
+        let hardline = profile
+            .find("(deny file-read* file-write* (subpath \"/home/u/.ssh\"))")
+            .expect("hardline deny");
+        assert!(allow < sensitive, "{profile}");
+        assert!(sensitive < hardline, "{profile}");
+    }
+
+    #[test]
+    fn a_scoped_profile_is_byte_identical_to_the_baseline() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = std::fs::canonicalize(root.path()).unwrap();
+        let rw = parent.join("ws");
+        std::fs::create_dir_all(&rw).unwrap();
+        let rw = std::fs::canonicalize(&rw).unwrap();
+        let mut set = ruleset();
+        set.read = vec![rw.clone()];
+        set.write = vec![rw.clone()];
+        set.workspace_roots = vec![rw.clone()];
+        let profile = super::profile(
+            &set,
+            "/tmp/rsia-exec",
+            crate::sandbox::NetworkEgress::Deny,
+            None,
+            false,
+            ScratchTmp::Deny,
+        );
+        assert!(!profile.contains("(allow file-read*)\n"), "{profile}");
+        assert!(
+            profile.contains(&format!(
+                "(deny file-read* file-write* (subpath \"{}\"))",
+                super::quoted(&parent)
+            )),
+            "{profile}"
+        );
+        let again = super::profile(
+            &set,
+            "/tmp/rsia-exec",
+            crate::sandbox::NetworkEgress::Deny,
+            None,
+            false,
+            ScratchTmp::Deny,
+        );
+        assert_eq!(profile, again);
+    }
+
+    #[test]
+    fn a_full_disk_protected_profile_keeps_protected_write_rules_last() {
+        use rsia_extension::{ProtectedEntry, ProtectedKind, ProtectedWritePlan};
+
+        let root = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(root.path()).unwrap();
+        let agents = ws.join("AGENTS.md");
+        std::fs::write(&agents, "rules\n").unwrap();
+        let mut set = ruleset();
+        set.read = vec![ws.clone()];
+        set.write = vec![ws.clone()];
+        set.workspace_roots = vec![ws.clone()];
+        set.read_scope = rsia_protocol::security::ReadScope::FullDisk;
+        let plan = ProtectedWritePlan::new(
+            1,
+            "roots",
+            "protected",
+            ToolCallId::new().to_string(),
+            vec![ProtectedEntry {
+                path: agents.to_string_lossy().into_owned(),
+                kind: ProtectedKind::File,
+            }],
+            Vec::new(),
+        );
+        let policy = ProfilePolicy {
+            egress: crate::sandbox::NetworkEgress::Deny,
+            proxy: None,
+            allow_local_bind: false,
+            scratch: ScratchTmp::Deny,
+        };
+        let path =
+            write_protected_profile(&ws, &set, ws.to_str().unwrap(), &policy, &plan).unwrap();
+        let profile = std::fs::read_to_string(path).unwrap();
+        let allow = profile
+            .find("(allow file-read*)\n")
+            .expect("full-disk allow");
+        let sensitive = profile
+            .find("(deny file-read* file-write* (require-all (regex ")
+            .expect("sensitive guard");
+        let protected = profile
+            .find(&format!(
+                "(deny file-write* (literal \"{}\"))",
+                super::quoted(&agents)
+            ))
+            .expect("protected write deny");
+        assert!(allow < sensitive, "{profile}");
+        assert!(sensitive < protected, "{profile}");
+    }
+
+    #[test]
+    fn a_full_disk_read_only_ruleset_has_no_write_grants() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(root.path()).unwrap();
+        let mut set = ruleset();
+        set.mode = SandboxMode::ReadOnly;
+        set.read = vec![ws.clone()];
+        set.workspace_roots = vec![ws.clone()];
+        set.read_scope = rsia_protocol::security::ReadScope::FullDisk;
+        let profile = super::profile(
+            &set,
+            "/tmp/rsia-exec",
+            crate::sandbox::NetworkEgress::Deny,
+            None,
+            false,
+            ScratchTmp::Deny,
+        );
+        assert!(profile.contains("(allow file-read*)\n"), "{profile}");
+        assert!(
+            !profile.contains(&format!(
+                "(allow file-read* file-write* (subpath \"{}\"))",
+                super::quoted(&ws)
+            )),
+            "{profile}"
+        );
     }
 
     #[test]

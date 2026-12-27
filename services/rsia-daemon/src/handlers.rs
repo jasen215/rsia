@@ -788,6 +788,7 @@ mod tests {
             network_egress: None,
             network_proxy: None,
             scratch_tmp: None,
+            read_scope: None,
             probed_at: rsia_protocol::Timestamp::from_millis(0),
         }
     }

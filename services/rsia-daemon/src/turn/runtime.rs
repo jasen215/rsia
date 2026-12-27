@@ -162,8 +162,23 @@ impl TurnRuntime {
         &self,
         session: rsia_protocol::SessionId,
     ) -> Result<Arc<SandboxService>, rsia_storage::registry::RegistryError> {
+        // No frozen policy snapshot is produced at turn start yet (spec 309
+        // §1.6 P-4), so the process-level caller fails closed to `scoped`.
+        self.sandbox_for_scope(session, rsia_protocol::security::ReadScope::Scoped)
+    }
+
+    /// The sandbox service `session` runs under with `read_scope` injected.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same failures as [`Self::sandbox_config_for`].
+    pub fn sandbox_for_scope(
+        &self,
+        session: rsia_protocol::SessionId,
+        read_scope: rsia_protocol::security::ReadScope,
+    ) -> Result<Arc<SandboxService>, rsia_storage::registry::RegistryError> {
         let config = self.sandbox_config_for(session)?;
-        Ok(self.sandbox.for_config(&config))
+        Ok(self.sandbox.for_config_with_read_scope(&config, read_scope))
     }
 
     /// The process-wide delegation supervisor, created on first use.

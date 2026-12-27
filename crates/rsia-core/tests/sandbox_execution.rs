@@ -22,6 +22,7 @@ fn ruleset(write: PathBuf) -> RuleSet {
         workspace_roots: Vec::new(),
         temp_root: PathBuf::from("/tmp"),
         mode: SandboxMode::WorkspaceWrite,
+        read_scope: rsia_protocol::security::ReadScope::Scoped,
         tool: None,
     }
 }
@@ -516,6 +517,7 @@ fn forwarding_ruleset(workspace: PathBuf, tool: Option<PathBuf>) -> RuleSet {
         workspace_roots: Vec::new(),
         temp_root: PathBuf::from("/tmp"),
         mode: SandboxMode::WorkspaceWrite,
+        read_scope: rsia_protocol::security::ReadScope::Scoped,
         tool,
     }
 }
@@ -615,6 +617,7 @@ fn ssh_ruleset(workspace: PathBuf, tool: Option<PathBuf>) -> RuleSet {
         workspace_roots: Vec::new(),
         temp_root: PathBuf::from("/tmp"),
         mode: SandboxMode::WorkspaceWrite,
+        read_scope: rsia_protocol::security::ReadScope::Scoped,
         tool,
     }
 }

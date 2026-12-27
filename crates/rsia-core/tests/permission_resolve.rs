@@ -143,6 +143,7 @@ fn facts() -> PermissionFacts<'static> {
         risk_kinds: &[],
         session_grants: &[],
         workspace_roots: &[],
+        full_disk_read: false,
     }
 }
 
@@ -488,6 +489,7 @@ fn a_sensitive_file_name_outside_the_workspace_is_denied_before_any_rule() {
     let facts = PermissionFacts {
         paths,
         workspace_roots: leaked(std::slice::from_ref(&ws)),
+        full_disk_read: false,
         ..facts()
     };
     let (matched, kind) = deny_hit(evaluate(&facts, &snapshot, defaults()));
@@ -508,6 +510,7 @@ fn a_sensitive_directory_outside_the_workspace_is_denied_by_ancestor() {
         let facts = PermissionFacts {
             paths,
             workspace_roots: leaked(std::slice::from_ref(&ws)),
+            full_disk_read: false,
             ..facts()
         };
         let (hit, kind) = deny_hit(evaluate(&facts, &PermissionSnapshot::default(), defaults()));
@@ -527,6 +530,7 @@ fn a_sensitive_file_example_outside_the_workspace_is_not_denied() {
     let facts = PermissionFacts {
         paths,
         workspace_roots: leaked(std::slice::from_ref(&ws)),
+        full_disk_read: false,
         ..facts()
     };
     let decision = evaluate(&facts, &PermissionSnapshot::default(), defaults());
@@ -555,6 +559,7 @@ fn a_sensitive_name_inside_a_workspace_root_is_not_denied() {
         let facts = PermissionFacts {
             paths,
             workspace_roots: leaked(std::slice::from_ref(&ws)),
+            full_disk_read: false,
             ..facts()
         };
         let decision = evaluate(&facts, &PermissionSnapshot::default(), defaults());
@@ -583,7 +588,195 @@ fn a_session_path_grant_cannot_open_a_sensitive_name_outside_the_workspace() {
         paths,
         workspace_roots: leaked(std::slice::from_ref(&ws)),
         session_grants: leaked(&[grant]),
+        full_disk_read: false,
         ..facts()
     };
     deny_hit(evaluate(&facts, &PermissionSnapshot::default(), defaults()));
+}
+
+fn full_disk_facts() -> PermissionFacts<'static> {
+    let mut facts = facts();
+    facts.full_disk_read = true;
+    facts
+}
+
+fn ask_path(path: &str, access: PathAccess) -> PermissionRule {
+    PermissionRule {
+        id: PermissionRuleId::new(),
+        effect: PermissionEffect::Ask,
+        matcher: PermissionMatcher::Path {
+            path: ensure_dir(&logical(path)),
+            access,
+        },
+        scope: PermissionScope::Project,
+        created_at: Timestamp::from_millis(1),
+        created_by: RuleAuthor::User,
+        source_session: None,
+        expires_at: None,
+    }
+}
+
+fn deny_path(path: &str, access: PathAccess) -> PermissionRule {
+    PermissionRule {
+        id: PermissionRuleId::new(),
+        effect: PermissionEffect::Deny,
+        matcher: PermissionMatcher::Path {
+            path: ensure_dir(&logical(path)),
+            access,
+        },
+        scope: PermissionScope::Project,
+        created_at: Timestamp::from_millis(1),
+        created_by: RuleAuthor::User,
+        source_session: None,
+        expires_at: None,
+    }
+}
+
+#[test]
+fn full_disk_allows_an_external_read_without_an_ask() {
+    let mut facts = full_disk_facts();
+    facts.paths = external_read("/outside/plain");
+    assert_eq!(
+        evaluate(&facts, &PermissionSnapshot::default(), defaults()),
+        PermissionDecision::Allow
+    );
+}
+
+#[test]
+fn full_disk_does_not_override_external_deny() {
+    let mut facts = full_disk_facts();
+    facts.paths = external_read("/outside/plain");
+    let deny = PermissionDefaults {
+        external: ExternalDefault::Deny,
+        ..defaults()
+    };
+    assert!(matches!(
+        evaluate(&facts, &PermissionSnapshot::default(), deny),
+        PermissionDecision::Deny(denied) if denied.rule_id.is_none()
+    ));
+}
+
+#[test]
+fn full_disk_keeps_an_external_write_as_ask() {
+    let mut facts = full_disk_facts();
+    facts.paths = external_under("/outside", PathAccess::Read, PathAccess::Write);
+    assert!(matches!(
+        evaluate(&facts, &PermissionSnapshot::default(), defaults()),
+        PermissionDecision::Ask(ask) if ask.reason.code == "external_write"
+    ));
+}
+
+#[test]
+fn full_disk_keeps_the_read_only_root_write_refusal() {
+    let mut facts = full_disk_facts();
+    facts.paths = workspace_ro("/ws/x", PathAccess::Write);
+    assert!(matches!(
+        evaluate(&facts, &PermissionSnapshot::default(), defaults()),
+        PermissionDecision::Deny(denied) if denied.rule_id.is_none()
+    ));
+}
+
+#[test]
+fn full_disk_keeps_sensitive_name_and_deny_rules() {
+    let ws = ensure_dir(&logical("/ws"));
+    let paths = leak(vec![external_file("/outside/.env", Access::Read, false)]);
+    let facts = PermissionFacts {
+        paths,
+        workspace_roots: leaked(std::slice::from_ref(&ws)),
+        full_disk_read: true,
+        ..facts()
+    };
+    let (matched, _) = deny_hit(evaluate(&facts, &PermissionSnapshot::default(), defaults()));
+    assert_eq!(matched, ".env");
+
+    let (mut facts, snapshot) = facts_with(&[deny_path("/outside", PathAccess::Read)]);
+    facts.full_disk_read = true;
+    facts.paths = external_read("/outside/plain");
+    assert!(matches!(
+        evaluate(&facts, &snapshot, defaults()),
+        PermissionDecision::Deny(denied) if denied.rule_id.is_some()
+    ));
+}
+
+#[test]
+fn full_disk_keeps_always_ask_and_always_policy() {
+    let mut facts = full_disk_facts();
+    facts.paths = external_read("/outside/plain");
+    facts.always_ask = true;
+    assert!(matches!(
+        evaluate(&facts, &PermissionSnapshot::default(), defaults()),
+        PermissionDecision::Ask(_)
+    ));
+    facts.always_ask = false;
+    facts.approval_policy = ApprovalPolicy::Always;
+    assert!(matches!(
+        evaluate(&facts, &PermissionSnapshot::default(), defaults()),
+        PermissionDecision::Ask(_)
+    ));
+}
+
+#[test]
+fn full_disk_keeps_unlockable_hook_and_ask_rules() {
+    let mut facts = full_disk_facts();
+    facts.paths = external_read("/outside/plain");
+    facts.force_write = true;
+    assert!(matches!(
+        evaluate(&facts, &PermissionSnapshot::default(), defaults()),
+        PermissionDecision::Ask(ask) if !ask.rememberable && !ask.rule_resolvable
+    ));
+
+    let rule = ask_path("/outside", PathAccess::Read);
+    let rule_id = rule.id;
+    let snapshot = PermissionSnapshot {
+        project: vec![rule],
+        ..PermissionSnapshot::default()
+    };
+    let mut facts = full_disk_facts();
+    facts.paths = external_read("/outside/plain");
+    assert!(matches!(
+        evaluate(&facts, &snapshot, defaults()),
+        PermissionDecision::Ask(ask) if ask.rule_id == Some(rule_id)
+    ));
+}
+
+#[test]
+fn full_disk_keeps_a_covering_read_only_external_root_write_refusal() {
+    let rule = allow_path("/data", PathAccess::Read);
+    let snapshot = PermissionSnapshot {
+        project: vec![rule],
+        ..PermissionSnapshot::default()
+    };
+    let mut facts = full_disk_facts();
+    facts.paths = external_under("/data", PathAccess::Read, PathAccess::Write);
+    assert!(matches!(
+        evaluate(&facts, &snapshot, defaults()),
+        PermissionDecision::Deny(denied) if denied.message.contains("--write")
+    ));
+
+    let rw = allow_path("/data", PathAccess::Write);
+    let snapshot = PermissionSnapshot {
+        project: vec![rw],
+        ..PermissionSnapshot::default()
+    };
+    let mut facts = full_disk_facts();
+    facts.paths = external_under("/data", PathAccess::Read, PathAccess::Read);
+    assert!(matches!(
+        evaluate(&facts, &snapshot, defaults()),
+        PermissionDecision::AllowRule(_)
+    ));
+    facts.paths = external_under("/data", PathAccess::Read, PathAccess::Write);
+    assert!(matches!(
+        evaluate(&facts, &snapshot, defaults()),
+        PermissionDecision::AllowRule(_)
+    ));
+}
+
+#[test]
+fn scoped_facts_keep_the_external_read_ask() {
+    let mut facts = facts();
+    facts.paths = external_read("/outside/plain");
+    assert!(matches!(
+        evaluate(&facts, &PermissionSnapshot::default(), defaults()),
+        PermissionDecision::Ask(ask) if ask.reason.code == "external_read"
+    ));
 }

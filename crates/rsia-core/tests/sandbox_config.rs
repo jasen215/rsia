@@ -5,6 +5,7 @@ use rsia_core::sandbox::{
     SandboxConfig, ScratchTmp,
 };
 use rsia_protocol::ErrorCode;
+use rsia_protocol::security::ReadScope;
 
 fn load(text: &str) -> Result<DeploymentConfig, rsia_core::config::ConfigError> {
     let dir = tempfile::tempdir().unwrap();
@@ -309,4 +310,70 @@ fn a_scratch_change_moves_the_config_hash() {
         ..SandboxConfig::default()
     };
     assert_ne!(base.hash(), allowed.hash());
+}
+
+#[test]
+fn read_scope_defaults_to_scoped_even_though_the_enum_defaults_to_full_disk() {
+    assert_eq!(SandboxConfig::default().read_scope, ReadScope::Scoped);
+    // An absent sandbox table stays absent; a present empty table resolves.
+    let resolved = load("[sandbox]\n")
+        .unwrap()
+        .sandbox
+        .unwrap()
+        .resolve()
+        .unwrap();
+    assert_eq!(resolved.read_scope, ReadScope::Scoped);
+    assert!(resolved.require_full_for.contains(&"shell.exec".to_owned()));
+    assert_eq!(ReadScope::default(), ReadScope::FullDisk);
+}
+
+#[test]
+fn read_scope_round_trips_the_two_wire_values() {
+    for (text, expected) in [
+        ("full_disk", ReadScope::FullDisk),
+        ("scoped", ReadScope::Scoped),
+    ] {
+        let resolved = load(&format!("[sandbox.fs]\nread_scope = \"{text}\"\n"))
+            .unwrap()
+            .sandbox
+            .unwrap()
+            .resolve()
+            .unwrap();
+        assert_eq!(resolved.read_scope, expected);
+        assert_eq!(
+            resolved.read_scope.is_full_disk(),
+            expected == ReadScope::FullDisk
+        );
+    }
+}
+
+#[test]
+fn an_unknown_read_scope_value_is_config_invalid() {
+    let error = load("[sandbox.fs]\nread_scope = \"any\"\n").unwrap_err();
+    assert_eq!(error.code, ErrorCode::ConfigInvalid);
+    assert!(error.message.contains("any"), "{}", error.message);
+}
+
+#[test]
+fn an_unknown_sandbox_fs_key_is_still_rejected() {
+    let error = load("[sandbox.fs]\nread_scope = \"scoped\"\nunknown = 1\n").unwrap_err();
+    assert_eq!(error.code, ErrorCode::ConfigInvalid);
+}
+
+#[test]
+fn an_old_sandbox_snapshot_without_read_scope_still_loads() {
+    let mut json = serde_json::to_value(SandboxConfig::default()).unwrap();
+    json.as_object_mut().unwrap().remove("read_scope");
+    let back: SandboxConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(back.read_scope, ReadScope::Scoped);
+}
+
+#[test]
+fn a_read_scope_change_moves_the_config_hash() {
+    let base = SandboxConfig::default();
+    let full = SandboxConfig {
+        read_scope: ReadScope::FullDisk,
+        ..SandboxConfig::default()
+    };
+    assert_ne!(base.hash(), full.hash());
 }
