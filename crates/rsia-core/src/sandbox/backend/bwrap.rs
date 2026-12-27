@@ -288,36 +288,21 @@ pub fn masked_workspace_parents(ruleset: &RuleSet) -> Vec<PathBuf> {
     masked
 }
 
-/// The `.git` trees a write root must see read-only.
+/// The `.git` entries a write root must see read-only.
 ///
-/// A directory `.git` is the overlay itself. A `.git` file names one or more
-/// worktree metadata directories with `gitdir:`; every absolute target is
-/// returned so the writable root cannot rewrite repository metadata either.
+/// A directory `.git` and a `.git` pointer file are both overlaid at the top
+/// level of each write root. Validated external `gitdir` and `common_dir`
+/// targets are ordinary `ruleset.read` roots: the mount pass emits their
+/// `--ro-bind` after any covering write bind, and a target inside a write
+/// root is also masked by the protected-write plan. The repository-controlled
+/// `gitdir:` text is never parsed here.
 #[must_use]
 pub fn git_read_only_overlays(ruleset: &RuleSet) -> Vec<PathBuf> {
     let mut overlays: Vec<PathBuf> = Vec::new();
     for root in &ruleset.write {
         let git = root.join(".git");
-        if !git.exists() {
-            continue;
-        }
-        if overlays.iter().all(|seen| seen != &git) {
-            overlays.push(git.clone());
-        }
-        if !git.is_file() {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&git) else {
-            continue;
-        };
-        for line in text.lines() {
-            let Some(target) = line.trim().strip_prefix("gitdir:") else {
-                continue;
-            };
-            let target = PathBuf::from(target.trim());
-            if target.is_absolute() && overlays.iter().all(|seen| seen != &target) {
-                overlays.push(target);
-            }
+        if git.exists() && overlays.iter().all(|seen| seen != &git) {
+            overlays.push(git);
         }
     }
     overlays

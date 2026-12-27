@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use rsia_extension::{ApprovedPath, ProtectedEntry, ProtectedKind, ProtectedWritePlan};
 use rsia_protocol::ToolCallId;
 
+use crate::sandbox::ruleset::git_worktree_layout;
 use crate::sandbox::writable::EffectiveWritableRoots;
 use crate::tools::shell::policy_paths::{
     HOME_POLICY_PATHS, PROJECT_PROTECTED_DIRS, PROJECT_PROTECTED_FILES,
@@ -84,6 +85,26 @@ pub fn freeze(
                 &write_roots,
                 ProtectedKind::Subtree,
             )?;
+        }
+    }
+
+    // 1b. Worktree metadata named by a writable root's `.git` pointer file is
+    // read-only even when it falls inside some write root (spec 303 §3.1
+    // rule 7). Invalid or forged layouts return `None` and add nothing.
+    for root in &write_roots {
+        let Some(layout) = git_worktree_layout(root) else {
+            continue;
+        };
+        let targets = std::iter::once(&layout.gitdir).chain(layout.common_dir.iter());
+        for target in targets {
+            if write_roots.iter().any(|write| target.starts_with(write)) {
+                record_entry(
+                    &mut entries_map,
+                    target,
+                    &write_roots,
+                    ProtectedKind::Subtree,
+                )?;
+            }
         }
     }
 
