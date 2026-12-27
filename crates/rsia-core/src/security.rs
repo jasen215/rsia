@@ -6,6 +6,7 @@ pub mod evaluate;
 pub mod grant;
 pub mod publish;
 pub mod request;
+pub mod surface;
 
 pub use compile::{CompileError, CompileInputs, CompiledPolicy, compile};
 pub use evaluate::{EvaluationInput, RuleDecision, RuleDenyOrigin, evaluate, permit_valid};
@@ -15,6 +16,10 @@ pub use publish::{
     SecurityPublication, SnapshotError, canonical_grant,
 };
 pub use request::{REQUEST_SCHEMA_VERSION_V1, RequestDigestError, request_digest};
+pub use surface::{
+    NOT_INTEGRATED_V1_REASON, RegistryIntegrityError, v1_registration, v1_surface_reports,
+    validate_v1_registry,
+};
 
 use std::borrow::Cow;
 

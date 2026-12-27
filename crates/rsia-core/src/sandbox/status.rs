@@ -28,6 +28,9 @@ const COVERS_SHELL_ONLY: &str = "covers_shell_only";
 /// The reason identifier for a configuration nothing has probed yet.
 pub const NOT_PROBED: &str = "not_probed";
 
+/// The reason identifier for a cheap probe deferred to the next turn.
+pub const SELFTEST_PENDING: &str = "selftest_pending";
+
 /// The reason identifier for a view built from an attached session's snapshot.
 pub const SESSION_POLICY_SNAPSHOT: &str = "session_policy_snapshot";
 

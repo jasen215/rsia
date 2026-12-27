@@ -23,6 +23,7 @@
 use std::fmt::Write;
 use std::path::Path;
 
+use rsia_protocol::security::ExecutionSurfaceReport;
 use rsia_protocol::{
     AgentView, CronStatusView, DaemonHealthView, EnforcementView, McpServerState,
     McpServerStatusView, NetworkEgressView, NetworkProxyStatusView, SandboxBackendView,
@@ -620,13 +621,14 @@ fn check_sandbox(
     config: &Path,
 ) -> Check {
     let name = "sandbox";
+    let coverage = coverage_tokens(security.ok().and_then(|view| view.surfaces.as_deref()));
     let view = match security {
         Ok(view) => view,
         Err(detail) => {
             return Check {
                 name,
                 status: CheckStatus::Unavailable,
-                detail: detail.to_string(),
+                detail: format!("{detail}; {coverage}"),
             };
         }
     };
@@ -634,7 +636,7 @@ fn check_sandbox(
         return Check {
             name,
             status: CheckStatus::Unavailable,
-            detail: "status did not report sandbox".to_string(),
+            detail: format!("status did not report sandbox; {coverage}"),
         };
     };
     let mut detail = sandbox_detail(
@@ -655,6 +657,8 @@ fn check_sandbox(
         detail.push_str("; ");
         detail.push_str(&clause);
     }
+    detail.push_str("; ");
+    detail.push_str(&coverage);
     let status = match sandbox.enforcement {
         EnforcementView::Full => CheckStatus::Ok,
         EnforcementView::Partial => CheckStatus::Warn,
@@ -666,6 +670,65 @@ fn check_sandbox(
         status,
         detail,
     }
+}
+
+/// The flat coverage tokens `doctor` appends to the `sandbox` line (spec 315.5
+/// §3.2 rule 3, 318 §3.1).
+///
+/// The four tokens read only the top-level `surfaces` field. A missing or empty
+/// list reports `unavailable` for all four; a non-empty list maps each row by
+/// id ascending. A row is covered only when its id is in the v1 word list and
+/// it is registered; unknown enums and unknown ids fail closed into `uncovered`
+/// rather than showing as covered.
+fn coverage_tokens(surfaces: Option<&[ExecutionSurfaceReport]>) -> String {
+    const UNAVAILABLE: &str = "surfaces=unavailable uncovered=unavailable not_available=unavailable not_enforced=unavailable";
+    let Some(rows) = surfaces.filter(|rows| !rows.is_empty()) else {
+        return UNAVAILABLE.to_owned();
+    };
+    let mut covered: Vec<&str> = Vec::new();
+    let mut uncovered: Vec<&str> = Vec::new();
+    let mut not_available: Vec<&str> = Vec::new();
+    let mut not_enforced: Vec<&str> = Vec::new();
+    for row in rows {
+        let id = row.id.0.as_str();
+        if row.id.is_v1_known() && row.registration.is_registered() {
+            covered.push(id);
+            if !row.availability.is_available() {
+                not_available.push(id);
+            }
+            if !row
+                .guarantee
+                .as_ref()
+                .is_some_and(|guarantee| guarantee.level.is_enforced())
+            {
+                not_enforced.push(id);
+            }
+        } else {
+            uncovered.push(id);
+        }
+    }
+    for set in [
+        &mut covered,
+        &mut uncovered,
+        &mut not_available,
+        &mut not_enforced,
+    ] {
+        set.sort_unstable();
+    }
+    let join = |set: &[&str]| {
+        if set.is_empty() {
+            "none".to_owned()
+        } else {
+            set.join(",")
+        }
+    };
+    format!(
+        "surfaces={} uncovered={} not_available={} not_enforced={}",
+        join(&covered),
+        join(&uncovered),
+        join(&not_available),
+        join(&not_enforced)
+    )
 }
 
 /// The scratch clause `doctor` appends to the sandbox line (spec 178 §4.5).
@@ -781,6 +844,7 @@ fn sandbox_detail(
             EnforcementView::Partial => "partial",
             EnforcementView::Unavailable => "unavailable",
         };
+        // Mirrors `SHELL_DEPLOYMENT_BOUNDARY` in `rsia-core`'s surface report.
         let mut detail = format!(
             "container runtime (docker_runtime); boundary established by the deployment, not rsia; \
              {enforcement}; shell only"
@@ -1428,6 +1492,11 @@ fn exit_code(checks: &[Check]) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use rsia_protocol::security::{
+        AvailabilityStatus, BackendGuarantee, ExecutionSurfaceId, GuaranteeLevel,
+        RegistrationStatus,
+    };
+
     use super::*;
 
     #[test]
@@ -2150,5 +2219,132 @@ bot_token_ref = "keychain:channel-telegram-tlg"
         let broken = tempfile::tempdir().unwrap();
         std::fs::write(broken.path().join("config.toml"), "not = [valid").unwrap();
         assert!(derived_allow_clause(broken.path(), Some(NetworkEgressView::Proxy)).is_none());
+    }
+
+    fn surface_row(
+        id: &str,
+        registration: RegistrationStatus,
+        availability: AvailabilityStatus,
+        guarantee: Option<BackendGuarantee>,
+    ) -> ExecutionSurfaceReport {
+        ExecutionSurfaceReport {
+            id: ExecutionSurfaceId(id.to_owned()),
+            registration,
+            availability,
+            guarantee,
+            uncovered_reason: None,
+        }
+    }
+
+    fn covered(id: &str, level: GuaranteeLevel) -> ExecutionSurfaceReport {
+        surface_row(
+            id,
+            RegistrationStatus::Registered,
+            AvailabilityStatus::Available,
+            Some(BackendGuarantee {
+                level,
+                limitation: None,
+            }),
+        )
+    }
+
+    fn uncovered_row(id: &str) -> ExecutionSurfaceReport {
+        ExecutionSurfaceReport {
+            id: ExecutionSurfaceId(id.to_owned()),
+            registration: RegistrationStatus::Unregistered,
+            availability: AvailabilityStatus::Unavailable,
+            guarantee: None,
+            uncovered_reason: Some("not integrated in v1".to_owned()),
+        }
+    }
+
+    #[test]
+    fn coverage_tokens_reports_unavailable_for_absent_or_empty_surfaces() {
+        let unavailable = "surfaces=unavailable uncovered=unavailable not_available=unavailable not_enforced=unavailable";
+        assert_eq!(coverage_tokens(None), unavailable);
+        assert_eq!(coverage_tokens(Some(&[])), unavailable);
+    }
+
+    #[test]
+    fn coverage_tokens_names_each_set_sorted_and_uses_none_for_empty_sets() {
+        let rows = [
+            uncovered_row("git"),
+            uncovered_row("cron"),
+            covered("shell", GuaranteeLevel::Enforced),
+            covered("fs", GuaranteeLevel::Enforced),
+        ];
+        assert_eq!(
+            coverage_tokens(Some(&rows)),
+            "surfaces=fs,shell uncovered=cron,git not_available=none not_enforced=none"
+        );
+        let rows = [uncovered_row("git"), uncovered_row("cron")];
+        assert_eq!(
+            coverage_tokens(Some(&rows)),
+            "surfaces=none uncovered=cron,git not_available=none not_enforced=none"
+        );
+    }
+
+    #[test]
+    fn coverage_tokens_fails_closed_on_unknown_enums_and_ids() {
+        let unknown_enum = surface_row(
+            "shell",
+            RegistrationStatus::Unknown,
+            AvailabilityStatus::Unknown,
+            Some(BackendGuarantee {
+                level: GuaranteeLevel::Unknown,
+                limitation: None,
+            }),
+        );
+        let unknown_id = covered("future_surface", GuaranteeLevel::Enforced);
+        let rows = [unknown_enum, unknown_id];
+        assert_eq!(
+            coverage_tokens(Some(&rows)),
+            "surfaces=none uncovered=future_surface,shell not_available=none not_enforced=none"
+        );
+
+        let unknown_availability = surface_row(
+            "fs",
+            RegistrationStatus::Registered,
+            AvailabilityStatus::Unknown,
+            Some(BackendGuarantee {
+                level: GuaranteeLevel::Probed,
+                limitation: None,
+            }),
+        );
+        let rows = [unknown_availability];
+        assert_eq!(
+            coverage_tokens(Some(&rows)),
+            "surfaces=fs uncovered=none not_available=fs not_enforced=fs"
+        );
+    }
+
+    #[test]
+    fn coverage_tokens_treats_a_registered_row_without_guarantee_as_not_enforced() {
+        let rows = [
+            surface_row(
+                "fs",
+                RegistrationStatus::Registered,
+                AvailabilityStatus::Available,
+                None,
+            ),
+            surface_row(
+                "shell",
+                RegistrationStatus::Registered,
+                AvailabilityStatus::Available,
+                Some(BackendGuarantee {
+                    level: GuaranteeLevel::Declared,
+                    limitation: None,
+                }),
+            ),
+        ];
+        assert_eq!(
+            coverage_tokens(Some(&rows)),
+            "surfaces=fs,shell uncovered=none not_available=none not_enforced=fs,shell"
+        );
+        let rows = [covered("fs", GuaranteeLevel::Probed)];
+        assert_eq!(
+            coverage_tokens(Some(&rows)),
+            "surfaces=fs uncovered=none not_available=none not_enforced=fs"
+        );
     }
 }

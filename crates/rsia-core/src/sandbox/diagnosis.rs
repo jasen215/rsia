@@ -10,15 +10,10 @@ use rsia_protocol::SandboxMode;
 use super::SandboxConfig;
 use super::backend::dimensions_for;
 use super::gate::{self, GateOutcome};
-use super::status::attempt_reasons;
+use super::status::{NOT_PROBED, SELFTEST_PENDING, attempt_reasons};
 use super::types::{
     AttemptOutcome, ProbeReport, SandboxBackend, SandboxDimension, SandboxDimensions,
 };
-
-/// The startup probe deliberately stops before its self-test.
-const SELFTEST_PENDING: &str = "selftest_pending";
-/// The fixed reason a configuration nothing has probed records.
-const NOT_PROBED: &str = "not_probed";
 
 /// The identifier prefixes a diagnosis may expose verbatim.
 ///

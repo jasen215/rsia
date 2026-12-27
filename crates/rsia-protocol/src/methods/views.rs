@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::security::{EvaluatorVersion, PolicyEpoch, PolicyNarrowingReason, SecuritySnapshot};
+use crate::security::{
+    EvaluatorVersion, ExecutionSurfaceReport, PolicyEpoch, PolicyNarrowingReason, SecuritySnapshot,
+};
 use crate::{
     AgentId, AttachmentId, AuditId, BlobRef, MessageId, PresetId, SandboxMode, SessionId,
     Timestamp, TurnId, WorkspaceId,
@@ -524,6 +526,10 @@ pub struct SecurityStatusView {
     /// Policy store integrity for display; the verdict itself is 315.4's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_integrity: Option<PolicyIntegrityView>,
+    /// Daemon-level execution surface coverage (spec 318 §3.1, 315.5 §3.1).
+    /// Absent on payloads written before 318.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surfaces: Option<Vec<ExecutionSurfaceReport>>,
 }
 
 /// The session-level policy projection (spec 315.5 §3.1). It reuses 315.1's
