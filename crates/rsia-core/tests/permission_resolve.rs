@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use rsia_core::permissions::{
-    ClassifiedPath, DenialKind, ExternalDefault, PathAccess, PathClass, PermissionDecision,
-    PermissionDefaults, PermissionEffect, PermissionFacts, PermissionMatcher, PermissionRule,
-    PermissionScope, PermissionSnapshot, RiskKind, RuleAuthor, SensitiveNameKind, SessionGrant,
-    SessionGrantKey, WorkspaceWriteDefault, evaluate,
+    BoundaryReason, ClassifiedPath, DenialKind, ExternalDefault, PathAccess, PathClass,
+    PermissionDecision, PermissionDefaults, PermissionEffect, PermissionFacts, PermissionMatcher,
+    PermissionRule, PermissionScope, PermissionSnapshot, RiskKind, RuleAuthor, SensitiveNameKind,
+    SessionGrant, SessionGrantKey, WorkspaceWriteDefault, evaluate,
 };
 use rsia_core::tools::policy::{
     Access, ApprovalContext, ApprovalNeed, ApprovalReason, ApprovalRequestMeta, ApprovalSuggestion,
@@ -282,8 +282,19 @@ fn an_external_path_without_a_rule_takes_the_configured_default() {
         external: ExternalDefault::Deny,
         ..defaults()
     };
-    assert!(
-        matches!(evaluate(&facts, &snapshot, deny_default), PermissionDecision::Deny(denied) if denied.rule_id.is_none())
+    let PermissionDecision::Deny(denied) = evaluate(&facts, &snapshot, deny_default) else {
+        panic!("external deny must refuse");
+    };
+    assert!(denied.rule_id.is_none());
+    assert_eq!(
+        denied.kind,
+        DenialKind::Boundary {
+            reason: BoundaryReason::ExternalDenied
+        }
+    );
+    assert_eq!(
+        denied.message,
+        "the target is outside the workspace and no permission rule allows it"
     );
 }
 
@@ -313,8 +324,19 @@ fn a_workspace_rw_read_or_write_is_allowed_unless_the_default_is_ask() {
 fn a_workspace_ro_write_is_denied_without_a_rule_lookup() {
     let (mut facts, snapshot) = facts_with(&[allow_path("/ws", PathAccess::Write)]);
     facts.paths = workspace_ro("/ws/x", PathAccess::Write);
-    assert!(
-        matches!(evaluate(&facts, &snapshot, defaults()), PermissionDecision::Deny(denied) if denied.rule_id.is_none())
+    let PermissionDecision::Deny(denied) = evaluate(&facts, &snapshot, defaults()) else {
+        panic!("a read-only workspace root write must refuse");
+    };
+    assert!(denied.rule_id.is_none());
+    assert_eq!(
+        denied.kind,
+        DenialKind::Boundary {
+            reason: BoundaryReason::ReadOnlyWorkspaceRoot
+        }
+    );
+    assert_eq!(
+        denied.message,
+        "the target is inside a read-only workspace root"
     );
 }
 
@@ -322,9 +344,21 @@ fn a_workspace_ro_write_is_denied_without_a_rule_lookup() {
 fn a_read_only_external_root_forbids_a_write() {
     let (mut facts, snapshot) = facts_with(&[allow_path("/data", PathAccess::Read)]);
     facts.paths = external_under("/data", PathAccess::Read, PathAccess::Write);
-    assert!(
-        matches!(evaluate(&facts, &snapshot, defaults()), PermissionDecision::Deny(denied) if denied.message.contains("--write"))
+    let PermissionDecision::Deny(denied) = evaluate(&facts, &snapshot, defaults()) else {
+        panic!("a read-only external root write must refuse");
+    };
+    assert_eq!(
+        denied.kind,
+        DenialKind::Boundary {
+            reason: BoundaryReason::ReadOnlyExternalRoot
+        }
     );
+    assert_eq!(
+        denied.message,
+        "the target is inside a read-only external root"
+    );
+    assert!(!denied.message.contains("--write"));
+    assert!(!denied.message.contains("rsia permissions"));
 }
 
 #[test]
@@ -650,10 +684,17 @@ fn full_disk_does_not_override_external_deny() {
         external: ExternalDefault::Deny,
         ..defaults()
     };
-    assert!(matches!(
-        evaluate(&facts, &PermissionSnapshot::default(), deny),
-        PermissionDecision::Deny(denied) if denied.rule_id.is_none()
-    ));
+    let PermissionDecision::Deny(denied) = evaluate(&facts, &PermissionSnapshot::default(), deny)
+    else {
+        panic!("full_disk must not override external deny");
+    };
+    assert!(denied.rule_id.is_none());
+    assert_eq!(
+        denied.kind,
+        DenialKind::Boundary {
+            reason: BoundaryReason::ExternalDenied
+        }
+    );
 }
 
 #[test]
@@ -670,10 +711,18 @@ fn full_disk_keeps_an_external_write_as_ask() {
 fn full_disk_keeps_the_read_only_root_write_refusal() {
     let mut facts = full_disk_facts();
     facts.paths = workspace_ro("/ws/x", PathAccess::Write);
-    assert!(matches!(
-        evaluate(&facts, &PermissionSnapshot::default(), defaults()),
-        PermissionDecision::Deny(denied) if denied.rule_id.is_none()
-    ));
+    let PermissionDecision::Deny(denied) =
+        evaluate(&facts, &PermissionSnapshot::default(), defaults())
+    else {
+        panic!("a read-only workspace root write must refuse");
+    };
+    assert!(denied.rule_id.is_none());
+    assert_eq!(
+        denied.kind,
+        DenialKind::Boundary {
+            reason: BoundaryReason::ReadOnlyWorkspaceRoot
+        }
+    );
 }
 
 #[test]
@@ -692,10 +741,34 @@ fn full_disk_keeps_sensitive_name_and_deny_rules() {
     let (mut facts, snapshot) = facts_with(&[deny_path("/outside", PathAccess::Read)]);
     facts.full_disk_read = true;
     facts.paths = external_read("/outside/plain");
-    assert!(matches!(
-        evaluate(&facts, &snapshot, defaults()),
-        PermissionDecision::Deny(denied) if denied.rule_id.is_some()
-    ));
+    let PermissionDecision::Deny(denied) = evaluate(&facts, &snapshot, defaults()) else {
+        panic!("a deny rule must refuse");
+    };
+    assert!(denied.rule_id.is_some());
+    assert_eq!(denied.kind, DenialKind::Other);
+}
+
+#[test]
+fn a_deny_rule_and_a_sensitive_name_keep_their_kind() {
+    let (mut rule_facts, snapshot) = facts_with(&[deny_path("/outside", PathAccess::Read)]);
+    rule_facts.paths = external_read("/outside/plain");
+    let PermissionDecision::Deny(denied) = evaluate(&rule_facts, &snapshot, defaults()) else {
+        panic!("a deny rule must refuse");
+    };
+    assert!(denied.rule_id.is_some());
+    assert_eq!(denied.kind, DenialKind::Other);
+
+    let ws = ensure_dir(&logical("/ws"));
+    let paths = leak(vec![external_file("/outside/.env", Access::Read, false)]);
+    let facts = PermissionFacts {
+        paths,
+        workspace_roots: leaked(std::slice::from_ref(&ws)),
+        full_disk_read: false,
+        ..facts()
+    };
+    let (matched, kind) = deny_hit(evaluate(&facts, &snapshot, defaults()));
+    assert_eq!(matched, ".env");
+    assert_eq!(kind, SensitiveNameKind::File);
 }
 
 #[test]
@@ -748,10 +821,20 @@ fn full_disk_keeps_a_covering_read_only_external_root_write_refusal() {
     };
     let mut facts = full_disk_facts();
     facts.paths = external_under("/data", PathAccess::Read, PathAccess::Write);
-    assert!(matches!(
-        evaluate(&facts, &snapshot, defaults()),
-        PermissionDecision::Deny(denied) if denied.message.contains("--write")
-    ));
+    let PermissionDecision::Deny(denied) = evaluate(&facts, &snapshot, defaults()) else {
+        panic!("a read-only external root write must refuse");
+    };
+    assert_eq!(
+        denied.kind,
+        DenialKind::Boundary {
+            reason: BoundaryReason::ReadOnlyExternalRoot
+        }
+    );
+    assert_eq!(
+        denied.message,
+        "the target is inside a read-only external root"
+    );
+    assert!(!denied.message.contains("--write"));
 
     let rw = allow_path("/data", PathAccess::Write);
     let snapshot = PermissionSnapshot {

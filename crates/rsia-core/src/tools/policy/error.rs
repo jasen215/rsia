@@ -4,10 +4,19 @@ use rsia_extension::{Capability, ToolError, ToolResult};
 use rsia_protocol::{ErrorCode, PermissionRuleId, ToolCallId};
 use serde_json::json;
 
-use crate::tools::remediation::remediation_for;
+use crate::tools::remediation::{HARDLINE_REMEDIATION, remediation_for};
 use crate::turn::AbortCause;
 
 use super::types::ApprovalDenyReason;
+
+/// The static reason a path check was refused (spec 301 §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathEscapeCause {
+    /// A hardline deny-set hit: never authorizable.
+    Hardline,
+    /// The path could not be resolved inside the roots this tool can use.
+    Unresolvable,
+}
 
 /// A refusal path mapped to a frozen wire code (spec 45 §5).
 #[derive(Debug, Clone, PartialEq)]
@@ -22,6 +31,7 @@ pub enum PolicyError {
     },
     PathEscaped {
         path: String,
+        cause: PathEscapeCause,
     },
     FileNotRead {
         path: String,
@@ -94,7 +104,9 @@ impl PolicyError {
         match self {
             Self::Forbidden { capability } => json!({ "capability": capability.as_str() }),
             Self::RuleDenied { rule_id, .. } => json!({ "rule_id": rule_id.to_string() }),
-            Self::PathEscaped { path } | Self::FileNotRead { path } | Self::StaleRead { path } => {
+            Self::PathEscaped { path, .. }
+            | Self::FileNotRead { path }
+            | Self::StaleRead { path } => {
                 json!({ "path": path })
             }
             Self::CommandBlocked { command } => json!({ "command": command }),
@@ -167,10 +179,17 @@ impl PolicyError {
             _ => code.default_message().to_string(),
         };
         let details = self.details();
-        ToolFailure {
-            code,
-            message,
-            details,
+        let failure = ToolFailure::new(code, message, details);
+        if matches!(
+            &self,
+            Self::PathEscaped {
+                cause: PathEscapeCause::Hardline,
+                ..
+            }
+        ) {
+            failure.with_remediation(HARDLINE_REMEDIATION)
+        } else {
+            failure
         }
     }
 }
@@ -181,9 +200,29 @@ pub struct ToolFailure {
     pub code: ErrorCode,
     pub message: String,
     pub details: serde_json::Value,
+    /// A fixed next step that replaces the `ErrorCode` default (spec 301 §3.1).
+    pub remediation: Option<&'static str>,
 }
 
 impl ToolFailure {
+    /// Builds a failure with no per-cause remediation override.
+    #[must_use]
+    pub fn new(code: ErrorCode, message: String, details: serde_json::Value) -> Self {
+        Self {
+            code,
+            message,
+            details,
+            remediation: None,
+        }
+    }
+
+    /// Replaces the failure's fixed next step with a more specific sentence.
+    #[must_use]
+    pub fn with_remediation(mut self, remediation: &'static str) -> Self {
+        self.remediation = Some(remediation);
+        self
+    }
+
     /// Renders this failure as a tool-error result for `tool_call_id`.
     #[must_use]
     pub fn into_tool_result(self, tool_call_id: ToolCallId) -> ToolResult {
@@ -192,7 +231,7 @@ impl ToolFailure {
             "message": self.message,
             "details": self.details,
         });
-        if let Some(remediation) = remediation_for(self.code) {
+        if let Some(remediation) = self.remediation.or_else(|| remediation_for(self.code)) {
             error["remediation"] = serde_json::Value::String(remediation.to_owned());
         }
         let mut envelope = serde_json::Map::with_capacity(1);

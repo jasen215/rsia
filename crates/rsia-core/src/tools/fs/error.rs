@@ -357,12 +357,7 @@ impl FsError {
     /// caller-constructible value from panicking.
     #[must_use]
     pub fn into_tool_result(self, tool_call_id: ToolCallId) -> ToolResult {
-        ToolFailure {
-            code: self.code(),
-            message: self.message(),
-            details: self.details(),
-        }
-        .into_tool_result(tool_call_id)
+        ToolFailure::new(self.code(), self.message(), self.details()).into_tool_result(tool_call_id)
     }
 }
 

@@ -1,6 +1,7 @@
 #![allow(dead_code, unused_imports)]
 mod support;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rsia_core::tools::fs::{FsToolProvider, fs_read_spec, fs_tool_specs};
@@ -183,5 +184,87 @@ fn max_capture_bytes_is_rejected_before_deserialization() {
             field: "args".into(),
             message: "max_capture_bytes is no longer a model-facing parameter; use start_line and end_line".into(),
         }
+    );
+}
+
+const OUTSIDE_NOTE: &str = "Paths outside the workspace roots are allowed when the operator's rules permit them; if a call is refused, the refusal carries the next step.";
+const PATH_DESCRIPTION: &str = "Relative to the session cwd or absolute.";
+const LIST_PATH_DESCRIPTION: &str = "Relative to the session cwd or absolute; default \".\".";
+
+#[test]
+fn no_fs_description_or_path_property_claims_the_path_must_be_inside_a_root() {
+    for spec in fs_tool_specs() {
+        assert!(
+            !spec.description.contains("inside a workspace root"),
+            "{}: {}",
+            spec.id,
+            spec.description
+        );
+        let path = &spec.schema["properties"]["path"]["description"];
+        let path = path.as_str().expect("a path description");
+        assert!(
+            !path.contains("inside a workspace root"),
+            "{}: {path}",
+            spec.id
+        );
+        assert_eq!(spec.schema["additionalProperties"], false);
+    }
+}
+
+#[test]
+fn every_fs_description_carries_the_same_shared_outside_note() {
+    let specs = fs_tool_specs();
+    for spec in &specs {
+        assert_eq!(
+            spec.description.matches(OUTSIDE_NOTE).count(),
+            1,
+            "{}: {}",
+            spec.id,
+            spec.description
+        );
+    }
+    assert!(
+        specs[0]
+            .description
+            .starts_with("Read a file and report its contents, binary or text.")
+    );
+    assert!(specs[0].description.contains("at most 2000 lines"));
+    assert!(specs[0].description.contains("shell_exec"));
+}
+
+#[test]
+fn the_path_properties_use_the_short_relative_or_absolute_text() {
+    for spec in fs_tool_specs() {
+        let path = spec.schema["properties"]["path"]["description"]
+            .as_str()
+            .expect("a path description");
+        let expected = if spec.id.as_str() == "fs.list" {
+            LIST_PATH_DESCRIPTION
+        } else {
+            PATH_DESCRIPTION
+        };
+        assert_eq!(path, expected, "{}", spec.id);
+    }
+}
+
+#[test]
+fn descriptions_do_not_mention_approval_read_scope_or_shell_bans() {
+    for spec in fs_tool_specs() {
+        let text = spec.description.to_lowercase();
+        for forbidden in ["approval", "read_scope", "full_disk", "bypass"] {
+            assert!(!text.contains(forbidden), "{}: {forbidden}", spec.id);
+        }
+        assert!(!text.contains("do not use shell"), "{}", spec.id);
+    }
+    let read = &fs_tool_specs()[0];
+    let properties: BTreeSet<&str> = read.schema["properties"]
+        .as_object()
+        .expect("properties")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        properties,
+        BTreeSet::from(["end_line", "path", "start_line"])
     );
 }

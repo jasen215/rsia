@@ -11,7 +11,7 @@ use crate::domain::WorkspaceRoot;
 use crate::permissions::{CREDENTIAL_PATHS, internal_workspace_id, is_internal_workspace_root};
 use crate::permissions::{ClassifiedPath, PathClass, is_protected_data_path};
 
-use super::error::PolicyError;
+use super::error::{PathEscapeCause, PolicyError};
 use super::hook::{Access, PathCheck};
 
 /// The platform system directories no tool may touch, whatever the rules say.
@@ -389,6 +389,7 @@ impl PathGuard for RootsGuard {
             let Some(canonical) = canonical_target(&candidate) else {
                 return Err(PolicyError::PathEscaped {
                     path: check.path.clone(),
+                    cause: PathEscapeCause::Unresolvable,
                 });
             };
             let denied = if check.escalated {
@@ -399,6 +400,7 @@ impl PathGuard for RootsGuard {
             if denied {
                 return Err(PolicyError::PathEscaped {
                     path: check.path.clone(),
+                    cause: PathEscapeCause::Hardline,
                 });
             }
             let class = match self.owner(&canonical) {
@@ -406,6 +408,7 @@ impl PathGuard for RootsGuard {
                 None if self.escapes_through_symlink(&candidate, &canonical) => {
                     return Err(PolicyError::PathEscaped {
                         path: check.path.clone(),
+                        cause: PathEscapeCause::Unresolvable,
                     });
                 }
                 None => PathClass::External,
@@ -623,6 +626,82 @@ mod tests {
             path: path.display().to_string(),
             access,
             escalated: false,
+        }
+    }
+
+    #[test]
+    fn classify_reports_hardline_for_a_denied_target() {
+        let (_dir, base) = canonical_tempdir();
+        let data_root = base.join("data");
+        fs::create_dir_all(&data_root).expect("data root");
+        fs::write(data_root.join("config.toml"), b"secret\n").expect("config");
+        let deny = PathDenySet::from_environment(&data_root, None);
+        let guard = RootsGuard::with_deny_set(WorkspaceRoots::default(), deny);
+        let ctx = test_ctx();
+
+        let denied = data_root.join("config.toml");
+        let error = guard
+            .classify(&[read_check(&denied)], &ctx)
+            .expect_err("a data-root path stays refused");
+        assert!(
+            matches!(
+                &error,
+                PolicyError::PathEscaped {
+                    cause: PathEscapeCause::Hardline,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.details(),
+            serde_json::json!({ "path": denied.display().to_string() })
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn classify_reports_unresolvable_for_a_symlink_escape() {
+        let (_dir, base) = canonical_tempdir();
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        fs::create_dir_all(&ws).expect("workspace");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("secret.txt"), b"x").expect("outside file");
+        std::os::unix::fs::symlink(&outside, ws.join("link")).expect("symlink");
+        let root = WorkspaceRoot {
+            path: ws.clone(),
+            mode: RootMode::Rw,
+            primary: true,
+        };
+        let guard = RootsGuard::new(WorkspaceRoots::new(vec![root]));
+        let ctx = test_ctx();
+
+        let escaped = ws.join("link").join("secret.txt");
+        let error = guard
+            .classify(&[read_check(&escaped)], &ctx)
+            .expect_err("a symlink escape stays refused");
+        assert!(
+            matches!(
+                &error,
+                PolicyError::PathEscaped {
+                    cause: PathEscapeCause::Unresolvable,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn path_escaped_code_and_details_are_unchanged_by_the_cause() {
+        for cause in [PathEscapeCause::Hardline, PathEscapeCause::Unresolvable] {
+            let error = PolicyError::PathEscaped {
+                path: "x".into(),
+                cause,
+            };
+            assert_eq!(error.code(), rsia_protocol::ErrorCode::PathEscaped);
+            assert_eq!(error.details(), serde_json::json!({ "path": "x" }));
         }
     }
 

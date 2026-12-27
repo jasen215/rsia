@@ -32,6 +32,15 @@ use support::shell::{
     Fixture as ShellFixture, RecordingAudit, RecordingExecutor, fixture as shell_fixture, redaction,
 };
 
+const HARDLINE_REMEDIATION: &str =
+    "This path is never authorizable. Do not retry, and do not ask the user for access.";
+const READ_ONLY_ROOT_REMEDIATION: &str = "This workspace root is read-only, and no path rule can \
+widen it. Ask the user to make the root writable, or write inside a writable root.";
+const NEEDS_RULE_REMEDIATION: &str = "Ask the user to add a path rule: rsia permissions add \
+--allow-path <dir> (add --write for writes).";
+const GENERIC_FORBIDDEN_REMEDIATION: &str =
+    "Ask the user to grant the missing capability or adjust the permission preset.";
+
 /// The immutable test environment: two workspace roots, a data root, a home,
 /// and an external directory.
 struct World {
@@ -418,6 +427,8 @@ fn an_agent_write_into_the_data_root_is_path_escaped() {
         .pre_approval(&write_to_data_root_invocation(), &abort)
         .unwrap_err();
     assert_eq!(failure.code, ErrorCode::PathEscaped);
+    assert_eq!(failure.remediation, Some(HARDLINE_REMEDIATION));
+    assert_eq!(failure.message, "path escapes the workspace");
     assert_eq!(deps.broker.pending_count(session()), 0);
 }
 
@@ -442,6 +453,7 @@ fn the_keychain_directory_is_a_gate_hardline_not_an_external_ask() {
     );
     let failure = deps.pre_approval(&read, &abort).unwrap_err();
     assert_eq!(failure.code, ErrorCode::PathEscaped);
+    assert_eq!(failure.remediation, Some(HARDLINE_REMEDIATION));
 
     let (hook, _temp) = shell_hook();
     let deps = deps.with_hook(Box::new(hook));
@@ -473,6 +485,22 @@ fn a_read_inside_an_ro_root_does_not_ask_but_a_write_is_forbidden_without_approv
         .pre_approval(&write_in_ro_invocation(), &abort)
         .unwrap_err();
     assert_eq!(write.code, ErrorCode::Forbidden);
+    assert_eq!(write.remediation, Some(READ_ONLY_ROOT_REMEDIATION));
+    assert_eq!(write.details, json!({ "capability": "fs_write" }));
+    assert_eq!(deps.broker.pending_count(session()), 0);
+}
+
+#[test]
+fn a_no_rule_layer_read_only_root_write_carries_the_read_only_remediation() {
+    let deps = fake_deps_with_paths(roots());
+    let abort = AbortCell::new();
+    let write = deps
+        .pre_approval(&write_in_ro_invocation(), &abort)
+        .unwrap_err();
+    assert_eq!(write.code, ErrorCode::Forbidden);
+    assert_eq!(write.message, "forbidden");
+    assert_eq!(write.details, json!({ "capability": "fs_write" }));
+    assert_eq!(write.remediation, Some(READ_ONLY_ROOT_REMEDIATION));
     assert_eq!(deps.broker.pending_count(session()), 0);
 }
 
@@ -631,6 +659,27 @@ fn external_deny_returns_forbidden_without_an_approval() {
         .pre_approval(&read_outside_invocation(), &abort)
         .unwrap_err();
     assert_eq!(failure.code, ErrorCode::Forbidden);
+    assert_eq!(failure.message, "forbidden");
+    assert_eq!(failure.details, json!({ "capability": "fs_read" }));
+    assert_eq!(failure.remediation, Some(NEEDS_RULE_REMEDIATION));
+    assert_eq!(deps.broker.pending_count(session()), 0);
+}
+
+#[test]
+fn a_read_only_external_root_write_carries_the_needs_rule_remediation() {
+    let outside = world().outside.clone();
+    let deps = deps_with_rule(&allow_path(&outside, PathAccess::Read));
+    let abort = AbortCell::new();
+    let write = fs_invocation(
+        "fs.write",
+        vec![Capability::FsWrite],
+        vec![Capability::FsRead, Capability::FsWrite],
+        write_args(&outside.join("new.txt")),
+    );
+    let failure = deps.pre_approval(&write, &abort).unwrap_err();
+    assert_eq!(failure.code, ErrorCode::Forbidden);
+    assert_eq!(failure.details, json!({ "capability": "fs_write" }));
+    assert_eq!(failure.remediation, Some(NEEDS_RULE_REMEDIATION));
     assert_eq!(deps.broker.pending_count(session()), 0);
 }
 
@@ -660,7 +709,34 @@ fn a_deny_rule_returns_forbidden_with_the_rule_id_and_never_asks() {
         .unwrap_err();
     assert_eq!(failure.code, ErrorCode::Forbidden);
     assert_eq!(failure.details["rule_id"], rule_id.to_string());
+    assert_eq!(failure.remediation, None);
+    let rendered = failure.into_tool_result(rsia_protocol::ToolCallId::new());
+    let body: serde_json::Value =
+        serde_json::from_str(&rendered.output).expect("a tool error envelope");
+    assert_eq!(body["error"]["remediation"], GENERIC_FORBIDDEN_REMEDIATION);
     assert_eq!(deps.broker.pending_count(session()), 0);
+}
+
+#[test]
+fn a_missing_capability_keeps_the_generic_forbidden_sentence() {
+    let deps = base_deps();
+    let abort = AbortCell::new();
+    let inv = fs_invocation(
+        "fs.read",
+        vec![Capability::FsRead],
+        Vec::new(),
+        write_args(&world().work.join("read.txt")),
+    );
+    let failure = deps.pre_approval(&inv, &abort).unwrap_err();
+    assert_eq!(failure.code, ErrorCode::Forbidden);
+    assert_eq!(failure.remediation, None);
+    let rendered = failure.into_tool_result(rsia_protocol::ToolCallId::new());
+    let body: serde_json::Value =
+        serde_json::from_str(&rendered.output).expect("a tool error envelope");
+    assert_eq!(body["error"]["remediation"], GENERIC_FORBIDDEN_REMEDIATION);
+    assert_ne!(body["error"]["remediation"], NEEDS_RULE_REMEDIATION);
+    assert_ne!(body["error"]["remediation"], READ_ONLY_ROOT_REMEDIATION);
+    assert_ne!(body["error"]["remediation"], HARDLINE_REMEDIATION);
 }
 
 #[test]
@@ -1217,6 +1293,7 @@ fn a_sensitive_file_outside_the_workspace_is_forbidden_without_an_approval() {
     );
     assert_eq!(failure.details["matched"], ".env");
     assert_eq!(failure.details["kind"], "file");
+    assert_eq!(failure.remediation, Some(HARDLINE_REMEDIATION));
     assert_eq!(deps.broker.pending_count(session()), 0);
     assert!(deps.observer.requested_facts().is_empty());
 }
@@ -1237,6 +1314,7 @@ fn a_sensitive_directory_outside_the_workspace_reports_dir_kind() {
     assert_eq!(failure.code, ErrorCode::Forbidden);
     assert_eq!(failure.details["matched"], ".ssh");
     assert_eq!(failure.details["kind"], "dir");
+    assert_eq!(failure.remediation, Some(HARDLINE_REMEDIATION));
 }
 
 #[test]
@@ -1265,9 +1343,48 @@ fn an_allow_rule_and_a_session_grant_cannot_open_a_sensitive_name_outside() {
             Some(&world().home),
         ));
     assert_eq!(
-        deps.pre_approval(&inv, &abort).unwrap_err().code,
-        ErrorCode::Forbidden
+        deps.pre_approval(&inv, &abort).unwrap_err().remediation,
+        Some(HARDLINE_REMEDIATION)
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn an_unresolvable_symlink_escape_carries_the_default_remediation() {
+    let base = tempfile::tempdir().expect("temp dir");
+    let base = std::fs::canonicalize(base.path()).expect("canonical temp dir");
+    let ws = ensure_dir(&base.join("ws"));
+    let outside = ensure_dir(&base.join("outside"));
+    ensure_file(&outside.join("secret.txt"));
+    std::os::unix::fs::symlink(&outside, ws.join("link")).expect("symlink");
+    let deps = fake_deps_with_paths(vec![WorkspaceRoot {
+        path: ws.clone(),
+        mode: RootMode::Rw,
+        primary: true,
+    }]);
+    let abort = AbortCell::new();
+    let escaped = ws.join("link").join("secret.txt");
+    let inv = fs_invocation(
+        "fs.read",
+        vec![Capability::FsRead],
+        vec![Capability::FsRead],
+        write_args(&escaped),
+    );
+    let failure = deps.pre_approval(&inv, &abort).unwrap_err();
+    assert_eq!(failure.code, ErrorCode::PathEscaped);
+    assert_eq!(
+        failure.remediation, None,
+        "an unresolvable path falls back to the code default"
+    );
+    assert_eq!(failure.details["path"], escaped.display().to_string());
+    let rendered = failure.into_tool_result(rsia_protocol::ToolCallId::new());
+    let body: serde_json::Value =
+        serde_json::from_str(&rendered.output).expect("a tool error envelope");
+    assert_eq!(
+        body["error"]["remediation"],
+        "The path could not be resolved inside the roots this tool can use. If the path looks correct, report it to the user instead of retrying."
+    );
+    assert_eq!(deps.broker.pending_count(session()), 0);
 }
 
 #[test]

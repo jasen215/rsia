@@ -13,10 +13,13 @@ use rsia_protocol::{PermissionRuleId, SessionId, Timestamp};
 use crate::context::turn_context::TurnContext;
 use crate::domain::WorkspaceRoot;
 use crate::permissions::{
-    ClassifiedPath, DenialKind, EffectiveRoots, ExternalRoot, OneShotRoot, PathClass,
-    PermissionDecision, PermissionDefaults, PermissionFacts, PermissionSnapshot, RiskKind,
-    SessionGrant, evaluate, roots::canonical_workspace_roots, roots::external_roots_against,
-    session_grant_roots, suggest_path,
+    BoundaryReason, ClassifiedPath, DenialKind, EffectiveRoots, ExternalRoot, OneShotRoot,
+    PathClass, PermissionDecision, PermissionDefaults, PermissionFacts, PermissionSnapshot,
+    RiskKind, SessionGrant, evaluate, roots::canonical_workspace_roots,
+    roots::external_roots_against, session_grant_roots, suggest_path,
+};
+use crate::tools::remediation::{
+    HARDLINE_REMEDIATION, NEEDS_RULE_REMEDIATION, READ_ONLY_ROOT_REMEDIATION,
 };
 use crate::turn::{AbortCause, AbortCell};
 
@@ -376,18 +379,26 @@ impl ToolGate {
                                         "kind": kind.as_str(),
                                     }),
                                 )
+                                .into_failure()
+                                .with_remediation(HARDLINE_REMEDIATION)
                             }
+                            DenialKind::Boundary { reason } => PolicyError::Forbidden {
+                                capability: boundary_capability(inv.spec),
+                            }
+                            .into_failure()
+                            .with_remediation(boundary_remediation(reason)),
                             DenialKind::Other => match denied.rule_id {
                                 Some(rule_id) => PolicyError::RuleDenied {
                                     rule_id,
                                     message: denied.message,
-                                },
+                                }
+                                .into_failure(),
                                 None => PolicyError::Forbidden {
                                     capability: boundary_capability(inv.spec),
-                                },
+                                }
+                                .into_failure(),
                             },
-                        }
-                        .into_failure());
+                        });
                     }
                     PermissionDecision::Ask(ask) => (
                         {
@@ -465,7 +476,8 @@ impl ToolGate {
                         return Err(PolicyError::Forbidden {
                             capability: Capability::FsWrite,
                         }
-                        .into_failure());
+                        .into_failure()
+                        .with_remediation(READ_ONLY_ROOT_REMEDIATION));
                     }
                 }
                 let requirement =
@@ -902,6 +914,15 @@ async fn execute(
         }
         Race::Cancelled => {
             ToolGateOutcome::Aborted(abort.cause().unwrap_or(AbortCause::UserCancel))
+        }
+    }
+}
+
+fn boundary_remediation(reason: BoundaryReason) -> &'static str {
+    match reason {
+        BoundaryReason::ReadOnlyWorkspaceRoot => READ_ONLY_ROOT_REMEDIATION,
+        BoundaryReason::ReadOnlyExternalRoot | BoundaryReason::ExternalDenied => {
+            NEEDS_RULE_REMEDIATION
         }
     }
 }

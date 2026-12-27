@@ -367,7 +367,18 @@ impl Harness {
     }
 
     /// Configure `[permissions] workspace_write = "auto"` (WriteApproval::Bounded).
-    fn with_auto_workspace_write(mut self, data_root: std::path::PathBuf) -> Self {
+    fn with_auto_workspace_write(self, data_root: std::path::PathBuf) -> Self {
+        self.with_permissions_table(data_root, "workspace_write = \"auto\"")
+    }
+
+    /// Configure `[permissions] external = "deny"` on the harness's own data root.
+    fn with_external_deny(self) -> Self {
+        let data_root = self.fixture.temp.root().join("permission-data");
+        self.with_permissions_table(data_root, "external = \"deny\"")
+    }
+
+    /// Publish one `[permissions]` default for the turn's PermissionService.
+    fn with_permissions_table(mut self, data_root: std::path::PathBuf, line: &str) -> Self {
         let paths = rsia_storage::resolve_with(
             &rsia_storage::Overrides {
                 root: Some(data_root.clone()),
@@ -379,8 +390,10 @@ impl Harness {
         std::fs::create_dir_all(&paths.root).expect("data root");
         std::fs::write(
             paths.root.join("config.toml"),
-            "[permissions]\nworkspace_write = \"auto\"\n\n\
-             [agents.agent-a]\nname = \"Pa\"\nworkspace_mode = \"follow\"\n",
+            format!(
+                "[permissions]\n{line}\n\n\
+                 [agents.agent-a]\nname = \"Pa\"\nworkspace_mode = \"follow\"\n"
+            ),
         )
         .expect("write config.toml");
         let builder: Arc<dyn rsia_daemon::ProviderFactory> =
@@ -1245,6 +1258,7 @@ async fn a_full_disk_turn_reads_an_external_file_and_logs_one_external_read() {
         ToolGateOutcome::Executed(result) => {
             assert!(!result.is_error, "{}", result.output);
             assert!(result.output.contains("outside"), "{}", result.output);
+            assert!(!result.output.contains("remediation"), "{}", result.output);
         }
         other => panic!("expected Executed, got {other:?}"),
     }
@@ -1267,6 +1281,46 @@ async fn a_full_disk_turn_reads_an_external_file_and_logs_one_external_read() {
         "{}",
         lines[0]
     );
+}
+
+#[tokio::test]
+async fn a_full_disk_external_read_under_deny_returns_the_needs_rule_remediation() {
+    let outside = tempfile::tempdir().expect("the external tempdir");
+    let target = outside.path().join("external.txt");
+    std::fs::write(&target, b"outside").expect("the external file is writable");
+    let harness = Harness::new(vec![
+        Capability::FsRead,
+        Capability::FsWrite,
+        Capability::CodeExecute,
+    ])
+    .with_external_deny()
+    .with_sandbox_snapshot(SandboxConfig {
+        read_scope: ReadScope::FullDisk,
+        ..SandboxConfig::default()
+    });
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+    let inv = invocation(
+        &tooling,
+        ctx,
+        "fs_read",
+        json!({"path": target.to_string_lossy()}),
+    );
+    match tooling.invoke(&inv, &abort).await {
+        ToolGateOutcome::Failed(failure) => {
+            assert_eq!(failure.code, ErrorCode::Forbidden);
+            assert_eq!(failure.message, "forbidden");
+            assert_eq!(failure.details, json!({"capability": "fs_read"}));
+            assert_eq!(
+                failure.remediation,
+                Some(
+                    "Ask the user to add a path rule: rsia permissions add --allow-path <dir> (add --write for writes)."
+                )
+            );
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
 }
 
 #[tokio::test]
