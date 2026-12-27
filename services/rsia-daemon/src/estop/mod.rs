@@ -92,6 +92,10 @@ impl EstopState {
             sandbox: None,
             mcp: None,
             permissions: None,
+            policy: None,
+            policy_epoch: None,
+            evaluator_version: None,
+            policy_integrity: None,
             posture: None,
         }
     }

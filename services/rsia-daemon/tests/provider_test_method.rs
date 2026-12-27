@@ -227,6 +227,7 @@ fn shared_from_document(
         mcp,
         channel: None,
         cron: None,
+        security_publication: Arc::new(rsia_core::security::SecurityPublication::new()),
     });
     (shared, transport)
 }

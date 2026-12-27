@@ -931,6 +931,7 @@ pub async fn prepare_with_secrets(
         mcp,
         channel,
         cron,
+        security_publication: Arc::new(rsia_core::security::SecurityPublication::new()),
     });
     Ok(Prepared {
         paths: config.paths.clone(),

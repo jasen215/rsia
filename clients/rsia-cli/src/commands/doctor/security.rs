@@ -1,6 +1,7 @@
 //! The `security` posture line: the effective default profile, its preset
-//! approval, the sandbox and egress words from `security.status`, and a
-//! credential count.
+//! approval, the sandbox and egress words from `security.status`, a
+//! credential count, and the daemon-level policy projection tokens
+//! (`epoch`, `evaluator`, `integrity`).
 //!
 //! The daemon owns every runtime fact; this module only reads the already
 //! projected `security.status` view and the lenient `config.toml` projection.
@@ -10,7 +11,10 @@
 
 use std::path::Path;
 
-use rsia_protocol::{ApprovalPolicy, CredentialStatusView, NetworkEgressView, SecurityStatusView};
+use rsia_protocol::{
+    ApprovalPolicy, CredentialStatusView, NetworkEgressView, PolicyIntegrityView,
+    SecurityStatusView,
+};
 use rsia_provider::config::{DeploymentView, SecurityProfile, read_deployment};
 
 use super::{Check, CheckStatus};
@@ -55,9 +59,10 @@ fn security_check(
 
     let mut detail = format!(
         "profile={profile} max={ceiling} approval={} sandbox={selected} \
-         egress={egress} credentials={}",
+         egress={egress} credentials={} {}",
         approval_word(&profile),
         credential_summary(credentials),
+        projection_tokens(status.ok()),
     );
     for warning in &warnings {
         detail.push_str("; ");
@@ -77,6 +82,24 @@ fn security_check(
         status: check_status,
         detail,
     }
+}
+
+/// The daemon-level policy tokens appended after the existing posture words
+/// (spec 315.5 §3.2 rules 1–2). Absent fields mean an older daemon.
+fn projection_tokens(view: Option<&SecurityStatusView>) -> String {
+    let epoch = view
+        .and_then(|view| view.policy_epoch)
+        .map_or("unavailable".to_owned(), |epoch| epoch.0.to_string());
+    let evaluator = view
+        .and_then(|view| view.evaluator_version)
+        .map_or("unavailable".to_owned(), |version| version.0.to_string());
+    let integrity = match view.and_then(|view| view.policy_integrity) {
+        Some(PolicyIntegrityView::Match) => "match",
+        Some(PolicyIntegrityView::Mismatch) => "mismatch",
+        Some(PolicyIntegrityView::New) => "new",
+        Some(PolicyIntegrityView::Unknown) | None => "unavailable",
+    };
+    format!("epoch={epoch} evaluator={evaluator} integrity={integrity}")
 }
 
 /// Resolve the reportable profile, its ceiling, and every static warning.
@@ -269,6 +292,10 @@ mod tests {
             }),
             mcp: None,
             permissions: None,
+            policy: None,
+            policy_epoch: None,
+            evaluator_version: None,
+            policy_integrity: None,
             posture: None,
         }
     }
@@ -392,7 +419,9 @@ mod tests {
         let check = security_check(Ok(&view), Some(&credentials), Ok(Some(config)));
         assert_eq!(check.status, CheckStatus::Ok);
         assert!(
-            check.detail.ends_with("credentials=1/2"),
+            check.detail.contains(
+                "credentials=1/2 epoch=unavailable evaluator=unavailable integrity=unavailable"
+            ),
             "{}",
             check.detail
         );
@@ -472,5 +501,140 @@ mod tests {
         let check = security_check(Err("daemon unreachable"), None, Ok(Some(config)));
         assert_eq!(check.status, CheckStatus::Unavailable);
         assert!(check.detail.contains("relaxed:"), "{}", check.detail);
+    }
+
+    fn projection_view(
+        epoch: Option<u64>,
+        evaluator: Option<u64>,
+        integrity: Option<PolicyIntegrityView>,
+    ) -> SecurityStatusView {
+        let mut view = status(NetworkEgressView::Deny);
+        view.policy_epoch = epoch.map(rsia_protocol::security::PolicyEpoch);
+        view.evaluator_version = evaluator.map(rsia_protocol::security::EvaluatorVersion);
+        view.policy_integrity = integrity;
+        view
+    }
+
+    fn plain_config() -> DeploymentView {
+        deployment(
+            Some("scout"),
+            &[("scout", agent(Some("workspace-write"), None))],
+            None,
+        )
+    }
+
+    #[test]
+    fn security_detail_appends_epoch_evaluator_and_integrity_after_credentials() {
+        let view = projection_view(Some(3), Some(1), Some(PolicyIntegrityView::Match));
+        let check = security_check(Ok(&view), None, Ok(Some(plain_config())));
+        assert_eq!(check.status, CheckStatus::Ok);
+        assert!(
+            check
+                .detail
+                .ends_with("credentials=unavailable epoch=3 evaluator=1 integrity=match"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn security_detail_reports_unavailable_for_a_missing_projection() {
+        let view = projection_view(None, None, None);
+        let check = security_check(Ok(&view), None, Ok(Some(plain_config())));
+        assert_eq!(check.status, CheckStatus::Ok);
+        assert!(
+            check
+                .detail
+                .ends_with("epoch=unavailable evaluator=unavailable integrity=unavailable"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn security_detail_reports_epoch_zero_for_no_published_policy() {
+        let view = projection_view(Some(0), Some(1), None);
+        let check = security_check(Ok(&view), None, Ok(Some(plain_config())));
+        assert!(
+            check
+                .detail
+                .contains("epoch=0 evaluator=1 integrity=unavailable"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn an_unknown_integrity_value_is_unavailable_not_match() {
+        let view = projection_view(Some(1), Some(1), Some(PolicyIntegrityView::Unknown));
+        let check = security_check(Ok(&view), None, Ok(Some(plain_config())));
+        assert_eq!(check.status, CheckStatus::Ok);
+        assert!(
+            check.detail.contains("integrity=unavailable"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            !check.detail.contains("integrity=match"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn projection_tokens_precede_the_existing_warnings() {
+        let config = deployment(
+            Some("scout"),
+            &[("scout", agent(None, Some("danger-full-access")))],
+            None,
+        );
+        let view = projection_view(Some(3), Some(1), Some(PolicyIntegrityView::Match));
+        let check = security_check(Ok(&view), None, Ok(Some(config)));
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(
+            check.detail.contains(
+                "integrity=match; relaxed: agents.scout.max_security_profile=danger-full-access"
+            ),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn an_unreachable_daemon_reports_unavailable_projection_tokens() {
+        let check = security_check(Err("daemon unreachable"), None, Ok(Some(plain_config())));
+        assert_eq!(check.status, CheckStatus::Unavailable);
+        assert!(
+            check.detail.starts_with(
+                "profile=workspace-write max=workspace-write approval=ask sandbox=unknown egress=unknown credentials=unavailable epoch=unavailable evaluator=unavailable integrity=unavailable"
+            ),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn integrity_mismatch_and_new_are_printed_without_a_verdict_yet() {
+        // D6: the `fail` gate stays unimplemented until 312 §7.3 defines the
+        // integrity trigger conditions (spec §8 item 7), so only the token is
+        // locked here; the status mapping is unchanged for now.
+        for (value, word) in [
+            (PolicyIntegrityView::Mismatch, "mismatch"),
+            (PolicyIntegrityView::New, "new"),
+        ] {
+            let view = projection_view(Some(3), Some(1), Some(value));
+            let check = security_check(Ok(&view), None, Ok(Some(plain_config())));
+            assert!(
+                check.detail.contains(&format!("integrity={word}")),
+                "{}",
+                check.detail
+            );
+            let baseline = security_check(
+                Ok(&projection_view(Some(3), Some(0), None)),
+                None,
+                Ok(Some(plain_config())),
+            );
+            assert_eq!(check.status, baseline.status);
+        }
     }
 }

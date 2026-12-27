@@ -10,8 +10,13 @@ use rsia_core::host_ssh::{capability_view, resolve_ssh};
 use rsia_core::memory::{memory_slice, snapshot_tokens};
 use rsia_core::sandbox::proxy::SessionProxy;
 use rsia_core::sandbox::status::{PROCESS_DEFAULT_POLICY, SESSION_POLICY_SNAPSHOT, insert_reason};
+use rsia_core::security::{EVALUATOR_VERSION, SnapshotError};
+use rsia_core::turn::{Clock, SystemClock};
 use rsia_protocol::methods::params::{Params, validate_params};
-use rsia_protocol::methods::views::HostCapabilityState;
+use rsia_protocol::methods::views::{
+    HostCapabilityState, PolicyNarrowingReasonView, SecurityPolicyView,
+};
+use rsia_protocol::security::SecuritySubject;
 use rsia_protocol::{
     Ack, Capability, ClientCapabilitiesParams, DaemonHealthView, DomainError, ErrorCode,
     ErrorObject, LogSource, NetworkEgressView, NetworkProxyStatusView, RootMode, SandboxStatusView,
@@ -398,11 +403,20 @@ impl Handler for SecurityStatusHandler {
                 },
             ));
             view.mcp = self.shared.mcp.status_view();
+            // The active session's binding serves the permissions view and,
+            // when no `session_id` parameter overrides it, the policy subject:
+            // one binding read instead of two (`turn.registry` and
+            // `shared.registry` are the same registry).
+            let active_session = conn.active_session();
+            let lookup_binding = |session| {
+                let registry = self.shared.registry.as_ref()?;
+                registry.session_binding(session).ok()
+            };
+            let active_binding = active_session.and_then(lookup_binding);
             if let Some(turn) = self.shared.turn.as_ref() {
-                let workspace = conn
-                    .active_session()
-                    .and_then(|session| turn.registry.session_binding(session).ok())
-                    .map(|binding| binding.workspace_id);
+                let workspace = active_binding
+                    .as_ref()
+                    .map(|binding| binding.workspace_id.clone());
                 let read_only = workspace
                     .clone()
                     .and_then(|workspace| turn.registry.get_workspace(workspace).ok())
@@ -425,6 +439,51 @@ impl Handler for SecurityStatusHandler {
                     posture.execution = view.execution.clone();
                 }
             }
+            // The session-level policy projection (spec 315.5 §3.1). The
+            // top-level epoch and evaluator version are the single authority:
+            // taken from the same materialized snapshot when one exists;
+            // otherwise the epoch comes from the publication (0 = not
+            // published) and the evaluator from `EVALUATOR_VERSION`.
+            let publication = &self.shared.security_publication;
+            let policy_session = params.session_id.or(active_session);
+            let subject = policy_session.and_then(|session| {
+                let binding = if Some(session) == active_session {
+                    active_binding
+                } else {
+                    lookup_binding(session)
+                }?;
+                Some(SecuritySubject {
+                    agent_id: binding.agent_id,
+                    session_id: session,
+                    turn_id: None,
+                })
+            });
+            if let Some(subject) = subject {
+                let now = SystemClock.now();
+                match publication.snapshot_for(&subject, now) {
+                    Ok(published) => {
+                        view.policy_epoch = Some(published.snapshot.policy_epoch);
+                        view.evaluator_version = Some(published.snapshot.evaluator_version);
+                        view.policy = Some(SecurityPolicyView {
+                            snapshot: (*published.snapshot).clone(),
+                            narrowed_reasons: published
+                                .narrowed_reasons
+                                .iter()
+                                .copied()
+                                .map(PolicyNarrowingReasonView::from)
+                                .collect(),
+                        });
+                    }
+                    Err(SnapshotError::PolicyNotPublished) => {}
+                    Err(error) => {
+                        self.shared.log.warn(&format!(
+                            "security.status policy projection omitted: {error:?}"
+                        ));
+                    }
+                }
+            }
+            view.policy_epoch = view.policy_epoch.or_else(|| Some(publication.epoch()));
+            view.evaluator_version = view.evaluator_version.or(Some(EVALUATOR_VERSION));
             serde_json::to_value(view)
                 .map_err(|error| internal(&self.shared.log, "security.status encode", error))
         })

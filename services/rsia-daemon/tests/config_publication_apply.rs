@@ -435,6 +435,7 @@ impl Harness {
             mcp: rsia_daemon::McpHost::inactive(Arc::clone(&self.log)),
             channel: None,
             cron: None,
+            security_publication: Arc::new(rsia_core::security::SecurityPublication::new()),
         })
     }
 

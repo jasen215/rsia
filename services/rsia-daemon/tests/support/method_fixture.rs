@@ -1387,6 +1387,7 @@ impl Fixture {
             mcp: Arc::clone(&self.runtime.mcp),
             channel: None,
             cron: None,
+            security_publication: Arc::new(rsia_core::security::SecurityPublication::new()),
         })
     }
 

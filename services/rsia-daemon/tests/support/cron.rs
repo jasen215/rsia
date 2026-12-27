@@ -827,6 +827,7 @@ impl CronHarness {
                 mcp: Arc::clone(&fixture.runtime.mcp),
                 channel: None,
                 cron: Some(Arc::clone(&self.cron)),
+                security_publication: Arc::new(rsia_core::security::SecurityPublication::new()),
             });
             if with_notifications {
                 self.notifications = Some(tokio::sync::Mutex::new(inbound));
