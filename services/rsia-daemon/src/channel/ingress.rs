@@ -156,12 +156,12 @@ struct Throttles {
 }
 
 /// The three `/approve`-family answers.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum ApprovalAnswer {
     /// Allow once.
     Once,
-    /// Deny.
-    Deny,
+    /// Deny, with the optional free-text reason the user attached.
+    Deny { reason: Option<String> },
     /// Persist the offered project rule and allow.
     Always,
 }
@@ -199,6 +199,8 @@ struct CommitAnswer<'a> {
     approval_id: rsia_protocol::ApprovalId,
     decision: ApprovalDecision,
     grant: ApprovalGrant,
+    /// The free-text reason attached to a denial, `None` otherwise.
+    user_reason: Option<String>,
     /// The notice recorded before the broker answer.
     reply: &'a str,
     /// The audit decision label.
@@ -1062,9 +1064,9 @@ impl IngressService {
                 )
                 .await
             }
-            ControlCommand::Deny { token } => {
+            ControlCommand::Deny { token, reason } => {
                 self.answer_approval(
-                    ApprovalAnswer::Deny,
+                    ApprovalAnswer::Deny { reason },
                     token,
                     conversation,
                     speaker,
@@ -1192,6 +1194,7 @@ impl IngressService {
                     approval_id,
                     decision: ApprovalDecision::Allow,
                     grant,
+                    user_reason: None,
                     reply: ALLOWED_BODY,
                     decision_label: "allow",
                     scope: None,
@@ -1201,12 +1204,13 @@ impl IngressService {
                     speaker,
                 });
             }
-            ApprovalAnswer::Deny => {
+            ApprovalAnswer::Deny { reason } => {
                 self.commit_answer(CommitAnswer {
                     session,
                     approval_id,
                     decision: ApprovalDecision::Deny,
                     grant: ApprovalGrant::default(),
+                    user_reason: reason,
                     reply: DENIED_BODY,
                     decision_label: "deny",
                     scope: None,
@@ -1250,6 +1254,7 @@ impl IngressService {
                     approval_id,
                     decision: ApprovalDecision::Allow,
                     grant,
+                    user_reason: None,
                     reply: ALLOWED_BODY,
                     decision_label: "allow",
                     scope: Some("project"),
@@ -1269,6 +1274,7 @@ impl IngressService {
                     approval_id,
                     decision: ApprovalDecision::Allow,
                     grant,
+                    user_reason: None,
                     reply: RULE_WRITE_FAILED_REPLY,
                     decision_label: "allow",
                     scope: Some("project"),
@@ -1285,6 +1291,7 @@ impl IngressService {
                     approval_id,
                     decision: ApprovalDecision::Allow,
                     grant,
+                    user_reason: None,
                     reply: NOT_REMEMBERABLE_REPLY,
                     decision_label: "allow",
                     scope: None,
@@ -1325,6 +1332,7 @@ impl IngressService {
             facts.approval_id,
             facts.decision,
             facts.grant.clone(),
+            facts.user_reason,
         );
         let (tone, text) = if accepted {
             match facts.decision {
@@ -1386,11 +1394,12 @@ impl IngressService {
         approval_id: rsia_protocol::ApprovalId,
         decision: ApprovalDecision,
         grant: ApprovalGrant,
+        user_reason: Option<String>,
     ) -> bool {
         if self
             .runtime
             .approvals
-            .respond_grant_from_channel(session, approval_id, decision, grant)
+            .respond_grant_from_channel(session, approval_id, decision, grant, user_reason)
             .is_err()
         {
             self.runtime.log.warn(&format!(

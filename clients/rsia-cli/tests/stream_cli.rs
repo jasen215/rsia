@@ -44,11 +44,11 @@ async fn approval_decisions_follow_the_policy() {
     };
     assert_eq!(
         deny.decide(&json!({"tool_id": "fs.read"})).await,
-        ApprovalDecision::Allow
+        (ApprovalDecision::Allow, None)
     );
     assert_eq!(
         deny.decide(&json!({"tool_id": "shell.exec"})).await,
-        ApprovalDecision::Deny
+        (ApprovalDecision::Deny, None)
     );
     let allow = ApprovalGate {
         policy: ApprovalPolicy::Allow,
@@ -57,7 +57,7 @@ async fn approval_decisions_follow_the_policy() {
     };
     assert_eq!(
         allow.decide(&json!({"tool_id": "shell.exec"})).await,
-        ApprovalDecision::Allow
+        (ApprovalDecision::Allow, None)
     );
 }
 

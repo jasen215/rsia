@@ -24,7 +24,9 @@ fn zero_timeout_refuses_without_sending_a_request() {
     let (broker, sender, clock, session, agent) = wait_fixture();
     let mut request = pending_request(session, agent.clone());
     request.approval_timeout_ms = 0;
-    let outcome = block_on_poll_once(broker.request(request, &clock, &AbortCell::new()));
+    let outcome = block_on_poll_once(broker.request(request, &clock, &AbortCell::new()))
+        .into_parts()
+        .0;
     assert_eq!(
         outcome,
         ApprovalOutcome::Denied(ApprovalDenyReason::Timeout)
@@ -41,7 +43,9 @@ fn no_approver_denies_immediately_without_waiting() {
         pending_request(session, agent.clone()),
         &clock,
         &AbortCell::new(),
-    ));
+    ))
+    .into_parts()
+    .0;
     assert_eq!(
         outcome,
         ApprovalOutcome::Denied(ApprovalDenyReason::NoApprover)
@@ -75,7 +79,9 @@ fn a_channel_route_reaches_the_sender_without_a_client_approver() {
     let mut request = pending_request(session, agent.clone());
     request.route = ApprovalRoute::channel(&key);
 
-    let outcome = block_on_poll_once(broker.request(request, &clock, &AbortCell::new()));
+    let outcome = block_on_poll_once(broker.request(request, &clock, &AbortCell::new()))
+        .into_parts()
+        .0;
 
     assert_eq!(outcome, ApprovalOutcome::Denied(ApprovalDenyReason::Denied));
     let requests = sender.requests.lock().unwrap();
@@ -91,7 +97,9 @@ fn a_route_failure_denies_with_route_failed() {
         pending_request(session, agent.clone()),
         &clock,
         &AbortCell::new(),
-    ));
+    ))
+    .into_parts()
+    .0;
     assert_eq!(
         outcome,
         ApprovalOutcome::Denied(ApprovalDenyReason::RouteFailed)
@@ -110,7 +118,7 @@ fn approval_timeout_denies_with_timeout_at_the_deadline() {
     assert!(poll_once(&mut future).is_pending());
     clock.advance(Duration::from_millis(1));
     assert_eq!(
-        poll_once(&mut future),
+        poll_once(&mut future).map(|resolution| resolution.into_parts().0),
         Poll::Ready(ApprovalOutcome::Denied(ApprovalDenyReason::Timeout))
     );
     assert_eq!(
@@ -130,7 +138,7 @@ fn a_turn_deadline_expiring_first_ends_as_cancelled() {
     assert!(poll_once(&mut future).is_pending());
     clock.advance(Duration::from_millis(50));
     assert_eq!(
-        poll_once(&mut future),
+        poll_once(&mut future).map(|resolution| resolution.into_parts().0),
         Poll::Ready(ApprovalOutcome::Denied(ApprovalDenyReason::Cancelled))
     );
 }
@@ -143,7 +151,10 @@ fn estop_during_the_wait_wins_over_the_deadline() {
         Box::pin(broker.request(pending_request(session, agent.clone()), &clock, &abort));
     assert!(poll_once(&mut future).is_pending());
     abort.raise(AbortCause::Estop);
-    assert_eq!(poll_once(&mut future), Poll::Ready(ApprovalOutcome::Estop));
+    assert_eq!(
+        poll_once(&mut future).map(|resolution| resolution.into_parts().0),
+        Poll::Ready(ApprovalOutcome::Estop)
+    );
 }
 
 #[test]
@@ -154,7 +165,10 @@ fn estop_during_wait_emits_system_deny() {
         Box::pin(broker.request(pending_request(session, agent.clone()), &clock, &abort));
     assert!(poll_once(&mut future).is_pending());
     abort.raise(AbortCause::Estop);
-    assert_eq!(poll_once(&mut future), Poll::Ready(ApprovalOutcome::Estop));
+    assert_eq!(
+        poll_once(&mut future).map(|resolution| resolution.into_parts().0),
+        Poll::Ready(ApprovalOutcome::Estop)
+    );
     let decided = sender.decided.lock().unwrap();
     assert_eq!(decided.len(), 1);
     let (_, payload) = &decided[0];
@@ -201,7 +215,7 @@ fn a_user_cancel_during_the_wait_is_cancelled() {
     assert!(poll_once(&mut future).is_pending());
     abort.raise(AbortCause::UserCancel);
     assert_eq!(
-        poll_once(&mut future),
+        poll_once(&mut future).map(|resolution| resolution.into_parts().0),
         Poll::Ready(ApprovalOutcome::Denied(ApprovalDenyReason::Cancelled))
     );
 }

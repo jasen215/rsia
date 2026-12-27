@@ -157,6 +157,53 @@ pub enum ApprovalOutcome {
     Conflict,
 }
 
+/// One resolved approval: the frozen outcome plus the sanitized reason a
+/// human attached to a deny (spec 304 §3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalResolution {
+    outcome: ApprovalOutcome,
+    user_reason: Option<String>,
+}
+
+impl ApprovalResolution {
+    /// A resolution with no human reason.
+    #[must_use]
+    pub fn plain(outcome: ApprovalOutcome) -> Self {
+        Self {
+            outcome,
+            user_reason: None,
+        }
+    }
+
+    /// The frozen outcome.
+    #[must_use]
+    pub fn outcome(&self) -> &ApprovalOutcome {
+        &self.outcome
+    }
+
+    /// The sanitized reason a human attached to a deny, when any.
+    #[must_use]
+    pub fn user_reason(&self) -> Option<&str> {
+        self.user_reason.as_deref()
+    }
+
+    /// Splits the resolution into the frozen outcome and the sanitized reason.
+    #[must_use]
+    pub fn into_parts(self) -> (ApprovalOutcome, Option<String>) {
+        (self.outcome, self.user_reason)
+    }
+
+    /// A user denial with the already-sanitized reason; only the broker builds
+    /// one (spec 304 §3.1).
+    #[must_use]
+    pub(crate) fn denied(user_reason: Option<String>) -> Self {
+        Self {
+            outcome: ApprovalOutcome::Denied(ApprovalDenyReason::Denied),
+            user_reason,
+        }
+    }
+}
+
 /// What an `Allow` answer grants beyond this one call (spec 45.2 §3.5).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ApprovalGrant {
@@ -215,7 +262,7 @@ pub(crate) struct DecisionCell {
 }
 
 struct DecisionState {
-    outcome: Option<ApprovalOutcome>,
+    resolution: Option<ApprovalResolution>,
     next_slot: u64,
     wakers: Vec<(u64, Waker)>,
 }
@@ -225,7 +272,7 @@ impl DecisionCell {
     pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(DecisionState {
-                outcome: None,
+                resolution: None,
                 next_slot: 0,
                 wakers: Vec::new(),
             }),
@@ -233,14 +280,14 @@ impl DecisionCell {
     }
 
     /// Resolves the cell once and wakes every registered waiter. A second call
-    /// is a no-op, preserving the first outcome.
-    pub(crate) fn resolve(&self, outcome: ApprovalOutcome) {
+    /// is a no-op, preserving the first resolution.
+    pub(crate) fn resolve(&self, resolution: ApprovalResolution) {
         let wakers = {
             let mut state = self.state.lock().expect("decision cell poisoned");
-            if state.outcome.is_some() {
+            if state.resolution.is_some() {
                 return;
             }
-            state.outcome = Some(outcome);
+            state.resolution = Some(resolution);
             std::mem::take(&mut state.wakers)
         };
         for (_, waker) in wakers {
@@ -265,13 +312,13 @@ pub(crate) struct DecisionWait {
 }
 
 impl Future for DecisionWait {
-    type Output = ApprovalOutcome;
+    type Output = ApprovalResolution;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<ApprovalOutcome> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<ApprovalResolution> {
         let this = self.get_mut();
         let mut state = this.cell.state.lock().expect("decision cell poisoned");
-        if let Some(outcome) = state.outcome.clone() {
-            return Poll::Ready(outcome);
+        if let Some(resolution) = state.resolution.clone() {
+            return Poll::Ready(resolution);
         }
         let slot = match this.slot {
             Some(slot) => slot,

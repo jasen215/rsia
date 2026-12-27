@@ -22,15 +22,16 @@ use crate::turn::{AbortCause, AbortCell};
 
 use super::super::cache::ApprovalKey;
 use super::super::clock::{PolicyClock, deadline_for};
+use super::super::display::sanitize;
 use super::super::types::{
     ApprovalDenyReason, ApprovalRequestMeta, ApprovalRoute, ApprovalSuggestion,
     MAX_PENDING_APPROVALS_PER_SESSION,
 };
 use super::router::ApprovalRouter;
 use super::types::{
-    ApprovalGrant, ApprovalHistoryFacts, ApprovalOutcome, ApprovalRequest, ApprovalSender,
-    CancelCause, DecisionCell, DecisionWait, PendingRegistration, RegisterError, RespondError,
-    Responded, Responder, RouteError,
+    ApprovalGrant, ApprovalHistoryFacts, ApprovalOutcome, ApprovalRequest, ApprovalResolution,
+    ApprovalSender, CancelCause, DecisionCell, DecisionWait, PendingRegistration, RegisterError,
+    RespondError, Responded, Responder, RouteError,
 };
 
 /// One pending approval, owned by the session and agent that asked for it.
@@ -47,7 +48,7 @@ const FOLLOWUP_TTL: Duration = Duration::from_secs(30);
 
 /// One decision that arrived after its turn ended.
 struct Followup {
-    outcome: ApprovalOutcome,
+    resolution: ApprovalResolution,
     expires_at: Instant,
 }
 
@@ -191,6 +192,7 @@ impl ApprovalBroker {
             decision,
             grant,
             ApprovalDenyReason::Denied,
+            None,
         )
     }
 
@@ -215,6 +217,31 @@ impl ApprovalBroker {
             ApprovalDecision::Deny,
             ApprovalGrant::default(),
             reason,
+            None,
+        )
+    }
+
+    /// Records the first answer as a user denial with an optional free-text
+    /// reason, sanitized here so every caller is safe (spec 304 §3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RespondError::NotFound`] under the same ownership rules as
+    /// [`ApprovalBroker::respond`].
+    pub fn respond_deny_with_reason(
+        &self,
+        responder: Responder,
+        approval_id: ApprovalId,
+        user_reason: Option<String>,
+    ) -> Result<Responded, RespondError> {
+        let user_reason = user_reason.as_deref().and_then(sanitize);
+        self.respond_grant_with(
+            responder,
+            approval_id,
+            ApprovalDecision::Deny,
+            ApprovalGrant::default(),
+            ApprovalDenyReason::Denied,
+            user_reason,
         )
     }
 
@@ -225,6 +252,7 @@ impl ApprovalBroker {
         decision: ApprovalDecision,
         grant: ApprovalGrant,
         deny_reason: ApprovalDenyReason,
+        user_reason: Option<String>,
     ) -> Result<Responded, RespondError> {
         let entry = {
             let mut pending = self.pending.lock().expect("approval broker poisoned");
@@ -240,14 +268,21 @@ impl ApprovalBroker {
         };
 
         let remember = grant.remember;
-        let outcome = match decision {
-            ApprovalDecision::Allow => ApprovalOutcome::Allowed { grant },
-            ApprovalDecision::Deny => ApprovalOutcome::Denied(deny_reason),
+        let resolution = match decision {
+            ApprovalDecision::Allow => {
+                ApprovalResolution::plain(ApprovalOutcome::Allowed { grant })
+            }
+            ApprovalDecision::Deny if deny_reason == ApprovalDenyReason::Denied => {
+                ApprovalResolution::denied(user_reason)
+            }
+            ApprovalDecision::Deny => {
+                ApprovalResolution::plain(ApprovalOutcome::Denied(deny_reason))
+            }
         };
         if entry.abandoned_at.is_some() {
-            self.record_followup(&entry.request, outcome.clone());
+            self.record_followup(&entry.request, resolution);
         } else {
-            entry.cell.resolve(outcome);
+            entry.cell.resolve(resolution);
         }
 
         let payload = ApprovalDecidedPayload {
@@ -262,7 +297,7 @@ impl ApprovalBroker {
     }
 
     /// Stores one decision for the next turn, when the key permits it.
-    fn record_followup(&self, request: &ApprovalRequest, outcome: ApprovalOutcome) {
+    fn record_followup(&self, request: &ApprovalRequest, resolution: ApprovalResolution) {
         let Some(key) = request.history.key else {
             return;
         };
@@ -271,7 +306,7 @@ impl ApprovalBroker {
         followups.insert(
             (request.session_id, key.hex()),
             Followup {
-                outcome,
+                resolution,
                 expires_at: Instant::now() + FOLLOWUP_TTL,
             },
         );
@@ -279,12 +314,16 @@ impl ApprovalBroker {
 
     /// Takes the decision an ended turn left for `(session, key)`, once.
     #[must_use]
-    pub fn take_followup(&self, session: SessionId, key: ApprovalKey) -> Option<ApprovalOutcome> {
+    pub fn take_followup(
+        &self,
+        session: SessionId,
+        key: ApprovalKey,
+    ) -> Option<ApprovalResolution> {
         let mut followups = self.followups.lock().expect("approval followups poisoned");
         followups.retain(|_, entry| entry.expires_at > Instant::now());
         followups
             .remove(&(session, key.hex()))
-            .map(|entry| entry.outcome)
+            .map(|entry| entry.resolution)
     }
 
     /// Marks a pending entry as abandoned by its turn without deciding it.
@@ -385,7 +424,7 @@ impl ApprovalBroker {
         request: ApprovalRequest,
         clock: &'a dyn PolicyClock,
         abort: &'a AbortCell,
-    ) -> SeamFuture<'a, ApprovalOutcome> {
+    ) -> SeamFuture<'a, ApprovalResolution> {
         // The client-approver check is route-specific: a channel route answers
         // through the channel bridge, so it never depends on an attached
         // client. A connection route still refuses without a live approver,
@@ -397,12 +436,14 @@ impl ApprovalBroker {
             ApprovalRoute::Configured { .. } | ApprovalRoute::Unavailable => true,
         };
         if route_unavailable {
-            return Box::pin(ready(ApprovalOutcome::Denied(
+            return Box::pin(ready(ApprovalResolution::plain(ApprovalOutcome::Denied(
                 ApprovalDenyReason::NoApprover,
-            )));
+            ))));
         }
         if request.approval_timeout_ms == 0 {
-            return Box::pin(ready(ApprovalOutcome::Denied(ApprovalDenyReason::Timeout)));
+            return Box::pin(ready(ApprovalResolution::plain(ApprovalOutcome::Denied(
+                ApprovalDenyReason::Timeout,
+            ))));
         }
 
         let deadline = deadline_for(
@@ -414,7 +455,7 @@ impl ApprovalBroker {
         let (approval_id, cell) = match self.register_entry(request.clone()) {
             Ok(registered) => registered,
             Err(RegisterError::Conflict) => {
-                return Box::pin(ready(ApprovalOutcome::Conflict));
+                return Box::pin(ready(ApprovalResolution::plain(ApprovalOutcome::Conflict)));
             }
         };
 
@@ -456,7 +497,9 @@ impl ApprovalBroker {
                 RouteError::NoApprover => ApprovalDenyReason::NoApprover,
                 RouteError::SendFailed => ApprovalDenyReason::RouteFailed,
             };
-            return Box::pin(ready(ApprovalOutcome::Denied(reason)));
+            return Box::pin(ready(ApprovalResolution::plain(ApprovalOutcome::Denied(
+                reason,
+            ))));
         }
 
         Box::pin(RequestFuture {
@@ -551,7 +594,7 @@ impl ApprovalBroker {
                 CancelCause::Estop => ApprovalOutcome::Estop,
                 CancelCause::Cancelled => ApprovalOutcome::Denied(ApprovalDenyReason::Cancelled),
             };
-            self.finish_wait(approval_id, outcome);
+            self.finish_wait(approval_id, ApprovalResolution::plain(outcome));
         }
     }
 
@@ -564,14 +607,14 @@ impl ApprovalBroker {
     }
 
     /// Removes one pending entry, resolves its cell, and emits a system deny.
-    fn finish_wait(&self, approval_id: ApprovalId, outcome: ApprovalOutcome) {
+    fn finish_wait(&self, approval_id: ApprovalId, resolution: ApprovalResolution) {
         let entry = self
             .pending
             .lock()
             .expect("approval broker poisoned")
             .remove(&approval_id);
         if let Some(entry) = entry {
-            entry.cell.resolve(outcome);
+            entry.cell.resolve(resolution);
             let payload = ApprovalDecidedPayload {
                 approval_id,
                 decision: ApprovalDecision::Deny,
@@ -597,13 +640,13 @@ struct RequestFuture<'a> {
 }
 
 impl Future for RequestFuture<'_> {
-    type Output = ApprovalOutcome;
+    type Output = ApprovalResolution;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<ApprovalOutcome> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<ApprovalResolution> {
         let this = self.get_mut();
 
-        if let Poll::Ready(outcome) = Pin::new(&mut this.decision).poll(cx) {
-            return Poll::Ready(outcome);
+        if let Poll::Ready(resolution) = Pin::new(&mut this.decision).poll(cx) {
+            return Poll::Ready(resolution);
         }
         if let Poll::Ready(()) = this.sleep.as_mut().poll(cx) {
             let outcome = if this.turn_deadline.is_some_and(|turn| turn <= this.deadline) {
@@ -611,24 +654,33 @@ impl Future for RequestFuture<'_> {
             } else {
                 ApprovalOutcome::Denied(ApprovalDenyReason::Timeout)
             };
-            if outcome == ApprovalOutcome::Denied(ApprovalDenyReason::Cancelled) {
+            let abandoned = matches!(
+                &outcome,
+                ApprovalOutcome::Denied(ApprovalDenyReason::Cancelled)
+            );
+            let resolution = ApprovalResolution::plain(outcome);
+            if abandoned {
                 this.broker.abandon_wait(this.approval_id);
             } else {
-                this.broker.finish_wait(this.approval_id, outcome.clone());
+                this.broker
+                    .finish_wait(this.approval_id, resolution.clone());
             }
-            return Poll::Ready(outcome);
+            return Poll::Ready(resolution);
         }
         if let Poll::Ready(()) = Pin::new(&mut this.cancel).poll(cx) {
             let outcome = match this.abort.cause() {
                 Some(AbortCause::Estop) => ApprovalOutcome::Estop,
                 _ => ApprovalOutcome::Denied(ApprovalDenyReason::Cancelled),
             };
-            if outcome == ApprovalOutcome::Estop {
-                this.broker.finish_wait(this.approval_id, outcome.clone());
+            let estop = matches!(&outcome, ApprovalOutcome::Estop);
+            let resolution = ApprovalResolution::plain(outcome);
+            if estop {
+                this.broker
+                    .finish_wait(this.approval_id, resolution.clone());
             } else {
                 this.broker.abandon_wait(this.approval_id);
             }
-            return Poll::Ready(outcome);
+            return Poll::Ready(resolution);
         }
 
         Poll::Pending

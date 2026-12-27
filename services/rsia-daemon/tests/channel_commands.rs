@@ -284,6 +284,7 @@ async fn help_lists_every_command() {
     for command in ["/stop", "/new", "/status", "/model", "/help"] {
         assert!(body.contains(command), "{command} is listed: {body}");
     }
+    assert!(body.contains("/deny <token> [reason]"), "{body}");
     assert!(body.contains("list aliases or switch"), "{body}");
     assert!(body.contains("Send a message to chat"), "{body}");
 }

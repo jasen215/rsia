@@ -618,10 +618,13 @@ impl ToolGate {
                     // once, so the approver's decision is not lost (spec 268
                     // §6.3).
                     if let Some(key) = pre.approval_key.as_ref()
-                        && let Some(outcome) = self.broker.take_followup(inv.ctx.session_id(), *key)
+                        && let Some(resolution) =
+                            self.broker.take_followup(inv.ctx.session_id(), *key)
                     {
+                        let (outcome, user_reason) = resolution.into_parts();
                         match outcome {
                             ApprovalOutcome::Allowed { grant } => {
+                                self.breaker.record_allowed(inv.ctx.session_id());
                                 return execute(inv, &pre, deps, abort, &grant.one_shot).await;
                             }
                             ApprovalOutcome::Denied(reason) => {
@@ -636,12 +639,14 @@ impl ToolGate {
                                         targets: &pre.audit.targets,
                                     },
                                 );
+                                let message = record_refusal(
+                                    &self.breaker,
+                                    inv.ctx.session_id(),
+                                    reason,
+                                    user_reason.as_deref(),
+                                );
                                 return ToolGateOutcome::Failed(
-                                    PolicyError::ApprovalDenied {
-                                        reason,
-                                        message: DENIAL_MESSAGE.to_string(),
-                                    }
-                                    .into_failure(),
+                                    PolicyError::ApprovalDenied { reason, message }.into_failure(),
                                 );
                             }
                             ApprovalOutcome::Estop => {
@@ -721,7 +726,12 @@ impl ToolGate {
                         },
                     };
 
-                    match self.broker.request(request, deps.clock, abort).await {
+                    let (outcome, user_reason) = self
+                        .broker
+                        .request(request, deps.clock, abort)
+                        .await
+                        .into_parts();
+                    match outcome {
                         ApprovalOutcome::Allowed { grant } => {
                             self.breaker.record_allowed(inv.ctx.session_id());
                             if grant.remember
@@ -750,14 +760,12 @@ impl ToolGate {
                                     },
                                 );
                             }
-                            let message = match reason {
-                                ApprovalDenyReason::Denied => {
-                                    let streak = self.breaker.record_denied(inv.ctx.session_id());
-                                    denial_message(streak.streak)
-                                }
-                                ApprovalDenyReason::Timeout => EXPIRED_MESSAGE.to_string(),
-                                _ => DENIAL_MESSAGE.to_string(),
-                            };
+                            let message = record_refusal(
+                                &self.breaker,
+                                inv.ctx.session_id(),
+                                reason,
+                                user_reason.as_deref(),
+                            );
                             ToolGateOutcome::Failed(
                                 PolicyError::ApprovalDenied { reason, message }.into_failure(),
                             )
@@ -776,6 +784,23 @@ impl ToolGate {
                 }
             }
         })
+    }
+}
+
+/// Records the denial on the breaker and returns the refusal text: only a
+/// real user denial counts and carries a reason (spec 304 §3.4).
+fn record_refusal(
+    breaker: &DenialBreaker,
+    session: SessionId,
+    reason: ApprovalDenyReason,
+    user_reason: Option<&str>,
+) -> String {
+    match reason {
+        ApprovalDenyReason::Denied => {
+            denial_message(breaker.record_denied(session).streak, user_reason)
+        }
+        ApprovalDenyReason::Timeout => EXPIRED_MESSAGE.to_string(),
+        _ => DENIAL_MESSAGE.to_string(),
     }
 }
 

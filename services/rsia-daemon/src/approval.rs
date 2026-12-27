@@ -107,6 +107,9 @@ impl ApprovalHub {
     /// needs its mount for this one call, so the caller passes the same
     /// one-shot roots `approval.respond` builds.
     ///
+    /// A `deny` carries the optional `user_reason` into the broker's sanitized
+    /// deny; `allow` is the only branch that uses `grant`.
+    ///
     /// # Errors
     ///
     /// Returns [`RespondError::NotFound`] when the approval is unknown, the
@@ -117,6 +120,7 @@ impl ApprovalHub {
         approval_id: ApprovalId,
         decision: ApprovalDecision,
         grant: ApprovalGrant,
+        user_reason: Option<String>,
     ) -> Result<Responded, RespondError> {
         let Some(registry) = self.registry.get() else {
             return Err(RespondError::NotFound);
@@ -128,8 +132,13 @@ impl ApprovalHub {
             session_id: session,
             agent_id: binding.agent_id,
         };
-        self.broker
-            .respond_grant(responder, approval_id, decision, grant)
+        if decision == ApprovalDecision::Deny {
+            self.broker
+                .respond_deny_with_reason(responder, approval_id, user_reason)
+        } else {
+            self.broker
+                .respond_grant(responder, approval_id, decision, grant)
+        }
     }
 
     /// The audit facts and kind of one channel-routed approval, when the session
@@ -530,11 +539,10 @@ impl Handler for ApprovalRespondHandler {
             } else {
                 match params.decision {
                     rsia_protocol::ApprovalDecision::Deny => {
-                        self.respond(self.runtime.approvals.broker().respond_grant(
+                        self.respond(self.runtime.approvals.broker().respond_deny_with_reason(
                             responder.clone(),
                             params.approval_id,
-                            params.decision,
-                            ApprovalGrant::default(),
+                            params.reason,
                         ))?;
                         self.audit(
                             params.approval_id,

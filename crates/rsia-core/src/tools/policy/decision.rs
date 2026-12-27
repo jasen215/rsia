@@ -214,10 +214,16 @@ impl DenialBreaker {
     }
 }
 
-/// The refusal text for a denial, with the breaker note once `streak > 3`.
+/// The refusal text for a user denial: the fixed refusal, the sanitized reason
+/// when one was given, then the breaker note once `streak > 3` (spec 304 §3.3).
 #[must_use]
-pub fn denial_message(streak: u32) -> String {
+pub fn denial_message(streak: u32, user_reason: Option<&str>) -> String {
     let mut message = DENIAL_MESSAGE.to_string();
+    if let Some(reason) = user_reason {
+        message.push_str(" Reason given by the user: \"");
+        message.push_str(&reason.replace('"', "'"));
+        message.push_str("\".");
+    }
     if streak > 3 {
         message.push_str(BREAKER_MESSAGE);
     }

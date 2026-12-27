@@ -79,7 +79,7 @@ fn path_with(paths: &[ClassifiedPath], access: Access) -> Option<&str> {
 /// Order matters: the single redaction pass sees the raw text, so a secret
 /// split by a newline or an escape is still replaced before the characters
 /// that split it are normalised away.
-fn sanitize(raw: &str) -> Option<String> {
+pub(crate) fn sanitize(raw: &str) -> Option<String> {
     let policy = default_policy(SourceKind::Terminal, RedactionMode::Sentinel);
     let redacted = redact(raw, &policy).ok()?.text;
     let folded: String = redacted
@@ -98,7 +98,7 @@ fn sanitize(raw: &str) -> Option<String> {
 }
 
 /// Caps `text` at [`DISPLAY_MAX_BYTES`] on a UTF-8 boundary with `…`.
-fn truncate(text: &str) -> String {
+pub(crate) fn truncate(text: &str) -> String {
     if text.len() <= DISPLAY_MAX_BYTES {
         return text.to_owned();
     }
@@ -109,4 +109,56 @@ fn truncate(text: &str) -> String {
     let mut capped = text[..budget].to_owned();
     capped.push(ELLIPSIS);
     capped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_caps_at_512_bytes_on_a_utf8_boundary_with_ellipsis() {
+        let exact = "a".repeat(DISPLAY_MAX_BYTES);
+        assert_eq!(truncate(&exact), exact);
+
+        let long = "b".repeat(DISPLAY_MAX_BYTES + 7);
+        let capped = truncate(&long);
+        assert_eq!(capped.len(), DISPLAY_MAX_BYTES);
+        assert_eq!(
+            capped,
+            format!("{}…", "b".repeat(DISPLAY_MAX_BYTES - ELLIPSIS.len_utf8()))
+        );
+
+        let prefix = "a".repeat(DISPLAY_MAX_BYTES - ELLIPSIS.len_utf8() - 1);
+        let straddling = format!("{prefix}é{}", "b".repeat(20));
+        let capped = truncate(&straddling);
+        assert_eq!(capped, format!("{prefix}…"));
+        assert!(capped.len() <= DISPLAY_MAX_BYTES);
+    }
+
+    #[test]
+    fn sanitize_folds_line_breaks_and_tabs_and_drops_other_controls() {
+        assert_eq!(sanitize("a\nb\rc\td"), Some("a b c d".to_string()));
+        assert_eq!(sanitize("\u{7}keep\u{1}"), Some("keep".to_string()));
+        assert_eq!(sanitize("  two  spaces  "), Some("two  spaces".to_string()));
+    }
+
+    #[test]
+    fn sanitize_treats_blank_and_control_only_text_as_none() {
+        assert_eq!(sanitize(""), None);
+        assert_eq!(sanitize(" \t\n"), None);
+        assert_eq!(sanitize("\u{1}\u{2}"), None);
+    }
+
+    #[test]
+    fn sanitize_redacts_a_secret_before_truncating() {
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz";
+        let sanitized = sanitize(&format!("do not use {secret} here")).expect("text survives");
+        assert!(!sanitized.contains(secret), "secret leaked: {sanitized}");
+        assert!(!sanitized.contains("\n"));
+        assert!(sanitized.len() <= DISPLAY_MAX_BYTES);
+
+        let long = sanitize(&"x".repeat(DISPLAY_MAX_BYTES + 40)).expect("text survives");
+        assert_eq!(long.len(), DISPLAY_MAX_BYTES);
+        assert!(long.ends_with(ELLIPSIS));
+    }
 }

@@ -153,7 +153,7 @@ fn force_write_and_shell_approval_deny_without_execution() {
         ToolGateOutcome::Failed(
             PolicyError::ApprovalDenied {
                 reason: ApprovalDenyReason::Denied,
-                message: denial_message(1)
+                message: denial_message(1, None)
             }
             .into_failure()
         )
@@ -170,7 +170,7 @@ fn force_write_and_shell_approval_deny_without_execution() {
         ToolGateOutcome::Failed(
             PolicyError::ApprovalDenied {
                 reason: ApprovalDenyReason::Denied,
-                message: denial_message(2)
+                message: denial_message(2, None)
             }
             .into_failure()
         )
@@ -196,7 +196,7 @@ fn an_allow_resets_the_denial_streak() {
         let ToolGateOutcome::Failed(failure) = deps.invoke(inv.clone(), &abort) else {
             panic!("the denial must fail");
         };
-        assert_eq!(failure.message, denial_message(expected));
+        assert_eq!(failure.message, denial_message(expected, None));
     }
 
     // An allow resets the breaker, so the next denial starts over at 1.
@@ -210,7 +210,7 @@ fn an_allow_resets_the_denial_streak() {
     let ToolGateOutcome::Failed(failure) = deps.invoke(inv, &abort) else {
         panic!("the final denial must fail");
     };
-    assert_eq!(failure.message, denial_message(1));
+    assert_eq!(failure.message, denial_message(1, None));
     assert!(!failure.message.contains("report the blocker"));
 }
 
@@ -235,7 +235,7 @@ fn no_approver_refuses_before_the_execution_slot() {
         ToolGateOutcome::Failed(
             PolicyError::ApprovalDenied {
                 reason: ApprovalDenyReason::NoApprover,
-                message: denial_message(0)
+                message: denial_message(0, None)
             }
             .into_failure()
         )

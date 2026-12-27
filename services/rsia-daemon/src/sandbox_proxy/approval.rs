@@ -171,7 +171,11 @@ impl NetworkApprover for DaemonNetworkApprover {
                 clock: Arc::clone(&self.clock),
             };
             let abort = AbortCell::new();
-            let outcome = self.broker.request(request, &clock, &abort).await;
+            let (outcome, _user_reason) = self
+                .broker
+                .request(request, &clock, &abort)
+                .await
+                .into_parts();
             let terminal = match &outcome {
                 ApprovalOutcome::Allowed { .. } => Some((ApprovalStatus::Approved, None)),
                 ApprovalOutcome::Denied(reason) => {
