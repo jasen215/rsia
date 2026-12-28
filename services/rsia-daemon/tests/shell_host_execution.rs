@@ -3,7 +3,7 @@
 //!
 //! The turn-level choice between host and process lives in
 //! `turn/tooling.rs`; these tests pin what each backend reports once chosen:
-//! the success payload, the refusal payload, the escalation rule, and the
+//! the success text, the refusal payload, the escalation rule, and the
 //! audit line.
 
 use rsia_protocol::RootMode;
@@ -592,12 +592,7 @@ fn d01_a_host_operator_command_runs_through_bash() {
         }),
     );
     assert!(!piped.is_error, "{}", piped.output);
-    assert!(
-        body(&piped)["output"]
-            .as_str()
-            .expect("the piped output is a string")
-            .contains("b\n")
-    );
+    assert!(piped.output.contains("b\n"), "{}", piped.output);
 
     let redirect = call(
         &provider,
@@ -640,12 +635,7 @@ fn d02_the_host_environment_drops_bash_startup_keys() {
         }),
     );
     assert!(!bash_env.is_error, "{}", bash_env.output);
-    assert!(
-        body(&bash_env)["output"]
-            .as_str()
-            .expect("output is a string")
-            .contains("empty")
-    );
+    assert!(bash_env.output.contains("empty"), "{}", bash_env.output);
     let ifs = call(
         &provider,
         serde_json::json!({
@@ -654,12 +644,7 @@ fn d02_the_host_environment_drops_bash_startup_keys() {
         }),
     );
     assert!(!ifs.is_error, "{}", ifs.output);
-    assert!(
-        !body(&ifs)["output"]
-            .as_str()
-            .expect("output is a string")
-            .contains(':')
-    );
+    assert!(!ifs.output.contains(':'), "{}", ifs.output);
     let func = call(
         &provider,
         serde_json::json!({
@@ -668,12 +653,7 @@ fn d02_the_host_environment_drops_bash_startup_keys() {
         }),
     );
     assert!(!func.is_error, "{}", func.output);
-    assert!(
-        body(&func)["output"]
-            .as_str()
-            .expect("output is a string")
-            .contains("absent")
-    );
+    assert!(func.output.contains("absent"), "{}", func.output);
 }
 
 #[test]
