@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::task::Poll;
 
 use rsia_core::context::turn_context::TurnContext;
 use rsia_core::domain::WorkspaceRoot;
@@ -386,6 +386,15 @@ pub struct FakeDeps {
     full_disk_read: bool,
 }
 
+/// Polls one gate future once with a no-op waker, so a call that must not
+/// await a prompt or a deadline fails the test instead of hanging it.
+fn drive(mut future: SeamFuture<'_, ToolGateOutcome>, what: &str) -> ToolGateOutcome {
+    match super::poll_once(&mut future) {
+        Poll::Ready(outcome) => outcome,
+        Poll::Pending => panic!("{what} did not complete synchronously"),
+    }
+}
+
 impl FakeDeps {
     /// How many times the gate read a rule snapshot this fixture records.
     #[must_use]
@@ -472,13 +481,22 @@ impl FakeDeps {
     /// Drives the gated invocation to readiness with a no-op waker.
     pub fn invoke(&self, inv: ToolInvocation<'static>, abort: &AbortCell) -> ToolGateOutcome {
         let deps = self.deps();
-        let mut future = self.gate.invoke(&inv, &deps, abort);
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        match future.as_mut().poll(&mut cx) {
-            Poll::Ready(outcome) => outcome,
-            Poll::Pending => panic!("gated invocation did not complete synchronously"),
-        }
+        drive(self.gate.invoke(&inv, &deps, abort), "gated invocation")
+    }
+
+    /// Drives the frozen pre-approval continuation to readiness with a
+    /// no-op waker.
+    pub fn invoke_admitted(
+        &self,
+        inv: &ToolInvocation<'_>,
+        pre: &PreApproval,
+        abort: &AbortCell,
+    ) -> ToolGateOutcome {
+        let deps = self.deps();
+        drive(
+            self.gate.invoke_admitted(inv, pre, &deps, abort),
+            "frozen continuation",
+        )
     }
 
     /// Returns the boxed gated-invocation future for manual clock stepping.

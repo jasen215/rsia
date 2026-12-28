@@ -14,7 +14,7 @@ use rsia_core::StorageError;
 use rsia_core::context::compaction::{CompactionError, CompactionResult, Trigger, TriggerPoint};
 use rsia_core::context::goal::GoalAnchor;
 use rsia_core::context::turn_context::TurnBuild;
-use rsia_core::tools::policy::{ToolGateOutcome, ToolInvocation, ToolPolicy};
+use rsia_core::tools::policy::{PreApproval, ToolGateOutcome, ToolInvocation, ToolPolicy};
 use rsia_core::turn::{AbortCell, SessionBudgetDimension};
 use rsia_extension::{Limits, SeamFuture, ToolCall, ToolError, ToolId, ToolSpec};
 use rsia_protocol::{
@@ -71,6 +71,18 @@ pub trait TurnLog: Send + Sync {
     fn line(&self, text: &str);
 }
 
+/// One call's synchronous admission verdict (spec 44.4 §4.1).
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // The frozen pre-approval moves once per admitted call and is consumed immediately.
+pub enum ToolAdmission {
+    /// The call may take a pool slot. The frozen pre-approval is reused at
+    /// execution, so the gate evaluates the call exactly once.
+    Concurrent(PreApproval),
+    /// The call is an exclusive barrier: the segment converges, then the call
+    /// runs through the serial [`TurnToolExecutor::invoke`] path.
+    Barrier,
+}
+
 /// Resolve, validate, and execute one frozen tool call.
 pub trait TurnToolExecutor: Send + Sync {
     /// The session this tool set belongs to.
@@ -113,11 +125,31 @@ pub trait TurnToolExecutor: Send + Sync {
         abort: &'a AbortCell,
     ) -> SeamFuture<'a, ToolGateOutcome>;
 
-    /// Whether this call may run concurrently with the other concurrent calls
-    /// in its batch. Default `false` keeps every existing tool serial.
-    fn runs_concurrently(&self, _tool_id: &ToolId) -> bool {
-        false
+    /// Admits one call in model order (spec 44.4 §4.1).
+    ///
+    /// The runtime calls this once per call, in model order, after the call
+    /// passed [`TurnToolExecutor::validate`]. `Concurrent` lets the call take
+    /// a bounded pool slot and carries the frozen pre-approval
+    /// [`TurnToolExecutor::invoke_admitted`] reuses; `Barrier` — the default —
+    /// stops filling the segment and runs the call through the serial
+    /// [`TurnToolExecutor::invoke`] path, which keeps every existing tool
+    /// serial.
+    fn admit(&self, _invocation: &ToolInvocation<'_>, _abort: &AbortCell) -> ToolAdmission {
+        ToolAdmission::Barrier
     }
+
+    /// Runs one call [`TurnToolExecutor::admit`] returned `Concurrent` for.
+    ///
+    /// The pre-approval is evaluated once at admission, so this entry must not
+    /// run it again: a second evaluation could read a different rule snapshot
+    /// and would write a second `allowed` line for an allow rule or a session
+    /// grant (spec 142 §3.8).
+    fn invoke_admitted<'a>(
+        &'a self,
+        invocation: &'a ToolInvocation<'a>,
+        pre: &'a PreApproval,
+        abort: &'a AbortCell,
+    ) -> SeamFuture<'a, ToolGateOutcome>;
 
     /// Records one terminal outcome for a resolved call.
     ///

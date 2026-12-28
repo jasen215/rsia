@@ -27,6 +27,10 @@ use rsia_testkit::ScriptedTurn;
 use serde_json::json;
 use support::method_fixture::{Fixture, receipt_turn_id, user_message};
 use support::turn_fixture::FailOn;
+use support::turn_flow::{
+    end_reason, last_turn_events, read_to_finish, read_until, start_turn, tool_body, tool_call,
+    tool_messages,
+};
 use tokio::time::timeout;
 
 const READ_CALL_ARGS: &str = "hello.txt";
@@ -381,11 +385,6 @@ async fn a_replayed_log_has_no_hanging_tool_call() {
 // Task 10: skip placeholders and every terminal path.
 // ---------------------------------------------------------------------------
 
-/// Starts one turn for `fixture`'s session and returns its id.
-async fn start_turn(fixture: &Fixture, text: &str) -> TurnId {
-    start_turn_on(fixture, &fixture.conn(), text).await
-}
-
 /// Starts one turn on `conn` and returns its id.
 async fn start_turn_on(fixture: &Fixture, conn: &ConnectionContext, text: &str) -> TurnId {
     let handler = fixture.handler();
@@ -395,45 +394,6 @@ async fn start_turn_on(fixture: &Fixture, conn: &ConnectionContext, text: &str) 
         .await
         .expect("turn.start is served");
     receipt_turn_id(&receipt)
-}
-
-/// Reads notifications until one with `method` arrives, returning everything
-/// read so far.
-async fn read_until(fixture: &mut Fixture, method: &str) -> Vec<Notification> {
-    let mut seen = Vec::new();
-    timeout(Duration::from_secs(30), async {
-        loop {
-            let notice = fixture
-                .inbound
-                .recv()
-                .await
-                .expect("the connection stays open");
-            let matched = notice.method == method;
-            seen.push(notice);
-            if matched {
-                return;
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        let last = seen.last().map(|notice| notice.method.as_str());
-        panic!(
-            "no {method} notification; {} notifications seen, last {last:?}",
-            seen.len()
-        )
-    });
-    seen
-}
-
-/// Reads notifications until `turn.finished`, returning everything read.
-async fn read_to_finish(fixture: &mut Fixture) -> Vec<Notification> {
-    read_until(fixture, "turn.finished").await
-}
-
-/// The events of the turn that `turn.start` opened last.
-fn last_turn_events(fixture: &Fixture) -> Vec<Event> {
-    last_turn_events_for(fixture, fixture.session)
 }
 
 /// The events of the last turn in `session`'s log.
@@ -486,19 +446,6 @@ async fn wait_for_turn_end(fixture: &Fixture, session: rsia_protocol::SessionId)
     }
 }
 
-/// Every `role=Tool` message in `events`.
-fn tool_messages(events: &[Event]) -> Vec<SessionMessage> {
-    events
-        .iter()
-        .filter_map(|event| match &event.event {
-            SessionEvent::Message(message) if message.role == MessageRole::Tool => {
-                Some(message.clone())
-            }
-            _ => None,
-        })
-        .collect()
-}
-
 /// Counts assistant messages that requested at least one tool call.
 fn tool_batch_count(events: &[Event]) -> usize {
     events
@@ -509,37 +456,6 @@ fn tool_batch_count(events: &[Event]) -> usize {
                     && message.content.iter().any(|block| matches!(block, ContentBlock::ToolCall { .. })))
         })
         .count()
-}
-
-/// The parsed JSON body of a tool message.
-fn tool_body(message: &SessionMessage) -> serde_json::Value {
-    let text = message
-        .content
-        .iter()
-        .find_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .expect("a tool message carries text");
-    serde_json::from_str(text).expect("a tool error is JSON")
-}
-
-/// The `turn.end` reason of `events`.
-fn end_reason(events: &[Event]) -> (TurnEndReason, Option<ErrorCode>) {
-    match &events.last().expect("turn.end closes the log").event {
-        SessionEvent::TurnEnd {
-            reason, error_code, ..
-        } => (*reason, *error_code),
-        other => panic!("the last event is turn.end, got {other:?}"),
-    }
-}
-
-fn tool_call(name: &str, args: serde_json::Value) -> ToolCall {
-    ToolCall::new(
-        ToolCallId::new(),
-        ToolId::new(name).expect("a non-empty tool id"),
-        args,
-    )
 }
 
 fn write_target(fixture: &Fixture, name: &str) -> std::path::PathBuf {
