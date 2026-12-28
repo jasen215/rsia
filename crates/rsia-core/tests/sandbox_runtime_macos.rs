@@ -8,10 +8,10 @@ use rsia_extension::GitAuthor;
 use rsia_protocol::SandboxMode;
 use support::sandbox::{
     HOST_EMAIL, HOST_NAME, assert_agent_identity_overrides, assert_git_default_identity,
-    assert_host_identity_applies, assert_hostile_git_config_is_neutralized, assert_only_user_keys,
-    assert_repository_identity_wins, assert_special_characters_round_trip, fixture,
-    fixture_with_config, fixture_with_host_author, git_author_ident, git_program, host_author,
-    host_git, init_git_repository, program, run, session,
+    assert_host_identity_applies, assert_hostile_git_config_is_neutralized, assert_no_denial_copy,
+    assert_only_user_keys, assert_repository_identity_wins, assert_special_characters_round_trip,
+    fixture, fixture_with_config, fixture_with_host_author, git_author_ident, git_program,
+    host_author, host_git, init_git_repository, program, run, session,
 };
 
 fn require_seatbelt() {
@@ -1041,10 +1041,6 @@ async fn dynamic_shell_script_respects_invocation_roots() {
                 .invoke_with_roots(call, &ctx, &roots)
                 .await
                 .expect("shell.exec invocation must succeed at tool layer");
-            let outcome: Value =
-                serde_json::from_str(&result.output).expect("valid ShellOutcome JSON");
-            assert_eq!(outcome["backend"], "process", "outcome={outcome}");
-
             let events = audit.take();
             let delta = &events[before..];
             let executed = delta
@@ -1052,7 +1048,14 @@ async fn dynamic_shell_script_respects_invocation_roots() {
                 .filter(|event| event.kind == ShellAuditKind::Executed)
                 .count();
             assert_eq!(executed, 1, "must execute exactly once, audit={delta:?}");
-            outcome
+            assert!(
+                delta.iter().any(|event| {
+                    event.kind == ShellAuditKind::Executed
+                        && event.backend == rsia_core::tools::shell::ExecutionBackend::Process
+                }),
+                "the outcome must come from the process backend: {delta:?}"
+            );
+            result
         }
     };
 
@@ -1073,15 +1076,14 @@ async fn dynamic_shell_script_respects_invocation_roots() {
     let wrapper_argv = vec![python.clone(), "wrapper.py".to_owned()];
     assert!(!wrapper_argv.iter().any(|arg| arg.contains("dist")));
     let wrapped = invoke(baseline_roots.clone(), workspace.clone(), wrapper_argv).await;
-    assert_eq!(
-        wrapped["exit_code"],
-        json!(0),
-        "wrapped workspace build failed: {wrapped}"
+    assert!(
+        !wrapped.is_error,
+        "wrapped workspace build failed: {}",
+        wrapped.output
     );
-    assert_eq!(
-        wrapped["denied"],
-        json!(false),
-        "authorized workspace write must not be denied: {wrapped}"
+    assert_no_denial_copy(
+        &wrapped.output,
+        "authorized workspace write must not be denied",
     );
     assert_eq!(std::fs::read(workspace.join("dist/a.json")).unwrap(), b"ok");
 
@@ -1089,15 +1091,14 @@ async fn dynamic_shell_script_respects_invocation_roots() {
     let direct_argv = vec![python.clone(), "build.py".to_owned()];
     assert!(!direct_argv.iter().any(|arg| arg.contains("dist")));
     let direct = invoke(baseline_roots.clone(), workspace.clone(), direct_argv).await;
-    assert_eq!(
-        direct["exit_code"],
-        json!(0),
-        "direct workspace build failed: {direct}"
+    assert!(
+        !direct.is_error,
+        "direct workspace build failed: {}",
+        direct.output
     );
-    assert_eq!(
-        direct["denied"],
-        json!(false),
-        "authorized workspace write must not be denied: {direct}"
+    assert_no_denial_copy(
+        &direct.output,
+        "authorized workspace write must not be denied",
     );
     assert_eq!(std::fs::read(workspace.join("dist/a.json")).unwrap(), b"ok");
     assert!(
@@ -1130,10 +1131,10 @@ async fn dynamic_shell_script_respects_invocation_roots() {
         vec![python.clone(), "build.py".to_owned()],
     )
     .await;
-    assert_eq!(
-        rw_out["exit_code"],
-        json!(0),
-        "one-shot Rw build failed: {rw_out}"
+    assert!(
+        !rw_out.is_error,
+        "one-shot Rw build failed: {}",
+        rw_out.output
     );
     assert_eq!(
         std::fs::read(one_shot_rw.join("out/a.json")).unwrap(),
@@ -1181,17 +1182,15 @@ async fn dynamic_shell_script_respects_invocation_roots() {
         vec![python.clone(), "ro_check.py".to_owned()],
     )
     .await;
-    assert_ne!(
-        ro_out["exit_code"],
-        json!(0),
-        "one-shot Ro write must fail: {ro_out}"
+    assert!(
+        ro_out.is_error,
+        "one-shot Ro write must fail: {}",
+        ro_out.output
     );
     assert!(
-        ro_out["output"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("hello-ro"),
-        "one-shot Ro read must succeed: {ro_out}"
+        ro_out.output.contains("hello-ro"),
+        "one-shot Ro read must succeed: {}",
+        ro_out.output
     );
     assert!(!one_shot_ro.join("new-marker.txt").exists());
 
@@ -1211,10 +1210,10 @@ async fn dynamic_shell_script_respects_invocation_roots() {
         vec![python.clone(), "expire.py".to_owned()],
     )
     .await;
-    assert_ne!(
-        expired["exit_code"],
-        json!(0),
-        "expired one-shot root write must fail: {expired}"
+    assert!(
+        expired.is_error,
+        "expired one-shot root write must fail: {}",
+        expired.output
     );
     assert!(!one_shot_rw.join("expired-marker.txt").exists());
     assert_eq!(
@@ -1245,10 +1244,10 @@ async fn dynamic_shell_script_respects_invocation_roots() {
             .any(|arg| arg.contains("outside_created"))
     );
     let outside_out = invoke(baseline_roots, workspace, outside_argv).await;
-    assert_ne!(
-        outside_out["exit_code"],
-        json!(0),
-        "Seatbelt must deny outside writes: {outside_out}"
+    assert!(
+        outside_out.is_error,
+        "Seatbelt must deny outside writes: {}",
+        outside_out.output
     );
     assert!(
         !outside.join("outside_created.txt").exists(),
@@ -1259,13 +1258,26 @@ async fn dynamic_shell_script_respects_invocation_roots() {
         b"keep-original\n",
         "outside existing file must remain untouched"
     );
-    if outside_out["denied"] == json!(true) {
-        assert_eq!(outside_out["denial_reason"], "sandbox");
-        let denial = outside_out["denial"].as_str().unwrap_or_default();
+    if outside_out
+        .output
+        .contains(rsia_core::tools::shell::SANDBOX_DENIAL_NOTICE)
+    {
         assert!(
-            denial.contains("Suspected denied path from stderr (unverified):")
-                || denial.contains("To retry with the narrowest wider access"),
-            "P288 denial hint must be preserved when classified as Sandbox denial: {denial}"
+            outside_out
+                .output
+                .contains("Suspected denied path from stderr (unverified):")
+                || outside_out
+                    .output
+                    .contains("To retry with the narrowest wider access"),
+            "P288 denial hint must be preserved when classified as Sandbox denial: {}",
+            outside_out.output
+        );
+        assert!(
+            !outside_out
+                .output
+                .contains(rsia_core::tools::shell::tool::PROXY_DENIAL_NOTICE),
+            "a sandbox denial must not use the proxy copy: {}",
+            outside_out.output
         );
     }
 }
@@ -1879,11 +1891,13 @@ print('ordinary=written')
         .invoke_with_roots(call, &ctx, &roots)
         .await
         .expect("bounded shell invocation");
-    let outcome: Value = serde_json::from_str(&result.output).expect("shell outcome");
-    assert_eq!(outcome["exit_code"], json!(0), "outcome={outcome}");
-    let output = outcome["output"].as_str().unwrap_or_default();
+    assert!(!result.is_error, "outcome={}", result.output);
     for marker in ["denied[0]", "denied[1]", "denied[2]", "ordinary=written"] {
-        assert!(output.contains(marker), "missing {marker}: {outcome}");
+        assert!(
+            result.output.contains(marker),
+            "missing {marker}: {}",
+            result.output
+        );
     }
     assert_eq!(std::fs::read(&git_file).unwrap(), before_git);
     assert_eq!(std::fs::read(&head).unwrap(), before_head);

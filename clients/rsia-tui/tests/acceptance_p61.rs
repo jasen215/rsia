@@ -344,7 +344,7 @@ fn ac13_bash_fixtures() {
 
     let node = bash_card(Some(2), false, None, "tail", true, Some("/tmp/out.log"));
     let text = rendered_bash(&node, DetailLevel::Details, 80, false, None);
-    assert!(text.contains("exit 2"));
+    assert!(!text.contains("exit 2"), "{text}");
     assert!(text.contains("/tmp/out.log"));
     assert!(!text.contains("truncated"));
 }

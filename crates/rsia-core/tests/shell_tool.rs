@@ -7,8 +7,10 @@ use std::sync::Arc;
 
 use rsia_core::tools::shell::tool::PROXY_DENIAL_NOTICE;
 use rsia_core::tools::shell::{
-    DenialReason, ESCALATE_GUIDANCE, SANDBOX_DENIAL_NOTICE, SandboxCapabilities, ShellAuditKind,
-    ShellError, ShellRequest, ShellToolConfig, execute_shell, fingerprint,
+    DENIED_HOSTS_PREFIX, DenialReason, ESCALATE_GUIDANCE, EXIT_CODE_PREFIX, NO_OUTPUT_PLACEHOLDER,
+    RiskLevel, SANDBOX_DENIAL_NOTICE, STDERR_HEADER, STDOUT_HEADER, SandboxCapabilities,
+    ShellAuditKind, ShellError, ShellRequest, ShellToolConfig, TIMED_OUT_STATUS_LINE,
+    execute_shell, fingerprint,
 };
 use rsia_extension::{CallCtx, Limits, ToolError};
 use rsia_protocol::ToolCallId;
@@ -54,16 +56,28 @@ fn run(
     ))
 }
 
+/// The denied block's copy line, when the render produced one (spec 46.2 §4).
+fn denial_line(output: &str) -> Option<&str> {
+    output.lines().find(|line| {
+        line.starts_with(SANDBOX_DENIAL_NOTICE) || line.starts_with(PROXY_DENIAL_NOTICE)
+    })
+}
+
 #[test]
 fn a_low_risk_argv_runs_with_a_tail_processed_output() {
     let executor = Arc::new(RecordingExecutor::new(b"out", b"err"));
     let audit = Arc::new(RecordingAudit::default());
-    let (config, _temp) = config(executor.clone(), audit);
+    let (config, _temp) = config(executor.clone(), audit.clone());
     let result = run(&config, &request(&["touch", "a.txt"])).unwrap();
     assert!(!result.is_error);
-    let value: serde_json::Value = serde_json::from_str(&result.output).unwrap();
-    assert_eq!(value["exit_code"], 0);
-    assert_eq!(value["risk"]["level"], "low");
+    assert_eq!(
+        result.output,
+        format!("{STDOUT_HEADER}out{STDERR_HEADER}err")
+    );
+    let events = audit.take();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, ShellAuditKind::Executed);
+    assert_eq!(events[0].level, RiskLevel::Low);
     assert_eq!(executor.call_count(), 1);
 }
 
@@ -75,8 +89,10 @@ fn a_nonzero_exit_is_a_normal_error_result() {
     let (config, _temp) = config(Arc::new(executor), audit);
     let result = run(&config, &request(&["touch", "a.txt"])).unwrap();
     assert!(result.is_error);
-    let value: serde_json::Value = serde_json::from_str(&result.output).unwrap();
-    assert_eq!(value["exit_code"], 7);
+    assert_eq!(
+        result.output,
+        format!("{NO_OUTPUT_PLACEHOLDER}\n{EXIT_CODE_PREFIX}7")
+    );
 }
 
 #[test]
@@ -88,16 +104,16 @@ fn a_denied_command_carries_the_fixed_sandbox_copy() {
     let audit = Arc::new(RecordingAudit::default());
     let (config, _temp) = config(Arc::new(executor), audit);
     let result = run(&config, &request(&["python3", "-c", "print(1)"])).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&result.output).unwrap();
-    assert_eq!(value["denied"], true);
-    assert_eq!(value["denial_reason"], "sandbox");
-    assert_eq!(value["denial"], SANDBOX_DENIAL_NOTICE);
-    let denial = value["denial"].as_str().unwrap();
-    assert!(denial.contains("sandbox policy denial"));
+    let denial = denial_line(&result.output).expect("a denial copy");
     assert!(denial.starts_with(SANDBOX_DENIAL_NOTICE), "{denial}");
-    assert!(!denial.contains("(unverified): /secret"));
-    assert!(denial.contains("Do not try to bypass the sandbox"));
-    assert!(!denial.contains("danger-full-access"));
+    assert!(denial.contains("sandbox policy denial"), "{denial}");
+    assert!(!denial.contains("(unverified): /secret"), "{denial}");
+    assert!(
+        denial.contains("Do not try to bypass the sandbox"),
+        "{denial}"
+    );
+    assert!(!denial.contains("danger-full-access"), "{denial}");
+    assert!(!result.output.starts_with('{'), "{}", result.output);
 }
 
 #[test]
@@ -107,11 +123,16 @@ fn an_ordinary_failure_has_no_denial_copy() {
     let audit = Arc::new(RecordingAudit::default());
     let (config, _temp) = config(Arc::new(executor), audit);
     let result = run(&config, &request(&["touch", "a.txt"])).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&result.output).unwrap();
-    assert_eq!(value["denied"], false);
     assert!(
-        value.get("denial").is_none(),
-        "an ordinary failure must not claim the sandbox refused it"
+        denial_line(&result.output).is_none(),
+        "an ordinary failure must not claim the sandbox refused it: {}",
+        result.output
+    );
+    assert!(result.output.contains("boom"), "{}", result.output);
+    assert!(
+        result.output.ends_with(&format!("\n{EXIT_CODE_PREFIX}7")),
+        "{}",
+        result.output
     );
 }
 
@@ -164,10 +185,12 @@ fn output_is_merged_and_processed_once_with_a_tail_window() {
     let audit = Arc::new(RecordingAudit::default());
     let (config, _temp) = config(executor, audit);
     let result = run(&config, &request(&["touch", "a.txt"])).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&result.output).unwrap();
-    let output = value["output"].as_str().unwrap();
-    assert!(output.contains("=== stdout ==="));
-    assert!(output.contains("=== stderr ==="));
+    assert!(
+        result.output.starts_with(STDOUT_HEADER),
+        "{}",
+        result.output
+    );
+    assert!(result.output.contains(STDERR_HEADER), "{}", result.output);
     let meta = result.output_meta.unwrap();
     assert_eq!(
         meta.capture_edge,
@@ -225,8 +248,7 @@ fn an_enforced_denial_teaches_escalate() {
     let (mut config, _temp) = config(Arc::new(executor), audit);
     config.policy.capabilities = SandboxCapabilities::enforced();
     let result = run(&config, &request(&["python3", "-c", "print(1)"])).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&result.output).unwrap();
-    let denial = value["denial"].as_str().expect("a denial copy");
+    let denial = denial_line(&result.output).expect("a denial copy");
     assert!(denial.starts_with(SANDBOX_DENIAL_NOTICE), "{denial}");
     assert!(denial.contains("sandbox policy denial"), "{denial}");
     assert!(
@@ -243,8 +265,7 @@ fn a_files_only_allow_denial_keeps_the_old_copy() {
     let audit = Arc::new(RecordingAudit::default());
     let (config, _temp) = config(Arc::new(executor), audit);
     let result = run(&config, &request(&["python3", "-c", "print(1)"])).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&result.output).unwrap();
-    assert_eq!(value["denial"], SANDBOX_DENIAL_NOTICE);
+    assert_eq!(denial_line(&result.output), Some(SANDBOX_DENIAL_NOTICE));
 }
 
 #[test]
@@ -256,19 +277,9 @@ fn a_bounded_denial_teaches_escalate() {
     let (mut config, _temp) = config(Arc::new(executor), Arc::new(RecordingAudit::default()));
     config.policy.capabilities = SandboxCapabilities::files_only_proxy();
     let result = run(&config, &request(&["python3", "-c", "print(1)"])).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&result.output).unwrap();
-    assert!(
-        value["denial"]
-            .as_str()
-            .expect("a denial copy")
-            .starts_with(SANDBOX_DENIAL_NOTICE)
-    );
-    assert!(
-        value["denial"]
-            .as_str()
-            .expect("a denial copy")
-            .ends_with(ESCALATE_GUIDANCE)
-    );
+    let denial = denial_line(&result.output).expect("a denial copy");
+    assert!(denial.starts_with(SANDBOX_DENIAL_NOTICE), "{denial}");
+    assert!(denial.ends_with(ESCALATE_GUIDANCE), "{denial}");
 }
 
 #[test]
@@ -280,8 +291,12 @@ fn a_proxy_denial_does_not_teach_escalate() {
     let (mut config, _temp) = config(Arc::new(executor), Arc::new(RecordingAudit::default()));
     config.policy.capabilities = SandboxCapabilities::files_only_proxy();
     let result = run(&config, &request(&["curl", "https://denied.example"])).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&result.output).unwrap();
-    assert_eq!(value["denial"], PROXY_DENIAL_NOTICE);
+    assert_eq!(denial_line(&result.output), Some(PROXY_DENIAL_NOTICE));
+    assert!(
+        !result.output.contains(ESCALATE_GUIDANCE),
+        "{}",
+        result.output
+    );
 }
 
 #[test]
@@ -350,17 +365,12 @@ fn a_confirmed_bounded_file_denial_appends_the_fixed_unverified_path_hint() {
     let (mut config, _temp) = config(Arc::new(executor), Arc::new(RecordingAudit::default()));
     config.policy.capabilities = SandboxCapabilities::files_only_proxy();
     let result = run(&config, &request(&["touch", "a.txt"])).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&result.output).unwrap();
-    let golden = include_str!("fixtures/sandbox_denial_path_hint.txt")
-        .strip_suffix('\n')
-        .unwrap();
-    assert_eq!(value["denial"], golden);
-    let denial = value["denial"].as_str().unwrap();
+    let golden = include_str!("fixtures/sandbox_denial_path_hint.txt");
+    assert_eq!(result.output, golden);
+    let denial = denial_line(&result.output).expect("a denial copy");
     assert!(denial.starts_with(SANDBOX_DENIAL_NOTICE));
     assert!(denial.ends_with(ESCALATE_GUIDANCE));
     assert_eq!(denial.matches("(unverified): /secret").count(), 1);
-    assert_eq!(value["denied"], true);
-    assert_eq!(value["denial_reason"], "sandbox");
 }
 
 #[test]
@@ -374,9 +384,8 @@ fn ordinary_failures_never_gain_a_path_hint() {
         let (mut config, _temp) = config(Arc::new(executor), Arc::new(RecordingAudit::default()));
         config.policy.capabilities = capabilities;
         let result = run(&config, &request(&["python3", "-c", "print(1)"])).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&result.output).unwrap();
-        assert_eq!(value["denied"], false);
-        assert!(value.get("denial").is_none());
+        assert!(denial_line(&result.output).is_none(), "{}", result.output);
+        assert!(!result.output.contains("(unverified)"), "{}", result.output);
     }
 }
 
@@ -389,8 +398,8 @@ fn proxy_denials_never_gain_a_path_hint() {
     let (mut config, _temp) = config(Arc::new(executor), Arc::new(RecordingAudit::default()));
     config.policy.capabilities = SandboxCapabilities::files_only_proxy();
     let result = run(&config, &request(&["python3", "-c", "print(1)"])).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&result.output).unwrap();
-    assert_eq!(value["denial"], PROXY_DENIAL_NOTICE);
+    assert_eq!(denial_line(&result.output), Some(PROXY_DENIAL_NOTICE));
+    assert!(!result.output.contains("(unverified)"), "{}", result.output);
 }
 
 #[test]
@@ -405,8 +414,7 @@ fn unbounded_denials_never_gain_a_path_hint() {
         let (mut config, _temp) = config(Arc::new(executor), Arc::new(RecordingAudit::default()));
         config.policy.capabilities = capabilities;
         let result = run(&config, &request(&["python3", "-c", "print(1)"])).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&result.output).unwrap();
-        assert_eq!(value["denial"], SANDBOX_DENIAL_NOTICE);
+        assert_eq!(denial_line(&result.output), Some(SANDBOX_DENIAL_NOTICE));
     }
 }
 
@@ -424,11 +432,8 @@ fn ambiguous_or_unmarked_stderr_keeps_existing_denial_copy() {
         let (mut config, _temp) = config(Arc::new(executor), Arc::new(RecordingAudit::default()));
         config.policy.capabilities = SandboxCapabilities::files_only_proxy();
         let result = run(&config, &request(&["python3", "-c", "print(1)"])).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&result.output).unwrap();
-        assert_eq!(
-            value["denial"],
-            format!("{SANDBOX_DENIAL_NOTICE} {ESCALATE_GUIDANCE}")
-        );
+        let expected = format!("{SANDBOX_DENIAL_NOTICE} {ESCALATE_GUIDANCE}");
+        assert_eq!(denial_line(&result.output), Some(expected.as_str()));
     }
 }
 
@@ -445,12 +450,10 @@ fn a_path_hint_does_not_change_roots_or_execution_side_effects() {
     let original_policy = config.policy.clone();
     let original_fingerprint = config.policy.writable_fingerprint();
     let result = run(&config, &request(&["touch", "a.txt"])).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&result.output).unwrap();
     assert!(
-        value["denial"]
-            .as_str()
-            .unwrap()
-            .contains("(unverified): /secret")
+        result.output.contains("(unverified): /secret"),
+        "{}",
+        result.output
     );
     assert_eq!(config.policy, original_policy);
     assert_eq!(config.policy.writable_fingerprint(), original_fingerprint);
@@ -473,4 +476,45 @@ fn a_path_hint_does_not_change_roots_or_execution_side_effects() {
             .collect::<Vec<_>>()
     );
     assert_eq!(audit.take().len(), 1);
+}
+
+#[test]
+fn a_timed_out_capture_renders_the_timeout_line_then_the_exit_code() {
+    let mut executor = RecordingExecutor::new(b"", b"");
+    executor.timed_out = true;
+    executor.status = 124;
+    let audit = Arc::new(RecordingAudit::default());
+    let (config, _temp) = config(Arc::new(executor), audit);
+    let result = run(&config, &request(&["touch", "a.txt"])).unwrap();
+    assert!(result.is_error);
+    assert_eq!(
+        result.output,
+        format!("{NO_OUTPUT_PLACEHOLDER}\n{TIMED_OUT_STATUS_LINE}\n{EXIT_CODE_PREFIX}124")
+    );
+}
+
+#[test]
+fn an_empty_successful_command_renders_the_placeholder() {
+    let executor = Arc::new(RecordingExecutor::new(b"", b""));
+    let audit = Arc::new(RecordingAudit::default());
+    let (config, _temp) = config(executor, audit);
+    let result = run(&config, &request(&["touch", "a.txt"])).unwrap();
+    assert!(!result.is_error);
+    assert_eq!(result.output, NO_OUTPUT_PLACEHOLDER);
+}
+
+#[test]
+fn a_proxy_denial_lists_the_denied_hosts_after_the_copy() {
+    let mut executor = RecordingExecutor::new(b"", b"blocked\n");
+    executor.status = 1;
+    executor.denied = true;
+    executor.denial_reason = Some(DenialReason::ProxyDenied);
+    executor.denied_hosts = vec!["a.example".to_owned(), "b.example".to_owned()];
+    let (mut config, _temp) = config(Arc::new(executor), Arc::new(RecordingAudit::default()));
+    config.policy.capabilities = SandboxCapabilities::files_only_proxy();
+    let result = run(&config, &request(&["curl", "https://denied.example"])).unwrap();
+    let expected = format!(
+        "\n=== stdout ===\n\n=== stderr ===\nblocked\n{PROXY_DENIAL_NOTICE}\n{DENIED_HOSTS_PREFIX}a.example, b.example\n{EXIT_CODE_PREFIX}1"
+    );
+    assert_eq!(result.output, expected);
 }

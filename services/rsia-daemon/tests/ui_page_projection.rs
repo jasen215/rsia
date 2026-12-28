@@ -437,17 +437,7 @@ fn bash_cancellation_is_not_guessed_from_the_producer() {
     let call_id = ToolCallId::new();
     let events = vec![
         assistant_message(1, vec![tool_call("bash", call_id)]),
-        tool_message(
-            2,
-            call_id,
-            &serde_json::json!({
-                "exit_code": 0,
-                "output": "done",
-            })
-            .to_string(),
-            false,
-            "cancelled:kernel:tool",
-        ),
+        tool_message(2, call_id, "done", false, "cancelled:kernel:tool"),
     ];
     let page = page_for(&events, &session_row(2), None, 50);
     let node = page

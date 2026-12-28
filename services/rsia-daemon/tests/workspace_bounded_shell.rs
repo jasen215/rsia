@@ -290,23 +290,28 @@ async fn assert_contained_call(call: ToolCall) {
         .store
         .read_from(fixture.session, 0, 100)
         .expect("session events read");
-    let tool_output = events
+    let tool_message = events
         .iter()
         .find_map(|event| match &event.event {
-            SessionEvent::Message(message) if message.role == MessageRole::Tool => {
-                message.content.iter().find_map(|block| match block {
-                    ContentBlock::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-            }
+            SessionEvent::Message(message) if message.role == MessageRole::Tool => Some(message),
             _ => None,
         })
         .expect("shell_exec tool result message is recorded");
-    let payload: Value = serde_json::from_str(tool_output).expect("shell_exec output is JSON");
-    assert_eq!(
-        payload["exit_code"],
-        json!(0),
-        "shell_exec must exit 0 inside the real backend: {payload}"
+    let tool_output = tool_message
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("shell_exec tool result message carries text");
+    assert!(
+        !tool_message.is_error,
+        "shell_exec must exit 0 inside the real backend: {tool_output}"
+    );
+    assert!(
+        !tool_output.contains(rsia_core::tools::shell::EXIT_CODE_PREFIX),
+        "shell_exec must not report a non-zero exit: {tool_output}"
     );
 
     let lines = log_lines(&fixture);

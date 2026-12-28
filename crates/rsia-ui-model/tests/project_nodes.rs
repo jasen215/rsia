@@ -4,11 +4,11 @@ use rsia_protocol::{
     TurnId,
 };
 use rsia_ui_model::project::{
-    COMPACTION_SUMMARY_MAX_BYTES, MessageView, NodeStamp, ToolResultView, TranscriptProjector,
-    compaction_node, notice_text, project_assistant, project_tool_message, project_tool_result,
-    project_user,
+    BashResultView, COMPACTION_SUMMARY_MAX_BYTES, MessageView, NodeStamp, ToolResultView,
+    TranscriptProjector, compaction_node, notice_text, project_assistant, project_tool_message,
+    project_tool_result, project_user, tool_result_view,
 };
-use rsia_ui_model::{NoticeLevel, UiBlock, UiNodeKind};
+use rsia_ui_model::{NoticeLevel, UiBlock, UiNode, UiNodeKind};
 use serde_json::json;
 
 fn session() -> SessionId {
@@ -216,9 +216,7 @@ fn orphan_tool_result_creates_a_standalone_call_node() {
     assert_eq!(result_summary, "orphan output");
 }
 
-#[test]
-fn bash_result_fills_output_tail_and_exit_code() {
-    let call = ToolCallId::new();
+fn bash_call_nodes(call: ToolCallId) -> Vec<UiNode> {
     let assistant = message(
         "01JCE7Y8Z6QK4M2N8V3T5B9X1A",
         MessageRole::Assistant,
@@ -232,15 +230,101 @@ fn bash_result_fills_output_tail_and_exit_code() {
     );
     let mut nodes = Vec::new();
     project_assistant(&mut nodes, &MessageView::from(&assistant), stamp(5));
+    nodes
+}
 
+#[test]
+fn tool_result_view_always_fills_a_bash_view_from_text() {
+    let content = [ContentBlock::Text {
+        text: "plain tool output".to_owned(),
+    }];
+    let view = tool_result_view(&content);
+    assert_eq!(view.summary, "plain tool output");
+    assert!(!view.truncated);
+    assert_eq!(
+        view.bash,
+        Some(BashResultView {
+            output_tail: "plain tool output".to_owned(),
+            exit_code: None,
+            cancelled: false,
+        })
+    );
+}
+
+#[test]
+fn an_old_json_envelope_is_rendered_as_plain_text() {
+    let text = json!({"output": "old", "exit_code": 3}).to_string();
+    let content = [ContentBlock::Text { text: text.clone() }];
+    let view = tool_result_view(&content);
+    let bash = view.bash.expect("a bash view");
+    assert_eq!(bash.output_tail, text);
+    assert_ne!(bash.output_tail, "old");
+    assert_eq!(bash.exit_code, None);
+}
+
+#[test]
+fn a_plain_bash_result_takes_its_terminal_state_from_is_error() {
+    for (is_error, expected) in [(true, Some(1)), (false, Some(0))] {
+        let call = ToolCallId::new();
+        let mut nodes = bash_call_nodes(call);
+        let tool = message(
+            "01JCE7Y8Z6QK4M2N8V3T5B9X1T",
+            MessageRole::Tool,
+            vec![ContentBlock::Text {
+                text: "tail text".to_owned(),
+            }],
+            Some(call),
+            is_error,
+        );
+        project_tool_message(&mut nodes, &MessageView::from(&tool), stamp(6)).unwrap();
+        let UiNodeKind::BashExecution {
+            output_tail,
+            exit_code,
+            cancelled,
+            truncated,
+            ..
+        } = &nodes[0].kind
+        else {
+            panic!("expected a bash card");
+        };
+        assert_eq!(output_tail, "tail text");
+        assert_eq!(*exit_code, expected);
+        assert!(!cancelled);
+        assert!(!truncated);
+    }
+}
+
+#[test]
+fn a_structured_exit_code_is_kept_when_the_view_carries_one() {
+    let call = ToolCallId::new();
+    let mut nodes = bash_call_nodes(call);
+    let result = ToolResultView {
+        summary: "t".to_owned(),
+        truncated: false,
+        bash: Some(BashResultView {
+            output_tail: "t".to_owned(),
+            exit_code: Some(3),
+            cancelled: false,
+        }),
+    };
+    project_tool_result(&mut nodes, call, false, &result, stamp(6));
+    let UiNodeKind::BashExecution { exit_code, .. } = &nodes[0].kind else {
+        panic!("expected a bash card");
+    };
+    assert_eq!(*exit_code, Some(3));
+}
+
+#[test]
+fn an_old_json_record_projects_as_plain_text_with_the_is_error_state() {
+    let call = ToolCallId::new();
+    let mut nodes = bash_call_nodes(call);
+    let text = json!({"output": "old", "exit_code": 0}).to_string();
     let tool = message(
         "01JCE7Y8Z6QK4M2N8V3T5B9X1T",
         MessageRole::Tool,
-        vec![ContentBlock::Text {
-            text: json!({"output": "tail text", "exit_code": 3}).to_string(),
-        }],
+        vec![ContentBlock::Text { text }],
         Some(call),
-        false,
+        true,
     );
     project_tool_message(&mut nodes, &MessageView::from(&tool), stamp(6)).unwrap();
     let UiNodeKind::BashExecution {
@@ -251,8 +335,9 @@ fn bash_result_fills_output_tail_and_exit_code() {
     else {
         panic!("expected a bash card");
     };
-    assert_eq!(output_tail, "tail text");
-    assert_eq!(*exit_code, Some(3));
+    assert!(output_tail.contains("\"output\""), "{output_tail}");
+    assert!(output_tail.contains("\"exit_code\""), "{output_tail}");
+    assert_eq!(*exit_code, Some(1));
 }
 
 #[test]

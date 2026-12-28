@@ -156,7 +156,7 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
 }
 
 fn body(result: &ToolResult) -> Value {
-    serde_json::from_str(&result.output).expect("the shell result is JSON")
+    serde_json::from_str(&result.output).expect("a ToolFailure envelope is JSON")
 }
 
 #[test]
@@ -168,16 +168,21 @@ fn a_local_agent_turn_uses_the_host_backend() {
         &root,
         ExecutionBackend::Host,
         Arc::new(HostExecutor::new(5_000, None)),
-        audit,
+        Arc::clone(&audit) as Arc<dyn ShellAuditSink>,
     ));
     let result = call(
         &provider,
         serde_json::json!({"argv": ["printf", "hi"], "cwd": root.path.to_string_lossy()}),
     );
     assert!(!result.is_error, "{}", result.output);
-    let payload = body(&result);
-    assert_eq!(payload["backend"], "host");
-    assert_eq!(payload["isolation"], "none");
+    assert!(result.output.contains("hi"), "{}", result.output);
+    let executed = audit
+        .events()
+        .into_iter()
+        .find(|event| event.kind == ShellAuditKind::Executed)
+        .expect("the host call is audited");
+    assert_eq!(executed.backend, ExecutionBackend::Host);
+    assert_eq!(executed.isolation, "none");
 }
 
 #[test]
@@ -189,16 +194,21 @@ fn a_channel_turn_does_not_get_the_host_backend() {
         &root,
         ExecutionBackend::Process,
         Arc::new(TokioExecutor),
-        audit,
+        Arc::clone(&audit) as Arc<dyn ShellAuditSink>,
     ));
     let result = call(
         &provider,
         serde_json::json!({"argv": ["printf", "hi"], "cwd": root.path.to_string_lossy()}),
     );
     assert!(!result.is_error, "{}", result.output);
-    let payload = body(&result);
-    assert_eq!(payload["backend"], "process");
-    assert_eq!(payload["isolation"], "process");
+    assert!(result.output.contains("hi"), "{}", result.output);
+    let executed = audit
+        .events()
+        .into_iter()
+        .find(|event| event.kind == ShellAuditKind::Executed)
+        .expect("the process call is audited");
+    assert_eq!(executed.backend, ExecutionBackend::Process);
+    assert_eq!(executed.isolation, "process");
 }
 
 #[test]
@@ -349,7 +359,7 @@ fn the_host_audit_never_claims_a_sandbox() {
 }
 
 #[test]
-fn the_host_outcome_reports_the_backend_it_used() {
+fn the_host_outcome_text_carries_no_structured_fields() {
     let temp = tempfile::tempdir().expect("a temp directory");
     let root = workspace(&temp);
     let provider = ShellToolProvider::new(config(
@@ -360,12 +370,18 @@ fn the_host_outcome_reports_the_backend_it_used() {
     ));
     let result = call(
         &provider,
-        serde_json::json!({"argv": ["true"], "cwd": root.path.to_string_lossy()}),
+        serde_json::json!({"argv": ["printf", "hi"], "cwd": root.path.to_string_lossy()}),
     );
-    assert!(!result.is_error);
-    let payload = body(&result);
-    assert_eq!(payload["backend"], "host");
-    assert_eq!(payload["isolation"], "none");
+    assert!(!result.is_error, "{}", result.output);
+    assert!(result.output.contains("hi"), "{}", result.output);
+    for field in ["backend", "isolation", "exit_code", "risk"] {
+        assert!(
+            !result.output.contains(field),
+            "{field} leaked into {}",
+            result.output
+        );
+    }
+    assert!(!result.output.starts_with('{'), "{}", result.output);
 }
 
 #[test]
@@ -425,14 +441,12 @@ fn a_safe_posix_shell_payload_executes_on_host_without_approval() {
         }),
     );
     assert!(!wc_result.is_error, "{}", wc_result.output);
-    let wc_payload = body(&wc_result);
-    assert_eq!(wc_payload["backend"], "host");
-    assert_eq!(wc_payload["isolation"], "none");
-    let wc_output = wc_payload["output"]
-        .as_str()
-        .expect("wc output is a string");
-    assert!(wc_output.contains("3"), "{wc_output:?}");
-    assert!(wc_output.contains("notes.txt"), "{wc_output:?}");
+    assert!(wc_result.output.contains("3"), "{}", wc_result.output);
+    assert!(
+        wc_result.output.contains("notes.txt"),
+        "{}",
+        wc_result.output
+    );
 
     let cat_result = call(
         &provider,
@@ -442,15 +456,10 @@ fn a_safe_posix_shell_payload_executes_on_host_without_approval() {
         }),
     );
     assert!(!cat_result.is_error, "{}", cat_result.output);
-    let cat_payload = body(&cat_result);
-    assert_eq!(cat_payload["backend"], "host");
-    assert_eq!(cat_payload["isolation"], "none");
-    let cat_output = cat_payload["output"]
-        .as_str()
-        .expect("cat output is a string");
     assert!(
-        cat_output.contains("alpha\nbeta\ngamma\n"),
-        "{cat_output:?}"
+        cat_result.output.contains("alpha\nbeta\ngamma\n"),
+        "{}",
+        cat_result.output
     );
 
     let events = audit.events();

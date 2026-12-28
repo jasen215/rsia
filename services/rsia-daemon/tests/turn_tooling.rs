@@ -1537,9 +1537,21 @@ async fn the_sandbox_is_prepared_once_and_used_for_shell() {
     // Only the sandboxed path reports a denial: the fake Linux backend refuses
     // the command with a "Permission denied" marker, which the executor
     // classifies as `denied`. A refusal at the executor or a host fallback
-    // would never produce this payload.
-    let payload: Value = serde_json::from_str(&result.output).expect("the shell result is JSON");
-    assert_eq!(payload["denied"], json!(true), "{}", result.output);
+    // would never produce this fixed copy.
+    assert!(
+        result
+            .output
+            .contains(rsia_core::tools::shell::SANDBOX_DENIAL_NOTICE),
+        "{}",
+        result.output
+    );
+    assert!(
+        !result
+            .output
+            .contains(rsia_core::tools::shell::tool::PROXY_DENIAL_NOTICE),
+        "{}",
+        result.output
+    );
     assert_ne!(
         harness.sandbox.selected_str(),
         "none",
@@ -1572,8 +1584,8 @@ async fn a_local_agent_turn_uses_the_host_backend() {
         ToolGateOutcome::Executed(result) => result,
         other => panic!("expected Executed, got {other:?}"),
     };
-    let payload: Value = serde_json::from_str(&result.output).expect("the shell result is JSON");
-    assert_eq!(payload["exit_code"], json!(0), "{}", result.output);
+    assert!(!result.is_error, "{}", result.output);
+    assert!(result.output.contains("host"), "{}", result.output);
     harness.fixture.log.flush();
     let text = std::fs::read_to_string(harness.fixture.log.path()).unwrap_or_default();
     assert!(

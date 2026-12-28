@@ -496,18 +496,11 @@ with TemporaryDirectory() as scratch:
             )
             .await
             .expect("real bounded invocation");
-        let outcome: serde_json::Value =
-            serde_json::from_str(&result.output).expect("shell outcome");
-        assert_eq!(
-            outcome["exit_code"],
-            json!(0),
-            "root={root:?}, outcome={outcome}"
-        );
+        assert!(!result.is_error, "root={root:?}, output={}", result.output);
         assert!(
-            outcome["output"]
-                .as_str()
-                .unwrap()
-                .contains("protected_write_failed=True")
+            result.output.contains("protected_write_failed=True"),
+            "root={root:?}, output={}",
+            result.output
         );
         assert_eq!(std::fs::read(&agents).unwrap(), b"initial-policy\n");
         assert_eq!(
@@ -960,6 +953,16 @@ pub fn host_author() -> HostAuthor {
         name: Some(HOST_NAME.to_owned()),
         email: Some(HOST_EMAIL.to_owned()),
     }
+}
+
+/// Asserts the rendered text carries no denial copy of either channel
+/// (spec 46.2 §4).
+pub fn assert_no_denial_copy(output: &str, context: &str) {
+    assert!(
+        !output.contains(rsia_core::tools::shell::SANDBOX_DENIAL_NOTICE)
+            && !output.contains(rsia_core::tools::shell::tool::PROXY_DENIAL_NOTICE),
+        "{context}: {output}"
+    );
 }
 
 pub struct StaticHostAuthorProbe(pub HostAuthor);
