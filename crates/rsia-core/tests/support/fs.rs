@@ -247,6 +247,7 @@ pub fn call(path: &str) -> FsReadArgs {
         path: path.into(),
         start_line: None,
         end_line: None,
+        reason: None,
     }
 }
 

@@ -108,6 +108,7 @@ fn list_output_goes_through_46_and_marks_capture_truncation() {
         path: None,
         depth: None,
         include_hidden: None,
+        reason: None,
     };
     let out = execute_fs_list(&cfg, ToolCallId::new(), &args, &ctx(&limits, &cancel)).unwrap();
     assert!(out.output.contains("[truncated"));

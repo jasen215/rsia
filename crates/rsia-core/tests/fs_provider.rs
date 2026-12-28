@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rsia_core::tools::fs::{FsToolProvider, fs_read_spec, fs_tool_specs};
-use rsia_core::tools::{validate_tool_schema, validate_wire_name};
+use rsia_core::tools::{validate_args, validate_tool_schema, validate_wire_name};
 use rsia_extension::{Capability, ToolCall, ToolId, ToolProvider, ToolQuery};
 use support::fs::{MemoryStore, config};
 
@@ -155,14 +155,75 @@ fn malformed_arguments_are_reported_as_invalid_params() {
 }
 
 #[test]
-fn the_fs_read_schema_has_only_path_and_range_properties() {
+fn the_fs_read_schema_has_only_path_range_and_reason_properties() {
     let spec = fs_read_spec();
     let properties = spec.schema["properties"].as_object().unwrap();
     let mut keys: Vec<_> = properties.keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["end_line", "path", "start_line"]);
+    assert_eq!(keys, ["end_line", "path", "reason", "start_line"]);
     assert!(spec.description.contains("at most 2000 lines"));
     assert!(spec.description.contains("shell_exec"));
+}
+
+#[test]
+fn every_fs_schema_declares_the_optional_reason_property_without_max_length() {
+    for spec in fs_tool_specs() {
+        let reason = &spec.schema["properties"]["reason"];
+        assert_eq!(reason["type"], "string", "{}", spec.id);
+        assert!(
+            reason.get("maxLength").is_none(),
+            "{}: the v1 subset cannot express maxLength",
+            spec.id
+        );
+        let required: Vec<&str> = spec.schema["required"]
+            .as_array()
+            .map(|entries| entries.iter().filter_map(|entry| entry.as_str()).collect())
+            .unwrap_or_default();
+        assert!(!required.contains(&"reason"), "{}", spec.id);
+        let description = reason["description"]
+            .as_str()
+            .expect("a reason description");
+        for fragment in [
+            "approver",
+            "never used in any decision",
+            "256 bytes",
+            "language of the current user request",
+        ] {
+            assert!(description.contains(fragment), "{}: {fragment}", spec.id);
+        }
+        assert!(validate_tool_schema(&spec).is_ok(), "{}", spec.id);
+    }
+}
+
+#[test]
+fn an_fs_schema_accepts_a_string_reason_and_rejects_a_non_string() {
+    let minimal = [
+        ("fs.read", serde_json::json!({ "path": "a.txt" })),
+        ("fs.list", serde_json::json!({})),
+        (
+            "fs.write",
+            serde_json::json!({ "path": "a.txt", "content": "x" }),
+        ),
+        (
+            "fs.edit",
+            serde_json::json!({ "path": "a.txt", "old": "a", "new": "b" }),
+        ),
+    ];
+    let specs = fs_tool_specs();
+    assert_eq!(specs.len(), minimal.len());
+    for (spec, (id, mut args)) in specs.iter().zip(minimal) {
+        assert_eq!(spec.id.as_str(), id);
+        assert!(validate_args(&spec.schema, &args).is_ok(), "{id}");
+        args["reason"] = serde_json::json!("why");
+        assert!(
+            validate_args(&spec.schema, &args).is_ok(),
+            "{id}: string reason"
+        );
+        for bad in [serde_json::json!(7), serde_json::json!({ "x": 1 })] {
+            args["reason"] = bad.clone();
+            assert!(validate_args(&spec.schema, &args).is_err(), "{id}: {bad}");
+        }
+    }
 }
 
 #[test]
@@ -265,6 +326,6 @@ fn descriptions_do_not_mention_approval_read_scope_or_shell_bans() {
         .collect();
     assert_eq!(
         properties,
-        BTreeSet::from(["end_line", "path", "start_line"])
+        BTreeSet::from(["end_line", "path", "reason", "start_line"])
     );
 }

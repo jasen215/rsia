@@ -101,3 +101,26 @@ fn a_different_root_computes_a_different_key() {
         approval_key(&ctx, &second, &tool, &args)
     );
 }
+
+#[test]
+fn an_fs_reason_change_changes_the_approval_key() {
+    let ctx = turn_context();
+    let policy = policy(ApprovalPolicy::Ask, vec![]);
+    let tool = ToolId::new("fs.read").unwrap();
+    let one = approval_key(
+        &ctx,
+        &policy,
+        &tool,
+        &json!({"path": "/a", "reason": "one"}),
+    );
+    let two = approval_key(
+        &ctx,
+        &policy,
+        &tool,
+        &json!({"path": "/a", "reason": "two"}),
+    );
+    let bare = approval_key(&ctx, &policy, &tool, &json!({"path": "/a"}));
+    assert_ne!(one, two, "the key still covers the whole args");
+    assert_ne!(one, bare);
+    assert_ne!(two, bare);
+}
