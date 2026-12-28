@@ -159,6 +159,7 @@ pub(crate) async fn session_shell_config(
         origin,
         execution,
         policy_integrity,
+        spill_dir: None,
     };
     Ok(SessionShell { config })
 }

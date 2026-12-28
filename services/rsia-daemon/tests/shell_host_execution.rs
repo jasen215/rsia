@@ -131,6 +131,7 @@ fn config(
         origin: ShellOrigin::Agent,
         execution,
         policy_integrity: None,
+        spill_dir: None,
     }
 }
 

@@ -24,6 +24,7 @@ fn outcome(output: &str, exit_code: i32) -> ShellOutcome {
             ruleset: "rsia.shell.risk.v3".to_owned(),
             rule_ids: Vec::new(),
         },
+        output_spill: None,
     }
 }
 

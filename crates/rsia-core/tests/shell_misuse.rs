@@ -38,6 +38,7 @@ fn config(
         origin: ShellOrigin::Agent,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
+        spill_dir: None,
     };
     (config, fixture.temp)
 }
@@ -303,6 +304,7 @@ fn a_pre_execution_refusal_carries_no_guidance() {
         origin: ShellOrigin::Agent,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
+        spill_dir: None,
     };
     let read_only_target = fixture.ro.join("x");
     let refused = format!("sed -i 's/a/b/' {}", read_only_target.display());

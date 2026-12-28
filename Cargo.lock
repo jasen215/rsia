@@ -2973,6 +2973,7 @@ version = "0.1.10"
 dependencies = [
  "cap-std",
  "futures-util",
+ "getrandom 0.3.4",
  "jiff",
  "libc",
  "regex",

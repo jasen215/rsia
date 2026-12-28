@@ -22,9 +22,10 @@ use rsia_core::sandbox::{
 use rsia_core::todo::{TodoItem, todo_fingerprint};
 use rsia_core::tools::fs::WriteLocks;
 use rsia_core::tools::policy::{
-    ApprovalNotice, ApprovalRoute, ApprovalRouter, ApprovalSender, RouteError, ToolGateOutcome,
-    ToolInvocation, approval_key,
+    ApprovalGrant, ApprovalNotice, ApprovalRoute, ApprovalRouter, ApprovalSender, Responder,
+    RouteError, ToolGateOutcome, ToolInvocation, approval_key,
 };
+use rsia_core::tools::shell::spill;
 use rsia_core::tools::{
     META_DESCRIBE_ID, META_SEARCH_ID, TASK_COMPLETE_ID, builtin_tool_specs, meta_tool_specs,
 };
@@ -35,8 +36,8 @@ use rsia_daemon::{McpHost, MemoryStore, TodoWriteStore, WorkspaceLeases};
 use rsia_extension::{Capability, ModuleId, ToolCall, ToolError, ToolId, ToolSource, ToolSpec};
 use rsia_protocol::security::ReadScope;
 use rsia_protocol::{
-    ApprovalDecidedPayload, ApprovalPolicy, ApprovalRequestedPayload, BotId, ChannelId,
-    ConversationKey, ErrorCode, PeerId, SessionEvent, TargetKind, Timestamp, ToolCallId,
+    ApprovalDecidedPayload, ApprovalDecision, ApprovalPolicy, ApprovalRequestedPayload, BotId,
+    ChannelId, ConversationKey, ErrorCode, PeerId, SessionEvent, TargetKind, Timestamp, ToolCallId,
 };
 use serde_json::{Value, json};
 use support::method_fixture::native_platform;
@@ -3170,5 +3171,449 @@ async fn turn_selected_skill_process_script_gate_enforces_read_only_without_appr
         harness.approval_requests.load(Ordering::SeqCst),
         0,
         "gate refusals must not trigger approval.requested"
+    );
+}
+
+fn visible_spill_path(output: &str) -> Option<String> {
+    if output.trim_start().starts_with('{')
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(output)
+    {
+        return value
+            .get("output_spill")
+            .and_then(|spill| spill.get("path"))
+            .and_then(|path| path.as_str())
+            .map(str::to_owned);
+    }
+    let start = output.find(spill::SPILL_STATUS_PREFIX)? + spill::SPILL_STATUS_PREFIX.len();
+    let rest = &output[start..];
+    let end = rest.find(spill::SPILL_STATUS_SUFFIX)?;
+    Some(rest[..end].to_owned())
+}
+
+fn canonical_data_root(harness: &Harness) -> std::path::PathBuf {
+    std::fs::create_dir_all(harness.permissions.data_root()).expect("the data root is creatable");
+    std::fs::canonicalize(harness.permissions.data_root()).expect("canonical data root")
+}
+
+fn prepared_turn_spill(harness: &Harness, turn: rsia_protocol::TurnId) -> std::path::PathBuf {
+    spill::turn_spill_dir(&canonical_data_root(harness), turn)
+}
+
+fn write_spill_note(dir: &std::path::Path) -> std::path::PathBuf {
+    let file = dir.join("note.log");
+    std::fs::write(&file, b"spill-body").expect("the spill note is writable");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
+            .expect("the spill note is owner-only");
+    }
+    file
+}
+
+fn daemon_log_text(harness: &Harness) -> String {
+    harness.fixture.log.flush();
+    std::fs::read_to_string(harness.fixture.log.path()).unwrap_or_default()
+}
+
+fn spawn_answer(
+    broker: std::sync::Arc<rsia_core::tools::policy::ApprovalBroker>,
+    session_id: rsia_protocol::SessionId,
+    agent_id: rsia_protocol::AgentId,
+    decision: ApprovalDecision,
+    grant: ApprovalGrant,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if let Some(view) = broker.pending_views(session_id).first() {
+                let approval_id = view.approval_id;
+                broker
+                    .respond_grant(
+                        Responder {
+                            session_id,
+                            agent_id,
+                        },
+                        approval_id,
+                        decision,
+                        grant,
+                    )
+                    .expect("the test answer is accepted");
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_turn_prepares_a_private_spill_dir_and_an_external_read_asks() {
+    let harness = Harness::new(vec![
+        Capability::FsRead,
+        Capability::FsWrite,
+        Capability::CodeExecute,
+    ]);
+    std::fs::create_dir_all(harness.permissions.data_root())
+        .expect("the permission data root is creatable");
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+    let turn_dir = prepared_turn_spill(&harness, ctx.turn_id());
+    assert!(turn_dir.is_dir(), "{}", turn_dir.display());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&turn_dir)
+            .expect("turn dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+    let note = write_spill_note(&turn_dir);
+
+    let read_outcome = {
+        let inv = invocation(
+            &tooling,
+            ctx,
+            "fs_read",
+            json!({"path": note.to_string_lossy()}),
+        );
+        tooling.invoke(&inv, &abort).await
+    };
+    assert!(
+        matches!(
+            read_outcome,
+            ToolGateOutcome::Failed(ref failure) if failure.code == ErrorCode::ApprovalDenied
+        ),
+        "got {read_outcome:?}"
+    );
+
+    let write_outcome = {
+        let inv = invocation(
+            &tooling,
+            ctx,
+            "fs_write",
+            json!({"path": note.to_string_lossy(), "content": "mutated"}),
+        );
+        tooling.invoke(&inv, &abort).await
+    };
+    assert!(
+        matches!(
+            write_outcome,
+            ToolGateOutcome::Failed(ref failure) if failure.code == ErrorCode::PathEscaped
+        ),
+        "got {write_outcome:?}"
+    );
+    let edit_outcome = {
+        let inv = invocation(
+            &tooling,
+            ctx,
+            "fs_edit",
+            json!({"path": note.to_string_lossy(), "old": "spill-body", "new": "mutated"}),
+        );
+        tooling.invoke(&inv, &abort).await
+    };
+    assert!(
+        matches!(
+            edit_outcome,
+            ToolGateOutcome::Failed(ref failure) if failure.code == ErrorCode::PathEscaped
+        ),
+        "got {edit_outcome:?}"
+    );
+
+    let state_file = canonical_data_root(&harness).join("state").join("x");
+    std::fs::create_dir_all(state_file.parent().expect("state parent")).expect("state dir");
+    std::fs::write(&state_file, b"state").expect("state file");
+    let state_outcome = {
+        let inv = invocation(
+            &tooling,
+            ctx,
+            "fs_read",
+            json!({"path": state_file.to_string_lossy()}),
+        );
+        tooling.invoke(&inv, &abort).await
+    };
+    assert!(
+        matches!(
+            state_outcome,
+            ToolGateOutcome::Failed(ref failure)
+                if failure.code == ErrorCode::Forbidden || failure.code == ErrorCode::PathEscaped
+        ),
+        "got {state_outcome:?}"
+    );
+
+    let log = daemon_log_text(&harness);
+    assert!(
+        log.contains("approval.audit event=request"),
+        "the external read must ask: {log}"
+    );
+    assert!(
+        !log.contains("sandbox.audit kind=external_read"),
+        "a refused read must not audit an external read: {log}"
+    );
+}
+
+#[tokio::test]
+async fn a_full_disk_turn_reads_a_spill_file_and_audits_the_external_read() {
+    let harness = Harness::new(vec![
+        Capability::FsRead,
+        Capability::FsWrite,
+        Capability::CodeExecute,
+    ])
+    .with_sandbox_snapshot(SandboxConfig {
+        read_scope: ReadScope::FullDisk,
+        ..SandboxConfig::default()
+    });
+    std::fs::create_dir_all(harness.permissions.data_root())
+        .expect("the permission data root is creatable");
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+    let turn_dir = prepared_turn_spill(&harness, ctx.turn_id());
+    let note = write_spill_note(&turn_dir);
+
+    let read_outcome = {
+        let inv = invocation(
+            &tooling,
+            ctx,
+            "fs_read",
+            json!({"path": note.to_string_lossy()}),
+        );
+        tooling.invoke(&inv, &abort).await
+    };
+    match read_outcome {
+        ToolGateOutcome::Executed(result) => {
+            assert!(!result.is_error, "{}", result.output);
+            assert!(result.output.contains("spill-body"), "{}", result.output);
+        }
+        other => panic!("expected Executed, got {other:?}"),
+    }
+
+    let write_outcome = {
+        let inv = invocation(
+            &tooling,
+            ctx,
+            "fs_write",
+            json!({"path": note.to_string_lossy(), "content": "mutated"}),
+        );
+        tooling.invoke(&inv, &abort).await
+    };
+    assert!(
+        matches!(
+            write_outcome,
+            ToolGateOutcome::Failed(ref failure) if failure.code == ErrorCode::PathEscaped
+        ),
+        "got {write_outcome:?}"
+    );
+    let edit_outcome = {
+        let inv = invocation(
+            &tooling,
+            ctx,
+            "fs_edit",
+            json!({"path": note.to_string_lossy(), "old": "spill-body", "new": "mutated"}),
+        );
+        tooling.invoke(&inv, &abort).await
+    };
+    assert!(
+        matches!(
+            edit_outcome,
+            ToolGateOutcome::Failed(ref failure) if failure.code == ErrorCode::PathEscaped
+        ),
+        "got {edit_outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read(&note).expect("the spill note is unchanged"),
+        b"spill-body"
+    );
+
+    let log = daemon_log_text(&harness);
+    let lines: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("sandbox.audit kind=external_read"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    let canonical = std::fs::canonicalize(&note).expect("canonical spill path");
+    assert!(
+        lines[0].contains(&format!(
+            "sandbox.audit kind=external_read turn={} session={} read_scope=full_disk path={}",
+            ctx.turn_id(),
+            ctx.session_id(),
+            canonical.display()
+        )),
+        "{}",
+        lines[0]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_shot_approval_lets_the_model_read_the_spill_path_once() {
+    let harness = Harness::new(vec![
+        Capability::FsRead,
+        Capability::FsWrite,
+        Capability::CodeExecute,
+    ]);
+    std::fs::create_dir_all(harness.permissions.data_root())
+        .expect("the permission data root is creatable");
+    let ctx = harness.fixture.build.context.as_ref();
+    // Freeze the turn's route with a live approver so the external read asks
+    // instead of failing closed as `no_approver`.
+    harness
+        .approvals
+        .router()
+        .register_approver(ctx.session_id(), 1);
+    let tooling = harness.build().await.expect("tooling builds");
+    let abort = AbortCell::new();
+    let turn_dir = prepared_turn_spill(&harness, ctx.turn_id());
+    let note = write_spill_note(&turn_dir);
+
+    let first_inv = invocation(
+        &tooling,
+        ctx,
+        "fs_read",
+        json!({"path": note.to_string_lossy()}),
+    );
+    let answer = spawn_answer(
+        std::sync::Arc::clone(harness.approvals.broker()),
+        ctx.session_id(),
+        ctx.agent_id(),
+        ApprovalDecision::Allow,
+        ApprovalGrant {
+            remember: false,
+            session: false,
+            one_shot: vec![rsia_core::permissions::OneShotRoot {
+                path: turn_dir.clone(),
+                mode: RootMode::Ro,
+            }],
+        },
+    );
+    let first_outcome = tooling.invoke(&first_inv, &abort).await;
+    answer.await.expect("the answer task finishes");
+    match first_outcome {
+        ToolGateOutcome::Executed(result) => {
+            assert!(!result.is_error, "{}", result.output);
+            assert!(result.output.contains("spill-body"), "{}", result.output);
+        }
+        other => panic!("expected Executed, got {other:?}"),
+    }
+    drop(first_inv);
+
+    let second_inv = invocation(
+        &tooling,
+        ctx,
+        "fs_read",
+        json!({"path": note.to_string_lossy()}),
+    );
+    let deny = spawn_answer(
+        std::sync::Arc::clone(harness.approvals.broker()),
+        ctx.session_id(),
+        ctx.agent_id(),
+        ApprovalDecision::Deny,
+        ApprovalGrant::default(),
+    );
+    let second_outcome = tooling.invoke(&second_inv, &abort).await;
+    deny.await.expect("the answer task finishes");
+    assert!(
+        matches!(
+            second_outcome,
+            ToolGateOutcome::Failed(ref failure) if failure.code == ErrorCode::ApprovalDenied
+        ),
+        "a one-shot grant does not persist: got {second_outcome:?}"
+    );
+    let log = daemon_log_text(&harness);
+    assert_eq!(
+        log.matches("approval.audit event=request").count(),
+        2,
+        "the second read asks again instead of reusing the one-shot grant: {log}"
+    );
+}
+
+#[tokio::test]
+async fn a_shell_call_spills_over_limit_output_and_logs_the_audit_columns() {
+    let harness = Harness::shell_harness(true);
+    let workspace = harness.workspace();
+    let big = (1..=2000)
+        .map(|index| format!("line {index} {}\n", "x".repeat(40)))
+        .collect::<String>();
+    std::fs::write(workspace.join("big.txt"), &big).expect("the big fixture is writable");
+    std::fs::create_dir_all(harness.permissions.data_root())
+        .expect("the permission data root is creatable");
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+    let inv = invocation(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({"argv": ["cat", "big.txt"], "cwd": workspace.to_string_lossy()}),
+    );
+    let outcome = tooling.invoke(&inv, &abort).await;
+    let result = match outcome {
+        ToolGateOutcome::Executed(result) => result,
+        other => panic!("expected Executed, got {other:?}"),
+    };
+    assert!(!result.is_error, "{}", result.output);
+
+    let turn_dir = prepared_turn_spill(&harness, tooling.turn_id);
+    let entries: Vec<_> = std::fs::read_dir(&turn_dir)
+        .expect("read the turn spill dir")
+        .map(|entry| entry.expect("entry").path())
+        .collect();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let path = entries[0].to_string_lossy().into_owned();
+    let contents = std::fs::read_to_string(&entries[0]).expect("read the spill");
+    assert!(contents.len() > 64 * 1024, "{}", contents.len());
+    assert!(contents.contains("line 1 "));
+    assert!(contents.contains("line 2000 "));
+    assert_eq!(visible_spill_path(&result.output), Some(path.clone()));
+
+    let log = daemon_log_text(&harness);
+    let spill_lines: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("shell.audit kind=OutputSpill"))
+        .collect();
+    assert_eq!(spill_lines.len(), 1, "{log}");
+    assert!(
+        spill_lines[0].contains(&format!(
+            "spill_path={path} spill_bytes={} spill_failure=-",
+            contents.len()
+        )),
+        "{}",
+        spill_lines[0]
+    );
+    let executed = log
+        .lines()
+        .find(|line| line.contains("shell.audit kind=Executed"))
+        .unwrap_or_else(|| panic!("an Executed line: {log}"));
+    assert!(
+        executed.ends_with("spill_path=- spill_bytes=- spill_failure=-"),
+        "{executed}"
+    );
+}
+
+#[tokio::test]
+async fn the_turn_spill_dir_is_removed_when_the_turn_tooling_drops() {
+    let harness = Harness::shell_harness(true);
+    let workspace = harness.workspace();
+    std::fs::write(workspace.join("big.txt"), "line\n".repeat(20_000))
+        .expect("the big fixture is writable");
+    std::fs::create_dir_all(harness.permissions.data_root())
+        .expect("the permission data root is creatable");
+    let tooling = harness.build().await.expect("tooling builds");
+    let turn_dir = prepared_turn_spill(&harness, tooling.turn_id);
+    assert!(turn_dir.is_dir(), "{}", turn_dir.display());
+    std::fs::write(turn_dir.join("marker.log"), b"x").expect("write into the turn dir");
+    let base = spill::spill_base(&canonical_data_root(&harness));
+    drop(tooling);
+    assert!(
+        !turn_dir.exists(),
+        "the turn dir is removed with the tooling"
+    );
+    assert!(base.is_dir());
+    assert!(
+        std::fs::read_dir(&base)
+            .expect("read the spill base")
+            .next()
+            .is_none(),
+        "the base is empty after the turn"
     );
 }

@@ -334,6 +334,7 @@ fn shell_hook_with(fixture: &ShellFixture, write_approval: WriteApproval) -> She
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
+        spill_dir: None,
     };
     ShellPolicyHook::from_config(&config)
 }
@@ -2040,6 +2041,7 @@ fn host_shell_hook() -> (ShellPolicyHook, tempfile::TempDir) {
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
         execution: rsia_core::tools::shell::ExecutionBackend::Host,
         policy_integrity: None,
+        spill_dir: None,
     };
     (ShellPolicyHook::from_config(&config), fixture.temp)
 }

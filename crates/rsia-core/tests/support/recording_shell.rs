@@ -2,7 +2,6 @@
 // The caller supplies the shared shell types and capture imports.
 
 /// An executor that records calls and returns one fixed capture.
-#[derive(Default)]
 pub struct RecordingExecutor {
     /// Every request, in call order.
     pub calls: Mutex<Vec<ExecRequest>>,
@@ -20,6 +19,16 @@ pub struct RecordingExecutor {
     pub timed_out: bool,
     /// The hosts the proxy refused.
     pub denied_hosts: Vec<String>,
+    /// Whether each stream reports a capture-side truncation.
+    pub capture_truncated: bool,
+    /// What the termination attempt observed.
+    pub group_kill: GroupKill,
+}
+
+impl Default for RecordingExecutor {
+    fn default() -> Self {
+        Self::new(b"", b"")
+    }
 }
 
 impl RecordingExecutor {
@@ -35,6 +44,8 @@ impl RecordingExecutor {
             denial_reason: None,
             timed_out: false,
             denied_hosts: Vec::new(),
+            capture_truncated: false,
+            group_kill: GroupKill::Ok,
         }
     }
 
@@ -52,11 +63,20 @@ impl CommandExecutor for RecordingExecutor {
         _cancel: CancelToken,
     ) -> SeamFuture<'_, Result<CommandCapture, ShellError>> {
         self.calls.lock().unwrap().push(request);
-        let stdout = captured(&self.stdout, self.stdout.len() as u64);
-        let stderr = captured(&self.stderr, self.stderr.len() as u64);
+        let stdout = captured(
+            &self.stdout,
+            self.stdout.len() as u64,
+            self.capture_truncated,
+        );
+        let stderr = captured(
+            &self.stderr,
+            self.stderr.len() as u64,
+            self.capture_truncated,
+        );
         let status = self.status;
         let denied = self.denied;
         let denial_reason = self.denial_reason;
+        let group_kill = self.group_kill;
         Box::pin(async move {
             Ok(CommandCapture {
                 status,
@@ -69,16 +89,17 @@ impl CommandExecutor for RecordingExecutor {
                 denied_hosts: self.denied_hosts.clone(),
                 backend: ExecutionBackend::Process,
                 started: true,
-                group_kill: GroupKill::Ok,
+                group_kill,
             })
         })
     }
 }
 
-fn captured(bytes: &[u8], total: u64) -> CapturedStream {
+fn captured(bytes: &[u8], total: u64, truncated: bool) -> CapturedStream {
     let mut capture = StreamCapture::new(usize::MAX);
     capture.push(bytes);
     let mut stream = capture.finish();
-    stream.total = total;
+    stream.total = total + if truncated { 4096 } else { 0 };
+    stream.truncated = truncated;
     stream
 }

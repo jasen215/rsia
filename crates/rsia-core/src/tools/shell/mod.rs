@@ -28,6 +28,7 @@ pub mod render;
 pub mod rules;
 pub mod safe_set;
 pub mod shell_path;
+pub mod spill;
 pub mod ssh_deny;
 pub mod tool;
 pub mod types;
@@ -35,7 +36,8 @@ pub mod unwrap;
 pub mod user;
 
 pub use audit::{
-    ApprovalDisclosure, NoopAudit, ShellAuditEvent, ShellAuditKind, ShellAuditSink, fingerprint,
+    ApprovalDisclosure, NoopAudit, ShellAuditEvent, ShellAuditKind, ShellAuditSink, SpillAudit,
+    SpillFailure, fingerprint,
 };
 pub use capture::{
     CapturedStream, MergedCapture, STDERR_HEADER, STDOUT_HEADER, StreamCapture, merge_captures,
@@ -81,6 +83,7 @@ pub use rules::{
 };
 pub use safe_set::{BoundedScope, SafeScope, exempts, exempts_bounded};
 pub use shell_path::{default_shell, is_supported_shell, shell_args};
+pub use spill::{SPILL_STATUS_PREFIX, SPILL_STATUS_SUFFIX, status_line};
 pub use tool::{
     ESCALATE_GUIDANCE, RiskSummary, SANDBOX_DENIAL_NOTICE, ShellOutcome, ShellToolConfig,
     execute_shell,
@@ -88,7 +91,7 @@ pub use tool::{
 pub use types::{
     Access, CommandPolicy, DEFAULT_MAX_COMMAND_BYTES, DEFAULT_TIMEOUT_MS, EnvModel,
     ExecutionBackend, Launch, MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES,
-    MAX_PARSE_SEGMENTS, MAX_PAYLOAD_DEPTH, MAX_WRAPPER_DEPTH, NetworkBoundary, Plan,
+    MAX_PARSE_SEGMENTS, MAX_PAYLOAD_DEPTH, MAX_WRAPPER_DEPTH, NetworkBoundary, OutputSpill, Plan,
     ProtectedTarget, RULESET_V1, RULESET_V2, RULESET_V3, RiskFinding, RiskLevel, RiskVerdict,
     SAFE_SINKS, SandboxCapabilities, SandboxPromise, ShellEscalation, ShellOrigin, ShellRequest,
     WriteApproval, default_env_passthrough,

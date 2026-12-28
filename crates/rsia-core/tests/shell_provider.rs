@@ -27,6 +27,7 @@ fn provider() -> (ShellToolProvider, tempfile::TempDir) {
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
+        spill_dir: None,
     });
     (provider, fixture.temp)
 }

@@ -58,6 +58,7 @@ fn config() -> (ShellToolConfig, tempfile::TempDir) {
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
+        spill_dir: None,
     };
     (config, fixture.temp)
 }
@@ -87,6 +88,7 @@ fn deny_is_returned_before_approval() {
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
+        spill_dir: None,
     };
     let precondition = ShellPreExecution::from_config(&config);
     let error = precondition
@@ -383,6 +385,7 @@ fn run_gate_with_policy(
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
+        spill_dir: None,
     };
     let hook = ShellPolicyHook::from_config(&config);
     let precondition = ShellPreExecution::from_config(&config);
@@ -471,6 +474,7 @@ fn run_gate_with_rule_layer(
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
+        spill_dir: None,
     };
     let hook = ShellPolicyHook::from_config(&config);
     let precondition = ShellPreExecution::from_config(&config);
@@ -753,6 +757,7 @@ fn run_gate_with_rule(
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
+        spill_dir: None,
     };
     let hook = ShellPolicyHook::from_config(&config);
     let precondition = ShellPreExecution::from_config(&config);
@@ -1007,6 +1012,7 @@ fn run_escalation_gate(
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
+        spill_dir: None,
     };
     apply_backend(&mut config.policy, mode);
     let execution = config.policy.execution;
@@ -1746,6 +1752,7 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
+        spill_dir: None,
     };
     config.policy.writable = writable;
     config.policy.workspace_bound = Some(Arc::new(posture.clone()));
@@ -1890,6 +1897,7 @@ async fn a_freeze_failure_refuses_before_execution() {
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
+        spill_dir: None,
     };
     config.policy.writable = writable;
     config.policy.workspace_bound = Some(Arc::new(posture));

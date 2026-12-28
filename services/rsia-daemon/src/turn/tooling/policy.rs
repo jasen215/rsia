@@ -433,6 +433,7 @@ mod tests {
             origin: rsia_core::tools::shell::ShellOrigin::Agent,
             execution: rsia_core::tools::shell::ExecutionBackend::Process,
             policy_integrity: None,
+            spill_dir: None,
         };
         let ssh_config = SshExecToolConfig {
             profiles: Arc::new(Default::default()),

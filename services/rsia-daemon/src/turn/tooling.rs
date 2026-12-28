@@ -283,6 +283,8 @@ pub struct TurnTooling {
     /// The turn's network approval seam; dropping it clears the proxy's.
     _network_approver: Option<NetworkApproverGuard>,
     _mcp_registration: Option<rsia_extension::Registration>,
+    /// Owns the turn's spill directory and removes it when the tooling drops.
+    _spill_dir: Option<super::spill_dir::SpillTurnDir>,
 }
 
 impl TurnTooling {
@@ -697,6 +699,9 @@ pub async fn build_turn_tooling(
     let git_fetch = git_fetch::build(&deps, &remotes, &cwd, &roots, context.session_id());
 
     let data_root = deps.permissions.data_root();
+    let spill_guard =
+        super::spill_dir::SpillTurnDir::prepare(data_root, context.turn_id(), Arc::clone(deps.log));
+    let shell_spill_dir = spill_guard.as_ref().map(|dir| dir.path().to_path_buf());
     let home = deps.permissions.home().unwrap_or(data_root);
     let selected_skill_roots = skill_roots::select_skill_read_roots(
         &build.frozen.skills,
@@ -745,6 +750,7 @@ pub async fn build_turn_tooling(
         execution,
         workspace_bound,
         policy_paths,
+        spill_dir: shell_spill_dir.clone(),
     })
     .await;
 
@@ -766,9 +772,11 @@ pub async fn build_turn_tooling(
     );
     // The deny set makes the data root, home credential directories, and the
     // platform system directories unreachable even when a rule names them.
+    let allowed_spill: &[PathBuf] = shell_spill_dir.as_slice();
     let deny = PathDenySet::from_environment(data_root, deps.permissions.home())
         .with_bound_workspace_roots(&roots)
-        .with_allowed_data_read_dirs(&selected_skill_roots.allowed_data_read_dirs);
+        .with_allowed_data_read_dirs(&selected_skill_roots.allowed_data_read_dirs)
+        .with_allowed_spill_dirs(allowed_spill);
     let path_guard = Arc::new(RootsGuard::with_deny_set(
         WorkspaceRoots::new(roots.clone()),
         deny,
@@ -849,6 +857,7 @@ pub async fn build_turn_tooling(
         _network_approver: shell.network_approver,
         _registration: registration,
         _mcp_registration: mcp_registration,
+        _spill_dir: spill_guard,
     })
 }
 

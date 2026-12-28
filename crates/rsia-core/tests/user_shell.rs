@@ -47,6 +47,7 @@ fn config(root: &TempDir, executor: Arc<dyn CommandExecutor>) -> ShellToolConfig
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
+        spill_dir: None,
     }
 }
 
@@ -420,6 +421,7 @@ async fn a_user_shell_policy_write_is_audited_but_not_blocked() {
         origin: ShellOrigin::UserShell,
         execution: ExecutionBackend::Host,
         policy_integrity: None,
+        spill_dir: None,
     };
     let outcome = execute_user_shell(
         &config,
@@ -463,6 +465,7 @@ async fn a_user_shell_audit_never_carries_the_posture_fields() {
         origin: rsia_core::tools::shell::ShellOrigin::UserShell,
         execution: ExecutionBackend::Host,
         policy_integrity: None,
+        spill_dir: None,
     };
     let outcome = execute_user_shell(
         &config,

@@ -10,6 +10,7 @@ use crate::context::turn_context::TurnContext;
 use crate::domain::WorkspaceRoot;
 use crate::permissions::{CREDENTIAL_PATHS, internal_workspace_id, is_internal_workspace_root};
 use crate::permissions::{ClassifiedPath, PathClass, is_protected_data_path};
+use crate::tools::shell::spill::{is_private_metadata, spill_base};
 
 use super::error::{PathEscapeCause, PolicyError};
 use super::hook::{Access, PathCheck};
@@ -68,6 +69,9 @@ pub struct PathDenySet {
     /// Canonical skill directories below `data_root` that are exempted for
     /// read-only access (`Access::Read`).
     allowed_data_read_dirs: Vec<PathBuf>,
+    /// Canonical per-turn spill directories below `<data_root>/tmp/spill`
+    /// that are exempted for read-only access (`Access::Read`).
+    allowed_spill_dirs: Vec<PathBuf>,
     /// Whether `with_bound_workspace_roots` has already explicitly bound this
     /// set to a turn's frozen workspace roots.
     bound: bool,
@@ -113,6 +117,7 @@ impl PathDenySet {
             data_root,
             internal_roots: Vec::new(),
             allowed_data_read_dirs: Vec::new(),
+            allowed_spill_dirs: Vec::new(),
             bound: false,
         }
     }
@@ -165,37 +170,72 @@ impl PathDenySet {
             return self;
         };
         for candidate in canonical_dirs {
-            if !candidate.is_absolute()
-                || candidate.parent().is_none()
-                || candidate
-                    .components()
-                    .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+            if let Some(resolved) = self.allowed_read_dir(candidate, data_root, |resolved, _| {
+                is_allowed_skill_dir(resolved, data_root)
+            }) && !self.allowed_data_read_dirs.contains(&resolved)
             {
-                continue;
-            }
-            let Ok(metadata) = fs::symlink_metadata(candidate) else {
-                continue;
-            };
-            if !metadata.file_type().is_dir() {
-                continue;
-            }
-            let Ok(resolved) = fs::canonicalize(candidate) else {
-                continue;
-            };
-            if resolved != *candidate {
-                continue;
-            }
-            if self.in_system(&resolved)
-                || self.denied_by_credentials_only(&resolved)
-                || !is_allowed_skill_dir(&resolved, data_root)
-            {
-                continue;
-            }
-            if !self.allowed_data_read_dirs.contains(&resolved) {
                 self.allowed_data_read_dirs.push(resolved);
             }
         }
         self
+    }
+
+    /// Allow read-only access (`Access::Read`) inside validated per-turn spill
+    /// directories below `<data_root>/tmp/spill` (spec 52.3 §3.4 item 2).
+    ///
+    /// Entries that are relative, contain `.` or `..`, are symlinks or not
+    /// real owner-only directories, whose parent is not the spill base, or
+    /// that sit under system, credential, or protected paths are ignored.
+    #[must_use]
+    pub fn with_allowed_spill_dirs(mut self, canonical_dirs: &[PathBuf]) -> Self {
+        let Some(data_root) = self.data_root.as_deref() else {
+            return self;
+        };
+        let base = spill_base(data_root);
+        for candidate in canonical_dirs {
+            if let Some(resolved) =
+                self.allowed_read_dir(candidate, data_root, |resolved, metadata| {
+                    resolved.parent() == Some(base.as_path()) && is_private_metadata(metadata)
+                })
+                && !self.allowed_spill_dirs.contains(&resolved)
+            {
+                self.allowed_spill_dirs.push(resolved);
+            }
+        }
+        self
+    }
+
+    /// Validates one read-exception candidate and returns its canonical path.
+    fn allowed_read_dir(
+        &self,
+        candidate: &Path,
+        data_root: &Path,
+        shape: impl FnOnce(&Path, &fs::Metadata) -> bool,
+    ) -> Option<PathBuf> {
+        if !candidate.is_absolute()
+            || candidate.parent().is_none()
+            || candidate
+                .components()
+                .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+        {
+            return None;
+        }
+        let metadata = fs::symlink_metadata(candidate).ok()?;
+        if !metadata.file_type().is_dir() {
+            return None;
+        }
+        let resolved = fs::canonicalize(candidate).ok()?;
+        if resolved != *candidate {
+            return None;
+        }
+        if self.in_system(&resolved)
+            || self.denied_by_credentials_only(&resolved)
+            || is_protected_data_path(&resolved, data_root)
+            || !shape(&resolved, &metadata)
+        {
+            return None;
+        }
+        Some(resolved)
     }
 
     /// Whether `canonical` is denied by the strict rule (spec 45.2).
@@ -210,9 +250,9 @@ impl PathDenySet {
     /// strict rule (spec 45.2).
     ///
     /// Precedence is fixed: system, credential, and protected-data paths deny
-    /// every access. Only `Access::Read` inside `allowed_data_read_dirs` bypasses
-    /// the data-root fallback deny; internal-root carve-outs and `Write`/`Both`
-    /// never widen into the skill read exemption.
+    /// every access. Only `Access::Read` inside `allowed_data_read_dirs` or
+    /// `allowed_spill_dirs` bypasses the data-root fallback deny; internal-root
+    /// carve-outs and `Write`/`Both` never widen into either read exemption.
     #[must_use]
     pub fn denies_for(&self, canonical: &Path, access: Access) -> bool {
         if self.in_system(canonical) || self.denied_by_credentials_only(canonical) {
@@ -228,10 +268,14 @@ impl PathDenySet {
             return true;
         }
         if access == Access::Read
-            && self
+            && (self
                 .allowed_data_read_dirs
                 .iter()
                 .any(|dir| canonical.starts_with(dir))
+                || self
+                    .allowed_spill_dirs
+                    .iter()
+                    .any(|dir| canonical.starts_with(dir)))
         {
             return false;
         }
@@ -1116,5 +1160,128 @@ mod tests {
         ] {
             assert!(deny.denies_for(&rejected, Access::Read));
         }
+    }
+
+    #[cfg(unix)]
+    fn private_dir(path: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::create_dir_all(path).expect("private dir");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("dir mode");
+    }
+
+    #[cfg(unix)]
+    fn named_spill_dir(data_root: &Path, name: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::tools::shell::spill::spill_base(data_root).join(name);
+        private_dir(&dir);
+        let file = dir.join("note.log");
+        fs::write(&file, b"spill-body\n").expect("spill file");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("file mode");
+        (dir, file)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_allowed_spill_dir_is_read_only_outside_the_data_root_deny() {
+        let (_dir, base) = canonical_tempdir();
+        let data_root = base.join("data");
+        fs::create_dir_all(&data_root).expect("data root");
+        let (turn_dir, file) = named_spill_dir(&data_root, "turn");
+        let deny = PathDenySet::from_environment(&data_root, None)
+            .with_allowed_spill_dirs(std::slice::from_ref(&turn_dir));
+
+        assert!(!deny.denies_for(&file, Access::Read));
+        assert!(deny.denies_for(&file, Access::Write));
+        assert!(deny.denies_for(&data_root.join("state").join("x"), Access::Read));
+        assert!(deny.denies(&file));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_spill_dirs_are_ignored() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_dir, base) = canonical_tempdir();
+        let data_root = base.join("data");
+        fs::create_dir_all(&data_root).expect("data root");
+        let spill_base = crate::tools::shell::spill::spill_base(&data_root);
+
+        let (valid_dir, valid_file) = named_spill_dir(&data_root, "valid");
+        let valid = PathDenySet::from_environment(&data_root, None)
+            .with_allowed_spill_dirs(&[valid_dir.clone(), valid_dir.clone()]);
+        assert!(!valid.denies_for(&valid_file, Access::Read));
+
+        let (open_dir, open_file) = named_spill_dir(&data_root, "open");
+        fs::set_permissions(&open_dir, fs::Permissions::from_mode(0o755)).expect("open mode");
+        let (target_dir, target_file) = named_spill_dir(&data_root, "real");
+        let link = spill_base.join("link");
+        std::os::unix::fs::symlink(&target_dir, &link).expect("spill symlink");
+        let plain = spill_base.join("plain");
+        fs::write(&plain, b"not a directory\n").expect("plain file");
+        let (nested_dir, nested_file) = {
+            let dir = spill_base.join("a").join("b");
+            private_dir(&dir);
+            let file = dir.join("note.log");
+            fs::write(&file, b"spill-body\n").expect("nested file");
+            (dir, file)
+        };
+        let (exec_dir, exec_file) = {
+            let dir = data_root.join("tmp").join("exec").join("turn");
+            private_dir(&dir);
+            let file = dir.join("note.log");
+            fs::write(&file, b"spill-body\n").expect("exec file");
+            (dir, file)
+        };
+        let (_relative_dir, relative_file) = named_spill_dir(&data_root, "relative");
+        let (dotdot_dir, dotdot_file) = named_spill_dir(&data_root, "turn2");
+        let relative = PathBuf::from("tmp/spill/relative");
+        let dotdot = dotdot_dir.join("..").join("turn2");
+
+        let cases = [
+            (open_dir, open_file),
+            (link, target_file),
+            (plain.clone(), plain),
+            (nested_dir, nested_file),
+            (exec_dir, exec_file),
+            (relative, relative_file),
+            (dotdot, dotdot_file),
+        ];
+        for (candidate, file) in cases {
+            let deny = PathDenySet::from_environment(&data_root, None)
+                .with_allowed_spill_dirs(std::slice::from_ref(&candidate));
+            assert!(
+                deny.denies_for(&file, Access::Read),
+                "{} must not be accepted",
+                candidate.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_spill_dir_does_not_open_other_access_or_change_internal_roots() {
+        let (_dir, base) = canonical_tempdir();
+        let data_root = base.join("data");
+        let skill = data_root.join("skills").join("a");
+        fs::create_dir_all(&skill).expect("skill");
+        fs::write(skill.join("SKILL.md"), b"# a\n").expect("skill md");
+        let (turn_dir, file) = named_spill_dir(&data_root, "turn");
+
+        let deny = PathDenySet::from_environment(&data_root, None)
+            .with_allowed_data_read_dirs(std::slice::from_ref(&skill))
+            .with_allowed_spill_dirs(std::slice::from_ref(&turn_dir));
+        assert!(!deny.denies_for(&file, Access::Read));
+        assert!(!deny.denies_for(&skill.join("SKILL.md"), Access::Read));
+        assert!(deny.denies_for(&file, Access::Write));
+        assert!(deny.denies_for(&skill.join("SKILL.md"), Access::Write));
+        assert!(deny.denies_for(&data_root.join("state").join("x"), Access::Read));
+
+        let spill_only = PathDenySet::from_environment(&data_root, None)
+            .with_allowed_spill_dirs(std::slice::from_ref(&skill));
+        assert!(spill_only.denies_for(&skill.join("SKILL.md"), Access::Read));
+
+        let skill_only = PathDenySet::from_environment(&data_root, None)
+            .with_allowed_data_read_dirs(std::slice::from_ref(&turn_dir));
+        assert!(skill_only.denies_for(&file, Access::Read));
     }
 }

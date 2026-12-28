@@ -1525,6 +1525,10 @@ impl TurnStartHandler {
                 };
                 run_turn(input, &ports).await
             };
+            // The turn's spill directory is owned by the tooling guard:
+            // dropping it here removes the turn's spill files before any
+            // follow-up decision starts another turn.
+            drop(tooling);
             match &outcome {
                 Ok(_) => {}
                 Err(rsia_runtime::TurnError::Precondition(reason)) => runtime.log.line_scrubbed(

@@ -177,6 +177,7 @@ fn config() -> (ShellToolConfig, tempfile::TempDir) {
         origin: ShellOrigin::Agent,
         execution: ExecutionBackend::Process,
         policy_integrity: None,
+        spill_dir: None,
     };
     (config, fixture.temp)
 }

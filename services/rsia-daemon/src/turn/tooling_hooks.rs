@@ -22,7 +22,7 @@ use rsia_core::tools::policy::{
 };
 use rsia_core::tools::shell::{
     CommandCapture, CommandExecutor, ExecRequest, SHELL_EXEC_ID, ShellAuditEvent, ShellAuditSink,
-    ShellError, ShellPreExecution,
+    ShellError, ShellPreExecution, SpillAudit,
 };
 use rsia_core::tools::ssh::{SSH_EXEC_ID, SshAuditSink, SshExecPreExecution};
 use rsia_core::turn::{Clock, Meter};
@@ -584,8 +584,14 @@ impl ShellAuditSink for DaemonSandboxAudit {
         let generation = event
             .generation
             .map_or_else(|| "-".to_owned(), |value| value.to_string());
+        let (spill_path, spill_bytes, spill_failure) = match &event.spill {
+            Some(SpillAudit::Saved(saved)) => (saved.path.as_str(), Some(saved.bytes), "-"),
+            Some(SpillAudit::Failed { kind }) => ("-", None, kind.as_str()),
+            None => ("-", None, "-"),
+        };
+        let spill_bytes = spill_bytes.map_or_else(|| "-".to_owned(), |bytes| bytes.to_string());
         self.log.line(&format!(
-            "shell.audit kind={:?} {} session={} origin={} backend={} isolation={} authorization={} roots_fingerprint={} generation={} approval={} started={} group_kill={} run_id={} level={} ruleset={} rule_ids={} fingerprint={}",
+            "shell.audit kind={:?} {} session={} origin={} backend={} isolation={} authorization={} roots_fingerprint={} generation={} approval={} started={} group_kill={} run_id={} level={} ruleset={} rule_ids={} fingerprint={} spill_path={} spill_bytes={} spill_failure={}",
             event.kind,
             turn_fields(self.turn_id, self.run_id),
             self.session_id,
@@ -602,7 +608,10 @@ impl ShellAuditSink for DaemonSandboxAudit {
             event.level.as_str(),
             event.ruleset,
             event.rule_ids.join(","),
-            event.fingerprint
+            event.fingerprint,
+            spill_path,
+            spill_bytes,
+            spill_failure
         ));
     }
 }
@@ -887,6 +896,75 @@ mod tests {
             )),
             "{}",
             lines[0]
+        );
+    }
+
+    #[test]
+    fn shell_audit_line_appends_the_spill_columns() {
+        use rsia_core::process::lifecycle::GroupKill;
+        use rsia_core::tools::shell::{
+            ApprovalDisclosure, ExecutionBackend, OutputSpill, RiskLevel, ShellAuditEvent,
+            ShellAuditKind, ShellAuditSink, ShellOrigin, SpillAudit, SpillFailure,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = std::sync::Arc::new(DaemonLog::open(dir.path()).unwrap());
+        let turn = TurnId::new();
+        let session = SessionId::new();
+        let audit = super::DaemonSandboxAudit {
+            log: std::sync::Arc::clone(&log),
+            turn_id: Some(turn),
+            session_id: session,
+            run_id: None,
+        };
+        let event = |spill| ShellAuditEvent {
+            kind: ShellAuditKind::OutputSpill,
+            origin: ShellOrigin::Agent,
+            backend: ExecutionBackend::Process,
+            isolation: "none".into(),
+            approval: ApprovalDisclosure::NotRequired,
+            started: true,
+            group_kill: GroupKill::Ok,
+            policy_writes: Vec::new(),
+            run_id: None,
+            authorization: None,
+            roots_fingerprint: None,
+            generation: None,
+            level: RiskLevel::Low,
+            ruleset: "rsia.shell.risk.v3".into(),
+            rule_ids: Vec::new(),
+            fingerprint: "fp".into(),
+            spill,
+        };
+        audit.record(event(Some(SpillAudit::Saved(OutputSpill {
+            path: "/tmp/p.log".into(),
+            bytes: 12,
+        }))));
+        audit.record(event(Some(SpillAudit::Failed {
+            kind: SpillFailure::Write,
+        })));
+        audit.record(event(None));
+        log.flush();
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        let lines: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("shell.audit kind=OutputSpill"))
+            .collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(
+            lines[0].ends_with("spill_path=/tmp/p.log spill_bytes=12 spill_failure=-"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].ends_with("spill_path=- spill_bytes=- spill_failure=write"),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            lines[2].ends_with("spill_path=- spill_bytes=- spill_failure=-"),
+            "{}",
+            lines[2]
         );
     }
 }

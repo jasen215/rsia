@@ -21,6 +21,7 @@ use rsia_core::context::turn_context::TurnContextStore;
 use rsia_core::sandbox::HostTools;
 use rsia_core::sandbox::{NoopAudit, PlatformFacts, SandboxPaths, SandboxService, detect_platform};
 use rsia_core::tools::policy::{ApprovalRouter, ApprovalSender, ChannelApprovalDelivery};
+use rsia_core::tools::shell::spill;
 use rsia_core::turn::{SystemClock, TurnMeter, UlidIdSource};
 use rsia_protocol::LogSource;
 use rsia_provider::ProviderBuilder;
@@ -314,6 +315,13 @@ pub async fn prepare_with_secrets(
         config.log_source_env.as_deref(),
         config.log_category_env.as_deref(),
     )?);
+    // Residual per-turn spill directories from a previous run must not
+    // outlive it. A cleanup failure warns and does not stop startup.
+    let spill_base = spill::spill_base(&config.paths.root);
+    match spill::clear_base(&spill_base) {
+        Ok(removed) => log.line(&format!("spill.cleanup removed={removed}")),
+        Err(error) => log.warn(&format!("spill.cleanup failed error={error}")),
+    }
     // Host children recorded by a previous run are identified by pid and
     // start time before any signal is sent. This runs before the sandbox
     // probe so orphan cleanup does not depend on a backend being available.
