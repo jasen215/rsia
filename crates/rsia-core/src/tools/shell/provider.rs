@@ -19,6 +19,17 @@ pub const SHELL_EXEC_NAME: &str = "shell_exec";
 /// Output body budget for the processed shell text.
 pub const SHELL_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
+const SHELL_EXEC_DESCRIPTION: &str = "Run a command in the workspace. Pass command to run a shell line through bash -c, or argv to execute literally without a shell; the fields are mutually exclusive. In command, pipes, redirects, &&, ;, globs, variable expansion, and keyword scripts work directly. In argv, ;, *, and $VAR are literal and never interpreted.\n\ncwd defaults to the session cwd; cd and export do not persist across calls. timeout_ms is milliseconds, default 120000: on expiry the process group gets SIGTERM, then SIGKILL after 2 seconds. Each stream captures 256 KiB; you see at most 64 KiB, with a truncation marker beyond it. Do not use head or tail to shorten output.\n\nNever assign startup or injection keys (BASH_ENV, LD_PRELOAD, IFS, GIT_SSH_COMMAND, GIT_CONFIG_*); such assignments are always rejected. PAGER=cat, GIT_PAGER=cat, and TERM=dumb are already fixed.\n\nIf the sandbox denies an operation, retry the exact command with escalate naming the narrowest wider root. escalate needs a bounded sandbox (files and network); files-only does not offer it. Prefer fs.* for reading, searching, and editing files.\n\nExamples: command: \"ls -la src | wc -l > count.txt\" or \"if test -f Cargo.toml; then cargo test; fi\"; argv: [\"grep\", \"a; rm -rf /\", \"$HOME\"] stays literal.";
+
+const SHELL_COMMAND_DESCRIPTION: &str = "A shell command line run with bash -c. Mutually exclusive with argv; pipes, redirects, &&, ;, globs, variable expansion, and keyword scripts are allowed. Inline assignments to startup or injection keys (BASH_ENV, LD_PRELOAD, IFS, GIT_SSH_COMMAND, GIT_CONFIG_*) are rejected.";
+
+const SHELL_ARGV_DESCRIPTION: &str = "Program and arguments executed literally without a shell. Mutually exclusive with command; ;, *, and $VAR are not interpreted.";
+
+const SHELL_CWD_DESCRIPTION: &str =
+    "Working directory; defaults to the session cwd. cd and export do not persist across calls.";
+
+const SHELL_TIMEOUT_DESCRIPTION: &str = "Deadline in milliseconds; defaults to 120000. On expiry the process group receives SIGTERM, then SIGKILL after 2 seconds. At most the tool budget.";
+
 /// Builds the `shell.exec` spec.
 #[must_use]
 pub fn shell_exec_spec() -> ToolSpec {
@@ -27,30 +38,26 @@ pub fn shell_exec_spec() -> ToolSpec {
         let mut spec = ToolSpec::new(
             ToolId::new(SHELL_EXEC_ID).expect("static shell.exec id"),
             SHELL_EXEC_NAME,
-            "Run a command inside the workspace. Pass argv to execute \
-             literally without a shell, or command for a policy-checked \
-             command line. The command runs inside the sandbox; when the \
-             sandbox denies an operation, resend the exact command with \
-             escalate naming the narrowest wider root.",
+            SHELL_EXEC_DESCRIPTION,
             serde_json::json!({
             "type": "object",
             "properties": {
                 "argv": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Program and arguments, executed without a shell. Mutually exclusive with command."
+                    "description": SHELL_ARGV_DESCRIPTION
                 },
                 "command": {
                     "type": "string",
-                    "description": "A command line. Mutually exclusive with argv; shell operators require policy permission."
+                    "description": SHELL_COMMAND_DESCRIPTION
                 },
                 "cwd": {
                     "type": "string",
-                    "description": "Working directory inside the workspace; defaults to the session cwd."
+                    "description": SHELL_CWD_DESCRIPTION
                 },
                 "timeout_ms": {
                     "type": "integer",
-                    "description": "Deadline in milliseconds, at most the tool budget."
+                    "description": SHELL_TIMEOUT_DESCRIPTION
                 },
                 "escalate": {
                     "type": "object",

@@ -7,10 +7,13 @@
 //! destructive findings and the hardline, path, `wrapper_unverified`,
 //! `permission`, and `not_allowed` rules block it.
 //!
-//! A bare interpreter is the one exception to the two-axis requirement
-//! (spec 274): when the file axis is enforced, an interpreter finding no
-//! longer prompts because of its identity. Network policy stays independent,
-//! and every non-interpreter finding keeps the two-axis rule.
+//! A bare interpreter and an operator or opaque script are the single-axis
+//! exceptions (spec 274, spec 52.2 §3.3 R12): when the file axis is enforced,
+//! a verdict led by `Operator` or `Interpreter` and free of destructive,
+//! exec-vehicle, package, unknown, hardline, path, or blocking findings is
+//! contained. A network-led verdict fails the `leading_kind` check; the
+//! predicate does not consult `caps.network` itself, so network policy stays
+//! independent.
 //!
 //! Permission changes and allowlist asks are explicit policy and metadata
 //! exceptions, not style findings. An unclassified [`RiskKind::Other`] payload
@@ -78,21 +81,31 @@ pub fn containable(verdict: &RiskVerdict, caps: &SandboxCapabilities) -> bool {
             .any(|finding| finding.kind == RiskKind::Destructive || blocking_rule(&finding.rule_id))
 }
 
-/// Whether the file boundary alone may contain this verdict (spec 274 §2.6).
+/// Whether the file boundary alone may contain this verdict (spec 274 §2.6,
+/// spec 52.2 §3.3 R12).
 ///
-/// Only an interpreter-led verdict qualifies: `leading_kind` already proves
-/// that no higher-priority network, destructive, operator, exec-vehicle, or
-/// package finding is present. Network egress is deliberately not part of the
-/// predicate; the existing proxy, allowlist, and network approval rules decide
-/// egress on their own.
+/// A verdict led by `Operator` or `Interpreter` qualifies: `leading_kind`
+/// already proves that no higher-priority network, destructive, exec-vehicle,
+/// package, or unknown finding is present. A `Network`-led verdict is thus
+/// excluded through `leading_kind`, while the predicate itself does not read
+/// `caps.network`; the existing proxy, allowlist, and network approval rules
+/// decide egress on their own.
 #[must_use]
-pub fn containable_interpreter(verdict: &RiskVerdict, caps: &SandboxCapabilities) -> bool {
+pub fn containable_single_axis(verdict: &RiskVerdict, caps: &SandboxCapabilities) -> bool {
     files_enforced(caps)
-        && leading_kind(verdict) == RiskKind::Interpreter
-        && !verdict
-            .findings
-            .iter()
-            .any(|finding| finding.kind == RiskKind::Destructive || blocking_rule(&finding.rule_id))
+        && matches!(
+            leading_kind(verdict),
+            RiskKind::Operator | RiskKind::Interpreter
+        )
+        && !verdict.findings.iter().any(|finding| {
+            matches!(
+                finding.kind,
+                RiskKind::Destructive
+                    | RiskKind::ExecVehicle
+                    | RiskKind::Package
+                    | RiskKind::Unknown
+            ) || blocking_rule(&finding.rule_id)
+        })
 }
 
 /// Whether the file write boundary is mechanically enforced.

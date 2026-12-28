@@ -233,8 +233,7 @@ fn a_plan_keeps_the_first_unwrapped_segment() {
 #[test]
 fn a_safe_sink_redirect_publishes_no_path() {
     let fixture = fixture();
-    let mut policy = fixture.policy.clone();
-    policy.allow_shell_operators = true;
+    let policy = fixture.policy.clone();
     let plan = rsia_core::tools::shell::evaluate(
         &rsia_core::tools::shell::ShellRequest {
             argv: None,

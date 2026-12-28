@@ -18,11 +18,11 @@ use crate::tools::policy::types::{
 use super::audit::fingerprint;
 use super::containment::leading_kind;
 use super::policy::{HOST_GIT_OVER_SSH_RULE, evaluate};
-use super::rules::{OPAQUE_RULE_ID, class_of};
+use super::rules::{OPAQUE_RULE_ID, OPAQUE_SCRIPT_RULE_ID, class_of};
 use super::safe_set;
 use super::tool::ShellToolConfig;
 use super::types::{
-    Access as ShellAccess, CommandPolicy, Plan, RULESET_V2, RiskLevel, RiskVerdict, SandboxPromise,
+    Access as ShellAccess, CommandPolicy, Plan, RULESET_V3, RiskLevel, RiskVerdict, SandboxPromise,
     ShellRequest,
 };
 
@@ -109,7 +109,7 @@ impl ShellPolicyHook {
             fingerprint: fingerprint(
                 &request,
                 &self.cwd,
-                RULESET_V2,
+                RULESET_V3,
                 &policy.writable_fingerprint(),
             ),
         });
@@ -229,11 +229,11 @@ pub fn approval_meta(plan: &Plan, policy: &CommandPolicy) -> ApprovalRequestMeta
         return ApprovalRequestMeta::none();
     }
     let kind = leading_kind(&plan.verdict);
+    if let Some(meta) = rule_row(plan, kind) {
+        return meta;
+    }
     if kind == RiskKind::ExecVehicle {
         return ApprovalRequestMeta::none();
-    }
-    if kind == RiskKind::Other && has_rule(plan, OPAQUE_RULE_ID) {
-        return ApprovalRequestMeta::rule_only();
     }
     if kind == RiskKind::Unknown {
         let Some(suggestion) = known_cli_suggestion(plan) else {
@@ -273,6 +273,22 @@ pub fn approval_meta(plan: &Plan, policy: &CommandPolicy) -> ApprovalRequestMeta
         // The gate decides whether a session grant is offered.
         session_rememberable: false,
     }
+}
+
+/// The rule-id exceptions that take precedence over the kind row (spec 52.2
+/// §3.3 R15).
+///
+/// The opaque script finding is never rememberable, never rule-resolvable, and
+/// offers no prefix suggestion. The legacy opaque wrapper finding keeps its
+/// rule-only row when it leads the verdict.
+fn rule_row(plan: &Plan, kind: RiskKind) -> Option<ApprovalRequestMeta> {
+    if has_rule(plan, OPAQUE_SCRIPT_RULE_ID) {
+        return Some(ApprovalRequestMeta::none());
+    }
+    if kind == RiskKind::Other && has_rule(plan, OPAQUE_RULE_ID) {
+        return Some(ApprovalRequestMeta::rule_only());
+    }
+    None
 }
 
 /// The known-CLI table suggestion for an unknown-class verdict.
@@ -329,6 +345,6 @@ pub fn approval_summary(
         verdict.level.as_str(),
         verdict.ruleset,
         verdict.rule_ids().join(","),
-        fingerprint(request, cwd, RULESET_V2, writable)
+        fingerprint(request, cwd, RULESET_V3, writable)
     )
 }

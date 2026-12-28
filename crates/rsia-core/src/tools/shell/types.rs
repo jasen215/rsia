@@ -23,6 +23,10 @@ pub const RULESET_V1: &str = "rsia.shell.risk.v1";
 /// The fixed rule set identifier for v2 (spec 138 §3.1).
 pub const RULESET_V2: &str = "rsia.shell.risk.v2";
 
+/// The fixed rule set identifier for v3 (spec 52.2): shell-launched commands,
+/// operator grading, opaque scripts, and the parse-independent hardline scan.
+pub const RULESET_V3: &str = "rsia.shell.risk.v3";
+
 /// The finding id containment appends when it lowers a `Confirm` verdict.
 pub(crate) const CONTAINED_RULE_ID: &str = "shell.risk.contained";
 
@@ -340,8 +344,8 @@ pub struct RiskVerdict {
     pub level: RiskLevel,
     /// Findings, sorted by rule id and deduplicated.
     pub findings: Vec<RiskFinding>,
-    /// Rule set identifier: [`RULESET_V2`] for new verdicts; a v1 record read
-    /// from disk keeps its own value.
+    /// Rule set identifier: [`RULESET_V3`] for new verdicts; an older record
+    /// read from disk keeps its own value.
     pub ruleset: String,
     /// The structured targets behind `shell.path.protected` findings (spec 278
     /// §4.2). Non-empty only when that finding fired; the approval prompt names
@@ -357,7 +361,7 @@ impl RiskVerdict {
         Self {
             level,
             findings: Vec::new(),
-            ruleset: RULESET_V2.to_owned(),
+            ruleset: RULESET_V3.to_owned(),
             protected_targets: Vec::new(),
         }
     }
@@ -393,6 +397,16 @@ impl RiskVerdict {
     ) -> Self {
         self.add(level, rule_id, reason);
         self
+    }
+
+    /// Adds every finding at its recorded level.
+    pub(crate) fn extend_findings(
+        &mut self,
+        findings: impl IntoIterator<Item = (RiskLevel, RiskFinding)>,
+    ) {
+        for (level, finding) in findings {
+            self.add_kind(level, finding.kind, finding.rule_id, finding.reason);
+        }
     }
 
     /// Builder form of [`RiskVerdict::add_kind`].
@@ -554,8 +568,6 @@ pub struct CommandPolicy {
     pub forbidden_commands: Vec<String>,
     /// Whether an allowlist miss is `Confirm` (true) or `Deny` (false).
     pub require_approval_for_unknown: bool,
-    /// Whether a shell operator may appear in `command`.
-    pub allow_shell_operators: bool,
     /// Whether elevation wrappers may proceed to approval.
     pub allow_elevation: bool,
     /// Which writes need approval.
@@ -620,7 +632,6 @@ impl CommandPolicy {
             allowed_commands: Vec::new(),
             forbidden_commands: Vec::new(),
             require_approval_for_unknown: true,
-            allow_shell_operators: false,
             allow_elevation: false,
             write_approval: WriteApproval::Bounded,
             capabilities: SandboxCapabilities::unavailable(),

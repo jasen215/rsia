@@ -1,10 +1,11 @@
 //! The shell execution seam and its sandbox-backed implementation
 //! (spec 130.1 §4.1, §4.3).
 //!
-//! A cron shell job resolves the global sandbox at execution time, runs
-//! `sh -c <command>` in the data root with a five-second SIGTERM grace, and
-//! reports a short failure code. There is no fallback: a gate refusal or a
-//! missing backend is `sandbox_unavailable`, never an unsandboxed run. The
+//! A cron shell job resolves the global sandbox at execution time, runs the
+//! command through the fixed non-interactive shell in the data root with a
+//! five-second SIGTERM grace, and reports a short failure code. There is no
+//! fallback: a gate refusal or a missing backend is `sandbox_unavailable`,
+//! never an unsandboxed run. The
 //! cron proxy carries no approver, so an `ask` policy denies rather than
 //! hanging an unattended tick.
 
@@ -22,7 +23,7 @@ use rsia_core::sandbox::{
     SandboxBackend, SandboxConfig, SandboxService, classify, gate,
 };
 use rsia_core::tools::shell::{
-    CommandExecutor, CommandPolicy, EnvModel, ExecRequest, ExecutionBackend, HostExecutor, Launch,
+    CommandExecutor, CommandPolicy, EnvModel, ExecRequest, ExecutionBackend, HostExecutor,
     SHELL_EXEC_ID as SHELL_TOOL_ID, SandboxCapabilities, ShellError, ShellOrigin, ShellRequest,
     evaluate,
 };
@@ -45,7 +46,7 @@ pub const SHELL_TERMINATE_GRACE_MS: u64 = 5_000;
 pub struct ShellRunRequest {
     /// The job whose command is running.
     pub job_id: CronJobId,
-    /// The command passed verbatim to `sh -c`.
+    /// The command passed verbatim to the fixed non-interactive shell.
     pub command: String,
     /// The per-job timeout.
     pub timeout_seconds: u32,
@@ -389,15 +390,14 @@ impl ShellExecutor for HostShellExecutor {
             policy.policy_paths =
                 rsia_core::tools::shell::PolicyPathSet::from_environment(&cwd, &home);
             let timeout_ms = u64::from(request.timeout_seconds).saturating_mul(1_000);
-            let command_text = request.command;
             let shell_request = ShellRequest {
                 argv: None,
-                command: Some(command_text.clone()),
+                command: Some(request.command),
                 cwd: None,
                 timeout_ms: Some(timeout_ms),
                 escalate: None,
             };
-            let mut plan = match evaluate(&shell_request, &policy, &cwd, None) {
+            let plan = match evaluate(&shell_request, &policy, &cwd, None) {
                 Ok(plan) => plan,
                 Err(ShellError::Blocked { .. } | ShellError::Forbidden { .. }) => {
                     return denied_outcome("cron_policy_denied");
@@ -409,13 +409,8 @@ impl ShellExecutor for HostShellExecutor {
             if !matches!(plan.verdict.level, rsia_core::tools::shell::RiskLevel::Safe) {
                 return denied_outcome("cron_policy_denied");
             }
-            // A cron payload is a shell string by contract, not argv-first.
-            // Classification runs over the parsed words; execution always
-            // goes through `sh -c` so quoting and expansion keep working.
-            plan.launch = Launch::Shell {
-                shell: PathBuf::from("/bin/sh"),
-                command: command_text,
-            };
+            // A cron payload is a shell string by contract, not argv-first:
+            // evaluate already maps `command` to the fixed shell launch.
             let executor = HostExecutor::new(
                 SHELL_TERMINATE_GRACE_MS,
                 self.host_processes.as_ref().map(Arc::clone),
@@ -495,8 +490,8 @@ fn denied_outcome(code: &str) -> ShellRunOutcome {
     }
 }
 
-/// The request every cron shell run builds: `sh -c`, the command verbatim,
-/// and the process-wide passthrough environment.
+/// The request every cron shell run builds: `/bin/sh -c`, the command
+/// verbatim, and the process-wide passthrough environment.
 #[must_use]
 pub fn shell_sandbox_request(command: &str, cwd: &Path) -> SandboxRequest {
     shell_sandbox_request_with_env(command, cwd, |key| std::env::var(key).ok())

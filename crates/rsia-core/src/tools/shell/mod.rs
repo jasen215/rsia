@@ -8,10 +8,12 @@ pub mod capture;
 mod cargo_args;
 pub mod containment;
 pub mod env;
+pub mod env_scan;
 pub mod error;
 pub mod exec;
 mod git_args;
 pub mod gitignore;
+pub mod hardline_scan;
 pub mod hook;
 pub mod host;
 pub mod parse;
@@ -23,6 +25,7 @@ pub mod precondition;
 pub mod provider;
 pub mod rules;
 pub mod safe_set;
+pub mod shell_path;
 pub mod ssh_deny;
 pub mod tool;
 pub mod types;
@@ -37,15 +40,17 @@ pub use capture::{
     sha256_hex,
 };
 pub use containment::{
-    bounded, containable, containable_interpreter, files_enforced, leading_kind,
+    bounded, containable, containable_single_axis, files_enforced, leading_kind,
 };
 pub use env::build_env;
+pub use env_scan::{ENV_ASSIGNMENT_RULE_ID, first_assignment, scan_assignments};
 pub use error::ShellError;
 pub use exec::{
     CommandCapture, CommandExecutor, DenialReason, ExecRequest, ExecutorAudit, SIGTERM_GRACE_MS,
     SandboxExecutor, SandboxRebinder, TokioExecutor, UnavailableRebinder, read_bounded,
 };
 pub use gitignore::gitignored;
+pub use hardline_scan::{scan_text, scan_words};
 pub use hook::{ShellPolicyHook, approval_meta, approval_summary};
 pub use host::HostExecutor;
 pub use parse::{
@@ -64,10 +69,11 @@ pub use provider::{
     SHELL_EXEC_ID, SHELL_EXEC_NAME, SHELL_MAX_OUTPUT_BYTES, ShellToolProvider, shell_exec_spec,
 };
 pub use rules::{
-    CommandClass, PathArg, class_of, classify_program, classify_program_at, classify_redirect,
-    hardline_script, path_args, payload_flag_risk, pipeline_findings,
+    CommandClass, OPAQUE_SCRIPT_RULE_ID, PathArg, class_of, classify_program, classify_program_at,
+    classify_redirect, hardline_script, path_args, payload_flag_risk, pipeline_findings,
 };
 pub use safe_set::{BoundedScope, SafeScope, exempts, exempts_bounded};
+pub use shell_path::{default_shell, is_supported_shell, shell_args};
 pub use tool::{
     ESCALATE_GUIDANCE, RiskSummary, SANDBOX_DENIAL_NOTICE, ShellOutcome, ShellToolConfig,
     execute_shell,
@@ -76,9 +82,9 @@ pub use types::{
     Access, CommandPolicy, DEFAULT_MAX_COMMAND_BYTES, DEFAULT_TIMEOUT_MS, EnvModel,
     ExecutionBackend, Launch, MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES,
     MAX_PARSE_SEGMENTS, MAX_PAYLOAD_DEPTH, MAX_WRAPPER_DEPTH, NetworkBoundary, Plan,
-    ProtectedTarget, RULESET_V1, RULESET_V2, RiskFinding, RiskLevel, RiskVerdict, SAFE_SINKS,
-    SandboxCapabilities, SandboxPromise, ShellEscalation, ShellOrigin, ShellRequest, WriteApproval,
-    default_env_passthrough,
+    ProtectedTarget, RULESET_V1, RULESET_V2, RULESET_V3, RiskFinding, RiskLevel, RiskVerdict,
+    SAFE_SINKS, SandboxCapabilities, SandboxPromise, ShellEscalation, ShellOrigin, ShellRequest,
+    WriteApproval, default_env_passthrough,
 };
 pub use unwrap::{
     ProcessUnwrapEnv, UnwrapEnv, Unwrapped, UnwrappedKind, unwrap_segment, unwrap_segment_in,

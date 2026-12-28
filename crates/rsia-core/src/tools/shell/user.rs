@@ -17,7 +17,7 @@ use super::policy::evaluate;
 use super::provider::SHELL_MAX_OUTPUT_BYTES;
 use super::tool::ShellToolConfig;
 use super::types::{
-    ExecutionBackend, MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES, RULESET_V2,
+    ExecutionBackend, MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES, RULESET_V3,
     ShellRequest,
 };
 use crate::process::lifecycle::GroupKill;
@@ -122,9 +122,9 @@ pub async fn execute_user_shell(
             roots_fingerprint: None,
             generation: None,
             level: super::types::RiskLevel::Deny,
-            ruleset: RULESET_V2.to_owned(),
+            ruleset: RULESET_V3.to_owned(),
             rule_ids: vec!["shell.policy.changed".to_owned()],
-            fingerprint: fingerprint(&request, &config.cwd, RULESET_V2, &writable),
+            fingerprint: fingerprint(&request, &config.cwd, RULESET_V3, &writable),
         });
     }
     let plan = match evaluate(&request, &policy, &config.cwd, None) {
@@ -146,7 +146,7 @@ pub async fn execute_user_shell(
                 level: verdict.level,
                 ruleset: verdict.ruleset.clone(),
                 rule_ids: verdict.rule_ids(),
-                fingerprint: fingerprint(&request, &config.cwd, RULESET_V2, &writable),
+                fingerprint: fingerprint(&request, &config.cwd, RULESET_V3, &writable),
             });
             let denial = verdict.findings.first().map_or_else(
                 || "command blocked".to_owned(),
@@ -186,7 +186,7 @@ pub async fn execute_user_shell(
         level: plan.verdict.level,
         ruleset: plan.verdict.ruleset.clone(),
         rule_ids: plan.verdict.rule_ids(),
-        fingerprint: fingerprint(&request, &config.cwd, RULESET_V2, &writable),
+        fingerprint: fingerprint(&request, &config.cwd, RULESET_V3, &writable),
     });
 
     let started = Instant::now();

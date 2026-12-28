@@ -10,9 +10,25 @@ use rsia_protocol::RootMode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rsia_core::domain::WorkspaceRoot;
+use rsia_core::config::{EffectiveCapabilities, PromptUpdate, ReasoningFormat};
+use rsia_core::context::budget::ContextBudget;
+use rsia_core::context::model_limits::{
+    CatalogStatus, ModelCalibration, ModelCalibrationCell, ModelLimits,
+};
+use rsia_core::context::prefix::PrefixTracker;
+use rsia_core::context::turn_context::{
+    ProviderConfigDigest, RuntimeFacts, TurnContext, TurnContextInput, build_turn_context,
+};
+use rsia_core::domain::{SessionBinding, WorkspaceRoot};
+use rsia_core::permissions::{
+    PermissionDecision, PermissionDefaults, PermissionEffect, PermissionFacts, PermissionMatcher,
+    PermissionRule, PermissionScope, PermissionSnapshot, RuleAuthor,
+    evaluate as evaluate_permission,
+};
 use rsia_core::process::lifecycle::GroupKill;
 use rsia_core::tools::output::default_policy;
+use rsia_core::tools::policy::{ApprovalContext, ApprovalNeed, ToolPolicyHook};
+use rsia_core::tools::shell::ShellPolicyHook;
 use rsia_core::tools::shell::{
     ApprovalDisclosure, CommandCapture, CommandExecutor, CommandPolicy, ExecRequest,
     ExecutionBackend, HostExecutor, Launch, PolicyFingerprint, PolicyIntegrity,
@@ -22,9 +38,14 @@ use rsia_core::tools::shell::{
 };
 use rsia_extension::tool::output::{RedactionMode, SourceKind};
 use rsia_extension::{
-    CallCtx, CancelToken, Limits, SeamFuture, ToolCall, ToolId, ToolProvider, ToolResult,
+    CallCtx, CancelToken, InstructionSnapshot, Limits, MemorySnapshot, SeamFuture, SkillSnapshot,
+    ToolCall, ToolId, ToolProvider, ToolResult,
 };
-use rsia_protocol::{SandboxMode, ToolCallId};
+use rsia_protocol::{
+    AgentId, ApprovalPolicy, BlobRef, Budget, PermissionRuleId, PresetId, PromptMode, PromptRole,
+    SandboxMode, SessionId, Timestamp, ToolCallId, TurnContextId, TurnId, WorkspaceId,
+    WorkspaceTrust,
+};
 use serde_json::Value;
 
 /// A shell audit sink that keeps every event for inspection.
@@ -388,7 +409,10 @@ fn a_safe_posix_shell_payload_executes_on_host_without_approval() {
     assert_eq!(command_plan.verdict.level, RiskLevel::Safe);
     assert_eq!(
         command_plan.launch,
-        Launch::Argv(vec!["sh".into(), "-lc".into(), "cat notes.txt".into()])
+        Launch::Shell {
+            shell: rsia_core::tools::shell::default_shell(),
+            command: "sh -lc 'cat notes.txt'".into(),
+        }
     );
 
     let provider = ShellToolProvider::new(cfg);
@@ -450,4 +474,314 @@ fn a_safe_posix_shell_payload_executes_on_host_without_approval() {
         assert!(event.started);
         assert_eq!(event.group_kill, GroupKill::Ok);
     }
+}
+
+fn test_turn_context() -> Arc<TurnContext> {
+    let blob = || {
+        BlobRef::parse("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+            .expect("the empty digest is a valid blob ref")
+    };
+    build_turn_context(TurnContextInput {
+        id: TurnContextId::new(),
+        session_id: SessionId::new(),
+        turn_id: TurnId::new(),
+        session: SessionBinding {
+            agent_id: AgentId::parse("agent-a").expect("a static agent id"),
+            workspace_id: WorkspaceId::parse("workspace-a").expect("a static workspace id"),
+            workspace_generation: 1,
+            preset_id: PresetId::new(),
+            preset_generation: 1,
+            preset_prompt_hash: blob(),
+            security_profile: None,
+        },
+        cwd: "/work".to_owned(),
+        provider: "test".to_owned(),
+        model: "scripted".to_owned(),
+        reasoning_effort: None,
+        model_limits: ModelLimits::from_config(128_000, 4_096),
+        effective_capabilities: EffectiveCapabilities::default(),
+        model_calibration: Arc::new(ModelCalibrationCell::detached(ModelCalibration::default())),
+        catalog_status: CatalogStatus::NotConfigured,
+        prefix_tracker: Arc::new(PrefixTracker::detached()),
+        prefix_route: "test|scripted".into(),
+        wire_format: ReasoningFormat::OpenRouter,
+        sandbox_mode: SandboxMode::WorkspaceWrite,
+        workspace_trust: WorkspaceTrust::Trusted,
+        local_operator: true,
+        sandbox_facts: None,
+        approval_policy: ApprovalPolicy::Ask,
+        permission_preset: "standard".to_owned(),
+        config_generation: 1,
+        prompt_update: PromptUpdate::InPlace,
+        prompt_mode: PromptMode::Composed,
+        prompt_role: PromptRole::Parent,
+        tools: Vec::new(),
+        provider_config_digest: ProviderConfigDigest {
+            compat: blob(),
+            reasoning: blob(),
+            timeouts: blob(),
+            retry: blob(),
+        },
+        instructions: Arc::new(InstructionSnapshot {
+            files: Vec::new(),
+            skipped: Vec::new(),
+        }),
+        skills: Arc::new(SkillSnapshot {
+            entries: Vec::new(),
+            skipped: Vec::new(),
+            include_global: false,
+        }),
+        memory: Arc::new(MemorySnapshot::default()),
+        user: None,
+        memory_scope: None,
+        group_backlog: Vec::new(),
+        group_paths: None,
+        group_scope: None,
+        runtime: RuntimeFacts {
+            date: "2026-11-04".to_owned(),
+            timezone: "UTC".to_owned(),
+            platform: "test".to_owned(),
+            version: "0.1.0".to_owned(),
+            roots: Vec::new(),
+        },
+        context_budget: ContextBudget::default(),
+        budget_limits: Budget::default(),
+        plan_mode: false,
+        route: None,
+        created_at: Timestamp::from_millis(0),
+    })
+    .expect("the test turn context builds")
+    .context
+}
+
+#[test]
+fn d01_a_host_operator_command_runs_through_bash() {
+    let temp = tempfile::tempdir().expect("a temp directory");
+    let root = workspace(&temp);
+    let audit = Arc::new(RecordingAudit::default());
+    let cfg = config(
+        &root,
+        ExecutionBackend::Host,
+        Arc::new(HostExecutor::new(5_000, None)),
+        Arc::clone(&audit) as Arc<dyn ShellAuditSink>,
+    );
+    let request = ShellRequest {
+        argv: None,
+        command: Some("echo a | tr a b".into()),
+        cwd: Some(root.path.to_string_lossy().into_owned()),
+        timeout_ms: None,
+        escalate: None,
+    };
+    let plan = evaluate(&request, &cfg.policy, &root.path, None).expect("the operator evaluates");
+    assert_eq!(plan.verdict.level, RiskLevel::Confirm);
+    let provider = ShellToolProvider::new(cfg);
+    let piped = call(
+        &provider,
+        serde_json::json!({
+            "command": "echo a | tr a b",
+            "cwd": root.path.to_string_lossy(),
+        }),
+    );
+    assert!(!piped.is_error, "{}", piped.output);
+    assert!(
+        body(&piped)["output"]
+            .as_str()
+            .expect("the piped output is a string")
+            .contains("b\n")
+    );
+
+    let redirect = call(
+        &provider,
+        serde_json::json!({
+            "command": "echo hi > out.txt",
+            "cwd": root.path.to_string_lossy(),
+        }),
+    );
+    assert!(!redirect.is_error, "{}", redirect.output);
+    assert_eq!(
+        std::fs::read_to_string(root.path.join("out.txt")).expect("the redirect wrote its file"),
+        "hi\n"
+    );
+    let executed = audit
+        .events()
+        .into_iter()
+        .filter(|event| event.kind == ShellAuditKind::Executed)
+        .count();
+    assert_eq!(executed, 2);
+}
+
+#[test]
+fn d02_the_host_environment_drops_bash_startup_keys() {
+    // The host environment filter reaches a real host child: the startup
+    // keys in the test process are absent, so `BASH_ENV` and `IFS` are at
+    // their bash defaults and no exported function exists.
+    let temp = tempfile::tempdir().expect("a temp directory");
+    let root = workspace(&temp);
+    let provider = ShellToolProvider::new(config(
+        &root,
+        ExecutionBackend::Host,
+        Arc::new(HostExecutor::new(5_000, None)),
+        Arc::new(RecordingAudit::default()),
+    ));
+    let bash_env = call(
+        &provider,
+        serde_json::json!({
+            "command": "printf '%s' \"${BASH_ENV:-empty}\"",
+            "cwd": root.path.to_string_lossy(),
+        }),
+    );
+    assert!(!bash_env.is_error, "{}", bash_env.output);
+    assert!(
+        body(&bash_env)["output"]
+            .as_str()
+            .expect("output is a string")
+            .contains("empty")
+    );
+    let ifs = call(
+        &provider,
+        serde_json::json!({
+            "command": "printf '%s' \"${IFS:-empty}\"",
+            "cwd": root.path.to_string_lossy(),
+        }),
+    );
+    assert!(!ifs.is_error, "{}", ifs.output);
+    assert!(
+        !body(&ifs)["output"]
+            .as_str()
+            .expect("output is a string")
+            .contains(':')
+    );
+    let func = call(
+        &provider,
+        serde_json::json!({
+            "command": "type rsia_hidden >/dev/null 2>&1 && printf present || printf absent",
+            "cwd": root.path.to_string_lossy(),
+        }),
+    );
+    assert!(!func.is_error, "{}", func.output);
+    assert!(
+        body(&func)["output"]
+            .as_str()
+            .expect("output is a string")
+            .contains("absent")
+    );
+}
+
+#[test]
+fn d03_inline_assignments_and_hardline_words_are_blocked_in_the_daemon_path() {
+    let temp = tempfile::tempdir().expect("a temp directory");
+    let root = workspace(&temp);
+    let audit = Arc::new(RecordingAudit::default());
+    let provider = ShellToolProvider::new(config(
+        &root,
+        ExecutionBackend::Host,
+        Arc::new(HostExecutor::new(5_000, None)),
+        Arc::clone(&audit) as Arc<dyn ShellAuditSink>,
+    ));
+    for (command, rule) in [
+        ("BASH_ENV=/tmp/x echo hi", "shell.hardline.env_assignment"),
+        ("then rm -rf /", "shell.hardline.root_remove"),
+    ] {
+        let result = call(
+            &provider,
+            serde_json::json!({"command": command, "cwd": root.path.to_string_lossy()}),
+        );
+        assert!(result.is_error, "{command}: {}", result.output);
+        let payload = body(&result);
+        assert_eq!(payload["error"]["code"], "command_blocked", "{command}");
+        let rules = payload["error"]["details"]["rule_ids"]
+            .as_array()
+            .expect("blocked verdict names rules");
+        assert!(
+            rules.iter().any(|id| id.as_str() == Some(rule)),
+            "{command}: {}",
+            result.output
+        );
+    }
+    let events = audit.events();
+    assert!(
+        events
+            .iter()
+            .all(|event| event.kind == ShellAuditKind::Blocked),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn d04_a_stored_command_prefix_rule_matches_single_segment_shell_launches() {
+    let temp = tempfile::tempdir().expect("a temp directory");
+    let root = workspace(&temp);
+    let cfg = config(
+        &root,
+        ExecutionBackend::Host,
+        Arc::new(HostExecutor::new(5_000, None)),
+        Arc::new(RecordingAudit::default()),
+    );
+    let hook = ShellPolicyHook::from_config(&cfg);
+    let context = test_turn_context();
+    let rule = PermissionRule {
+        id: PermissionRuleId::new(),
+        effect: PermissionEffect::Allow,
+        matcher: PermissionMatcher::CommandPrefix {
+            argv: vec!["echo".into(), "hi".into()],
+        },
+        scope: PermissionScope::Project,
+        created_at: Timestamp::from_millis(1),
+        created_by: RuleAuthor::User,
+        source_session: None,
+        expires_at: None,
+    };
+    let snapshot = PermissionSnapshot {
+        generation: 1,
+        project: vec![rule.clone()],
+        ..PermissionSnapshot::default()
+    };
+    let tool = ToolId::new("shell.exec").expect("a static tool id");
+
+    let single_call = ToolCall::new(
+        ToolCallId::new(),
+        tool.clone(),
+        serde_json::json!({"command": "echo hi", "cwd": root.path.to_string_lossy()}),
+    );
+    let single: ApprovalContext = hook.approval_context(&single_call, &context);
+    assert_eq!(
+        single.command,
+        Some(vec!["echo".to_owned(), "hi".to_owned()])
+    );
+    let single_facts = PermissionFacts {
+        tool_id: &tool,
+        approval_policy: ApprovalPolicy::Ask,
+        always_ask: false,
+        always_exempt: false,
+        hook: &single,
+        command: single.command.as_deref(),
+        paths: &[],
+        force_write: false,
+        risk_kinds: &[],
+        session_grants: &[],
+        workspace_roots: &[],
+        full_disk_read: false,
+    };
+    assert!(matches!(
+        evaluate_permission(&single_facts, &snapshot, PermissionDefaults::default()),
+        PermissionDecision::AllowRule(id) if id == rule.id
+    ));
+
+    let multi_call = ToolCall::new(
+        ToolCallId::new(),
+        tool.clone(),
+        serde_json::json!({"command": "echo hi; pwd", "cwd": root.path.to_string_lossy()}),
+    );
+    let multi = hook.approval_context(&multi_call, &context);
+    assert!(multi.command.is_none());
+    assert!(matches!(multi.need, ApprovalNeed::Required { .. }));
+    let multi_facts = PermissionFacts {
+        hook: &multi,
+        command: multi.command.as_deref(),
+        ..single_facts
+    };
+    assert!(!matches!(
+        evaluate_permission(&multi_facts, &snapshot, PermissionDefaults::default()),
+        PermissionDecision::AllowRule(_) | PermissionDecision::AllowSession(_)
+    ));
 }

@@ -28,7 +28,7 @@ use super::policy_paths::{PolicyIntegrity, PolicyIntegrityState};
 use super::provider::SHELL_MAX_OUTPUT_BYTES;
 use super::types::{
     CommandPolicy, ExecutionBackend, MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES,
-    RULESET_V2, RiskLevel, ShellOrigin, ShellRequest,
+    RULESET_V3, RiskLevel, ShellOrigin, ShellRequest,
 };
 
 /// Everything one `shell.exec` call needs.
@@ -168,9 +168,9 @@ pub fn execute_shell<'a>(
                 roots_fingerprint: roots_fingerprint.clone(),
                 generation,
                 level: RiskLevel::Deny,
-                ruleset: RULESET_V2.to_owned(),
+                ruleset: RULESET_V3.to_owned(),
                 rule_ids: vec!["shell.policy.changed".to_owned()],
-                fingerprint: fingerprint(&args, &config.cwd, RULESET_V2, &writable),
+                fingerprint: fingerprint(&args, &config.cwd, RULESET_V3, &writable),
             });
             return Ok(ShellError::PolicyChanged.into_tool_result(call_id));
         }
@@ -194,7 +194,7 @@ pub fn execute_shell<'a>(
                     level: verdict.level,
                     ruleset: verdict.ruleset.clone(),
                     rule_ids: verdict.rule_ids(),
-                    fingerprint: fingerprint(&args, &config.cwd, RULESET_V2, &writable),
+                    fingerprint: fingerprint(&args, &config.cwd, RULESET_V3, &writable),
                 });
                 return Ok(ShellError::Blocked { verdict }.into_tool_result(call_id));
             }
@@ -250,9 +250,9 @@ pub fn execute_shell<'a>(
                         roots_fingerprint: roots_fingerprint.clone(),
                         generation,
                         level: RiskLevel::Deny,
-                        ruleset: RULESET_V2.to_owned(),
+                        ruleset: RULESET_V3.to_owned(),
                         rule_ids: vec!["shell.protected.freeze".to_owned()],
-                        fingerprint: fingerprint(&args, &config.cwd, RULESET_V2, &writable),
+                        fingerprint: fingerprint(&args, &config.cwd, RULESET_V3, &writable),
                     });
                     return Ok(ShellError::SandboxUnavailable {
                         diagnosis: crate::sandbox::SandboxUnavailableDiagnosis {
@@ -290,7 +290,7 @@ pub fn execute_shell<'a>(
             level: plan.verdict.level,
             ruleset: plan.verdict.ruleset.clone(),
             rule_ids: plan.verdict.rule_ids(),
-            fingerprint: fingerprint(&args, &config.cwd, RULESET_V2, &writable),
+            fingerprint: fingerprint(&args, &config.cwd, RULESET_V3, &writable),
         });
         let risk = RiskSummary {
             level: plan.verdict.level.as_str().to_owned(),

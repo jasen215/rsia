@@ -12,7 +12,7 @@ use std::task::{Context, Poll, Waker};
 use rsia_core::domain::WorkspaceRoot;
 use rsia_core::permissions::{
     ExternalDefault, PathAccess, PermissionDefaults, PermissionEffect, PermissionMatcher,
-    PermissionRule, PermissionScope, PermissionSnapshot, RuleAuthor,
+    PermissionRule, PermissionScope, PermissionSnapshot, RuleAuthor, SessionGrant, SessionGrantKey,
 };
 use rsia_core::sandbox::SandboxBackend;
 use rsia_core::sandbox::writable::{EffectiveWritableRoots, PrivateTempRoot};
@@ -32,7 +32,7 @@ use rsia_extension::{
 };
 use rsia_protocol::{
     ApprovalAction, ApprovalPolicy, ErrorCode, PermissionRuleId, RootMode, SandboxMode, Timestamp,
-    ToolCallId,
+    ToolCallId, WorkspaceId,
 };
 use serde_json::json;
 use support::fs::FixedClock;
@@ -74,7 +74,7 @@ fn spec() -> ToolSpec {
 fn deny_is_returned_before_approval() {
     let audit = Arc::new(RecordingAudit::default());
     let fixture = fixture();
-    let mut config = ShellToolConfig {
+    let config = ShellToolConfig {
         policy: fixture.policy,
         cwd: fixture.rw,
         executor: Arc::new(RecordingExecutor::new(b"", b"")),
@@ -88,7 +88,6 @@ fn deny_is_returned_before_approval() {
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
     };
-    config.policy.allow_shell_operators = true;
     let precondition = ShellPreExecution::from_config(&config);
     let error = precondition
         .check(
@@ -313,7 +312,7 @@ fn the_approval_summary_carries_level_ruleset_and_rule_ids() {
         &config.policy.writable_fingerprint(),
     );
     assert!(summary.contains("level=confirm"));
-    assert!(summary.contains("rsia.shell.risk.v2"));
+    assert!(summary.contains("rsia.shell.risk.v3"));
     assert!(summary.contains("shell.risk.destructive"));
 }
 
@@ -621,10 +620,7 @@ fn a_workspace_read_has_no_outside_finding() {
 
 #[test]
 fn a_deny_still_never_prompts() {
-    let (mut config, _temp) = config();
-    // Without operators the command would stop at `shell.risk.shell_operator`;
-    // enabling them drives the redirect to the device-write Deny.
-    config.policy.allow_shell_operators = true;
+    let (config, _temp) = config();
     let request = ShellRequest {
         argv: None,
         command: Some("echo x > /dev/sda".into()),
@@ -706,9 +702,46 @@ struct RuleGateRun {
 /// An approver is registered and an allow answer is queued, so a prompt would
 /// be both deliverable and observable instead of failing as `no_approver`.
 fn run_gate_with_external_read_rule(outside: &Path, args: serde_json::Value) -> RuleGateRun {
+    run_gate_with_rule(
+        PermissionMatcher::Path {
+            path: outside.to_path_buf(),
+            access: PathAccess::Read,
+        },
+        Vec::new(),
+        args,
+        false,
+    )
+}
+
+fn run_gate_with_command_prefix_rule(
+    prefix: &[&str],
+    grants: Vec<SessionGrant>,
+    args: serde_json::Value,
+    host: bool,
+) -> RuleGateRun {
+    run_gate_with_rule(
+        PermissionMatcher::CommandPrefix {
+            argv: prefix.iter().map(|token| (*token).to_owned()).collect(),
+        },
+        grants,
+        args,
+        host,
+    )
+}
+
+fn run_gate_with_rule(
+    matcher: PermissionMatcher,
+    grants: Vec<SessionGrant>,
+    args: serde_json::Value,
+    host: bool,
+) -> RuleGateRun {
     let fixture = fixture();
+    let mut policy = fixture.policy.clone();
+    if host {
+        policy.capabilities = SandboxCapabilities::host();
+    }
     let config = ShellToolConfig {
-        policy: fixture.policy.clone(),
+        policy,
         cwd: fixture.rw.clone(),
         executor: Arc::new(RecordingExecutor::new(b"", b"")),
         audit: Arc::new(RecordingAudit::default()),
@@ -732,10 +765,7 @@ fn run_gate_with_external_read_rule(outside: &Path, args: serde_json::Value) -> 
     let rule = PermissionRule {
         id: PermissionRuleId::new(),
         effect: PermissionEffect::Allow,
-        matcher: PermissionMatcher::Path {
-            path: outside.to_path_buf(),
-            access: PathAccess::Read,
-        },
+        matcher,
         scope: PermissionScope::Project,
         created_at: Timestamp::from_millis(1),
         created_by: RuleAuthor::User,
@@ -747,7 +777,8 @@ fn run_gate_with_external_read_rule(outside: &Path, args: serde_json::Value) -> 
         project: vec![rule.clone()],
         ..PermissionSnapshot::default()
     };
-    let permissions = FixedPermissions::new(snapshot, PermissionDefaults::default());
+    let permissions =
+        FixedPermissions::new(snapshot, PermissionDefaults::default()).with_grants(grants);
     let dispatch = FakeDispatch::default();
     let observer = RecordingObserver::default();
     let clock = FixedClock;
@@ -759,6 +790,13 @@ fn run_gate_with_external_read_rule(outside: &Path, args: serde_json::Value) -> 
     let sender_port: Arc<dyn rsia_core::tools::policy::ApprovalSender> =
         Arc::clone(&sender) as Arc<dyn rsia_core::tools::policy::ApprovalSender>;
     let broker = Arc::new(ApprovalBroker::new(Arc::clone(&router), sender_port));
+    sender.wire(
+        Arc::downgrade(&broker),
+        rsia_core::tools::policy::Responder {
+            session_id: ctx.session_id(),
+            agent_id: ctx.agent_id(),
+        },
+    );
     let gate = ToolGate::with_parts(
         Arc::new(ApprovalCache::new()),
         broker,
@@ -2004,4 +2042,123 @@ fn a_host_git_ssh_remote_names_the_host_key_in_the_approval_summary() {
     let (sandbox, _sandbox_temp) = config();
     let (summary, _) = summary_of(&sandbox, "git push git@github.com:org/repo.git main");
     assert!(!summary.contains("host_git_over_ssh"), "{summary}");
+}
+
+#[test]
+fn a_host_operator_and_opaque_script_command_prompts_once() {
+    let (host, _temp) = host_shell_config();
+    for command in ["echo a | cat", "if true; then echo x; fi", "echo $(date)"] {
+        let (summary, meta) = summary_of(&host, command);
+        assert!(summary.contains("backend=host"), "{command}: {summary}");
+        assert_eq!(
+            (
+                meta.rememberable,
+                meta.rule_resolvable,
+                meta.session_rememberable
+            ),
+            (false, false, false),
+            "{command}"
+        );
+        assert!(meta.suggestions.is_empty(), "{command}");
+    }
+}
+
+#[test]
+fn a_command_prefix_rule_matches_a_single_segment_shell_launch_through_the_gate() {
+    for command in ["ls -la", "ls -la > out.txt"] {
+        let run = run_gate_with_command_prefix_rule(
+            &["ls", "-la"],
+            Vec::new(),
+            json!({"command": command}),
+            false,
+        );
+        assert!(
+            matches!(run.outcome, ToolGateOutcome::Executed(_)),
+            "{command}: {:?}",
+            run.outcome
+        );
+        assert_eq!(run.dispatch.calls(), 1, "{command}");
+        let allowed = run.observer.allowed_lines();
+        assert_eq!(allowed.len(), 1, "{command}: {allowed:?}");
+        assert_eq!(allowed[0].0, "rule", "{command}");
+        assert_eq!(allowed[0].2, vec![run.rule.id.to_string()], "{command}");
+        assert!(
+            run.sender.requests.lock().unwrap().is_empty(),
+            "{command}: the rule-decided call must not prompt"
+        );
+    }
+}
+
+#[test]
+fn a_multi_segment_command_publishes_no_projection_and_does_not_match_a_prefix_rule() {
+    let run = run_gate_with_command_prefix_rule(
+        &["ls", "-la"],
+        Vec::new(),
+        json!({"command": "ls -la | wc -l"}),
+        false,
+    );
+    assert!(
+        matches!(run.outcome, ToolGateOutcome::Executed(_)),
+        "{:?}",
+        run.outcome
+    );
+    let allowed = run.observer.allowed_lines();
+    assert!(
+        allowed.iter().all(|(reason, _, _)| reason != "rule"),
+        "{allowed:?}"
+    );
+}
+
+#[test]
+fn an_opaque_command_matches_neither_a_prefix_rule_nor_a_session_grant() {
+    let fixture = fixture();
+    let session = turn_context().session_id();
+    let grant = SessionGrant {
+        key: SessionGrantKey {
+            approval_root: session,
+            workspace: WorkspaceId::parse("workspace-a").expect("a workspace id"),
+            cwd: fixture.rw.clone(),
+            matcher: PermissionMatcher::CommandPrefix {
+                argv: vec!["if".to_owned(), "true".to_owned()],
+            },
+        },
+        rule_id: PermissionRuleId::new(),
+        created_at: Timestamp::from_millis(1),
+    };
+    let run = run_gate_with_command_prefix_rule(
+        &["if", "true"],
+        vec![grant],
+        json!({"command": "if true; then ls; fi"}),
+        true,
+    );
+    assert!(
+        matches!(run.outcome, ToolGateOutcome::Executed(_)),
+        "the one-shot approval lets the opaque command run: {:?}",
+        run.outcome
+    );
+    assert!(
+        !run.sender.requests.lock().unwrap().is_empty(),
+        "an opaque command must prompt"
+    );
+    let allowed = run.observer.allowed_lines();
+    assert!(
+        allowed
+            .iter()
+            .all(|(reason, _, _)| reason != "rule" && reason != "session_grant"),
+        "{allowed:?}"
+    );
+
+    let (mut config, _temp) = config();
+    config.policy.capabilities = SandboxCapabilities::host();
+    let hook = ShellPolicyHook::from_config(&config);
+    let context = hook.approval_context(
+        &call(json!({"command": "if true; then ls; fi"})),
+        &turn_context(),
+    );
+    assert!(context.command.is_none());
+    assert_eq!(
+        context.command_display.as_deref(),
+        Some("if true; then ls; fi")
+    );
+    assert!(matches!(context.need, ApprovalNeed::Required { .. }));
 }

@@ -6,7 +6,7 @@ mod support;
 use rsia_core::permissions::RiskKind;
 use rsia_core::tools::shell::{
     Plan, RiskLevel, RiskVerdict, SandboxCapabilities, ShellError, WriteApproval, containable,
-    containable_interpreter, evaluate,
+    containable_single_axis, evaluate,
 };
 use support::shell::request;
 
@@ -54,7 +54,7 @@ fn network_package_operator_and_wrappers_are_containable() {
 #[test]
 fn an_unclassified_payload_is_containable_under_proxy() {
     assert!(containable(
-        &verdict(RiskKind::Other, "shell.risk.payload_unparsed", &[]),
+        &verdict(RiskKind::Interpreter, "shell.risk.payload_unparsed", &[]),
         &SandboxCapabilities::files_only_proxy()
     ));
 }
@@ -72,44 +72,51 @@ fn network_open_and_files_off_are_not_containable() {
 }
 
 #[test]
-fn files_only_allow_contains_an_interpreter_only() {
+fn files_only_allow_contains_interpreter_and_operator_leads() {
     let caps = SandboxCapabilities::files_only_allow();
-    assert!(containable_interpreter(
-        &verdict(RiskKind::Interpreter, "shell.risk.interpreter", &[]),
-        &caps
-    ));
-    assert!(!containable_interpreter(
+    for (kind, rule_id) in [
+        (RiskKind::Interpreter, "shell.risk.interpreter"),
+        (RiskKind::Operator, "shell.risk.shell_operator"),
+    ] {
+        assert!(
+            containable_single_axis(&verdict(kind, rule_id, &[]), &caps),
+            "{kind:?}"
+        );
+    }
+    assert!(!containable_single_axis(
         &verdict(RiskKind::Unknown, "shell.risk.unknown", &[]),
         &caps
     ));
 }
 
 #[test]
-fn files_only_allow_keeps_non_interpreter_findings_confirm() {
+fn files_only_allow_keeps_non_single_axis_findings_confirm() {
     let caps = SandboxCapabilities::files_only_allow();
     for (kind, rule_id) in [
         (RiskKind::Unknown, "shell.risk.unknown"),
         (RiskKind::Package, "shell.risk.package"),
-        (RiskKind::Operator, "shell.risk.wrapper"),
         (RiskKind::ExecVehicle, "shell.risk.exec_vehicle"),
+        (RiskKind::Network, "shell.risk.read_only"),
     ] {
         let finding = verdict(kind, rule_id, &[]);
         assert!(!containable(&finding, &caps), "{kind:?}");
-        assert!(!containable_interpreter(&finding, &caps), "{kind:?}");
+        assert!(!containable_single_axis(&finding, &caps), "{kind:?}");
     }
 }
 
 #[test]
-fn an_interpreter_with_a_higher_priority_finding_is_not_contained() {
+fn a_blocking_finding_blocks_single_axis_containment() {
     let caps = SandboxCapabilities::files_only_allow();
     for (rule_id, kind) in [
         ("shell.risk.destructive", RiskKind::Destructive),
-        ("shell.risk.wrapper", RiskKind::Operator),
         ("shell.risk.package", RiskKind::Package),
         ("shell.risk.read_only", RiskKind::Network),
+        ("shell.risk.unknown", RiskKind::Unknown),
+        ("shell.hardline.root_remove", RiskKind::Other),
+        ("shell.path.outside_write", RiskKind::Other),
     ] {
         assert!(
-            !containable_interpreter(
+            !containable_single_axis(
                 &verdict(
                     RiskKind::Interpreter,
                     "shell.risk.interpreter",
@@ -120,6 +127,18 @@ fn an_interpreter_with_a_higher_priority_finding_is_not_contained() {
             "{kind:?}"
         );
     }
+    assert!(containable_single_axis(
+        &verdict(
+            RiskKind::Interpreter,
+            "shell.risk.interpreter",
+            &[(
+                "shell.risk.shell_operator",
+                RiskKind::Operator,
+                RiskLevel::Confirm
+            )]
+        ),
+        &caps
+    ));
 }
 
 #[test]
@@ -130,7 +149,7 @@ fn host_and_unavailable_never_contain_an_interpreter() {
         SandboxCapabilities::unavailable(),
         SandboxCapabilities::danger_full_access(),
     ] {
-        assert!(!containable_interpreter(&finding, &caps), "{caps:?}");
+        assert!(!containable_single_axis(&finding, &caps), "{caps:?}");
     }
 }
 

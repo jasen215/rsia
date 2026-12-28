@@ -136,8 +136,7 @@ fn bounded_writes_execute_directly_in_bounded_mode() {
 fn a_denied_request_never_reaches_the_executor() {
     let executor = Arc::new(RecordingExecutor::new(b"", b""));
     let audit = Arc::new(RecordingAudit::default());
-    let (mut config, _temp) = config(executor.clone(), audit.clone());
-    config.policy.allow_shell_operators = true;
+    let (config, _temp) = config(executor.clone(), audit.clone());
     let result = run(
         &config,
         &ShellRequest {
@@ -211,7 +210,7 @@ fn executed_events_carry_level_ruleset_and_rule_ids_without_the_command_text() {
     let events = audit.take();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, ShellAuditKind::Executed);
-    assert_eq!(events[0].ruleset, "rsia.shell.risk.v2");
+    assert_eq!(events[0].ruleset, "rsia.shell.risk.v3");
     assert_eq!(events[0].fingerprint.len(), 64);
     let rendered = serde_json::to_string(&events[0]).unwrap();
     assert!(!rendered.contains("secret-name.txt"));
@@ -291,7 +290,7 @@ fn the_fingerprint_binds_arguments_cwd_and_ruleset() {
     let base = fingerprint(
         &first,
         std::path::Path::new("/ws/a"),
-        "rsia.shell.risk.v2",
+        "rsia.shell.risk.v3",
         "writable-a",
     );
     assert_ne!(
@@ -299,6 +298,15 @@ fn the_fingerprint_binds_arguments_cwd_and_ruleset() {
         fingerprint(
             &first,
             std::path::Path::new("/ws/b"),
+            "rsia.shell.risk.v3",
+            "writable-a"
+        )
+    );
+    assert_ne!(
+        base,
+        fingerprint(
+            &first,
+            std::path::Path::new("/ws/a"),
             "rsia.shell.risk.v2",
             "writable-a"
         )
@@ -318,7 +326,7 @@ fn the_fingerprint_binds_arguments_cwd_and_ruleset() {
         fingerprint(
             &other,
             std::path::Path::new("/ws/a"),
-            "rsia.shell.risk.v2",
+            "rsia.shell.risk.v3",
             "writable-a"
         )
     );
@@ -327,7 +335,7 @@ fn the_fingerprint_binds_arguments_cwd_and_ruleset() {
         fingerprint(
             &first,
             std::path::Path::new("/ws/a"),
-            "rsia.shell.risk.v2",
+            "rsia.shell.risk.v3",
             "writable-b"
         )
     );

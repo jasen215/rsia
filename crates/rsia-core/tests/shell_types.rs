@@ -5,7 +5,8 @@ mod support;
 
 use rsia_core::permissions::RiskKind;
 use rsia_core::tools::shell::{
-    RULESET_V2, RiskFinding, RiskLevel, RiskVerdict, ShellError, ShellRequest, shell_exec_spec,
+    RULESET_V2, RULESET_V3, RiskFinding, RiskLevel, RiskVerdict, ShellError, ShellRequest,
+    shell_exec_spec,
 };
 use rsia_core::tools::{validate_tool_schema, validate_wire_name};
 use rsia_extension::Capability;
@@ -21,9 +22,10 @@ fn risk_levels_order_from_safe_to_deny() {
 }
 
 #[test]
-fn a_new_verdict_uses_the_v2_ruleset() {
+fn a_new_verdict_uses_the_v3_ruleset() {
     assert_eq!(RULESET_V2, "rsia.shell.risk.v2");
-    assert_eq!(RiskVerdict::new(RiskLevel::Safe).ruleset, RULESET_V2);
+    assert_eq!(RULESET_V3, "rsia.shell.risk.v3");
+    assert_eq!(RiskVerdict::new(RiskLevel::Safe).ruleset, RULESET_V3);
 }
 
 #[test]
@@ -35,6 +37,17 @@ fn a_v1_audit_record_still_deserializes() {
     }))
     .expect("v1 JSON reads");
     assert_eq!(record.ruleset, "rsia.shell.risk.v1");
+}
+
+#[test]
+fn a_v2_audit_record_still_deserializes() {
+    let record: RiskVerdict = serde_json::from_value(serde_json::json!({
+        "level": "confirm",
+        "findings": [],
+        "ruleset": "rsia.shell.risk.v2"
+    }))
+    .expect("v2 JSON reads");
+    assert_eq!(record.ruleset, RULESET_V2);
 }
 
 #[test]
@@ -58,7 +71,7 @@ fn a_verdict_sorts_and_deduplicates_its_findings() {
     verdict.add(RiskLevel::Low, "shell.risk.redirect", "write redirect");
     let verdict = verdict.finish();
     assert_eq!(verdict.level, RiskLevel::Confirm);
-    assert_eq!(verdict.ruleset, RULESET_V2);
+    assert_eq!(verdict.ruleset, RULESET_V3);
     assert_eq!(
         verdict.rule_ids(),
         vec![
@@ -140,7 +153,7 @@ fn blocked_errors_render_command_blocked_with_every_rule_id() {
     let value: serde_json::Value = serde_json::from_str(&result.output).unwrap();
     assert!(result.is_error);
     assert_eq!(value["error"]["code"], "command_blocked");
-    assert_eq!(value["error"]["details"]["ruleset"], "rsia.shell.risk.v2");
+    assert_eq!(value["error"]["details"]["ruleset"], "rsia.shell.risk.v3");
     assert_eq!(value["error"]["details"]["level"], "deny");
     assert_eq!(
         value["error"]["details"]["rule_ids"],
@@ -242,4 +255,104 @@ fn a_v1_shell_audit_event_still_deserializes_after_the_ruleset_bump() {
     assert_eq!(event.kind, ShellAuditKind::Executed);
     assert_eq!(event.ruleset, "rsia.shell.risk.v1");
     assert_eq!(event.level, RiskLevel::Confirm);
+}
+
+#[test]
+fn s01_the_top_level_description_states_the_command_contract() {
+    let description = shell_exec_spec().description;
+    for needle in [
+        "bash -c",
+        "argv",
+        "mutually exclusive",
+        "milliseconds",
+        "120000",
+        "SIGTERM",
+        "SIGKILL",
+        "2 seconds",
+        "process group",
+        "session cwd",
+        "cd",
+        "export",
+        "persist",
+        "256 KiB",
+        "64 KiB",
+        "truncation marker",
+        "pipes",
+        "redirects",
+        "&&",
+        "glob",
+        "variable expansion",
+        "keyword scripts",
+        "$VAR",
+        "never interpreted",
+        "escalate",
+        "bounded sandbox",
+        "files-only",
+        "fs.*",
+    ] {
+        assert!(
+            description.contains(needle),
+            "missing {needle}: {description}"
+        );
+    }
+}
+
+#[test]
+fn s02_property_descriptions_follow_the_command_contract() {
+    let spec = shell_exec_spec();
+    let properties = &spec.schema["properties"];
+    let command = properties["command"]["description"]
+        .as_str()
+        .expect("a command description");
+    assert!(!command.contains("shell operators require policy permission"));
+    assert!(command.contains("bash -c"), "{command}");
+    assert!(
+        command.contains("Mutually exclusive with argv"),
+        "{command}"
+    );
+    let argv = properties["argv"]["description"]
+        .as_str()
+        .expect("an argv description");
+    assert!(argv.contains("literally"), "{argv}");
+    assert!(argv.contains("without a shell"), "{argv}");
+    assert!(argv.contains("not interpreted"), "{argv}");
+    let cwd = properties["cwd"]["description"]
+        .as_str()
+        .expect("a cwd description");
+    assert!(
+        cwd.contains("session cwd") && cwd.contains("persist"),
+        "{cwd}"
+    );
+    let timeout = properties["timeout_ms"]["description"]
+        .as_str()
+        .expect("a timeout_ms description");
+    assert!(
+        timeout.contains("milliseconds") && timeout.contains("120000"),
+        "{timeout}"
+    );
+    assert!(
+        timeout.contains("SIGTERM") && timeout.contains("2 seconds"),
+        "{timeout}"
+    );
+}
+
+#[test]
+fn s03_the_description_warns_about_injection_keys_and_has_examples() {
+    let description = shell_exec_spec().description;
+    for key in [
+        "BASH_ENV",
+        "LD_PRELOAD",
+        "IFS",
+        "GIT_SSH_COMMAND",
+        "GIT_CONFIG_*",
+        "PAGER=cat",
+        "GIT_PAGER=cat",
+        "TERM=dumb",
+        "always rejected",
+    ] {
+        assert!(description.contains(key), "missing {key}: {description}");
+    }
+    assert!(description.contains("Examples:"), "{description}");
+    assert!(description.contains("command:"), "{description}");
+    assert!(description.contains("argv:"), "{description}");
 }
