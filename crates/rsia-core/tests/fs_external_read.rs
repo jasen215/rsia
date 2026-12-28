@@ -29,6 +29,7 @@ fn run_list(cfg: &FsToolConfig, call_id: ToolCallId, path: &str) -> ToolResult {
         path: Some(path.to_owned()),
         depth: None,
         include_hidden: None,
+        reason: None,
     };
     execute_fs_list(cfg, call_id, &args, &ctx(&limits, &cancel)).unwrap()
 }

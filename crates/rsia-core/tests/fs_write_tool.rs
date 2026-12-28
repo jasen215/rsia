@@ -54,6 +54,7 @@ fn write_args(path: &str, content: &str) -> FsWriteArgs {
         content: content.into(),
         create_only: None,
         force_write: None,
+        reason: None,
     }
 }
 

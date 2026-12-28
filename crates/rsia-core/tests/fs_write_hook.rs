@@ -28,6 +28,7 @@ fn write_args(path: &str, content: &str, force_write: Option<bool>) -> FsWriteAr
         content: content.into(),
         create_only: None,
         force_write,
+        reason: None,
     }
 }
 

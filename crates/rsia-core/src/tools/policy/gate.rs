@@ -38,7 +38,7 @@ use super::display::build_display;
 use super::error::{PolicyError, ToolFailure, ToolGateOutcome};
 use super::hook::{Access, Containment, ToolPolicyHook, check_capabilities};
 use super::paths::PathGuard;
-use super::summary::sanitize_summary;
+use super::summary::{sanitize_summary, with_fs_model_note};
 use super::types::{
     ApprovalContext, ApprovalDenyReason, ApprovalNeed, ApprovalReason, ApprovalRequestMeta,
     ApprovalSuggestion, EffectiveLimits, ToolInvocation, effective_limits,
@@ -719,7 +719,14 @@ impl ToolGate {
                         kind: rsia_protocol::ApprovalKind::Tool,
                         tool_id: Some(inv.spec.id.clone()),
                         tool_call_id: Some(inv.call.id),
-                        summary: sanitize_summary(&reason.summary, &inv.call.args),
+                        summary: sanitize_summary(
+                            &with_fs_model_note(
+                                inv.spec.id.as_str(),
+                                &reason.summary,
+                                &inv.call.args,
+                            ),
+                            &inv.call.args,
+                        ),
                         approval_timeout_ms: inv.policy.approval_timeout_ms,
                         turn_deadline,
                         notice: inv.notice,

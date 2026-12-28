@@ -270,6 +270,7 @@ fn write(config: &FsToolConfig, path: &str, content: &str) -> ToolResult {
         content: content.into(),
         create_only: None,
         force_write: None,
+        reason: None,
     };
     execute(config, &args)
 }
@@ -287,6 +288,7 @@ fn read(config: &FsToolConfig, path: &str) -> ToolResult {
         path: path.into(),
         start_line: None,
         end_line: None,
+        reason: None,
     };
     let limits = Limits::new(30_000, 64 * 1024);
     let cancel = CancelToken::new();

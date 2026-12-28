@@ -34,6 +34,8 @@ pub struct FsReadArgs {
     pub start_line: Option<u32>,
     /// Last line to read, 1-based and inclusive.
     pub end_line: Option<u32>,
+    /// One sentence for the approver; never used in any decision (spec 301.1 §3.1).
+    pub reason: Option<String>,
 }
 
 /// Arguments of `fs.list`.
@@ -46,6 +48,8 @@ pub struct FsListArgs {
     pub depth: Option<u8>,
     /// Whether hidden entries are listed; defaults to false.
     pub include_hidden: Option<bool>,
+    /// One sentence for the approver; never used in any decision (spec 301.1 §3.1).
+    pub reason: Option<String>,
 }
 
 /// Arguments of `fs.write`.
@@ -60,6 +64,8 @@ pub struct FsWriteArgs {
     pub create_only: Option<bool>,
     /// Skip the read-record gate; still requires approval.
     pub force_write: Option<bool>,
+    /// One sentence for the approver; never used in any decision (spec 301.1 §3.1).
+    pub reason: Option<String>,
 }
 
 /// Arguments of `fs.edit`.
@@ -74,6 +80,8 @@ pub struct FsEditArgs {
     pub new: String,
     /// Replace every non-overlapping match; defaults to false.
     pub replace_all: Option<bool>,
+    /// One sentence for the approver; never used in any decision (spec 301.1 §3.1).
+    pub reason: Option<String>,
 }
 
 /// What a write did to the target.

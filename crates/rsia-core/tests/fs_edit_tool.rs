@@ -52,6 +52,7 @@ fn edit_args(path: &str, old: &str, new: &str, replace_all: bool) -> FsEditArgs 
         old: old.into(),
         new: new.into(),
         replace_all: Some(replace_all),
+        reason: None,
     }
 }
 

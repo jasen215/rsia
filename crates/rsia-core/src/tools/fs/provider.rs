@@ -33,6 +33,10 @@ const FS_PATH_DESCRIPTION: &str = "Relative to the session cwd or absolute.";
 /// The `fs.list` `path` property description.
 const FS_LIST_PATH_DESCRIPTION: &str = "Relative to the session cwd or absolute; default \
 \".\".";
+/// The optional `reason` property description shared by all four `fs` tools.
+const FS_REASON_DESCRIPTION: &str = "One sentence for the approver only: shown on the \
+approval card, never used in any decision, at most 256 bytes, in the language of the current \
+user request.";
 
 /// Internal identifier of `fs.read`.
 pub const FS_READ_ID: &str = "fs.read";
@@ -126,6 +130,10 @@ fn fs_specs() -> &'static [ToolSpec; 4] {
                             "end_line": {
                                 "type": "integer",
                                 "description": "1-based last line, inclusive."
+                            },
+                            "reason": {
+                                "type": "string",
+                                "description": FS_REASON_DESCRIPTION
                             }
                         },
                         "required": ["path"],
@@ -157,6 +165,10 @@ fn fs_specs() -> &'static [ToolSpec; 4] {
                             "include_hidden": {
                                 "type": "boolean",
                                 "description": "Include dot names; default false."
+                            },
+                            "reason": {
+                                "type": "string",
+                                "description": FS_REASON_DESCRIPTION
                             }
                         },
                         "additionalProperties": false
@@ -193,6 +205,10 @@ fn fs_specs() -> &'static [ToolSpec; 4] {
                             "force_write": {
                                 "type": "boolean",
                                 "description": "Skip the read-record gate for an existing target; default false."
+                            },
+                            "reason": {
+                                "type": "string",
+                                "description": FS_REASON_DESCRIPTION
                             }
                         },
                         "required": ["path", "content"],
@@ -231,6 +247,10 @@ fn fs_specs() -> &'static [ToolSpec; 4] {
                             "replace_all": {
                                 "type": "boolean",
                                 "description": "Replace every non-overlapping match; default false."
+                            },
+                            "reason": {
+                                "type": "string",
+                                "description": FS_REASON_DESCRIPTION
                             }
                         },
                         "required": ["path", "old", "new"],
