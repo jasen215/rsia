@@ -409,6 +409,23 @@ impl EchoToolExecutor {
             turn_id,
         }
     }
+
+    /// The echo outcome over one call; `invoke` and `invoke_admitted` share it.
+    fn echo(
+        &self,
+        invocation: &rsia_core::tools::policy::ToolInvocation<'_>,
+    ) -> rsia_core::tools::policy::ToolGateOutcome {
+        let result = if self.deny {
+            ToolResult::new(
+                invocation.call.id,
+                "{\"error\":{\"code\":\"approval_denied\"}}".to_owned(),
+                true,
+            )
+        } else {
+            ToolResult::new(invocation.call.id, invocation.call.args.to_string(), false)
+        };
+        rsia_core::tools::policy::ToolGateOutcome::Executed(result)
+    }
 }
 
 impl TurnToolExecutor for EchoToolExecutor {
@@ -449,18 +466,16 @@ impl TurnToolExecutor for EchoToolExecutor {
         invocation: &'a rsia_core::tools::policy::ToolInvocation<'a>,
         _abort: &'a AbortCell,
     ) -> SeamFuture<'a, rsia_core::tools::policy::ToolGateOutcome> {
-        Box::pin(async move {
-            let result = if self.deny {
-                ToolResult::new(
-                    invocation.call.id,
-                    "{\"error\":{\"code\":\"approval_denied\"}}".to_owned(),
-                    true,
-                )
-            } else {
-                ToolResult::new(invocation.call.id, invocation.call.args.to_string(), false)
-            };
-            rsia_core::tools::policy::ToolGateOutcome::Executed(result)
-        })
+        Box::pin(async move { self.echo(invocation) })
+    }
+
+    fn invoke_admitted<'a>(
+        &'a self,
+        invocation: &'a rsia_core::tools::policy::ToolInvocation<'a>,
+        _pre: &'a rsia_core::tools::policy::PreApproval,
+        _abort: &'a AbortCell,
+    ) -> SeamFuture<'a, rsia_core::tools::policy::ToolGateOutcome> {
+        Box::pin(async move { self.echo(invocation) })
     }
 }
 

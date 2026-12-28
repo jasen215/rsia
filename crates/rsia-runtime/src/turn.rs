@@ -10,6 +10,8 @@
 //! a build failure, a provider error, a cancellation, and a success differ only
 //! in the [`Tail`] they hand it.
 
+use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -22,11 +24,13 @@ use crate::notify::{
 use crate::request;
 use crate::sink::TurnSink;
 use crate::{
-    AppendedEvent, CompactionOutcome, CompactionRequest, TurnCompaction, TurnError, TurnInput,
-    TurnPorts, TurnSessionStore, TurnToolExecutor,
+    AppendedEvent, CompactionOutcome, CompactionRequest, ToolAdmission, TurnCompaction, TurnError,
+    TurnInput, TurnPorts, TurnSessionStore, TurnToolExecutor,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use rsia_core::StorageError;
 use rsia_core::config::{ReasoningEffort, RetryPolicy};
 use rsia_core::context::ContextBuildError;
@@ -66,6 +70,13 @@ use rsia_protocol::{
     MessageId, MessageRole, MessageSource, PROVIDER_RETRY_KIND, ProviderRetryPayload, SessionEvent,
     SessionId, SessionMessage, Timestamp, ToolCallId, TurnEndReason, TurnId, TurnUsage,
 };
+
+/// The most admitted calls one concurrent segment runs at once (spec 44.4 §4).
+///
+/// A conservative start below the reference agents' 10 and 8: this version
+/// only admits read-only builtins, so the gain is overlapped IO, and a higher
+/// bound has not been measured.
+pub const DEFAULT_MAX_PARALLEL_TOOLS: usize = 4;
 
 /// The configured default for tool batches per turn (spec 44.3).
 ///
@@ -1514,6 +1525,7 @@ pub(crate) async fn run_turn(
                     tooling,
                     assistant_event.seq,
                     &calls,
+                    DEFAULT_MAX_PARALLEL_TOOLS,
                 )
                 .await
             } else {
@@ -2104,10 +2116,13 @@ fn write_tool_result(
 /// The assistant message is already durable. Every call gets one `tool.call`
 /// before it runs and one `role=Tool` message plus `tool.result` after it,
 /// including unknown tools, invalid arguments, gate refusals, and leftover
-/// calls. A maximal *consecutive* run of [`TurnToolExecutor::runs_concurrently`]
-/// calls is announced in call order, run together with `join_all`, and settled
-/// before the next (serial) call starts, so a side effect that precedes a
-/// delegation is durable before the child starts.
+/// calls. A maximal *consecutive* run of calls the tooling admits runs in a
+/// bounded rolling pool: each call is admitted, announced, and dispatched in
+/// model order as a slot frees, and its outcome is committed in model order
+/// once every earlier call settled (spec 44.4 §4.1-§4.3). A call the tooling
+/// refuses to admit is an exclusive barrier: the segment converges, then the
+/// call runs serially, so a side effect that precedes a delegation is durable
+/// before the child starts.
 async fn run_tool_batch(
     journal: &mut Journal<'_>,
     deps: &Host<'_>,
@@ -2115,13 +2130,15 @@ async fn run_tool_batch(
     tooling: &dyn TurnToolExecutor,
     assistant_seq: u64,
     calls: &[PendingCall],
+    max_parallel: usize,
 ) -> Result<(), BatchError> {
     let turn_id = tooling.turn_id();
+    let session_id = tooling.session_id();
     let mut batch = BatchWriter {
         journal,
         deps,
         tooling,
-        session_id: tooling.session_id(),
+        session_id,
         turn_id,
         assistant_seq,
     };
@@ -2137,11 +2154,84 @@ async fn run_tool_batch(
             )?;
             return Ok(());
         }
-        // Checkpoint c is the dispatch gate's own `charge_tool_call`: it re-reads
-        // both the turn and the Session limits before each dispatch and refuses
-        // without charging (spec 59.1 §4.3 rule 3, AC-8). Re-checking here would
-        // fold every direct child again for every call in the batch.
-        let pending = &calls[index];
+        // One concurrent segment starting at `index`. Admission, the
+        // `tool.call` notice, and the dispatch happen in one synchronous
+        // iteration per slot; the segment ends at the first barrier call, a
+        // stop signal, or the end of the batch, so a barrier is admitted
+        // exactly once and then runs on the serial path below.
+        let mut terminal: Option<bool> = None;
+        drive_concurrent_pool(
+            max_parallel,
+            || {
+                if deps.abort.cause().is_some() {
+                    return None;
+                }
+                let pending = calls.get(index)?;
+                let tool_id = tooling.resolve(&pending.name).ok()?;
+                let call = ToolCall::new(pending.id, tool_id, pending.args.clone());
+                if tooling.validate(&call).is_err() {
+                    return None;
+                }
+                let invocation =
+                    tool_invocation(tooling, context, deps, call.clone(), assistant_seq);
+                let ToolAdmission::Concurrent(pre) = tooling.admit(&invocation, deps.abort) else {
+                    return None;
+                };
+                announce_tool_call(
+                    deps,
+                    session_id,
+                    turn_id,
+                    assistant_seq,
+                    pending,
+                    call.tool_id.as_str(),
+                );
+                index += 1;
+                // The job runs the invocation admission froze the decision
+                // on, so execution never sees a later clock or anchor.
+                let job =
+                    async move { tooling.invoke_admitted(&invocation, &pre, deps.abort).await };
+                Some((call, job))
+            },
+            |call, outcome| {
+                // `Some(true)` is the budget stop, `Some(false)` a cancel. Once
+                // one lands, executed siblings keep their real result.
+                let cancelled =
+                    terminal.map_or_else(|| deps.abort.cause().is_some(), |budget| !budget);
+                if terminal.is_some() {
+                    let _ = batch.settle(&call, outcome, cancelled)?;
+                } else if !batch.settle(&call, outcome, cancelled)? {
+                    terminal = Some(true);
+                } else if cancelled {
+                    terminal = Some(false);
+                }
+                Ok(())
+            },
+            budget_refused,
+        )
+        .await?;
+        if let Some(budget) = terminal {
+            batch.placeholders(calls, index, budget)?;
+            if budget {
+                deps.abort.raise(AbortCause::BudgetExceeded);
+                deps.log_line(format!(
+                    "turn.budget_exceeded dimension=tool_calls turn={turn_id}"
+                ));
+            }
+            return Ok(());
+        }
+        // A stop that landed while the segment ran leaves the rest of the
+        // batch to the loop's abort check, which pairs every call left.
+        if deps.abort.cause().is_some() {
+            continue;
+        }
+        // The call at `index` is a barrier or a leftover, and the serial path
+        // pairs it. Checkpoint c is the dispatch gate's own `charge_tool_call`:
+        // it re-reads both the turn and the Session limits before each dispatch
+        // and refuses without charging (spec 59.1 §4.3 rule 3, AC-8). A segment
+        // that took the last call leaves nothing for the serial path.
+        let Some(pending) = calls.get(index) else {
+            break;
+        };
         let Ok(tool_id) = tooling.resolve(&pending.name) else {
             batch.announce(pending, &pending.name);
             tooling.audit_unresolved(&pending.name, "error");
@@ -2150,61 +2240,6 @@ async fn run_tool_batch(
             continue;
         };
         let call = ToolCall::new(pending.id, tool_id, pending.args.clone());
-        if tooling.runs_concurrently(&call.tool_id) && tooling.validate(&call).is_ok() {
-            // The first serial or invalid call ends the run.
-            let mut run = vec![call];
-            let mut cursor = index + 1;
-            while cursor < calls.len() {
-                let next = &calls[cursor];
-                let Ok(next_id) = tooling.resolve(&next.name) else {
-                    break;
-                };
-                let next_call = ToolCall::new(next.id, next_id, next.args.clone());
-                if !tooling.runs_concurrently(&next_call.tool_id)
-                    || tooling.validate(&next_call).is_err()
-                {
-                    break;
-                }
-                run.push(next_call);
-                cursor += 1;
-            }
-            // Announce in call order, then run the whole run together.
-            for (offset, run_call) in run.iter().enumerate() {
-                batch.announce(&calls[index + offset], run_call.tool_id.as_str());
-            }
-            let outcomes = futures_util::future::join_all(run.iter().map(|call| async move {
-                let invocation =
-                    tool_invocation(tooling, context, deps, call.clone(), assistant_seq);
-                tooling.invoke(&invocation, deps.abort).await
-            }))
-            .await;
-            index = cursor;
-            // `Some(true)` is the budget stop, `Some(false)` a cancel. Once one
-            // lands, executed siblings keep their real result.
-            let mut terminal: Option<bool> = None;
-            for (run_call, outcome) in run.into_iter().zip(outcomes) {
-                let cancelled =
-                    terminal.map_or_else(|| deps.abort.cause().is_some(), |budget| !budget);
-                if terminal.is_some() {
-                    let _ = batch.settle(&run_call, outcome, cancelled)?;
-                } else if !batch.settle(&run_call, outcome, cancelled)? {
-                    terminal = Some(true);
-                } else if cancelled {
-                    terminal = Some(false);
-                }
-            }
-            if let Some(budget) = terminal {
-                batch.placeholders(calls, index, budget)?;
-                if budget {
-                    deps.abort.raise(AbortCause::BudgetExceeded);
-                    deps.log_line(format!(
-                        "turn.budget_exceeded dimension=tool_calls turn={turn_id}"
-                    ));
-                }
-                return Ok(());
-            }
-            continue;
-        }
         batch.announce(pending, call.tool_id.as_str());
         if tooling.validate(&call).is_err() {
             let result = placeholder(call.id, "invalid_params", "invalid_params");
@@ -2230,6 +2265,61 @@ async fn run_tool_batch(
         if cancelled {
             batch.placeholders(calls, index, false)?;
             return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Drives one concurrent segment through a bounded rolling pool (spec 44.4
+/// §4.3).
+///
+/// `next` admits and dispatches the next call in model order, or returns
+/// `None` when the segment stops filling (a barrier call, a call that does
+/// not resolve or validate, a stop signal, or the end of the batch). `commit`
+/// receives every outcome in model order as soon as every earlier call
+/// settled, so the durable order never follows the completion order. `stops`
+/// inspects each completion out of order, so a budget refusal ends refills
+/// immediately (§4.4). At most `max_parallel` calls are in flight; a freed
+/// slot refills from `next`.
+async fn drive_concurrent_pool<K, T, Fut, N, C, S>(
+    max_parallel: usize,
+    mut next: N,
+    mut commit: C,
+    stops: S,
+) -> Result<(), BatchError>
+where
+    N: FnMut() -> Option<(K, Fut)>,
+    Fut: Future<Output = T>,
+    C: FnMut(K, T) -> Result<(), BatchError>,
+    S: Fn(&T) -> bool,
+{
+    let capacity = max_parallel.max(1);
+    let mut in_flight = FuturesUnordered::new();
+    let mut ready: BTreeMap<usize, (K, T)> = BTreeMap::new();
+    let mut admitted = 0usize;
+    let mut committed = 0usize;
+    let mut filling = true;
+    loop {
+        while filling && in_flight.len() < capacity {
+            match next() {
+                Some((key, future)) => {
+                    let slot = admitted;
+                    admitted += 1;
+                    in_flight.push(async move { (slot, key, future.await) });
+                }
+                None => filling = false,
+            }
+        }
+        let Some((slot, key, outcome)) = in_flight.next().await else {
+            break;
+        };
+        if stops(&outcome) {
+            filling = false;
+        }
+        ready.insert(slot, (key, outcome));
+        while let Some((key, outcome)) = ready.remove(&committed) {
+            commit(key, outcome)?;
+            committed += 1;
         }
     }
     Ok(())
@@ -2276,18 +2366,17 @@ impl BatchWriter<'_, '_, '_> {
         cancelled: bool,
     ) -> Result<bool, BatchError> {
         let word = audit_word(&outcome);
+        // The dispatch-budget charge and a pre-approval wall exhaustion both
+        // close the Turn `budget_exceeded`; `turn.end` cannot carry a
+        // dimension, so the placeholder names the frozen `tool_calls` reason.
+        if budget_refused(&outcome) {
+            self.tooling.audit_call(call, word);
+            self.write(leftover(call.id, true))?;
+            return Ok(false);
+        }
         let result = match outcome {
             ToolGateOutcome::Executed(result) => result,
             ToolGateOutcome::Aborted(_) => leftover(call.id, false),
-            // The dispatch-budget charge and a pre-approval wall exhaustion
-            // both close the Turn `budget_exceeded`; `turn.end` cannot carry a
-            // dimension, so the placeholder names the frozen `tool_calls`
-            // reason.
-            ToolGateOutcome::Failed(failure) if failure.code == ErrorCode::BudgetExceeded => {
-                self.tooling.audit_call(call, word);
-                self.write(leftover(call.id, true))?;
-                return Ok(false);
-            }
             // The approval wait was withdrawn by a cancel or estop, so the
             // call never executed; the model sees the cancellation shape.
             ToolGateOutcome::Failed(_) if cancelled => leftover(call.id, false),
@@ -2321,6 +2410,17 @@ impl BatchWriter<'_, '_, '_> {
         }
         Ok(())
     }
+}
+
+/// Whether one outcome is the dispatch-budget refusal that closes the Turn.
+///
+/// Both the pool's refill stop and [`BatchWriter::settle`] read this one
+/// predicate, so a refill can never run past a refusal the commit path closes.
+fn budget_refused(outcome: &ToolGateOutcome) -> bool {
+    matches!(
+        outcome,
+        ToolGateOutcome::Failed(failure) if failure.code == ErrorCode::BudgetExceeded
+    )
 }
 
 /// The audit word one gate outcome settles as.
@@ -3713,10 +3813,252 @@ fn close_turn(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+    use std::pin::Pin;
+    use std::rc::Rc;
+    use std::task::{Context, Poll, Waker};
+
     use rsia_extension::{CancelToken, DeltaSink};
     use rsia_protocol::{MessageId, Timestamp};
 
     use super::*;
+
+    /// One pooled job that completes when the test sends its value.
+    type TestJob = Pin<Box<dyn Future<Output = usize>>>;
+
+    /// The test's end of the scripted jobs: one sender per job it admits.
+    type JobSenders = Vec<Option<tokio::sync::oneshot::Sender<usize>>>;
+
+    /// Polls `future` once with a no-op waker, so a test can observe the pool
+    /// between two completions without spawning it.
+    fn poll_once<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
+        let mut cx = Context::from_waker(Waker::noop());
+        future.poll(&mut cx)
+    }
+
+    /// A controlled source of pooled jobs. Every `next` hands out the next
+    /// job's completion channel and counts the admission; the shared counter
+    /// stays readable while the pool owns the source.
+    struct JobScript {
+        receivers: VecDeque<tokio::sync::oneshot::Receiver<usize>>,
+        admitted: Rc<Cell<usize>>,
+    }
+
+    impl JobScript {
+        fn new(count: usize) -> (Self, JobSenders, Rc<Cell<usize>>) {
+            let mut senders = Vec::with_capacity(count);
+            let mut receivers = VecDeque::with_capacity(count);
+            for _ in 0..count {
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                senders.push(Some(sender));
+                receivers.push_back(receiver);
+            }
+            let admitted = Rc::new(Cell::new(0usize));
+            (
+                Self {
+                    receivers,
+                    admitted: Rc::clone(&admitted),
+                },
+                senders,
+                admitted,
+            )
+        }
+
+        fn next(&mut self) -> Option<(usize, TestJob)> {
+            let receiver = self.receivers.pop_front()?;
+            let slot = self.admitted.get();
+            self.admitted.set(slot + 1);
+            let job: TestJob =
+                Box::pin(async move { receiver.await.expect("the test sends the outcome") });
+            Some((slot, job))
+        }
+    }
+
+    /// Completes one pooled job out of order.
+    fn complete(senders: &mut JobSenders, index: usize, value: usize) {
+        senders[index]
+            .take()
+            .expect("each sender completes one job")
+            .send(value)
+            .expect("the pool still holds the receiver");
+    }
+
+    /// A source of jobs that complete on their first poll.
+    fn ready_jobs(count: usize) -> impl FnMut() -> Option<(usize, TestJob)> {
+        let mut next_slot = 0usize;
+        move || {
+            if next_slot >= count {
+                return None;
+            }
+            let slot = next_slot;
+            next_slot += 1;
+            let job: TestJob = Box::pin(async move { slot });
+            Some((slot, job))
+        }
+    }
+
+    #[tokio::test]
+    async fn two_calls_overlap_and_a_freed_slot_refills_in_model_order() {
+        let (mut script, mut senders, admitted) = JobScript::new(3);
+        let committed = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&committed);
+        let pool = drive_concurrent_pool(
+            2,
+            || script.next(),
+            move |slot, value| {
+                sink.borrow_mut().push((slot, value));
+                Ok(())
+            },
+            |_: &usize| false,
+        );
+        tokio::pin!(pool);
+
+        assert!(poll_once(pool.as_mut()).is_pending());
+        assert_eq!(admitted.get(), 2, "the third call waits for a slot");
+        assert!(committed.borrow().is_empty());
+
+        complete(&mut senders, 1, 11);
+        assert!(poll_once(pool.as_mut()).is_pending());
+        assert!(
+            committed.borrow().is_empty(),
+            "no commit before the prefix is ready"
+        );
+        assert_eq!(admitted.get(), 3, "the freed slot refills in model order");
+
+        complete(&mut senders, 0, 10);
+        assert!(poll_once(pool.as_mut()).is_pending());
+        assert_eq!(*committed.borrow(), vec![(0, 10), (1, 11)]);
+
+        complete(&mut senders, 2, 12);
+        assert!(matches!(poll_once(pool.as_mut()), Poll::Ready(Ok(()))));
+        assert_eq!(*committed.borrow(), vec![(0, 10), (1, 11), (2, 12)]);
+    }
+
+    #[tokio::test]
+    async fn a_limit_of_one_or_less_runs_every_call_in_model_order() {
+        for limit in [1usize, 0] {
+            let trace = Rc::new(RefCell::new(Vec::new()));
+            let mut next = ready_jobs(3);
+            let recorded = Rc::clone(&trace);
+            let pool = drive_concurrent_pool(
+                limit,
+                || {
+                    let (slot, job) = next()?;
+                    recorded.borrow_mut().push(format!("admit {slot}"));
+                    Some((slot, job))
+                },
+                {
+                    let recorded = Rc::clone(&trace);
+                    move |slot, value| {
+                        recorded.borrow_mut().push(format!("commit {slot}"));
+                        assert_eq!(slot, value);
+                        Ok(())
+                    }
+                },
+                |_: &usize| false,
+            );
+            assert!(matches!(pool.await, Ok(())));
+            assert_eq!(
+                *trace.borrow(),
+                [
+                    "admit 0", "commit 0", "admit 1", "commit 1", "admit 2", "commit 2"
+                ],
+                "a bound of {limit} still makes progress one call at a time"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn out_of_order_completion_commits_in_model_order() {
+        let (mut script, mut senders, admitted) = JobScript::new(3);
+        let committed = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&committed);
+        let pool = drive_concurrent_pool(
+            2,
+            || script.next(),
+            move |slot, value| {
+                sink.borrow_mut().push((slot, value));
+                Ok(())
+            },
+            |_: &usize| false,
+        );
+        tokio::pin!(pool);
+
+        assert!(poll_once(pool.as_mut()).is_pending());
+        complete(&mut senders, 1, 11);
+        assert!(poll_once(pool.as_mut()).is_pending());
+        complete(&mut senders, 2, 12);
+        assert!(poll_once(pool.as_mut()).is_pending());
+        assert_eq!(admitted.get(), 3);
+        assert!(
+            committed.borrow().is_empty(),
+            "the second and third completions wait for the first"
+        );
+
+        complete(&mut senders, 0, 10);
+        assert!(matches!(poll_once(pool.as_mut()), Poll::Ready(Ok(()))));
+        assert_eq!(*committed.borrow(), vec![(0, 10), (1, 11), (2, 12)]);
+    }
+
+    #[tokio::test]
+    async fn a_stop_predicate_ends_refill_and_drains_started_calls() {
+        let (mut script, mut senders, admitted) = JobScript::new(3);
+        let committed = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&committed);
+        let pool = drive_concurrent_pool(
+            2,
+            || script.next(),
+            move |slot, value| {
+                sink.borrow_mut().push((slot, value));
+                Ok(())
+            },
+            |value: &usize| *value == 99,
+        );
+        tokio::pin!(pool);
+
+        assert!(poll_once(pool.as_mut()).is_pending());
+        assert_eq!(admitted.get(), 2);
+        complete(&mut senders, 1, 99);
+        assert!(poll_once(pool.as_mut()).is_pending());
+        assert_eq!(
+            admitted.get(),
+            2,
+            "a budget refusal stops refilling even before the prefix commits"
+        );
+        assert!(committed.borrow().is_empty());
+
+        complete(&mut senders, 0, 10);
+        assert!(matches!(poll_once(pool.as_mut()), Poll::Ready(Ok(()))));
+        assert_eq!(*committed.borrow(), vec![(0, 10), (1, 99)]);
+    }
+
+    #[tokio::test]
+    async fn a_segment_that_stops_filling_drains_in_model_order() {
+        let (mut script, mut senders, admitted) = JobScript::new(2);
+        let committed = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&committed);
+        let pool = drive_concurrent_pool(
+            4,
+            || script.next(),
+            move |slot, value| {
+                sink.borrow_mut().push((slot, value));
+                Ok(())
+            },
+            |_: &usize| false,
+        );
+        tokio::pin!(pool);
+
+        assert!(poll_once(pool.as_mut()).is_pending());
+        assert_eq!(admitted.get(), 2, "the exhausted source stops filling");
+        complete(&mut senders, 1, 11);
+        assert!(poll_once(pool.as_mut()).is_pending());
+        assert!(committed.borrow().is_empty());
+
+        complete(&mut senders, 0, 10);
+        assert!(matches!(poll_once(pool.as_mut()), Poll::Ready(Ok(()))));
+        assert_eq!(*committed.borrow(), vec![(0, 10), (1, 11)]);
+    }
 
     #[test]
     fn an_abort_cause_is_projected_only_where_the_write_side_allows_it() {

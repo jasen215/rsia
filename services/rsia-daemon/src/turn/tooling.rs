@@ -13,15 +13,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rsia_core::config::{DeploymentConfig, SecurityProfile};
+use rsia_core::context::skill_tool::SKILL_MANAGE_ID;
 use rsia_core::domain::{ResolvedWorkspace, SessionBinding, WorkspaceRoot};
 use rsia_core::permissions::OneShotRoot;
 use rsia_core::sandbox::SandboxService;
-use rsia_core::tools::fs::WriteLocks;
+use rsia_core::tools::fs::{FS_LIST_ID, FS_READ_ID, WriteLocks};
+use rsia_core::tools::goal::GOAL_READ_ID;
 use rsia_core::tools::policy::ApprovalDenyReason;
+use rsia_core::tools::policy::ApprovalRequirement;
 use rsia_core::tools::policy::GroupToolScope;
 use rsia_core::tools::policy::{
-    DEFAULT_APPROVAL_TIMEOUT_MS, GateDeps, PathDenySet, RootsGuard, ToolGate, ToolGateOutcome,
-    ToolInvocation, ToolPolicy, WorkspaceRoots,
+    DEFAULT_APPROVAL_TIMEOUT_MS, GateDeps, PathDenySet, PreApproval, RootsGuard, ToolGate,
+    ToolGateOutcome, ToolInvocation, ToolPolicy, WorkspaceRoots,
 };
 use rsia_core::tools::shell::{ExecutionBackend, PolicyPathSet, WorkspaceBoundExecution};
 use rsia_core::tools::task::TASK_DELEGATE_ID;
@@ -38,7 +41,7 @@ use rsia_extension::{
 use rsia_protocol::{
     AgentId, BlobRef, ConversationKey, ErrorCode, ErrorObject, SessionId, TurnId, WorkspaceId,
 };
-use rsia_runtime::TurnToolExecutor;
+use rsia_runtime::{ToolAdmission, TurnToolExecutor};
 use rsia_storage::SqliteIndex;
 use thiserror::Error;
 
@@ -73,6 +76,27 @@ use crate::workspace_lease::WorkspaceLeases;
 
 /// The approval timeout a client-origin turn freezes.
 pub(crate) const APPROVAL_TIMEOUT_MS: u64 = DEFAULT_APPROVAL_TIMEOUT_MS;
+
+/// The builtin tools a concurrent segment may run together (spec 44.4 §4.2).
+///
+/// `skill.manage` has only `read` and `list` today; a v2 write action must be
+/// admitted per action instead of by tool id. External and MCP tools stay
+/// exclusive barriers, as do `tool.search`, `tool.describe` and
+/// `session.search`.
+const CONCURRENT_TOOL_IDS: [&str; 7] = [
+    FS_READ_ID,
+    FS_LIST_ID,
+    SKILL_MANAGE_ID,
+    GOAL_READ_ID,
+    "cron.list",
+    "cron.get",
+    TASK_DELEGATE_ID,
+];
+
+/// Whether one tool id may share a concurrent segment.
+fn is_concurrent_safe(tool_id: &str) -> bool {
+    CONCURRENT_TOOL_IDS.contains(&tool_id)
+}
 
 /// The posture one turn starts with, or `None` when any condition fails.
 /// The shell builder must also require actual Process containment.
@@ -395,51 +419,121 @@ impl TurnTooling {
         abort: &'a AbortCell,
     ) -> SeamFuture<'a, ToolGateOutcome> {
         Box::pin(async move {
-            let budget = TurnDispatchBudget {
-                meter: Arc::clone(&self.meter),
-                turn_id: self.turn_id,
-                limits: self.budget_limits,
-                session_budget: self
-                    .session_budget
-                    .as_ref()
-                    .map(|(limits, meter)| (self.session_id, limits, meter.as_ref())),
-            };
-            let clock = DaemonPolicyClock {
-                clock: Arc::clone(&self.clock),
-            };
-            let deps = GateDeps {
-                hook: self.hook.as_ref(),
-                paths: self.path_guard.as_ref(),
-                preconditions: self.preconditions.as_ref(),
-                dispatch: self.dispatch.as_ref(),
-                clock: &clock,
-                observer: self.observer.as_ref(),
-                dispatch_budget: Some(&budget),
-                permissions: Some(self.permissions.as_ref()),
-                workspace_roots: &self.roots,
-                add_dirs: &self.add_dirs,
-                full_disk_read: self.full_disk_read,
-            };
+            let budget = self.dispatch_budget();
+            let clock = self.policy_clock();
+            let deps = self.gate_deps(&budget, &clock);
             let outcome = self.gate.invoke(invocation, &deps, abort).await;
-            if let ToolGateOutcome::Failed(failure) = &outcome {
-                let no_approver = failure
-                    .details
-                    .get("reason")
-                    .and_then(|value| value.as_str())
-                    == Some(ApprovalDenyReason::NoApprover.as_str());
-                if failure.code == ErrorCode::ApprovalDenied && no_approver {
-                    self.log.warn(&format!(
-                        "approval.no_approver session={} tool={} reason=no_approver hint=declare_the_approval_capability_on_the_attached_connection",
-                        self.session_id,
-                        invocation.spec.id.as_str()
-                    ));
-                    if let Some(sink) = &self.approval_denied {
-                        sink.denied(self.session_id);
-                    }
-                }
-            }
+            self.note_outcome(invocation, &outcome);
             outcome
         })
+    }
+
+    /// Admits one call in model order (spec 44.4 §4.1).
+    ///
+    /// Only a whitelisted builtin whose pre-approval says `NotRequired` takes
+    /// a pool slot. Every other call is a barrier: one outside the whitelist
+    /// is refused before any evaluation, and a whitelisted call that needs
+    /// approval or a refusal is handed to the serial path, which evaluates
+    /// it once more. Admission builds the same `GateDeps` execution does, so
+    /// the frozen decision describes the same facts.
+    pub fn admit(&self, invocation: &ToolInvocation<'_>, abort: &AbortCell) -> ToolAdmission {
+        if !is_concurrent_safe(invocation.spec.id.as_str()) {
+            return ToolAdmission::Barrier;
+        }
+        let budget = self.dispatch_budget();
+        let clock = self.policy_clock();
+        let deps = self.gate_deps(&budget, &clock);
+        match self.gate.pre_approval(invocation, &deps, abort) {
+            Ok(pre) if matches!(pre.requirement, ApprovalRequirement::NotRequired { .. }) => {
+                ToolAdmission::Concurrent(pre)
+            }
+            Ok(_) | Err(_) => ToolAdmission::Barrier,
+        }
+    }
+
+    /// Runs one admitted call through the gate with its frozen pre-approval.
+    ///
+    /// The admission already evaluated `pre_approval`, so the continuation
+    /// reuses it and never evaluates the call twice (spec 44.4 §4.1).
+    pub fn invoke_admitted<'a>(
+        &'a self,
+        invocation: &'a ToolInvocation<'a>,
+        pre: &'a PreApproval,
+        abort: &'a AbortCell,
+    ) -> SeamFuture<'a, ToolGateOutcome> {
+        Box::pin(async move {
+            let budget = self.dispatch_budget();
+            let clock = self.policy_clock();
+            let deps = self.gate_deps(&budget, &clock);
+            let outcome = self
+                .gate
+                .invoke_admitted(invocation, pre, &deps, abort)
+                .await;
+            self.note_outcome(invocation, &outcome);
+            outcome
+        })
+    }
+
+    /// The dispatch-budget facts one call charges (spec 59.1).
+    fn dispatch_budget(&self) -> TurnDispatchBudget<'_> {
+        TurnDispatchBudget {
+            meter: Arc::clone(&self.meter),
+            turn_id: self.turn_id,
+            limits: self.budget_limits,
+            session_budget: self
+                .session_budget
+                .as_ref()
+                .map(|(limits, meter)| (self.session_id, limits, meter.as_ref())),
+        }
+    }
+
+    /// The policy clock one gate call reads (spec 45).
+    fn policy_clock(&self) -> DaemonPolicyClock {
+        DaemonPolicyClock {
+            clock: Arc::clone(&self.clock),
+        }
+    }
+
+    /// The gate seams admission and execution share (spec 44.4 §4.1).
+    fn gate_deps<'a>(
+        &'a self,
+        budget: &'a TurnDispatchBudget<'a>,
+        clock: &'a DaemonPolicyClock,
+    ) -> GateDeps<'a> {
+        GateDeps {
+            hook: self.hook.as_ref(),
+            paths: self.path_guard.as_ref(),
+            preconditions: self.preconditions.as_ref(),
+            dispatch: self.dispatch.as_ref(),
+            clock,
+            observer: self.observer.as_ref(),
+            dispatch_budget: Some(budget),
+            permissions: Some(self.permissions.as_ref()),
+            workspace_roots: &self.roots,
+            add_dirs: &self.add_dirs,
+            full_disk_read: self.full_disk_read,
+        }
+    }
+
+    /// Logs the refusal that means no approver is routed (spec 45 §5).
+    fn note_outcome(&self, invocation: &ToolInvocation<'_>, outcome: &ToolGateOutcome) {
+        if let ToolGateOutcome::Failed(failure) = outcome {
+            let no_approver = failure
+                .details
+                .get("reason")
+                .and_then(|value| value.as_str())
+                == Some(ApprovalDenyReason::NoApprover.as_str());
+            if failure.code == ErrorCode::ApprovalDenied && no_approver {
+                self.log.warn(&format!(
+                    "approval.no_approver session={} tool={} reason=no_approver hint=declare_the_approval_capability_on_the_attached_connection",
+                    self.session_id,
+                    invocation.spec.id.as_str()
+                ));
+                if let Some(sink) = &self.approval_denied {
+                    sink.denied(self.session_id);
+                }
+            }
+        }
     }
 }
 
@@ -488,8 +582,17 @@ impl TurnToolExecutor for TurnTooling {
         TurnTooling::invoke(self, invocation, abort)
     }
 
-    fn runs_concurrently(&self, tool_id: &ToolId) -> bool {
-        tool_id.as_str() == TASK_DELEGATE_ID
+    fn admit(&self, invocation: &ToolInvocation<'_>, abort: &AbortCell) -> ToolAdmission {
+        TurnTooling::admit(self, invocation, abort)
+    }
+
+    fn invoke_admitted<'a>(
+        &'a self,
+        invocation: &'a ToolInvocation<'a>,
+        pre: &'a PreApproval,
+        abort: &'a AbortCell,
+    ) -> SeamFuture<'a, ToolGateOutcome> {
+        TurnTooling::invoke_admitted(self, invocation, pre, abort)
     }
 
     fn audit_call(&self, call: &ToolCall, result: &str) {

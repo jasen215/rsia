@@ -18,14 +18,14 @@ mod turn;
 
 pub use ports::{
     AppendedEvent, BlobReader, CompactionOutcome, CompactionRequest, MAX_INPUT_INJECTIONS_PER_TURN,
-    NoTurnInputs, TurnCompaction, TurnEventSink, TurnInputs, TurnLog, TurnNoticeSink,
-    TurnSessionStore, TurnToolExecutor,
+    NoTurnInputs, ToolAdmission, TurnCompaction, TurnEventSink, TurnInputs, TurnLog,
+    TurnNoticeSink, TurnSessionStore, TurnToolExecutor,
 };
 pub use sink::TurnSink;
 pub use turn::completion_usage;
 pub use turn::{
-    DEFAULT_MAX_TOOL_ROUNDS, DEFAULT_TURN_WALL_TIME_MS, MAX_TOOL_ROUNDS_CEILING, READ_PAGE,
-    expand_history, read_pages, tool_rounds_exhausted,
+    DEFAULT_MAX_PARALLEL_TOOLS, DEFAULT_MAX_TOOL_ROUNDS, DEFAULT_TURN_WALL_TIME_MS,
+    MAX_TOOL_ROUNDS_CEILING, READ_PAGE, expand_history, read_pages, tool_rounds_exhausted,
 };
 
 use rsia_core::context::turn_context::TurnBuild;

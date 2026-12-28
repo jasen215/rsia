@@ -609,10 +609,27 @@ impl ToolGate {
                 Ok(pre) => pre,
                 Err(failure) => return ToolGateOutcome::Failed(failure),
             };
+            self.invoke_admitted(inv, &pre, deps, abort).await
+        })
+    }
 
+    /// Continues a call whose pre-approval is already frozen (spec 44.4 §4.1).
+    ///
+    /// [`ToolGate::invoke`] runs [`ToolGate::pre_approval`] and then this
+    /// entry. A concurrent segment evaluates once at admission and hands the
+    /// frozen result here, so the rule snapshot is read once and a call writes
+    /// at most one `allowed` line (spec 142 §3.8).
+    pub fn invoke_admitted<'a>(
+        &'a self,
+        inv: &'a ToolInvocation<'a>,
+        pre: &'a PreApproval,
+        deps: &'a GateDeps<'a>,
+        abort: &'a AbortCell,
+    ) -> SeamFuture<'a, ToolGateOutcome> {
+        Box::pin(async move {
             match &pre.requirement {
                 ApprovalRequirement::NotRequired { .. } => {
-                    execute(inv, &pre, deps, abort, &[]).await
+                    execute(inv, pre, deps, abort, &[]).await
                 }
                 ApprovalRequirement::Required {
                     reason,
@@ -624,7 +641,7 @@ impl ToolGate {
                         && *cacheable
                         && self.cache.contains(inv.policy.approval_root, key)
                     {
-                        return execute(inv, &pre, deps, abort, &[]).await;
+                        return execute(inv, pre, deps, abort, &[]).await;
                     }
                     // An answer that reached an ended turn serves this call
                     // once, so the approver's decision is not lost (spec 268
@@ -637,7 +654,7 @@ impl ToolGate {
                         match outcome {
                             ApprovalOutcome::Allowed { grant } => {
                                 self.breaker.record_allowed(inv.ctx.session_id());
-                                return execute(inv, &pre, deps, abort, &grant.one_shot).await;
+                                return execute(inv, pre, deps, abort, &grant.one_shot).await;
                             }
                             ApprovalOutcome::Denied(reason) => {
                                 let key = pre.approval_key.as_ref().map(ApprovalKey::hex);
@@ -760,7 +777,7 @@ impl ToolGate {
                             {
                                 self.cache.insert(inv.policy.approval_root, *key);
                             }
-                            execute(inv, &pre, deps, abort, &grant.one_shot).await
+                            execute(inv, pre, deps, abort, &grant.one_shot).await
                         }
                         ApprovalOutcome::Denied(reason) => {
                             // A user deny is a decision; the respond path owns
