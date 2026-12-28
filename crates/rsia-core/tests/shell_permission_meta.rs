@@ -118,8 +118,7 @@ fn allow_command(argv: &[&str]) -> PermissionRule {
 
 #[test]
 fn destructive_operator_and_network_verdicts_are_not_rememberable_and_not_rule_resolvable() {
-    let (mut config, _temp) = config();
-    config.policy.allow_shell_operators = true;
+    let (config, _temp) = config();
     let hook = ShellPolicyHook::from_config(&config);
 
     let destructive = context(&hook, json!({"argv": ["rm", "-rf", "build"]}));
@@ -374,9 +373,8 @@ fn a_command_prefix_rule_matches_the_hooks_expanded_argv() {
 }
 
 #[test]
-fn a_command_string_launched_through_sh_publishes_no_expanded_argv() {
-    let (mut config, _temp) = config();
-    config.policy.allow_shell_operators = true;
+fn a_multi_segment_command_launch_publishes_no_expanded_argv() {
+    let (config, _temp) = config();
     let hook = ShellPolicyHook::from_config(&config);
     let context = context(&hook, json!({"command": "printf x | cat"}));
     assert!(context.command.is_none());
@@ -395,10 +393,7 @@ fn a_direct_argv_request_keeps_no_paths_and_asks_without_a_kind() {
 
 #[test]
 fn a_shell_context_publishes_the_full_command_for_both_launch_forms() {
-    let (mut config, _temp) = config();
-    // The piped form only reaches a `Launch::Shell` plan when operators are
-    // allowed; the default policy rejects it before a plan exists.
-    config.policy.allow_shell_operators = true;
+    let (config, _temp) = config();
     let hook = ShellPolicyHook::from_config(&config);
     let argv = context(&hook, serde_json::json!({"command": "echo 'hello world'"}));
     assert_eq!(argv.command_display.as_deref(), Some("echo 'hello world'"));
@@ -781,4 +776,19 @@ fn host_git_ssh_remotes_fail_closed_while_sandbox_clone_stays_rule_only() {
     }
     let meta = meta_for(json!({"command": "git clone ssh://git@github.com/org/repo.git"}));
     assert_eq!((meta.rememberable, meta.rule_resolvable), (false, true));
+}
+
+#[test]
+fn an_opaque_script_finding_is_never_rememberable_or_rule_resolvable() {
+    let (config, _temp) = config();
+    let plan = plan_with_findings(
+        vec![RiskFinding {
+            rule_id: "shell.risk.opaque_script".to_owned(),
+            reason: "opaque shell script".to_owned(),
+            kind: RiskKind::Interpreter,
+        }],
+        Some(vec!["if".to_owned()]),
+    );
+    let meta = approval_meta(&plan, &config.policy);
+    assert_eq!(meta, ApprovalRequestMeta::none());
 }

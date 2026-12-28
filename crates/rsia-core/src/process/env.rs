@@ -83,6 +83,28 @@ pub const HOST_DENY_GIT: &[&str] = &[
     "SSH_ASKPASS",
 ];
 
+/// Non-interactive bash startup-behavior keys the host child never inherits
+/// (spec 52.2 §3.2 R6).
+///
+/// Non-interactive bash sources `BASH_ENV`; `ENV`, `SHELLOPTS`, `BASHOPTS`,
+/// `CDPATH`, `GLOBIGNORE`, `IFS`, and `PS4` change how the shell parses or
+/// expands the command. The table applies to inherited values and to caller
+/// overrides alike, because [`host_env`] filters both through [`is_denied`].
+pub const HOST_DENY_STARTUP_KEYS: &[&str] = &[
+    "BASH_ENV",
+    "ENV",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "CDPATH",
+    "GLOBIGNORE",
+    "IFS",
+    "PS4",
+];
+
+/// Startup-behavior key prefixes removed from the host child (spec 52.2 §3.2
+/// R6). Exported bash functions arrive as `BASH_FUNC_<name>%%`.
+pub const HOST_DENY_STARTUP_PREFIXES: &[&str] = &["BASH_FUNC_"];
+
 /// Prefixes removed from the host child, on top of [`SANITIZED_PREFIXES`]'s
 /// `DYLD_` and `RSIA_` entries.
 pub const HOST_DENY_PREFIXES: &[&str] = &["DYLD_", "GIT_CONFIG_", "RSIA_", "CARGO_REGISTRIES_"];
@@ -128,9 +150,26 @@ pub fn is_denied(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     HOST_DENY_SECRETS.contains(&upper.as_str())
         || HOST_DENY_GIT.contains(&upper.as_str())
+        || HOST_DENY_STARTUP_KEYS.contains(&upper.as_str())
         || SANITIZED_KEYS.contains(&upper.as_str())
         || HOST_DENY_PREFIXES
             .iter()
+            .chain(HOST_DENY_STARTUP_PREFIXES)
+            .any(|prefix| starts_with_ignore_case(&upper, prefix))
+}
+
+/// Whether `key` belongs to the parse-independent command-text scan key set
+/// (spec 52.2 §3.2 R7, D27): startup-behavior keys, injection keys, and the
+/// `LD_` / `DYLD_` / `GIT_CONFIG_` / `BASH_FUNC_` prefixes. Secrets and
+/// `PATH` are intentionally not part of this set.
+#[must_use]
+pub fn is_injection_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    HOST_DENY_STARTUP_KEYS.contains(&upper.as_str())
+        || HOST_DENY_GIT.contains(&upper.as_str())
+        || ["LD_", "DYLD_", "GIT_CONFIG_"]
+            .iter()
+            .chain(HOST_DENY_STARTUP_PREFIXES)
             .any(|prefix| starts_with_ignore_case(&upper, prefix))
 }
 
@@ -267,6 +306,53 @@ mod tests {
         assert!(is_denied("rsia_session"));
         assert!(is_denied("git_config_count"));
         assert!(is_denied("cargo_registries_crates_io_token"));
+    }
+
+    #[test]
+    fn every_startup_behavior_key_is_removed_from_inheritance_and_overrides() {
+        for key in super::HOST_DENY_STARTUP_KEYS {
+            let inherited = host_env(&[pair(key, "x")], &[]);
+            assert!(
+                !inherited.iter().any(|(name, _)| name == key),
+                "inherited {key} must be dropped"
+            );
+            let overridden = host_env(&[], &[pair(key, "x")]);
+            assert!(
+                !overridden.iter().any(|(name, _)| name == key),
+                "explicit {key} must be dropped"
+            );
+        }
+    }
+
+    #[test]
+    fn exported_bash_functions_are_removed_case_insensitively() {
+        let env = host_env(
+            &[
+                pair("BASH_FUNC_foo%%", "() { echo hi; }"),
+                pair("bash_func_bar%%", "x"),
+            ],
+            &[pair("BASH_FUNC_override%%", "() { :; }")],
+        );
+        assert!(
+            !env.iter()
+                .any(|(key, _)| key.to_ascii_uppercase().starts_with("BASH_FUNC_"))
+        );
+        assert!(is_denied("BASH_FUNC_ls%%"));
+        assert!(is_denied("bash_env"));
+    }
+
+    #[test]
+    fn the_startup_keys_leave_shell_out_and_keep_the_non_interactive_values() {
+        assert!(!is_denied("SHELL"));
+        let env = host_env(&[pair("PAGER", "vim"), pair("TERM", "xterm")], &[]);
+        assert!(
+            env.iter()
+                .any(|(key, value)| key == "PAGER" && value == "cat")
+        );
+        assert!(
+            env.iter()
+                .any(|(key, value)| key == "TERM" && value == "dumb")
+        );
     }
 
     #[test]

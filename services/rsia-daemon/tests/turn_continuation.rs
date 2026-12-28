@@ -518,7 +518,7 @@ fn below_trigger_continuation_fixture() -> TurnFixture {
     let probe = probe
         .with_turn_budget(0)
         .with_compaction_rule_only()
-        .with_context_budget_total(64_000);
+        .with_context_budget_total(100_000);
     let (tokens, effective_total) = probe.tokens_estimate();
     let threshold = probe
         .compaction
@@ -534,7 +534,7 @@ fn below_trigger_continuation_fixture() -> TurnFixture {
     let _ = base.advance(vec![], "");
     base.with_turn_budget(0)
         .with_compaction_rule_only()
-        .with_context_budget_total(64_000)
+        .with_context_budget_total(100_000)
 }
 
 #[tokio::test]

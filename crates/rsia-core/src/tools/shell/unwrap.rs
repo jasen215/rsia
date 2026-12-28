@@ -393,11 +393,7 @@ fn profile_unwrapped(
 }
 
 fn elevation_finding() -> RiskFinding {
-    finding_kind(
-        RiskKind::Operator,
-        "shell.hardline.elevation",
-        "elevation is not permitted",
-    )
+    super::rules::elevation_finding()
 }
 
 fn finding_kind(kind: RiskKind, rule_id: &str, reason: &str) -> RiskFinding {

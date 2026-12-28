@@ -199,7 +199,7 @@ async fn run(request: ExecRequest, cancel: CancelToken) -> Result<CommandCapture
             command: command_line,
         } => {
             let mut command = Command::new(shell);
-            command.arg("-c").arg(command_line);
+            command.args(super::shell_path::shell_args(shell, command_line));
             command
         }
     };
@@ -386,11 +386,11 @@ impl SandboxExecutor {
 
         let argv = match plan.launch {
             Launch::Argv(argv) => argv,
-            Launch::Shell { shell, command } => vec![
-                shell.to_string_lossy().into_owned(),
-                "-c".to_owned(),
-                command,
-            ],
+            Launch::Shell { shell, command } => {
+                let mut argv = vec![shell.to_string_lossy().into_owned()];
+                argv.extend(super::shell_path::shell_args(&shell, &command));
+                argv
+            }
         };
         let window_start = SystemClock.now();
         let mut sandbox_request = SandboxRequest::new(argv, plan.cwd.to_string_lossy());

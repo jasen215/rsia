@@ -71,6 +71,44 @@ async fn argv_metacharacters_stay_literal() {
 }
 
 #[tokio::test]
+async fn the_host_executor_accepts_bash_and_sh_but_no_other_shell() {
+    let root = temp();
+    if std::path::Path::new("/bin/bash").is_file() {
+        let plan = plan(
+            Launch::Shell {
+                shell: PathBuf::from("/bin/bash"),
+                command: "echo bash-ok".to_owned(),
+            },
+            root.path().to_path_buf(),
+            5_000,
+            vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+        );
+        let capture = run(plan).await.expect("bash runs");
+        assert_eq!(capture.status, 0);
+        assert_eq!(
+            String::from_utf8_lossy(&capture.stdout.tail).trim(),
+            "bash-ok"
+        );
+    }
+    for shell in ["/bin/zsh", "sh"] {
+        let plan = plan(
+            Launch::Shell {
+                shell: PathBuf::from(shell),
+                command: "echo nope".to_owned(),
+            },
+            root.path().to_path_buf(),
+            5_000,
+            Vec::new(),
+        );
+        let error = run(plan).await.expect_err("only bash and sh are accepted");
+        assert!(
+            matches!(error, rsia_core::tools::shell::ShellError::Internal { .. }),
+            "{shell}: {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_command_text_with_an_operator_uses_bin_sh() {
     let root = temp();
     let plan = plan(

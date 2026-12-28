@@ -77,16 +77,16 @@ impl HostExecutor {
                 shell,
                 command: line,
             } => {
-                if shell != std::path::Path::new("/bin/sh") {
+                if !super::shell_path::is_supported_shell(shell) {
                     return Err(ShellError::Internal {
                         detail: format!(
-                            "the host executor only accepts /bin/sh, not {}",
+                            "the host executor does not accept {} as a shell",
                             shell.display()
                         ),
                     });
                 }
                 let mut command = Command::new(shell);
-                command.arg("-c").arg(line);
+                command.args(super::shell_path::shell_args(shell, line));
                 command
             }
         };

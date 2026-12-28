@@ -5,18 +5,18 @@ use std::path::{Path, PathBuf};
 
 use rsia_protocol::SandboxMode;
 
-use crate::command_profile::strip_assignment_prefix;
 use crate::permissions::RiskKind;
 
-use super::containment::{bounded, containable, containable_interpreter, leading_kind};
+use super::containment::{bounded, containable, containable_single_axis, leading_kind};
 use super::env::build_env;
 use super::error::ShellError;
-use super::parse::{ParsedScript, Segment, literal_argv, parse_command};
+use super::parse::{ParseError, ParsedScript, Segment, literal_argv, parse_command};
 use super::paths::{PathChecker, canonical_roots, resolve_candidate, under_any_root};
 use super::policy_paths::PolicyPathKind;
 use super::rules::{
-    OPAQUE_RULE_ID, PathArg, classify_program_at, classify_redirect, hardline_script_with,
-    is_recursive_destructive, path_args, pipeline_findings_with,
+    OPAQUE_RULE_ID, OPAQUE_SCRIPT_RULE_ID, POSIX_SHELLS, PathArg, classify_program_at,
+    classify_redirect, hardline_script_with, is_recursive_destructive, is_shell_c_flag, path_args,
+    pipeline_findings_with,
 };
 use super::safe_set;
 use super::types::{
@@ -46,6 +46,22 @@ pub fn evaluate(
             field: "timeout_ms".to_owned(),
             message: "must be greater than zero".to_owned(),
         });
+    }
+
+    // The assignment scan precedes parsing and classification (spec 52.2
+    // §4 step 2, R7): it does not depend on the lexer being right.
+    let assignment_findings = assignment_findings_for(request);
+    if !assignment_findings.is_empty() {
+        let mut verdict = RiskVerdict::new(RiskLevel::Deny);
+        for finding in assignment_findings {
+            verdict.add_kind(
+                RiskLevel::Deny,
+                finding.kind,
+                finding.rule_id,
+                finding.reason,
+            );
+        }
+        return Err(ShellError::Blocked { verdict });
     }
 
     let raw_cwd = request.cwd.as_deref().map_or_else(
@@ -86,61 +102,76 @@ pub fn evaluate(
                 finding.reason,
             ),
         })?;
-    let (script, command_text) = match (&request.argv, &request.command) {
+    let (script, command_text, parse_failure) = match (&request.argv, &request.command) {
         (Some(argv), None) => (
-            literal_argv(argv, policy.max_command_bytes).map_err(parse_error)?,
+            Some(
+                literal_argv(argv, policy.max_command_bytes)
+                    .map_err(|error| parse_error("argv", error))?,
+            ),
+            None,
             None,
         ),
-        (None, Some(command)) => (
-            parse_command(command, policy.max_command_bytes).map_err(parse_error)?,
-            Some(command.clone()),
-        ),
+        (None, Some(command)) => match parse_command(command, policy.max_command_bytes) {
+            Ok(script) => (Some(script), Some(command.clone()), None),
+            Err(ParseError::Nul) => return Err(parse_error("command", ParseError::Nul)),
+            Err(error) => (None, Some(command.clone()), Some(error)),
+        },
         _ => unreachable!("shape validation rejects both or neither"),
     };
     let process_env = ProcessUnwrapEnv::for_policy(&cwd, policy, command_text.is_some());
     let unwrap_env = process_env.borrow();
 
-    if script.had_operator && !policy.allow_shell_operators {
-        return Err(blocked(
-            RiskLevel::Deny,
-            "shell.risk.shell_operator",
-            "shell operators are not permitted",
-        ));
-    }
-
     let mut verdict = RiskVerdict::new(RiskLevel::Safe);
     let mut paths = Vec::new();
     let mut destructive = Vec::new();
-    let unwrapped = classify_script(
-        &script,
-        ClassifyContext {
-            policy,
-            checker: &checker,
-            cwd: &cwd,
-            env: &unwrap_env,
-        },
-        &mut verdict,
-        &mut paths,
-        &mut destructive,
-        0,
-    );
+    let mut unwrapped = Vec::new();
+    let mut opaque = false;
+    if let Some(error) = &parse_failure {
+        // An unparseable command is no longer an absolute refusal: it is an
+        // opaque script, graded by R11 to R14 (spec 52.2 §3.3 R15, D3, D7).
+        verdict.add_kind(
+            RiskLevel::Confirm,
+            RiskKind::Interpreter,
+            "shell.risk.payload_unparsed",
+            format!("command could not be parsed: {error:?}"),
+        );
+    } else if let Some(script) = &script {
+        if opaque_script(script, command_text.as_deref()) {
+            opaque = true;
+            add_opaque_script_findings(&mut verdict, script, policy, &unwrap_env);
+        } else {
+            unwrapped = classify_script(
+                script,
+                ClassifyContext {
+                    policy,
+                    checker: &checker,
+                    cwd: &cwd,
+                    env: &unwrap_env,
+                },
+                &mut verdict,
+                &mut paths,
+                &mut destructive,
+                0,
+            );
+            if has_risk_operator(script) {
+                verdict.add_kind(
+                    RiskLevel::Confirm,
+                    RiskKind::Operator,
+                    "shell.risk.shell_operator",
+                    "shell syntax was used",
+                );
+            }
+        }
+    }
+    // The parse-independent hardline scan runs whatever the lexer concluded
+    // (spec 52.2 §3.3 R16): anchor words, assignment words, redirect targets.
+    let scan_findings = match (&request.argv, command_text.as_deref()) {
+        (Some(argv), None) => super::hardline_scan::scan_words(argv, policy, &unwrap_env, 0),
+        (None, Some(text)) => super::hardline_scan::scan_text(text, policy, &unwrap_env, 0),
+        _ => Vec::new(),
+    };
+    verdict.extend_findings(scan_findings);
 
-    if has_risk_operator(&script) {
-        verdict.add_kind(
-            RiskLevel::Confirm,
-            RiskKind::Operator,
-            "shell.risk.shell_operator",
-            "shell syntax was used",
-        );
-    }
-    for substitution in &script.substitutions {
-        verdict.add_kind(
-            RiskLevel::Confirm,
-            RiskKind::Operator,
-            "shell.risk.substitution",
-            format!("command substitution: {substitution}"),
-        );
-    }
     // Resolve write/delete targets and canonicalize roots once per command for
     // bounded posture and safe-set checks.
     let has_workspace_bound = policy.workspace_bound.is_some();
@@ -234,7 +265,7 @@ pub fn evaluate(
     }
     if verdict.level == RiskLevel::Confirm
         && (containable(&verdict, &policy.capabilities)
-            || containable_interpreter(&verdict, &policy.capabilities))
+            || containable_single_axis(&verdict, &policy.capabilities))
     {
         let kind = leading_kind(&verdict);
         verdict.contain(kind);
@@ -311,25 +342,34 @@ pub fn evaluate(
         return Err(ShellError::Blocked { verdict });
     }
 
-    let launch = match command_text {
-        Some(command) if script.had_operator => Launch::Shell {
-            shell: PathBuf::from("/bin/sh"),
-            command,
+    let launch = match command_text.as_deref() {
+        // Every `command` runs through the fixed non-interactive shell
+        // (spec 52.2 §3.2 R4, R5). `argv` stays a literal direct execution.
+        Some(command) => Launch::Shell {
+            shell: super::shell_path::default_shell(),
+            command: command.to_owned(),
         },
-        // A command text may start with `NAME=value` words. They are
-        // transparent wrappers for classification (spec 138 §4.1 step 1), and
-        // the sandbox rebuilds the child environment from its passthrough
-        // list, so the launch argv must be the words after them: otherwise the
-        // launcher tries to execute a program literally named `NAME=value`.
-        Some(_) => Launch::Argv(strip_assignment_prefix(&script.segments[0].words).to_vec()),
-        None => Launch::Argv(script.segments[0].words.clone()),
+        None => Launch::Argv(
+            script
+                .as_ref()
+                .and_then(|script| script.segments.first())
+                .map(|segment| segment.words.clone())
+                .unwrap_or_default(),
+        ),
     };
     let expanded_argv = match &launch {
-        Launch::Argv(_) => unwrapped
-            .first()
-            .filter(|unwrapped| !unwrapped.grant.is_empty())
-            .map(|unwrapped| unwrapped.grant.clone()),
-        Launch::Shell { .. } => None,
+        // The grant projection for a shell-launched command (spec 52.2 §3.4
+        // R18): a single segment keeps the first segment's grant; multi-segment
+        // commands, a subshell head, and a dynamically expanded head publish
+        // no projection so a stored prefix rule cannot match them.
+        Launch::Shell { .. } => {
+            if opaque {
+                None
+            } else {
+                shell_grant_projection(script.as_ref(), &unwrapped)
+            }
+        }
+        Launch::Argv(_) => first_grant(&unwrapped),
     };
     let timeout_ms = request
         .timeout_ms
@@ -426,6 +466,86 @@ pub fn evaluate(
     })
 }
 
+/// The grant projection for a `command` launched through the shell
+/// (spec 52.2 §3.4 R18). Reuses the unwrapped first-segment grant; an opaque
+/// script, a multi-segment command, a keyword or subshell head, and a
+/// dynamically expanded head publish no projection.
+fn shell_grant_projection(
+    script: Option<&ParsedScript>,
+    unwrapped: &[Unwrapped],
+) -> Option<Vec<String>> {
+    let script = script?;
+    if script.segments.len() != 1 || !script.operators.is_empty() {
+        return None;
+    }
+    let head = script.segments.first()?.words.first()?;
+    if head.contains('$') || head.contains('`') {
+        return None;
+    }
+    first_grant(unwrapped)
+}
+
+fn first_grant(unwrapped: &[Unwrapped]) -> Option<Vec<String>> {
+    unwrapped
+        .first()
+        .filter(|unwrapped| !unwrapped.grant.is_empty())
+        .map(|unwrapped| unwrapped.grant.clone())
+}
+
+/// Shell control keywords that make a script opaque until spec 52.13 strips
+/// them (spec 52.2 §3.3 R15, D5).
+const CONTROL_KEYWORDS: &[&str] = &[
+    "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac",
+    "function", "in", "select", "{", "}", "!", "[[", "]]",
+];
+
+/// Whether `word` is one of the shell control keywords (spec 52.2 D5).
+fn is_control_keyword(word: &str) -> bool {
+    CONTROL_KEYWORDS.contains(&word)
+}
+
+/// Whether the command is an opaque shell script (spec 52.2 §3.3 R15, D5):
+/// a keyword-led script, a heredoc, a subshell, or a command substitution.
+/// The lexer cannot prove such a script read-only, so it is quarantined until
+/// spec 52.13 recognizes the syntax.
+fn opaque_script(script: &ParsedScript, text: Option<&str>) -> bool {
+    if !script.substitutions.is_empty() || text.is_some_and(has_unquoted_heredoc) {
+        return true;
+    }
+    script.segments.iter().any(|segment| {
+        segment
+            .words
+            .first()
+            .is_some_and(|head| is_control_keyword(head) || head.starts_with('('))
+    })
+}
+
+/// Whether the raw text contains `<<` outside single and double quotes.
+fn has_unquoted_heredoc(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' if !in_single => index += 2,
+            b'\'' if !in_double => {
+                in_single = !in_single;
+                index += 1;
+            }
+            b'"' if !in_single => {
+                in_double = !in_double;
+                index += 1;
+            }
+            b'<' if !in_single && !in_double && bytes.get(index + 1) == Some(&b'<') => {
+                return true;
+            }
+            _ => index += 1,
+        }
+    }
+    false
+}
+
 /// Unwraps each segment once, adds hardline and pipeline findings, and
 /// classifies every segment. Returns the unwrapped list for the caller's
 /// grant projection.
@@ -443,12 +563,7 @@ fn classify_script(
         .iter()
         .map(|segment| unwrap_segment_in(segment, policy, env))
         .collect();
-    for (level, finding) in hardline_script_with(script, &unwrapped, policy, env) {
-        verdict.add_kind(level, finding.kind, finding.rule_id, finding.reason);
-    }
-    for (level, finding) in pipeline_findings_with(script, &unwrapped) {
-        verdict.add_kind(level, finding.kind, finding.rule_id, finding.reason);
-    }
+    add_script_findings(verdict, script, &unwrapped, policy, env);
     for (segment, unwrapped) in script.segments.iter().zip(&unwrapped) {
         classify_unwrapped_with(
             unwrapped,
@@ -794,26 +909,29 @@ fn classify_payload(
         );
         return;
     }
+    let scan_findings = if payload.len() == 1 {
+        super::hardline_scan::scan_text(&payload[0], policy, env, depth)
+    } else {
+        super::hardline_scan::scan_words(payload, policy, env, depth)
+    };
+    verdict.extend_findings(scan_findings);
     let parsed = if payload.len() == 1 {
         parse_command(&payload[0], policy.max_command_bytes)
     } else {
         literal_argv(payload, policy.max_command_bytes)
     };
     let Ok(script) = parsed else {
-        verdict.add(
+        verdict.add_kind(
             RiskLevel::Confirm,
+            RiskKind::Interpreter,
             "shell.risk.payload_unparsed",
             "the payload could not be classified",
         );
         return;
     };
-    if script.had_operator && !policy.allow_shell_operators {
-        verdict.add_kind(
-            RiskLevel::Deny,
-            RiskKind::Operator,
-            "shell.risk.shell_operator",
-            "the payload uses shell operators",
-        );
+    let payload_text = (payload.len() == 1).then(|| payload[0].as_str());
+    if opaque_script(&script, payload_text) {
+        add_opaque_script_findings(verdict, &script, policy, env);
         return;
     }
     // A single-word payload is the `sh -c` form, so `NAME=value` prefixes are
@@ -829,6 +947,45 @@ fn classify_payload(
     classify_script(&script, context, verdict, paths, destructive, depth + 1);
 }
 
+fn assignment_findings_for(request: &ShellRequest) -> Vec<super::types::RiskFinding> {
+    match (&request.argv, &request.command) {
+        (Some(argv), None) => super::env_scan::scan_assignments(argv),
+        (None, Some(command)) => super::env_scan::scan_assignments(std::slice::from_ref(command)),
+        _ => Vec::new(),
+    }
+}
+
+fn add_script_findings(
+    verdict: &mut RiskVerdict,
+    script: &ParsedScript,
+    unwrapped: &[Unwrapped],
+    policy: &CommandPolicy,
+    env: &UnwrapEnv<'_>,
+) {
+    verdict.extend_findings(hardline_script_with(script, unwrapped, policy, env));
+    verdict.extend_findings(pipeline_findings_with(script, unwrapped));
+}
+
+fn add_opaque_script_findings(
+    verdict: &mut RiskVerdict,
+    script: &ParsedScript,
+    policy: &CommandPolicy,
+    env: &UnwrapEnv<'_>,
+) {
+    verdict.add_kind(
+        RiskLevel::Confirm,
+        RiskKind::Interpreter,
+        OPAQUE_SCRIPT_RULE_ID,
+        "opaque shell script",
+    );
+    let segments: Vec<Unwrapped> = script
+        .segments
+        .iter()
+        .map(|segment| unwrap_segment_in(segment, policy, env))
+        .collect();
+    add_script_findings(verdict, script, &segments, policy, env);
+}
+
 fn has_risk_operator(script: &super::parse::ParsedScript) -> bool {
     !script.operators.is_empty()
 }
@@ -840,23 +997,14 @@ fn basename_matches(program: &str, expected: &str) -> bool {
         || program == expected
 }
 
-fn blocked(level: RiskLevel, rule_id: &str, reason: &str) -> ShellError {
-    ShellError::Blocked {
-        verdict: RiskVerdict::new(level).with(level, rule_id, reason),
-    }
-}
-
-fn parse_error(error: super::parse::ParseError) -> ShellError {
-    match error {
-        super::parse::ParseError::Nul => ShellError::InvalidParams {
-            field: "command".to_owned(),
-            message: "must not contain NUL".to_owned(),
-        },
-        other => blocked(
-            RiskLevel::Deny,
-            "shell.parse.failed",
-            &format!("command could not be parsed: {other:?}"),
-        ),
+fn parse_error(field: &str, error: ParseError) -> ShellError {
+    let message = match error {
+        ParseError::Nul => "must not contain NUL".to_owned(),
+        other => format!("could not be parsed: {other:?}"),
+    };
+    ShellError::InvalidParams {
+        field: field.to_owned(),
+        message,
     }
 }
 
@@ -868,8 +1016,6 @@ pub fn classify_request(
 ) -> Result<Plan, ShellError> {
     evaluate(request, policy, cwd, None)
 }
-
-const POSIX_SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh"];
 
 /// Attempts to unwrap a transparent single-command POSIX shell payload.
 fn try_unwrap_posix_shell_payload(
@@ -886,17 +1032,11 @@ fn try_unwrap_posix_shell_payload(
     let [flag, payload] = unwrapped.args.as_slice() else {
         return None;
     };
-    if !matches!(flag.as_str(), "-c" | "-lc")
-        || payload.is_empty()
-        || has_dynamic_shell_syntax(payload)
-    {
+    if !is_shell_c_flag(flag) || payload.is_empty() || has_dynamic_shell_syntax(payload) {
         return None;
     }
-    let basename = Path::new(&unwrapped.program).file_name()?;
-    if !POSIX_SHELLS
-        .iter()
-        .any(|shell| basename == Path::new(shell).as_os_str())
-    {
+    let program = crate::command_profile::basename(&unwrapped.program);
+    if !POSIX_SHELLS.contains(&program) {
         return None;
     }
     let script = parse_command(payload, policy.max_command_bytes).ok()?;

@@ -11,17 +11,7 @@ use rsia_core::tools::shell::ssh_deny::{SANDBOX_GIT_SSH_RULE, SANDBOX_SSH_RULE};
 use rsia_core::tools::shell::{
     CommandPolicy, RiskLevel, RiskVerdict, ShellError, ShellRequest, evaluate,
 };
-use support::shell::{fixture, request};
-
-fn command_request(command: &str) -> ShellRequest {
-    ShellRequest {
-        argv: None,
-        command: Some(command.to_owned()),
-        cwd: None,
-        timeout_ms: None,
-        escalate: None,
-    }
-}
+use support::shell::{command_request, fixture, request};
 
 fn assert_blocked(request: &ShellRequest, policy: &CommandPolicy, cwd: &Path, rule: &str) {
     let error = evaluate(request, policy, cwd, None).expect_err("sandbox ssh must be denied");
@@ -154,7 +144,7 @@ fn the_hidden_sandbox_ssh_subcommands_are_denied() {
 }
 
 #[test]
-fn git_ssh_environment_assignments_are_denied() {
+fn git_ssh_environment_assignments_are_denied_by_the_assignment_scan() {
     let fixture = fixture();
     for command in [
         "GIT_SSH_COMMAND=ssh git fetch",
@@ -165,19 +155,19 @@ fn git_ssh_environment_assignments_are_denied() {
             &command_request(command),
             &fixture.policy,
             &fixture.rw,
-            SANDBOX_GIT_SSH_RULE,
+            rsia_core::tools::shell::ENV_ASSIGNMENT_RULE_ID,
         );
     }
 }
 
 #[test]
-fn git_config_environment_assignments_are_denied() {
+fn git_config_environment_assignments_are_denied_by_the_assignment_scan() {
     let fixture = fixture();
     assert_blocked(
         &command_request("GIT_CONFIG_KEY_0=core.sshCommand GIT_CONFIG_VALUE_0=ssh git fetch"),
         &fixture.policy,
         &fixture.rw,
-        SANDBOX_GIT_SSH_RULE,
+        rsia_core::tools::shell::ENV_ASSIGNMENT_RULE_ID,
     );
 }
 

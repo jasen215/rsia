@@ -5,6 +5,7 @@
 
 use std::path::Path;
 
+use crate::command_profile::basename;
 use crate::permissions::RiskKind;
 
 use super::args::{
@@ -15,10 +16,91 @@ use super::paths::is_device;
 use super::types::{
     Access, CommandPolicy, RiskFinding, RiskLevel, SAFE_SINKS, SYSTEM_WRITE_PREFIXES,
 };
-use super::unwrap::{UnwrapEnv, Unwrapped, basename, process_env, unwrap_segment_in};
+use super::unwrap::{UnwrapEnv, Unwrapped, process_env, unwrap_segment_in};
 
 /// The finding id that marks an opaque profile or wrapper resolution.
 pub const OPAQUE_RULE_ID: &str = "shell.risk.opaque";
+
+/// The rule id for elevation wrappers at any position (spec 52.2 §3.3 R16).
+pub(crate) const ELEVATION_RULE_ID: &str = "shell.hardline.elevation";
+
+/// The shared elevation hardline finding.
+#[must_use]
+pub(crate) fn elevation_finding() -> RiskFinding {
+    finding_kind(
+        RiskKind::Operator,
+        ELEVATION_RULE_ID,
+        "elevation is not permitted",
+    )
+}
+
+/// The POSIX shells whose `-c` payloads are scanned and unwrapped (spec 52.2
+/// §3.3 R16).
+pub(crate) const POSIX_SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh"];
+
+/// Fixed argument windows for the anchored hardline predicates (spec 52.2
+/// §3.3 R16, D4). Constants are part of the contract and are not configurable.
+pub const RM_WINDOW: usize = 8;
+/// Fixed argument window for the anchored `dd` predicate.
+pub const DD_WINDOW: usize = 4;
+/// Fixed argument window for the anchored `chmod` predicate.
+pub const CHMOD_WINDOW: usize = 8;
+/// Fixed argument window for the anchored `chown` predicate.
+pub const CHOWN_WINDOW: usize = 8;
+
+/// The anchored scan's action for one program word (spec 52.2 §3.3 R16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HardlineAnchor {
+    /// Classify the program with this many following argument words.
+    Window(usize),
+    /// An elevation wrapper: the rule name alone denies.
+    Elevation,
+}
+
+/// Whether one shell option word is a `-c` flag or a combined flag list
+/// containing `c` (spec 52.2 §3.2 R5, §3.3 R16).
+#[must_use]
+pub(crate) fn is_shell_c_flag(arg: &str) -> bool {
+    arg == "-c"
+        || (arg.starts_with('-')
+            && arg.len() > 1
+            && arg[1..].chars().all(|c| c.is_ascii_alphabetic())
+            && arg[1..].contains('c'))
+}
+
+/// The `-c` (or combined `-lc`) payload in a shell program's arguments, at
+/// any position after the program (spec 52.2 §3.2 R5, §3.3 R16).
+#[must_use]
+pub(crate) fn shell_c_payload(args: &[String]) -> Option<&str> {
+    let mut index = 0;
+    while index < args.len() {
+        if is_shell_c_flag(&args[index]) {
+            return args.get(index + 1).map(String::as_str);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// The hardline anchor for one program basename and its class.
+#[must_use]
+pub(crate) fn hardline_anchor(program: &str, class: CommandClass) -> Option<HardlineAnchor> {
+    match program {
+        "rm" => Some(HardlineAnchor::Window(RM_WINDOW)),
+        "dd" => Some(HardlineAnchor::Window(DD_WINDOW)),
+        "chmod" => Some(HardlineAnchor::Window(CHMOD_WINDOW)),
+        "chown" => Some(HardlineAnchor::Window(CHOWN_WINDOW)),
+        program if is_system_command(program) => Some(HardlineAnchor::Window(0)),
+        _ if class == CommandClass::Elevation => Some(HardlineAnchor::Elevation),
+        _ => None,
+    }
+}
+
+/// The finding id for an opaque shell script (spec 52.2 §3.3 R15, D1).
+///
+/// The kind is [`RiskKind::Interpreter`], but unlike a program interpreter the
+/// finding is never rememberable and never rule-resolvable.
+pub const OPAQUE_SCRIPT_RULE_ID: &str = "shell.risk.opaque_script";
 
 /// The coarse family a program belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +139,7 @@ pub struct PathArg {
 /// The coarse class of a program basename.
 #[must_use]
 pub fn class_of(program: &str) -> CommandClass {
-    match basename(program).as_str() {
+    match basename(program) {
         "ls" | "cat" | "head" | "tail" | "wc" | "grep" | "rg" | "find" | "pwd" | "echo"
         | "printf" | "which" | "whereis" | "stat" | "file" | "du" | "df" | "tree" | "diff"
         | "cmp" | "sort" | "uniq" | "cut" | "tr" | "sed" | "git" => CommandClass::ReadOnly,
@@ -93,17 +175,17 @@ pub fn classify_program_at(
     let mut findings = Vec::new();
     let mut level = RiskLevel::Safe;
 
-    if is_system_command(&program) {
+    if is_system_command(program) {
         findings.push(finding("shell.hardline.system_command", "system command"));
         return (RiskLevel::Deny, findings);
     }
 
-    match classify_runner(&program, args).unwrap_or_else(|| class_of(&program)) {
+    match classify_runner(program, args).unwrap_or_else(|| class_of(program)) {
         CommandClass::ReadOnly => {
             if program == "git" {
                 return classify_git(args, cwd);
             }
-            if let Some((kind, rule_id, reason)) = payload_flag_risk(&program, args) {
+            if let Some((kind, rule_id, reason)) = payload_flag_risk(program, args) {
                 findings.push(finding_kind(kind, rule_id, reason));
                 level = RiskLevel::Confirm;
                 return (level, findings);
@@ -127,7 +209,7 @@ pub fn classify_program_at(
             level = RiskLevel::Confirm;
         }
         CommandClass::Package => {
-            let (level, finding) = classify_package(&program, args);
+            let (level, finding) = classify_package(program, args);
             return (level, finding);
         }
         CommandClass::Interpreter => {
@@ -145,7 +227,7 @@ pub fn classify_program_at(
         CommandClass::Elevation => {
             findings.push(finding_kind(
                 RiskKind::Operator,
-                "shell.hardline.elevation",
+                ELEVATION_RULE_ID,
                 "elevation wrapper",
             ));
             level = RiskLevel::Deny;
@@ -177,7 +259,7 @@ pub fn payload_flag_risk(
     program: &str,
     args: &[String],
 ) -> Option<(RiskKind, &'static str, &'static str)> {
-    match basename(program).as_str() {
+    match basename(program) {
         "git" => super::git_args::git_payload_flag_risk(args),
         "cargo" => {
             if super::cargo_args::config_override_present(args) {
@@ -250,7 +332,7 @@ pub fn payload_flag_risk(
 #[must_use]
 pub fn path_args(program: &str, args: &[String]) -> Vec<PathArg> {
     let program = basename(program);
-    match program.as_str() {
+    match program {
         "rm" | "rmdir" | "shred" | "truncate" | "mkdir" | "touch" | "chmod" | "chown"
         | "setfacl" => values(args)
             .into_iter()
@@ -440,25 +522,35 @@ pub fn classify_redirect(redirect: &Redirect) -> (RiskLevel, Vec<RiskFinding>) {
     match redirect.kind {
         RedirectKind::Read | RedirectKind::Duplicate => (RiskLevel::Safe, Vec::new()),
         RedirectKind::Write | RedirectKind::Append => {
-            let target = Path::new(&redirect.target);
-            if SAFE_SINKS.iter().any(|sink| target == Path::new(sink)) {
+            if is_safe_sink(&redirect.target) {
                 return (RiskLevel::Safe, Vec::new());
             }
-            if is_device(target) || target.parent().is_none() || system_write_target(target) {
-                return (
-                    RiskLevel::Deny,
-                    vec![finding(
-                        "shell.hardline.system_write",
-                        "refusing to write a system or device target",
-                    )],
-                );
+            match redirect_target_finding(&redirect.target) {
+                Some(finding) => (RiskLevel::Deny, vec![finding]),
+                None => (
+                    RiskLevel::Low,
+                    vec![finding("shell.risk.redirect", "write redirect")],
+                ),
             }
-            (
-                RiskLevel::Low,
-                vec![finding("shell.risk.redirect", "write redirect")],
-            )
         }
     }
+}
+
+/// The hardline write-target predicate of one redirect target (spec 52.2
+/// §3.3 R16). Also applied to word candidates by the parse-independent scan.
+#[must_use]
+pub(crate) fn redirect_target_finding(target: &str) -> Option<RiskFinding> {
+    if is_safe_sink(target) {
+        return None;
+    }
+    let target = Path::new(target);
+    if is_device(target) || target.parent().is_none() || system_write_target(target) {
+        return Some(finding(
+            "shell.hardline.system_write",
+            "refusing to write a system or device target",
+        ));
+    }
+    None
 }
 
 /// Hardline findings across every parsed segment and substitution.
@@ -488,14 +580,7 @@ pub fn hardline_script_with(
     let mut findings = Vec::new();
     for (segment, unwrapped) in script.segments.iter().zip(unwrapped) {
         if unwrapped.forced == Some(RiskLevel::Deny) {
-            findings.push((
-                RiskLevel::Deny,
-                finding_kind(
-                    RiskKind::Operator,
-                    "shell.hardline.elevation",
-                    "elevation is not permitted",
-                ),
-            ));
+            findings.push((RiskLevel::Deny, elevation_finding()));
         }
         for item in &unwrapped.findings {
             if item.rule_id.starts_with("shell.hardline") {
@@ -509,7 +594,7 @@ pub fn hardline_script_with(
             ));
         }
         hardline_program(unwrapped, &mut findings);
-        if let Some(finding) = super::ssh_deny::check(segment, unwrapped) {
+        if let Some(finding) = super::ssh_deny::check(unwrapped) {
             findings.push((RiskLevel::Deny, finding));
         }
         check_find_exec(segment, policy, env, &mut findings);
@@ -520,7 +605,7 @@ pub fn hardline_script_with(
                 segment
                     .words
                     .first()
-                    .is_some_and(|word| matches!(basename(word).as_str(), "eval" | "source"))
+                    .is_some_and(|word| matches!(basename(word), "eval" | "source"))
             });
             if has_remote_eval {
                 findings.push((
@@ -543,14 +628,24 @@ fn check_find_exec(
     env: &UnwrapEnv<'_>,
     findings: &mut Vec<(RiskLevel, RiskFinding)>,
 ) {
-    let Some(position) = segment
-        .words
+    scan_find_exec(&segment.words, policy, env, findings);
+}
+
+/// Scans one `-exec` / `-execdir` payload (spec 52.2 §3.3 R16): the payload
+/// runs to `;` or `+` and is classified through the existing unwrap rules.
+pub(crate) fn scan_find_exec(
+    words: &[String],
+    policy: &CommandPolicy,
+    env: &UnwrapEnv<'_>,
+    findings: &mut Vec<(RiskLevel, RiskFinding)>,
+) {
+    let Some(position) = words
         .iter()
         .position(|word| matches!(word.as_str(), "-exec" | "-execdir"))
     else {
         return;
     };
-    let payload = segment.words[position + 1..]
+    let payload = words[position + 1..]
         .iter()
         .take_while(|word| word.as_str() != ";" && word.as_str() != "+")
         .cloned()
@@ -563,7 +658,7 @@ fn check_find_exec(
         for inner_segment in &inner.segments {
             let unwrapped = unwrap_segment_in(inner_segment, policy, env);
             hardline_program(&unwrapped, findings);
-            if let Some(finding) = super::ssh_deny::check(inner_segment, &unwrapped) {
+            if let Some(finding) = super::ssh_deny::check(&unwrapped) {
                 findings.push((RiskLevel::Deny, finding));
             }
         }
@@ -647,7 +742,7 @@ pub fn pipeline_findings_with(
 /// Whether a destructive command declares a recursive operation on its targets.
 #[must_use]
 pub(crate) fn is_recursive_destructive(program: &str, args: &[String]) -> bool {
-    match basename(program).as_str() {
+    match basename(program) {
         "rm" => has_flag(args, &["-r", "-R", "--recursive"]) || has_short(args, 'r'),
         "chmod" | "chown" | "chgrp" | "cp" => {
             has_flag(args, &["-r", "-R", "--recursive"])
@@ -660,8 +755,17 @@ pub(crate) fn is_recursive_destructive(program: &str, args: &[String]) -> bool {
 }
 
 fn hardline_program(unwrapped: &Unwrapped, findings: &mut Vec<(RiskLevel, RiskFinding)>) {
-    let program = unwrapped.program.as_str();
-    let args = &unwrapped.args;
+    hardline_program_named(&unwrapped.program, &unwrapped.args, findings);
+}
+
+/// The program-name-keyed hardline predicates (spec 52.2 §3.3 R16): the same
+/// table serves segment head classification and the anchored word scan.
+pub(crate) fn hardline_program_named(
+    program: &str,
+    args: &[String],
+    findings: &mut Vec<(RiskLevel, RiskFinding)>,
+) {
+    let program = basename(program);
     if program == "rm" {
         let recursive = has_flag(args, &["-r", "-R", "--recursive"]) || has_short(args, 'r');
         let force = has_flag(args, &["-f", "--force"]) || has_short(args, 'f');
@@ -833,7 +937,7 @@ fn classify_uv_run(args: &[String]) -> Option<CommandClass> {
 
 fn is_uv_nested_wrapper(program: &str) -> bool {
     matches!(
-        basename(program).as_str(),
+        basename(program),
         "env"
             | "sudo"
             | "doas"
@@ -1049,13 +1153,19 @@ fn is_root_path(value: &str) -> bool {
     normalized.parent().is_none()
 }
 
+fn is_safe_sink(target: &str) -> bool {
+    SAFE_SINKS
+        .iter()
+        .any(|sink| Path::new(target) == Path::new(sink))
+}
+
 fn system_write_target(path: &Path) -> bool {
     SYSTEM_WRITE_PREFIXES
         .iter()
         .any(|prefix| path.starts_with(prefix))
 }
 
-fn is_system_command(program: &str) -> bool {
+pub(crate) fn is_system_command(program: &str) -> bool {
     program.starts_with("mkfs") || matches!(program, "shutdown" | "reboot" | "halt" | "poweroff")
 }
 
@@ -1074,11 +1184,11 @@ fn path_arg(value: String, access: Access) -> PathArg {
     }
 }
 
-fn finding(rule_id: &str, reason: &str) -> RiskFinding {
+pub(crate) fn finding(rule_id: &str, reason: &str) -> RiskFinding {
     finding_kind(RiskKind::Other, rule_id, reason)
 }
 
-fn finding_kind(kind: RiskKind, rule_id: &str, reason: &str) -> RiskFinding {
+pub(crate) fn finding_kind(kind: RiskKind, rule_id: &str, reason: &str) -> RiskFinding {
     RiskFinding {
         rule_id: rule_id.to_owned(),
         reason: reason.to_owned(),
