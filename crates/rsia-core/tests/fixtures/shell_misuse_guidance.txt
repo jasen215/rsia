@@ -1,0 +1,5 @@
+
+=== stdout ===
+out
+=== stderr ===
+Note: this command edits files in place; a missed match changes nothing and still exits 0. Next time use fs.read then fs.edit (exact replacement; a missed or ambiguous match fails with a line hint instead of silently changing nothing) or fs.write.

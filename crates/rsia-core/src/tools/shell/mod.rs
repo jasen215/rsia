@@ -16,6 +16,7 @@ pub mod gitignore;
 pub mod hardline_scan;
 pub mod hook;
 pub mod host;
+pub mod misuse;
 pub mod parse;
 pub mod paths;
 pub mod policy;
@@ -54,6 +55,7 @@ pub use gitignore::gitignored;
 pub use hardline_scan::{scan_text, scan_words};
 pub use hook::{ShellPolicyHook, approval_meta, approval_summary};
 pub use host::HostExecutor;
+pub use misuse::{IN_PLACE_EDIT_GUIDANCE, detects_in_place_file_edit};
 pub use parse::{
     Operator, ParseError, ParsedScript, Redirect, RedirectKind, Segment, literal_argv,
     parse_command, split_pipeline, split_pipeline_ranges,

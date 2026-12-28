@@ -186,6 +186,39 @@ fn a_local_agent_turn_uses_the_host_backend() {
 }
 
 #[test]
+fn a_host_shell_in_place_rewrite_appends_the_guidance() {
+    let temp = tempfile::tempdir().expect("a temp directory");
+    let root = workspace(&temp);
+    let notes = root.path.join("notes.txt");
+    std::fs::write(&notes, "a\n").expect("the workspace file is writable");
+    let provider = ShellToolProvider::new(config(
+        &root,
+        ExecutionBackend::Host,
+        Arc::new(HostExecutor::new(5_000, None)),
+        Arc::new(RecordingAudit::default()),
+    ));
+    let result = call(
+        &provider,
+        serde_json::json!({
+            "command": "sed -i.bak 's/a/b/' notes.txt",
+            "cwd": root.path.to_string_lossy(),
+        }),
+    );
+    assert!(!result.is_error, "{}", result.output);
+    assert_eq!(
+        std::fs::read_to_string(&notes).expect("the file remains readable"),
+        "b\n"
+    );
+    assert!(
+        result
+            .output
+            .contains(rsia_core::tools::shell::IN_PLACE_EDIT_GUIDANCE),
+        "{}",
+        result.output
+    );
+}
+
+#[test]
 fn a_channel_turn_does_not_get_the_host_backend() {
     let temp = tempfile::tempdir().expect("a temp directory");
     let root = workspace(&temp);
