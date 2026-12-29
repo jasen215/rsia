@@ -13,24 +13,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rsia_core::config::{DeploymentConfig, SecurityProfile};
-use rsia_core::context::skill_tool::SKILL_MANAGE_ID;
 use rsia_core::domain::{ResolvedWorkspace, SessionBinding, WorkspaceRoot};
 use rsia_core::permissions::OneShotRoot;
 use rsia_core::sandbox::SandboxService;
-use rsia_core::tools::fs::{FS_LIST_ID, FS_READ_ID, WriteLocks};
-use rsia_core::tools::goal::GOAL_READ_ID;
+use rsia_core::tools::fs::WriteLocks;
 use rsia_core::tools::policy::ApprovalDenyReason;
-use rsia_core::tools::policy::ApprovalRequirement;
 use rsia_core::tools::policy::GroupToolScope;
 use rsia_core::tools::policy::{
-    DEFAULT_APPROVAL_TIMEOUT_MS, GateDeps, OverlapAdmission, PathDenySet, PreApproval, RootsGuard,
-    ToolGate, ToolGateOutcome, ToolInvocation, ToolPolicy, WorkspaceRoots,
+    DEFAULT_APPROVAL_TIMEOUT_MS, GateDeps, PathDenySet, PreApproval, RootsGuard, ToolGate,
+    ToolGateOutcome, ToolInvocation, ToolPolicy, WorkspaceRoots,
 };
 use rsia_core::tools::shell::session::{SHELL_SESSION_ID, SessionManager};
 use rsia_core::tools::shell::{
-    ExecutionBackend, PolicyPathSet, SHELL_EXEC_ID, TerminationReason, WorkspaceBoundExecution,
+    ExecutionBackend, PolicyPathSet, TerminationReason, WorkspaceBoundExecution,
 };
-use rsia_core::tools::task::TASK_DELEGATE_ID;
 use rsia_core::tools::{
     BuiltinToolProvider, META_DESCRIBE_ID, META_DESCRIBE_NAME, META_SEARCH_ID, META_SEARCH_NAME,
     ToolRegistry, ToolView, TurnToolSet, tool_token_budget, validate_call_args,
@@ -63,6 +59,7 @@ use crate::turn::tooling_hooks::{
     TurnDispatchBudget,
 };
 
+mod admission;
 pub(super) mod git;
 mod git_discovery;
 mod git_fetch;
@@ -72,6 +69,7 @@ mod skill_roots;
 mod ssh;
 mod visible;
 
+use self::admission::{from_pre_approval, is_concurrent_safe};
 use self::policy::DaemonPolicyHook;
 pub use self::policy::turn_tool_policy;
 use self::visible::validate_frozen;
@@ -79,30 +77,6 @@ use crate::workspace_lease::WorkspaceLeases;
 
 /// The approval timeout a client-origin turn freezes.
 pub(crate) const APPROVAL_TIMEOUT_MS: u64 = DEFAULT_APPROVAL_TIMEOUT_MS;
-
-/// The builtin tools a concurrent segment may run together (spec 44.4 §4.2).
-///
-/// `skill.manage` has only `read` and `list` today; a v2 write action must be
-/// admitted per action instead of by tool id. External and MCP tools stay
-/// exclusive barriers, as do `tool.search`, `tool.describe` and
-/// `session.search`. `shell.exec` enters admission only: `admit` reads the
-/// hook's overlap fact, and a call whose criteria do not hold (or whose fact
-/// is missing) is a `Serial` barrier (spec 52.8 §3 rule 1).
-const CONCURRENT_TOOL_IDS: [&str; 8] = [
-    FS_READ_ID,
-    FS_LIST_ID,
-    SKILL_MANAGE_ID,
-    GOAL_READ_ID,
-    "cron.list",
-    "cron.get",
-    TASK_DELEGATE_ID,
-    SHELL_EXEC_ID,
-];
-
-/// Whether one tool id may share a concurrent segment.
-fn is_concurrent_safe(tool_id: &str) -> bool {
-    CONCURRENT_TOOL_IDS.contains(&tool_id)
-}
 
 /// The posture one turn starts with, or `None` when any condition fails.
 /// The shell builder must also require actual Process containment.
@@ -447,21 +421,9 @@ impl TurnTooling {
 
     /// Admits one call in model order (spec 44.4 §4.1, spec 52.8 §3 rule 1).
     ///
-    /// Only a whitelisted builtin whose pre-approval says `NotRequired` takes
-    /// a pool slot. Every other call is a barrier: one outside the whitelist
-    /// is refused before any evaluation, and a whitelisted call that needs
-    /// approval is handed to the serial path, which evaluates it once more.
-    /// `shell.exec` is the one member whose pool slot also depends on the
-    /// hook's overlap fact: when the criteria do not hold (or the fact is
-    /// missing) an allowed call becomes `Serial`, which stops filling the
-    /// segment and keeps the frozen pre-approval for the serial path; a
-    /// refused call becomes `Refused`, which stops the segment and keeps the
-    /// refusal, so the pre-approval that ran the shell precondition once is
-    /// not run a second time (its `Blocked` audit line would be written
-    /// twice). No other member reads `overlap`, so the `HookFacts` default
-    /// cannot turn a 44.4 whitelist member into a barrier. Admission builds
-    /// the same `GateDeps` execution does, so the frozen decision describes
-    /// the same facts.
+    /// The whitelist and the pre-approval mapping live in [`admission`].
+    /// Admission builds the same `GateDeps` execution does, so the frozen
+    /// decision describes the same facts.
     pub fn admit(&self, invocation: &ToolInvocation<'_>, abort: &AbortCell) -> ToolAdmission {
         let tool_id = invocation.spec.id.as_str();
         if !is_concurrent_safe(tool_id) {
@@ -470,21 +432,7 @@ impl TurnTooling {
         let budget = self.dispatch_budget();
         let clock = self.policy_clock();
         let deps = self.gate_deps(&budget, &clock);
-        let pre = match self.gate.pre_approval(invocation, &deps, abort) {
-            Ok(pre) => pre,
-            Err(failure) if tool_id == SHELL_EXEC_ID => return ToolAdmission::Refused(failure),
-            Err(_) => return ToolAdmission::Barrier,
-        };
-        if !matches!(pre.requirement, ApprovalRequirement::NotRequired { .. }) {
-            return ToolAdmission::Barrier;
-        }
-        if tool_id == SHELL_EXEC_ID {
-            return match pre.overlap {
-                OverlapAdmission::Allow => ToolAdmission::Concurrent(pre),
-                OverlapAdmission::Barrier(_) => ToolAdmission::Serial(pre),
-            };
-        }
-        ToolAdmission::Concurrent(pre)
+        from_pre_approval(tool_id, self.gate.pre_approval(invocation, &deps, abort))
     }
 
     /// Runs one admitted call through the gate with its frozen pre-approval.
