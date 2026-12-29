@@ -89,6 +89,8 @@ mod tests {
 
     fn command(text: &str) -> ShellRequest {
         ShellRequest {
+            yield_ms: None,
+            pty: None,
             argv: None,
             command: Some(text.to_owned()),
             cwd: None,
@@ -99,6 +101,8 @@ mod tests {
 
     fn argv(words: &[&str]) -> ShellRequest {
         ShellRequest {
+            yield_ms: None,
+            pty: None,
             argv: Some(words.iter().map(|word| (*word).to_owned()).collect()),
             command: None,
             cwd: None,
@@ -247,6 +251,8 @@ mod tests {
             assert!(!detects_in_place_file_edit(&command(text)), "{text:?}");
         }
         let empty = ShellRequest {
+            yield_ms: None,
+            pty: None,
             argv: None,
             command: None,
             cwd: None,

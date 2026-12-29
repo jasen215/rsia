@@ -11,6 +11,7 @@
 //! non-UTF-8 output is preserved for the caller to decide how to render.
 
 use std::fmt;
+use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::path::PathBuf;
 
@@ -377,6 +378,36 @@ impl SandboxOutput {
     }
 }
 
+/// One started process whose standard streams and exit status a session owns
+/// (spec 52.1 §3 rule 5).
+///
+/// The trait is deliberately blocking and IO-typed: a session reads its output
+/// on a blocking reader thread and reaps the child on a blocking wait thread,
+/// so the seam needs no async runtime and no tokio dependency. The streams are
+/// handed over exactly once, which makes a second reader impossible.
+pub trait SandboxProcess: Send {
+    /// The process id, when the platform reported one.
+    fn pid(&self) -> Option<u32>;
+    /// Takes the standard input stream, when the child has one.
+    fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>>;
+    /// Takes the standard output stream, when the child has one.
+    fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>>;
+    /// Takes the standard error stream, when the child has one.
+    fn take_stderr(&mut self) -> Option<Box<dyn Read + Send>>;
+    /// Returns the exit code if the process has exited, without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error when the status cannot be observed.
+    fn try_wait(&mut self) -> std::io::Result<Option<i32>>;
+    /// Blocks until the process exits and returns its exit code.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error when the status cannot be observed.
+    fn wait(&mut self) -> std::io::Result<i32>;
+}
+
 /// An implementation that runs commands inside an OS isolation boundary.
 ///
 /// The trait is exactly two methods: `execute` runs one command, `enforcement`
@@ -396,6 +427,25 @@ pub trait Sandbox: Send + Sync {
         req: SandboxRequest,
         ctx: &CallCtx<'_>,
     ) -> SeamFuture<'_, Result<SandboxOutput, SandboxError>>;
+
+    /// Starts one process that stays alive past the call (spec 52.1 §3 rule 5).
+    ///
+    /// The default implementation fails closed: a backend that has not
+    /// implemented session processes reports itself unavailable rather than
+    /// letting the caller fall back to an unsandboxed host process.
+    ///
+    /// # Errors
+    ///
+    /// Returns `SandboxError::SandboxUnavailable` for an implementation that
+    /// does not support started processes, or the implementation's own failure.
+    fn spawn(
+        &self,
+        req: SandboxRequest,
+        ctx: &CallCtx<'_>,
+    ) -> SeamFuture<'_, Result<Box<dyn SandboxProcess>, SandboxError>> {
+        let _ = (req, ctx);
+        Box::pin(async { Err(SandboxError::SandboxUnavailable) })
+    }
 
     /// Reports how completely this sandbox isolates a command.
     fn enforcement(&self) -> SandboxEnforcement;

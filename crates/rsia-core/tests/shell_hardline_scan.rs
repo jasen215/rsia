@@ -10,6 +10,8 @@ use support::shell::{classify_policy, fixture};
 
 fn command_request(command: &str) -> ShellRequest {
     ShellRequest {
+        yield_ms: None,
+        pty: None,
         argv: None,
         command: Some(command.to_owned()),
         cwd: None,

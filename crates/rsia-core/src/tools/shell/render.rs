@@ -1,6 +1,8 @@
 //! The model-visible text of one executed shell call (spec 46.2 §4).
 
 use super::capture::{STDERR_HEADER, STDOUT_HEADER};
+use super::session::SessionStatus;
+use super::session::render::running_line;
 use super::tool::ShellOutcome;
 
 /// The placeholder shown when the command produced no output (spec 46.2 §4).
@@ -37,7 +39,13 @@ pub fn render_model_visible(outcome: &ShellOutcome, guidance: Option<&'static st
     if outcome.timed_out {
         blocks.push(TIMED_OUT_STATUS_LINE.to_owned());
     }
-    if outcome.exit_code != 0 {
+    // A handed-off session is still running: `exit_code = -1` is the
+    // "no exit yet" sentinel (spec 52.1 §3 rule 14), not a status line.
+    let running_session = outcome
+        .session
+        .as_ref()
+        .is_some_and(|handle| matches!(handle.status, SessionStatus::Running));
+    if outcome.exit_code != 0 && !running_session {
         let mut line = String::from(EXIT_CODE_PREFIX);
         line.push_str(&outcome.exit_code.to_string());
         blocks.push(line);
@@ -46,6 +54,9 @@ pub fn render_model_visible(outcome: &ShellOutcome, guidance: Option<&'static st
     // after the exit code line, in that order (spec 46.2 §4).
     if let Some(spill) = &outcome.output_spill {
         blocks.push(super::spill::status_line(&spill.path));
+    }
+    if running_session && let Some(handle) = &outcome.session {
+        blocks.push(running_line(&handle.id));
     }
 
     let has_output = !has_no_command_output(&outcome.output);

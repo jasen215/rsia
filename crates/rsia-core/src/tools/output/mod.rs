@@ -29,7 +29,9 @@ use rsia_extension::tool::output::{
     TruncatedBy,
 };
 
-use decode::{decode, trim_partial_utf8_prefix};
+use decode::decode;
+
+pub(crate) use decode::trim_partial_utf8_prefix;
 
 /// Run the full output pipeline.
 ///

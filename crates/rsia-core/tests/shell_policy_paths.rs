@@ -88,6 +88,8 @@ fn an_agent_write_to_a_policy_path_needs_confirmation() {
     policy.policy_paths = PolicyPathSet::from_environment(&data, &home);
     policy.origin = ShellOrigin::Agent;
     let request = ShellRequest {
+        yield_ms: None,
+        pty: None,
         argv: Some(vec![
             "touch".to_owned(),
             data.join("config.toml").to_string_lossy().into_owned(),

@@ -226,6 +226,7 @@ fn outcome(spill: Option<OutputSpill>) -> ShellOutcome {
             rule_ids: Vec::new(),
         },
         output_spill: spill,
+        session: None,
     }
 }
 

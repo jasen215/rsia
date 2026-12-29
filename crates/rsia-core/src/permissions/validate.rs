@@ -171,6 +171,7 @@ fn validate_rule_with(
 #[must_use]
 pub(crate) fn is_builtin_sensitive_tool(tool_id: &str) -> bool {
     tool_id == "shell.exec"
+        || tool_id == crate::tools::shell::session::SHELL_SESSION_ID
         || tool_id.starts_with("fs.")
         || tool_id == crate::tools::git::GIT_PUSH_ID
         || tool_id == crate::tools::git::GIT_FETCH_ID

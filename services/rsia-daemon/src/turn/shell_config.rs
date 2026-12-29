@@ -16,6 +16,9 @@ use rsia_core::sandbox::writable::EffectiveWritableRoots;
 use rsia_core::sandbox::{HandleProtected, NetworkOnDenied, SandboxAuditSink, diagnose};
 use rsia_core::tools::output::default_policy;
 use rsia_core::tools::policy::ApprovalRoute;
+use rsia_core::tools::shell::session::{
+    SessionManager, ShellSessionPolicyHook, ShellSessionPreExecution, ShellSessionProvider,
+};
 use rsia_core::tools::shell::{
     CommandExecutor, ExecutionBackend, ExecutorAudit, HostExecutor, PolicyPathSet,
     SIGTERM_GRACE_MS, SandboxCapabilities, SandboxPromise, SandboxRebinder, ShellOrigin,
@@ -52,6 +55,14 @@ pub(super) struct BuiltShell {
     pub(super) hook: ShellPolicyHook,
     pub(super) precondition: ShellPreExecution,
     pub(super) workspace_bound: Option<Arc<WorkspaceBoundExecution>>,
+    /// The turn's process session manager (spec 52.1 §3 rule 13).
+    pub(super) sessions: Arc<SessionManager>,
+    /// The `shell.session` provider over `sessions`.
+    pub(super) session_provider: Arc<ShellSessionProvider>,
+    /// The `shell.session` policy hook.
+    pub(super) session_hook: ShellSessionPolicyHook,
+    /// The `shell.session` precondition hook.
+    pub(super) session_precondition: ShellSessionPreExecution,
     /// The turn's network approval seam; dropping it clears the proxy's.
     pub(super) network_approver: Option<NetworkApproverGuard>,
 }
@@ -225,6 +236,13 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
             protected,
         })
     };
+    // One manager per turn, over the operator's `[shell]` limits (spec 52.1 D2).
+    let redaction = default_policy(SourceKind::Terminal, RedactionMode::Sentinel);
+    let sessions = Arc::new(SessionManager::new(
+        deps.deployment.shell_config(),
+        redaction.clone(),
+        deps.host_processes.map(Arc::clone),
+    ));
     let workspace_bound = workspace_bound.filter(|_| {
         execution == ExecutionBackend::Process
             && mode == SandboxMode::WorkspaceWrite
@@ -233,6 +251,7 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
             && writable.private_temp.is_some()
     });
     let config = ShellToolConfig {
+        sessions: Some(Arc::clone(&sessions)),
         policy: command_policy(
             roots,
             mode,
@@ -247,7 +266,7 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
         cwd: cwd.to_path_buf(),
         executor,
         audit,
-        redaction: default_policy(SourceKind::Terminal, RedactionMode::Sentinel),
+        redaction,
         roots: roots.to_vec(),
         rebind,
         git_author: super::tooling::git::agent_git_author(deps.deployment, context.agent_id()),
@@ -262,6 +281,10 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
         precondition: ShellPreExecution::from_config(&config),
         workspace_bound: config.policy.workspace_bound.clone(),
         provider: Arc::new(ShellToolProvider::new(config)),
+        session_provider: Arc::new(ShellSessionProvider::new(Arc::clone(&sessions))),
+        sessions,
+        session_hook: ShellSessionPolicyHook,
+        session_precondition: ShellSessionPreExecution,
         network_approver,
     }
 }
@@ -406,9 +429,25 @@ mod tests {
         build_turn_context(input).expect("context builds").context
     }
 
-    #[tokio::test]
-    async fn turn_setup_uses_the_same_snapshot_for_policy_and_initial_executor() {
-        let temp = tempfile::tempdir().expect("tempdir");
+    /// Everything the `shell_config::build` tests read back.
+    struct Harness {
+        shell: super::BuiltShell,
+        ctx: Arc<TurnContext>,
+        ws: std::path::PathBuf,
+        data_root: std::path::PathBuf,
+        log: Arc<DaemonLog>,
+        permissions: Arc<PermissionService>,
+        roots: Vec<WorkspaceRoot>,
+    }
+
+    /// Builds one turn's shell pieces over a temporary workspace with the
+    /// process backend.
+    async fn harness(temp: &tempfile::TempDir) -> Harness {
+        harness_with(temp, ExecutionBackend::Process).await
+    }
+
+    /// Builds one turn's shell pieces over a temporary workspace.
+    async fn harness_with(temp: &tempfile::TempDir, execution: ExecutionBackend) -> Harness {
         let ws = temp.path().join("ws");
         std::fs::create_dir_all(&ws).expect("ws");
         let data_root = temp.path().join("data");
@@ -522,12 +561,35 @@ mod tests {
             roots: &roots,
             cwd: &ws,
             mode: SandboxMode::WorkspaceWrite,
-            execution: ExecutionBackend::Process,
+            execution,
             workspace_bound: None,
             policy_paths,
             spill_dir: None,
         })
         .await;
+        Harness {
+            shell,
+            ctx,
+            ws,
+            data_root,
+            log,
+            permissions,
+            roots,
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_setup_uses_the_same_snapshot_for_policy_and_initial_executor() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let Harness {
+            shell,
+            ctx,
+            ws,
+            data_root,
+            log,
+            permissions,
+            roots,
+        } = harness(&temp).await;
         // The policy and the initial executor must read the snapshot the
         // selected backend actually froze, including its private temp.
         let baseline =
@@ -570,7 +632,7 @@ mod tests {
             &roots,
             SandboxMode::WorkspaceWrite,
             rsia_core::tools::shell::SandboxCapabilities::unavailable(),
-            deps.permissions.defaults().workspace_write,
+            permissions.defaults().workspace_write,
             ExecutionBackend::Process,
             ShellOrigin::Agent,
             PolicyPathSet::from_environment(&data_root, &data_root),
@@ -578,6 +640,8 @@ mod tests {
             None,
         );
         let request = ShellRequest {
+            yield_ms: None,
+            pty: None,
             argv: Some(vec!["touch".to_owned(), "ok.txt".to_owned()]),
             command: None,
             cwd: None,
@@ -596,5 +660,58 @@ mod tests {
         assert_eq!(expected_policy.writable.fingerprint, expected.fingerprint);
         assert_eq!(expected_policy.writable.private_temp, expected.private_temp);
         let _ = shell.hook;
+    }
+
+    #[tokio::test]
+    async fn shell_config_build_creates_one_manager_and_shares_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let Harness { shell, ctx, .. } = harness_with(&temp, ExecutionBackend::Host).await;
+        // The manager reads the operator's `[shell]` limits: an absent table
+        // is the default ceiling of 8.
+        let (summaries, active, limit) = shell.sessions.list();
+        assert!(summaries.is_empty());
+        assert_eq!(active, 0);
+        assert_eq!(limit, 8);
+
+        // `shell.exec` hands a command off and `shell.session` lists it: both
+        // read the one manager the turn built.
+        let call_id = ToolCallId::new();
+        let call = ToolCall::new(
+            call_id,
+            ToolId::new("shell.exec").expect("tool id"),
+            serde_json::json!({ "command": "sleep 5", "yield_ms": 0 }),
+        );
+        let limits = Limits::new(5_000, 64 * 1024);
+        let cancel = CancelToken::new();
+        let call_ctx = CallCtx::new(Some(ctx.turn_id()), Some(call_id), &limits, &cancel);
+        let effective_roots = EffectiveRoots::default();
+        let handed_off = shell
+            .provider
+            .invoke_with_roots(call, &call_ctx, &effective_roots)
+            .await
+            .expect("the handoff returns");
+        assert!(!handed_off.is_error, "{}", handed_off.output);
+        assert_eq!(shell.sessions.list().1, 1);
+
+        let list_call = ToolCall::new(
+            ToolCallId::new(),
+            ToolId::new("shell.session").expect("tool id"),
+            serde_json::json!({ "action": "list" }),
+        );
+        let listed = shell
+            .session_provider
+            .run(list_call, &call_ctx)
+            .await
+            .expect("list returns");
+        assert!(
+            listed.output.contains("Sessions: 1/8 active"),
+            "{}",
+            listed.output
+        );
+        shell
+            .sessions
+            .shutdown_all(rsia_core::tools::shell::TerminationReason::Killed)
+            .await;
+        assert_eq!(shell.sessions.list().1, 0, "the turn end leaves nothing");
     }
 }

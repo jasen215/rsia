@@ -1570,6 +1570,7 @@ fn rule_policy() -> CompactionPolicy {
 #[must_use]
 pub fn empty_deployment() -> rsia_core::config::DeploymentConfig {
     rsia_core::config::DeploymentConfig {
+        shell: None,
         schema: rsia_core::config::DEPLOYMENT_SCHEMA.to_owned(),
         model: None,
         context_budget: None,

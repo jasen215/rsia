@@ -1,0 +1,147 @@
+//! Process session failures (spec 52.1 §4, D9).
+
+use rsia_extension::{ToolError, ToolResult};
+use rsia_protocol::{ErrorCode, ToolCallId};
+use serde_json::{Value, json};
+
+use crate::process::lifecycle::GroupKill;
+use crate::tools::policy::ToolFailure;
+
+/// A failure from `shell.session` or the session spawn seam.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionError {
+    /// The action and its arguments disagree, or a value is rejected.
+    InvalidParams {
+        /// The offending field.
+        field: String,
+        /// Why it was rejected.
+        message: String,
+    },
+    /// No session with this id exists in this turn.
+    NotFound {
+        /// The id the caller asked for.
+        session_id: String,
+    },
+    /// The concurrent active session limit is reached.
+    SessionLimit {
+        /// The configured limit.
+        limit: usize,
+        /// The running sessions that can be closed to make room.
+        sessions: Vec<String>,
+    },
+    /// A pseudo-terminal could not be provided.
+    PtyUnavailable {
+        /// Why no pseudo-terminal is available.
+        reason: String,
+    },
+    /// A `close` could not confirm that the process group exited.
+    KillUnconfirmed {
+        /// The session whose group did not disappear.
+        session_id: String,
+        /// What the termination attempt observed.
+        group_kill: GroupKill,
+    },
+    /// The shell backend refused the spawn with its own code and details, such
+    /// as `sandbox_unavailable` with its diagnosis (spec 52.1 §4, rule 5).
+    Backend {
+        /// The backend's protocol code.
+        code: ErrorCode,
+        /// The backend's model-visible message.
+        message: String,
+        /// The backend's structured details.
+        details: Value,
+    },
+    /// The manager failed for a reason it does not classify further.
+    Internal {
+        /// The secret-free detail.
+        detail: String,
+    },
+    /// The caller's cancellation fired while waiting.
+    Cancelled,
+}
+
+impl SessionError {
+    /// The protocol code this failure carries (spec 52.1 D9).
+    #[must_use]
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            Self::InvalidParams { .. } => ErrorCode::InvalidParams,
+            Self::NotFound { .. } => ErrorCode::NotFound_,
+            Self::SessionLimit { .. } => ErrorCode::SessionLimit,
+            Self::PtyUnavailable { .. } => ErrorCode::PtyUnavailable,
+            Self::KillUnconfirmed { .. } => ErrorCode::KillUnconfirmed,
+            Self::Backend { code, .. } => *code,
+            Self::Internal { .. } | Self::Cancelled => ErrorCode::InternalError,
+        }
+    }
+
+    /// The structured details of this failure (spec 52.1 D9).
+    #[must_use]
+    pub fn details(&self) -> Value {
+        match self {
+            Self::InvalidParams { field, message } => json!({
+                "field": field,
+                "message": message,
+                "started": false,
+            }),
+            Self::NotFound { session_id } => json!({ "session_id": session_id }),
+            Self::SessionLimit { limit, sessions } => json!({
+                "limit": limit,
+                "sessions": sessions,
+            }),
+            Self::PtyUnavailable { reason } => json!({ "reason": reason }),
+            Self::KillUnconfirmed {
+                session_id,
+                group_kill,
+            } => json!({
+                "session_id": session_id,
+                "group_kill": group_kill,
+            }),
+            Self::Backend { details, .. } => details.clone(),
+            Self::Internal { detail } => json!({ "detail": detail }),
+            Self::Cancelled => Value::Null,
+        }
+    }
+
+    /// Renders this failure as the tool result the model sees (spec 52.1 D6).
+    ///
+    /// Cancellation is a tool error rather than a result envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError::Cancelled`] when the caller cancelled the wait.
+    pub fn into_result(self, call_id: ToolCallId) -> Result<ToolResult, ToolError> {
+        if self == Self::Cancelled {
+            return Err(ToolError::Cancelled);
+        }
+        let code = self.code();
+        let details = self.details();
+        Ok(ToolFailure::new(code, self.message(), details).into_tool_result(call_id))
+    }
+
+    /// The model-visible message for this failure (spec 52.1 D9).
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::InvalidParams { field, message } => {
+                format!("invalid params `{field}`: {message}")
+            }
+            Self::NotFound { session_id } => {
+                format!("process session not found: {session_id}")
+            }
+            Self::SessionLimit { limit, sessions } => {
+                format!(
+                    "process session limit reached ({limit}); close one of: {}",
+                    sessions.join(", ")
+                )
+            }
+            Self::PtyUnavailable { reason } => format!("pty is unavailable: {reason}"),
+            Self::KillUnconfirmed { session_id, .. } => {
+                format!("process group termination was not confirmed for {session_id}")
+            }
+            Self::Backend { message, .. } => message.clone(),
+            Self::Internal { detail } => format!("internal error: {detail}"),
+            Self::Cancelled => "cancelled".to_owned(),
+        }
+    }
+}

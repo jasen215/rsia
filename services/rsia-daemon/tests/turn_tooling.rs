@@ -727,7 +727,7 @@ async fn a_git_fetch_clone_requires_approval_before_any_git_process() {
 }
 
 #[tokio::test]
-async fn the_turn_tooling_freezes_fifteen_parent_tools_in_id_order() {
+async fn the_turn_tooling_freezes_sixteen_parent_tools_in_id_order() {
     let harness = Harness::new(vec![
         Capability::FsRead,
         Capability::FsWrite,
@@ -751,6 +751,7 @@ async fn the_turn_tooling_freezes_fifteen_parent_tools_in_id_order() {
             "git.fetch",
             "git.push",
             "shell.exec",
+            "shell.session",
             "skill.manage",
             "ssh.exec",
             "task.delegate",

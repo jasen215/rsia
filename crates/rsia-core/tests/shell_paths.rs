@@ -203,6 +203,8 @@ fn a_plan_keeps_the_first_unwrapped_segment() {
     // exactly the workspace file operand.
     let plan = rsia_core::tools::shell::evaluate(
         &rsia_core::tools::shell::ShellRequest {
+            yield_ms: None,
+            pty: None,
             argv: Some(vec!["grep".into(), "x".into(), "y".into()]),
             command: None,
             cwd: None,
@@ -236,6 +238,8 @@ fn a_safe_sink_redirect_publishes_no_path() {
     let policy = fixture.policy.clone();
     let plan = rsia_core::tools::shell::evaluate(
         &rsia_core::tools::shell::ShellRequest {
+            yield_ms: None,
+            pty: None,
             argv: None,
             command: Some("echo x > /dev/null".into()),
             cwd: None,

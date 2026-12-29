@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use rsia_extension::{
     CallCtx, ProxyEndpoint, Sandbox, SandboxCaptureTotals, SandboxEnforcement, SandboxError,
-    SandboxOutput, SandboxRequest, SeamFuture,
+    SandboxOutput, SandboxProcess, SandboxRequest, SeamFuture,
 };
 use rsia_protocol::SandboxMode;
 use tokio::process::Command;
@@ -220,6 +220,18 @@ struct HandleSeams {
     credential_gh: Option<PathBuf>,
 }
 
+/// One prepared launch: the private directory, its guards, and the child
+/// environment, shared by one-shot execution and started processes.
+struct PreparedLaunch {
+    /// Declared first so the placeholders are removed before the directory.
+    _synthetic_guard: Option<super::protected_fs::mount_plan::SyntheticGuard>,
+    exec_dir: ExecDir,
+    child_env: Vec<(String, String)>,
+    protected_args: Option<Vec<String>>,
+    /// Kept alive for the whole launch so git credentials keep forwarding.
+    _credentials: Option<CredentialPlan>,
+}
+
 /// One execution's time and capture budget.
 #[derive(Clone, Copy)]
 struct ExecLimits {
@@ -406,16 +418,36 @@ impl SandboxHandle {
         grace_ms: u64,
         cancel: rsia_extension::CancelToken,
     ) -> Result<SandboxOutput, SandboxError> {
-        let exec_dir = super::writable::exec_base(&self.data_root).join(&call_id);
+        let prepared = self.prepare_launch(&request, &call_id).await?;
+        let limits = ExecLimits {
+            timeout_ms,
+            max_output_bytes,
+            grace_ms,
+        };
+        self.launch(&request, prepared, limits, cancel).await
+    }
+
+    /// Prepare the private directory, its guards, and the child environment.
+    ///
+    /// Every launch path shares this sequence: the directory guard is armed
+    /// before anything is written, protected-write mounts are frozen and
+    /// guarded, the host git identity is written, credentials are planned, and
+    /// the environment is sanitized.
+    async fn prepare_launch(
+        &self,
+        request: &SandboxRequest,
+        call_id: &str,
+    ) -> Result<PreparedLaunch, SandboxError> {
+        let exec_dir = super::writable::exec_base(&self.data_root).join(call_id);
         // Armed first: a failure after the directory exists must still remove it.
-        let _guard = ExecDir(exec_dir.clone());
+        let exec_dir = ExecDir(exec_dir);
         // Protected-write fail-closed sequence on Bubblewrap under a posture
         // (spec 278 §4.1, §5.2, §9); see [`Self::protected_mounts_for`].
-        let (protected_args, _synthetic_guard) =
-            self.protected_mounts_for(&request, &exec_dir, &call_id)?;
-        create_private_dir(&exec_dir).map_err(|error| {
+        let (protected_args, synthetic_guard) =
+            self.protected_mounts_for(request, &exec_dir.0, call_id)?;
+        create_private_dir(&exec_dir.0).map_err(|error| {
             setup_failed(
-                &exec_dir,
+                &exec_dir.0,
                 &error,
                 "could not create the private sandbox exec directory",
             )
@@ -427,12 +459,12 @@ impl SandboxHandle {
         } else {
             Some(self.host_author.probe(Path::new(&request.cwd)).await)
         };
-        write_host_gitconfig(&exec_dir, host_author.as_ref()).map_err(|error| {
-            setup_failed(&exec_dir, &error, "could not write the sandbox gitconfig")
+        write_host_gitconfig(&exec_dir.0, host_author.as_ref()).map_err(|error| {
+            setup_failed(&exec_dir.0, &error, "could not write the sandbox gitconfig")
         })?;
-        let sandbox_tmp = self.sandbox_tmp(&exec_dir)?;
-        let credentials = self.credential_plan(&exec_dir).await;
-        let path = request_path(&request);
+        let sandbox_tmp = self.sandbox_tmp(&exec_dir.0)?;
+        let credentials = self.credential_plan(&exec_dir.0).await;
+        let path = request_path(request);
         // The session's client PATH replaces any inherited value before the
         // sanitizer sees it. The sanitizer's redirects and passthrough table
         // still decide what else survives; only the value of PATH changes.
@@ -448,26 +480,19 @@ impl SandboxHandle {
         let mut child_env = env::sanitize_with_author(
             &env_input,
             &sandbox_tmp,
-            self.child_proxy_endpoint(&request),
+            self.child_proxy_endpoint(request),
             request.git_author.as_ref(),
             credentials.as_ref().map(|plan| plan.client.as_str()),
             None,
         );
         self.inject_gh_token(&mut child_env).await;
-        let limits = ExecLimits {
-            timeout_ms,
-            max_output_bytes,
-            grace_ms,
-        };
-        self.launch(
-            &request,
-            &exec_dir,
+        Ok(PreparedLaunch {
+            _synthetic_guard: synthetic_guard,
+            exec_dir,
             child_env,
-            limits,
-            cancel,
-            protected_args.as_deref(),
-        )
-        .await
+            protected_args,
+            _credentials: credentials,
+        })
     }
 
     /// Inject the host `gh` token as `GH_TOKEN` for this execution (spec 256).
@@ -536,18 +561,21 @@ impl SandboxHandle {
     async fn launch(
         &self,
         request: &SandboxRequest,
-        exec_dir: &Path,
-        child_env: Vec<(String, String)>,
+        prepared: PreparedLaunch,
         limits: ExecLimits,
         cancel: rsia_extension::CancelToken,
-        protected: Option<&[String]>,
     ) -> Result<SandboxOutput, SandboxError> {
         let ExecLimits {
             timeout_ms,
             max_output_bytes,
             grace_ms,
         } = limits;
-        let parts = self.command_parts_with_plan(request, exec_dir, &child_env, protected)?;
+        let parts = self.command_parts_with_plan(
+            request,
+            &prepared.exec_dir.0,
+            &prepared.child_env,
+            prepared.protected_args.as_deref(),
+        )?;
         let mut command = Command::new(&parts.program);
         command
             .args(&parts.args)
@@ -557,7 +585,7 @@ impl SandboxHandle {
             command.env(BRIDGE_SOCKET_ENV, socket);
         }
         command
-            .envs(child_env)
+            .envs(prepared.child_env.iter().map(|(key, value)| (key, value)))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -926,8 +954,87 @@ impl Sandbox for SandboxHandle {
         })
     }
 
+    fn spawn(
+        &self,
+        req: SandboxRequest,
+        ctx: &CallCtx<'_>,
+    ) -> SeamFuture<'_, Result<Box<dyn SandboxProcess>, SandboxError>> {
+        let call_id = super::writable::exec_component(ctx.tool_call_id.as_ref());
+        Box::pin(async move {
+            let prepared = self.prepare_launch(&req, &call_id).await?;
+            let parts = self.command_parts_with_plan(
+                &req,
+                &prepared.exec_dir.0,
+                &prepared.child_env,
+                prepared.protected_args.as_deref(),
+            )?;
+            let mut command = std::process::Command::new(&parts.program);
+            command.args(&parts.args).current_dir(&req.cwd).env_clear();
+            if let Some(socket) = &parts.bridge_socket {
+                command.env(BRIDGE_SOCKET_ENV, socket);
+            }
+            command
+                .envs(prepared.child_env.iter().map(|(key, value)| (key, value)))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let child = exec::spawn_std_command(&mut command).map_err(|error| {
+                tracing::warn!(%error, "could not start a sandboxed session process");
+                SandboxError::SandboxUnavailable
+            })?;
+            Ok(Box::new(SandboxChild {
+                child,
+                _prepared: prepared,
+            }) as Box<dyn SandboxProcess>)
+        })
+    }
+
     fn enforcement(&self) -> SandboxEnforcement {
         self.dimensions.enforcement()
+    }
+}
+
+/// One started sandbox process, with the guards that keep its private
+/// directory alive for as long as it runs.
+struct SandboxChild {
+    child: std::process::Child,
+    _prepared: PreparedLaunch,
+}
+
+impl SandboxProcess for SandboxChild {
+    fn pid(&self) -> Option<u32> {
+        Some(self.child.id())
+    }
+
+    fn take_stdin(&mut self) -> Option<Box<dyn std::io::Write + Send>> {
+        self.child
+            .stdin
+            .take()
+            .map(|stdin| Box::new(stdin) as Box<dyn std::io::Write + Send>)
+    }
+
+    fn take_stdout(&mut self) -> Option<Box<dyn std::io::Read + Send>> {
+        self.child
+            .stdout
+            .take()
+            .map(|stdout| Box::new(stdout) as Box<dyn std::io::Read + Send>)
+    }
+
+    fn take_stderr(&mut self) -> Option<Box<dyn std::io::Read + Send>> {
+        self.child
+            .stderr
+            .take()
+            .map(|stderr| Box::new(stderr) as Box<dyn std::io::Read + Send>)
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
+        self.child
+            .try_wait()
+            .map(|status| status.map(exec::status_code))
+    }
+
+    fn wait(&mut self) -> std::io::Result<i32> {
+        self.child.wait().map(exec::status_code)
     }
 }
 

@@ -71,9 +71,10 @@ pub use schema::{
     CRON_MAX_CONCURRENT_RUNS_MIN, CRON_POLL_INTERVAL_MAX_MS, CRON_POLL_INTERVAL_MIN_MS,
     CatalogTrust, Compat, ContextBudgetTable, CronConfig, CronExecutionBackend, CronShellConfig,
     DEFAULT_CRON_MAX_CONCURRENT_RUNS, DEFAULT_CRON_POLL_INTERVAL_MS, DEFAULT_MCP_MAX_OUTPUT_BYTES,
-    DEFAULT_MCP_TIMEOUT_MS, DEFAULT_ROUTE_ATTEMPTS, DEPLOYMENT_SCHEMA, DeploymentConfig,
-    FEATURE_59_BUDGET_FIELDS, GoalConfig, MAX_MCP_CLIENT_ID_BYTES, MAX_MCP_INSTRUCTIONS_BYTES,
-    MAX_MCP_MESSAGE_BYTES, MAX_MCP_OAUTH_METADATA_BYTES, MAX_MCP_PENDING_REQUESTS, MAX_MCP_SERVERS,
+    DEFAULT_MCP_TIMEOUT_MS, DEFAULT_ROUTE_ATTEMPTS, DEFAULT_SESSION_BUFFER_BYTES,
+    DEFAULT_SESSION_MAX_ACTIVE, DEPLOYMENT_SCHEMA, DeploymentConfig, FEATURE_59_BUDGET_FIELDS,
+    GoalConfig, MAX_MCP_CLIENT_ID_BYTES, MAX_MCP_INSTRUCTIONS_BYTES, MAX_MCP_MESSAGE_BYTES,
+    MAX_MCP_OAUTH_METADATA_BYTES, MAX_MCP_PENDING_REQUESTS, MAX_MCP_SERVERS,
     MAX_MCP_SESSION_ID_BYTES, MAX_MCP_SSE_EVENT_BYTES, MAX_MCP_SSE_EVENTS, MAX_MCP_STATUS_TOOLS,
     MAX_MCP_TOKEN_BYTES, MAX_MCP_TOOL_FILTER_ENTRIES, MAX_MCP_TOOL_PAGES, MAX_MCP_TOOLS_PER_SERVER,
     MAX_ROUTE_ATTEMPTS, MAX_ROUTE_CANDIDATES, MCP_HTTP_CONNECT_TIMEOUT_MS,
@@ -84,7 +85,8 @@ pub use schema::{
     MaxTokensField, McpConfig, McpServerConfig, McpTransportKind, ModelBinding, ModelCandidate,
     ModelCapability, ModelDefault, ModelSpec, PermissionsTable, PowerConfig, PromptUpdate,
     ProviderConfig, ProviderKind, ProviderOAuthConfig, ReasoningConfig, ReasoningEffort,
-    ReasoningFormat, RetryPolicy, RoutePolicy, SkillsConfig, Timeouts,
+    ReasoningFormat, RetryPolicy, RoutePolicy, SESSION_BUFFER_MAX_BYTES, SESSION_BUFFER_MIN_BYTES,
+    SESSION_MAX_ACTIVE_MAX, SESSION_MAX_ACTIVE_MIN, ShellTable, SkillsConfig, Timeouts,
 };
 pub(crate) use schema::{
     normalize_agent, normalize_cron, normalize_goal, normalize_mcp, normalize_power, normalize_tui,
@@ -152,6 +154,9 @@ pub fn load_deployment(root: &Path) -> Result<DeploymentConfig, ConfigError> {
     }
     if let Some(goal) = &deployment.goal {
         goal.resolve()?;
+    }
+    if let Some(shell) = &deployment.shell {
+        shell.resolve()?;
     }
     // `git_remotes` resolves `[ssh]` as a side effect, so one call validates both
     // tables without resolving the same profiles twice.

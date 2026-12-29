@@ -43,6 +43,7 @@ fn spill_config(
         execution: ExecutionBackend::Process,
         policy_integrity: None,
         spill_dir,
+        sessions: None,
     };
     (config, fixture.temp)
 }

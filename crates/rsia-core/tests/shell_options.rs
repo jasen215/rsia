@@ -15,6 +15,8 @@ fn a_profile_basename_without_its_install_path_is_diagnosed() {
     std::fs::copy("/bin/echo", &copied).unwrap();
     let plan = evaluate(
         &ShellRequest {
+            yield_ms: None,
+            pty: None,
             argv: Some(vec![
                 copied.to_string_lossy().into_owned(),
                 "grep".into(),

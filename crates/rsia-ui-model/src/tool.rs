@@ -18,12 +18,13 @@ use crate::project::ARGS_SUMMARY_MAX_BYTES;
 ///
 /// The order follows `builtin_tool_specs()` plus `meta_tool_specs()`
 /// (`crates/rsia-core/src/tools/builtin.rs`); correctness does not depend on it.
-const DISPLAY_NAMES: [(&str, &str); 23] = [
+const DISPLAY_NAMES: [(&str, &str); 24] = [
     ("fs_read", "read"),
     ("fs_list", "list"),
     ("fs_write", "write"),
     ("fs_edit", "edit"),
     ("shell_exec", "bash"),
+    ("shell_session", "shell_session"),
     ("ssh_exec", "ssh"),
     ("skill_manage", "skill_manage"),
     ("memory_write", "memory_write"),
@@ -93,6 +94,7 @@ pub fn args_summary(tool: &str, args: &Value) -> String {
         "read" => read_summary(args),
         "list" | "write" | "edit" => field_text(args, "path"),
         "bash" => bash_summary(args),
+        "shell_session" => field_text(args, "action"),
         "ssh" => ssh_summary(args),
         "todo" => todo_summary(args),
         "skill_manage" => skill_summary(args),

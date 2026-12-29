@@ -391,6 +391,8 @@ impl ShellExecutor for HostShellExecutor {
                 rsia_core::tools::shell::PolicyPathSet::from_environment(&cwd, &home);
             let timeout_ms = u64::from(request.timeout_seconds).saturating_mul(1_000);
             let shell_request = ShellRequest {
+                yield_ms: None,
+                pty: None,
                 argv: None,
                 command: Some(request.command),
                 cwd: None,

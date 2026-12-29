@@ -405,6 +405,18 @@ impl CommandExecutor for CountingExecutor {
             })
         })
     }
+
+    fn spawn_session(
+        &self,
+        _request: ExecRequest,
+        _cancel: CancelToken,
+    ) -> SeamFuture<'_, Result<Box<dyn rsia_extension::SandboxProcess>, ShellError>> {
+        Box::pin(async {
+            Err(ShellError::Internal {
+                detail: "test executor cannot spawn sessions".to_owned(),
+            })
+        })
+    }
 }
 
 /// A rebinder that cannot build a sandbox.
@@ -457,6 +469,7 @@ fn shell_config(
     );
     policy.execution = execution;
     ShellToolConfig {
+        sessions: None,
         policy,
         cwd: workspace.to_path_buf(),
         executor,
@@ -627,6 +640,7 @@ fn a_one_shot_mount_that_the_backend_cannot_build_fails_closed() {
     let cwd = std::fs::canonicalize(dir.path()).expect("a canonical cwd");
     let executor = Arc::new(CountingExecutor::default());
     let provider = ShellToolProvider::new(ShellToolConfig {
+        sessions: None,
         policy: CommandPolicy::new(vec![cwd.clone()], vec![], vec![]),
         cwd,
         executor: executor.clone(),

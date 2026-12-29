@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use rsia_extension::{
     CallCtx, CancelToken, ClientEnv, GitAuthor, Limits, ProtectedWritePlan, Sandbox, SandboxError,
-    SandboxRequest, SeamFuture,
+    SandboxProcess, SandboxRequest, SeamFuture,
 };
 use rsia_protocol::{SandboxMode, SessionId, ToolCallId, TurnId};
 use tokio::io::AsyncRead;
@@ -120,6 +120,18 @@ pub trait CommandExecutor: Send + Sync {
         request: ExecRequest,
         cancel: CancelToken,
     ) -> SeamFuture<'_, Result<CommandCapture, ShellError>>;
+
+    /// Starts `request` as a process that stays alive past the call.
+    ///
+    /// Required, so every executor states what a session process means for it:
+    /// a host executor starts a host child, a sandbox executor runs under its
+    /// isolation boundary, and an executor without one refuses instead of
+    /// falling back to the host.
+    fn spawn_session(
+        &self,
+        request: ExecRequest,
+        cancel: CancelToken,
+    ) -> SeamFuture<'_, Result<Box<dyn SandboxProcess>, ShellError>>;
 }
 
 /// The seam that rebuilds the turn's sandbox when external roots are mounted.
@@ -178,6 +190,20 @@ impl CommandExecutor for TokioExecutor {
         cancel: CancelToken,
     ) -> SeamFuture<'_, Result<CommandCapture, ShellError>> {
         Box::pin(async move { run(request, cancel).await })
+    }
+
+    fn spawn_session(
+        &self,
+        request: ExecRequest,
+        _cancel: CancelToken,
+    ) -> SeamFuture<'_, Result<Box<dyn SandboxProcess>, ShellError>> {
+        Box::pin(async move {
+            super::session::spawn::spawn_host(
+                &request.plan,
+                request.git_author.as_ref(),
+                request.identity_registry,
+            )
+        })
     }
 }
 
@@ -282,6 +308,84 @@ pub struct ExecutorAudit {
 }
 
 impl SandboxExecutor {
+    /// Builds the request a sandbox backend receives for one execution.
+    fn sandbox_request(
+        &self,
+        plan: &Plan,
+        git_author: Option<GitAuthor>,
+        client_env: Option<ClientEnv>,
+        protected_write: Option<ProtectedWritePlan>,
+    ) -> Result<SandboxRequest, ShellError> {
+        validate_env(&plan.env)?;
+        let argv = match &plan.launch {
+            Launch::Argv(argv) => argv.clone(),
+            Launch::Shell { shell, command } => {
+                let mut argv = vec![shell.to_string_lossy().into_owned()];
+                argv.extend(super::shell_path::shell_args(shell, command));
+                argv
+            }
+        };
+        let mut sandbox_request = SandboxRequest::new(argv, plan.cwd.to_string_lossy());
+        sandbox_request.env = plan.env.clone();
+        sandbox_request.git_author = git_author;
+        sandbox_request.client_env = client_env;
+        if matches!(
+            self.backend,
+            SandboxBackend::Bubblewrap | SandboxBackend::Seatbelt
+        ) && let Some(protected_write) = protected_write
+        {
+            sandbox_request = sandbox_request.with_protected_write(protected_write);
+        }
+        if self.network_egress == NetworkEgress::Proxy {
+            sandbox_request.proxy = self.proxy.as_ref().map(|proxy| proxy.endpoint());
+            if self.backend == SandboxBackend::Bubblewrap
+                && let Some(socket) = self.proxy.as_ref().and_then(|proxy| proxy.bridge_socket())
+            {
+                sandbox_request
+                    .env
+                    .push((BRIDGE_SOCKET_ENV.to_owned(), socket.display().to_string()));
+            }
+        }
+        Ok(sandbox_request)
+    }
+
+    /// Starts one session process under the sandbox, or refuses.
+    async fn spawn_session_inner(
+        &self,
+        request: ExecRequest,
+        cancel: CancelToken,
+    ) -> Result<Box<dyn SandboxProcess>, ShellError> {
+        if let Some(fallback) = &self.fallback {
+            return fallback.spawn_session(request, cancel).await;
+        }
+        let Some(sandbox) = &self.sandbox else {
+            return Err(ShellError::SandboxUnavailable {
+                diagnosis: self.unavailable.clone(),
+            });
+        };
+        if self.network_egress == NetworkEgress::Proxy && self.proxy.is_none() {
+            return Err(ShellError::SandboxProxyUnavailable);
+        }
+        let ExecRequest {
+            plan,
+            capture_max_bytes,
+            git_author,
+            client_env,
+            grace_ms: _,
+            identity_registry: _,
+            call_id,
+            protected_write,
+        } = request;
+        let sandbox_request =
+            self.sandbox_request(&plan, git_author, client_env, protected_write)?;
+        let limits = Limits::new(plan.timeout_ms, capture_max_bytes);
+        let ctx = CallCtx::new(None, call_id, &limits, &cancel);
+        sandbox
+            .spawn(sandbox_request, &ctx)
+            .await
+            .map_err(|error| map_sandbox_error(error, plan.timeout_ms, &self.unavailable))
+    }
+
     /// Builds the restricted executor for one tool and turn mode.
     ///
     /// # Errors
@@ -382,39 +486,9 @@ impl SandboxExecutor {
             call_id,
             protected_write,
         } = request;
-        validate_env(&plan.env)?;
-
-        let argv = match plan.launch {
-            Launch::Argv(argv) => argv,
-            Launch::Shell { shell, command } => {
-                let mut argv = vec![shell.to_string_lossy().into_owned()];
-                argv.extend(super::shell_path::shell_args(&shell, &command));
-                argv
-            }
-        };
         let window_start = SystemClock.now();
-        let mut sandbox_request = SandboxRequest::new(argv, plan.cwd.to_string_lossy());
-        sandbox_request.env = plan.env;
-        sandbox_request.git_author = git_author;
-        sandbox_request.client_env = client_env;
-        if matches!(
-            self.backend,
-            SandboxBackend::Bubblewrap | SandboxBackend::Seatbelt
-        ) && let Some(protected_write) = protected_write
-        {
-            sandbox_request = sandbox_request.with_protected_write(protected_write);
-        }
-        if self.network_egress == NetworkEgress::Proxy {
-            sandbox_request.proxy = self.proxy.as_ref().map(|proxy| proxy.endpoint());
-            if self.backend == SandboxBackend::Bubblewrap
-                && let Some(socket) = self.proxy.as_ref().and_then(|proxy| proxy.bridge_socket())
-            {
-                sandbox_request
-                    .env
-                    .push((BRIDGE_SOCKET_ENV.to_owned(), socket.display().to_string()));
-            }
-        }
-
+        let sandbox_request =
+            self.sandbox_request(&plan, git_author, client_env, protected_write)?;
         let limits = Limits::new(plan.timeout_ms, capture_max_bytes);
         let ctx = CallCtx::new(None, call_id, &limits, &cancel);
         let started = Instant::now();
@@ -563,6 +637,14 @@ impl CommandExecutor for SandboxExecutor {
         cancel: CancelToken,
     ) -> SeamFuture<'_, Result<CommandCapture, ShellError>> {
         Box::pin(async move { self.run(request, cancel).await })
+    }
+
+    fn spawn_session(
+        &self,
+        request: ExecRequest,
+        cancel: CancelToken,
+    ) -> SeamFuture<'_, Result<Box<dyn SandboxProcess>, ShellError>> {
+        Box::pin(async move { self.spawn_session_inner(request, cancel).await })
     }
 }
 

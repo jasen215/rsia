@@ -181,6 +181,9 @@ fn deserialize_deployment(mut tree: Value) -> Result<DeploymentConfig, ConfigErr
     if let Some(goal) = &deployment.goal {
         goal.resolve()?;
     }
+    if let Some(shell) = &deployment.shell {
+        shell.resolve()?;
+    }
     if let Some(permissions) = &deployment.permissions {
         permissions.resolve()?;
     }
@@ -505,6 +508,7 @@ mod tests {
 
     fn deployment() -> DeploymentConfig {
         DeploymentConfig {
+            shell: None,
             schema: super::super::DEPLOYMENT_SCHEMA.to_owned(),
             model: None,
             context_budget: None,
@@ -591,6 +595,7 @@ mod tests {
     fn an_absent_table_and_an_explicitly_empty_table_hash_alike() {
         let absent = snapshot(deployment());
         let empty = snapshot(DeploymentConfig {
+            shell: None,
             context_budget: Some(ContextBudgetTable::default()),
             sandbox: Some(SandboxTable::default()),
             ..deployment()
@@ -666,6 +671,7 @@ mod tests {
             reasoning: None,
         });
         let source = DeploymentConfig {
+            shell: None,
             schema: "rsia.deployment/v1".to_owned(),
             model: Some(ModelDefault {
                 default_provider: "provider".to_owned(),

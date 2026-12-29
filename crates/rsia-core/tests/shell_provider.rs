@@ -15,6 +15,7 @@ fn provider() -> (ShellToolProvider, tempfile::TempDir) {
     let fixture = fixture();
     let executor = Arc::new(RecordingExecutor::new(b"", b""));
     let provider = ShellToolProvider::new(ShellToolConfig {
+        sessions: None,
         policy: fixture.policy,
         cwd: fixture.rw,
         executor,

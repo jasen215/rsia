@@ -25,6 +25,7 @@ fn config(
 ) -> (ShellToolConfig, tempfile::TempDir) {
     let fixture = fixture();
     let config = ShellToolConfig {
+        sessions: None,
         policy: fixture.policy.clone(),
         cwd: fixture.rw.clone(),
         executor,
@@ -162,6 +163,8 @@ fn a_denied_request_never_reaches_the_executor() {
     let result = run(
         &config,
         &ShellRequest {
+            yield_ms: None,
+            pty: None,
             argv: None,
             command: Some("echo x > /dev/sda".into()),
             cwd: None,

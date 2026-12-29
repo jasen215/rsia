@@ -17,6 +17,7 @@ use super::tui::TuiConfig;
 use super::{ConfigError, SecretSource, is_valid_env_name};
 use crate::context::budget::{BudgetRef, ContextBudget, ContextBudgetOverrides};
 use crate::permissions::{ExternalDefault, PermissionDefaults, WorkspaceWriteDefault};
+use crate::tools::shell::session::SessionLimits;
 
 /// The deployment document. `config.toml` has no `schema` key; the builtin
 /// layer supplies this constant (spec 28 rule 11, accepted reconciliation).
@@ -273,6 +274,9 @@ pub struct DeploymentConfig {
     /// The optional `[power]` table: the idle-sleep inhibitor switch (spec 168 §4.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power: Option<PowerConfig>,
+    /// The optional `[shell]` table: process session limits (spec 52.1 §3, D2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<ShellTable>,
 }
 
 /// The `[goal]` table: the round driver's operator limits (spec 144 §3.7).
@@ -356,6 +360,83 @@ impl Default for PowerConfig {
     fn default() -> Self {
         Self {
             prevent_sleep_while_active: true,
+        }
+    }
+}
+
+/// The default ceiling on concurrently `Running` process sessions (spec 52.1 §3).
+pub const DEFAULT_SESSION_MAX_ACTIVE: u32 = 8;
+/// The lowest accepted process session ceiling.
+pub const SESSION_MAX_ACTIVE_MIN: u32 = 1;
+/// The highest accepted process session ceiling.
+pub const SESSION_MAX_ACTIVE_MAX: u32 = 64;
+/// The default per-session output buffer in bytes.
+pub const DEFAULT_SESSION_BUFFER_BYTES: u64 = 1_048_576;
+/// The smallest accepted per-session output buffer.
+pub const SESSION_BUFFER_MIN_BYTES: u64 = 65_536;
+/// The largest accepted per-session output buffer.
+pub const SESSION_BUFFER_MAX_BYTES: u64 = 16_777_216;
+
+/// The `[shell]` table: process session limits (spec 52.1 §3, D2).
+///
+/// Every field is optional; an absent field keeps its default. An absent
+/// table and an empty one mean the same thing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct ShellTable {
+    /// The concurrent `Running` process session ceiling for one turn.
+    #[serde(default)]
+    pub session_max_active: Option<u32>,
+    /// The per-session output buffer in bytes.
+    #[serde(default)]
+    pub session_buffer_bytes: Option<u64>,
+}
+
+impl ShellTable {
+    /// Rejects a value outside the documented range.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ConfigInvalid` naming `shell.session_max_active` or
+    /// `shell.session_buffer_bytes`.
+    pub fn resolve(&self) -> Result<(), ConfigError> {
+        if let Some(max_active) = self.session_max_active
+            && !(SESSION_MAX_ACTIVE_MIN..=SESSION_MAX_ACTIVE_MAX).contains(&max_active)
+        {
+            return Err(ConfigError::invalid(
+                "shell.session_max_active",
+                format!(
+                    "session_max_active must be between {SESSION_MAX_ACTIVE_MIN} and \
+                     {SESSION_MAX_ACTIVE_MAX}, got {max_active}"
+                ),
+            ));
+        }
+        if let Some(bytes) = self.session_buffer_bytes
+            && !(SESSION_BUFFER_MIN_BYTES..=SESSION_BUFFER_MAX_BYTES).contains(&bytes)
+        {
+            return Err(ConfigError::invalid(
+                "shell.session_buffer_bytes",
+                format!(
+                    "session_buffer_bytes must be between {SESSION_BUFFER_MIN_BYTES} and \
+                     {SESSION_BUFFER_MAX_BYTES}, got {bytes}"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolves the table into the limits a turn's manager is built with.
+    #[must_use]
+    pub fn shell_config(&self) -> SessionLimits {
+        SessionLimits {
+            max_active: self
+                .session_max_active
+                .map_or(DEFAULT_SESSION_MAX_ACTIVE as usize, |value| value as usize),
+            buffer_bytes: self
+                .session_buffer_bytes
+                .map_or(DEFAULT_SESSION_BUFFER_BYTES as usize, |value| {
+                    value as usize
+                }),
         }
     }
 }
@@ -578,6 +659,15 @@ impl DeploymentConfig {
     #[must_use]
     pub fn power_config(&self) -> PowerConfig {
         self.power.clone().unwrap_or_default()
+    }
+
+    /// The effective `[shell]` configuration; an absent table is the default.
+    #[must_use]
+    pub fn shell_config(&self) -> SessionLimits {
+        self.shell
+            .as_ref()
+            .map_or_else(ShellTable::default, Clone::clone)
+            .shell_config()
     }
 }
 

@@ -63,7 +63,10 @@ async fn a_history_at_the_waterline_trims_whole_groups_once() {
         fixture.append_message(MessageRole::User, &long);
     }
     let next = fixture.advance(vec!["/work (rw, primary)".into()], "current");
-    let fixture = fixture.with_context_budget_total(20_000);
+    // The total must be large enough that the builtin tool table fits its
+    // quarter share (spec 44 §3.3.1); the history below is still far over the
+    // 90% waterline.
+    let fixture = fixture.with_context_budget_total(24_000);
     fixture.run(next).await.expect("the turn runs");
     let events = fixture.events();
     let built = context_builts(&events);

@@ -357,6 +357,7 @@ impl SshAuditSink for DaemonSshAuditSink {
 /// Runs the shell and SSH preconditions before approval; every other tool allows.
 pub(crate) struct DaemonPreExecution {
     pub(crate) shell: ShellPreExecution,
+    pub(crate) shell_session: rsia_core::tools::shell::session::ShellSessionPreExecution,
     pub(crate) ssh: SshExecPreExecution,
     pub(crate) git_fetch: GitFetchPreExecution,
 }
@@ -370,6 +371,9 @@ impl PreExecutionPolicy for DaemonPreExecution {
     ) -> Result<(), PolicyError> {
         match call.tool_id.as_str() {
             SHELL_EXEC_ID => self.shell.check(call, spec, ctx),
+            rsia_core::tools::shell::session::SHELL_SESSION_ID => {
+                self.shell_session.check(call, spec, ctx)
+            }
             SSH_EXEC_ID => self.ssh.check(call, spec, ctx),
             GIT_FETCH_ID => self.git_fetch.check(call, spec, ctx),
             _ => Ok(()),
@@ -385,6 +389,9 @@ impl PreExecutionPolicy for DaemonPreExecution {
     ) -> Result<(), PolicyError> {
         match call.tool_id.as_str() {
             SHELL_EXEC_ID => self.shell.check_with_roots(call, spec, ctx, roots),
+            rsia_core::tools::shell::session::SHELL_SESSION_ID => {
+                self.shell_session.check(call, spec, ctx)
+            }
             SSH_EXEC_ID => self.ssh.check_with_roots(call, spec, ctx, roots),
             GIT_FETCH_ID => self.git_fetch.check_with_roots(call, spec, ctx, roots),
             _ => self.check(call, spec, ctx),
@@ -455,6 +462,14 @@ impl CommandExecutor for UnavailableExecutor {
             log.record(record);
             Err(ShellError::SandboxUnavailable { diagnosis })
         })
+    }
+    fn spawn_session(
+        &self,
+        _request: ExecRequest,
+        _cancel: CancelToken,
+    ) -> SeamFuture<'_, Result<Box<dyn rsia_extension::SandboxProcess>, ShellError>> {
+        let diagnosis = self.diagnosis.clone();
+        Box::pin(async move { Err(ShellError::SandboxUnavailable { diagnosis }) })
     }
 }
 

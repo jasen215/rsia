@@ -21,6 +21,8 @@ use tempfile::TempDir;
 #[must_use]
 pub fn request(argv: &[&str]) -> ShellRequest {
     ShellRequest {
+        yield_ms: None,
+        pty: None,
         argv: Some(argv.iter().map(|arg| (*arg).to_owned()).collect()),
         command: None,
         cwd: None,
@@ -33,6 +35,8 @@ pub fn request(argv: &[&str]) -> ShellRequest {
 #[must_use]
 pub fn command_request(command: &str) -> ShellRequest {
     ShellRequest {
+        yield_ms: None,
+        pty: None,
         argv: None,
         command: Some(command.to_owned()),
         cwd: None,
@@ -131,6 +135,18 @@ impl CommandExecutor for FailingExecutor {
         self.calls.lock().unwrap().push(request);
         let error = self.error.clone();
         Box::pin(async move { Err(error) })
+    }
+
+    fn spawn_session(
+        &self,
+        _request: ExecRequest,
+        _cancel: CancelToken,
+    ) -> SeamFuture<'_, Result<Box<dyn rsia_extension::SandboxProcess>, ShellError>> {
+        Box::pin(async {
+            Err(ShellError::Internal {
+                detail: "test executor cannot spawn sessions".to_owned(),
+            })
+        })
     }
 }
 

@@ -19,7 +19,7 @@ pub const SHELL_EXEC_NAME: &str = "shell_exec";
 /// Output body budget for the processed shell text.
 pub const SHELL_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
-const SHELL_EXEC_DESCRIPTION: &str = "Run a command in the workspace. Pass command to run a shell line through bash -c, or argv to execute literally without a shell; the fields are mutually exclusive. In command, pipes, redirects, &&, ;, globs, variable expansion, and keyword scripts work directly. In argv, ;, *, and $VAR are literal and never interpreted.\n\ncwd defaults to the session cwd; cd and export do not persist across calls. timeout_ms is milliseconds, default 120000: on expiry the process group gets SIGTERM, then SIGKILL after 2 seconds. Each stream captures 256 KiB; you see at most 64 KiB, with a truncation marker beyond it. Do not use head or tail to shorten output.\n\nNever assign startup or injection keys (BASH_ENV, LD_PRELOAD, IFS, GIT_SSH_COMMAND, GIT_CONFIG_*); such assignments are always rejected. PAGER=cat, GIT_PAGER=cat, and TERM=dumb are already fixed.\n\nIf the sandbox denies an operation, retry the exact command with escalate naming the narrowest wider root. escalate needs a bounded sandbox (files and network); files-only does not offer it. Prefer fs.* for reading, searching, and editing files.\n\nExamples: command: \"ls -la src | wc -l > count.txt\" or \"if test -f Cargo.toml; then cargo test; fi\"; argv: [\"grep\", \"a; rm -rf /\", \"$HOME\"] stays literal.";
+const SHELL_EXEC_DESCRIPTION: &str = "Run a command in the workspace. Pass command to run a shell line through bash -c, or argv to execute literally without a shell; the fields are mutually exclusive. In command, pipes, redirects, &&, ;, globs, variable expansion, and keyword scripts work directly. In argv, ;, *, and $VAR are literal and never interpreted.\n\ncwd defaults to the session cwd; cd and export do not persist across calls. timeout_ms is milliseconds, default 120000: on expiry the process group gets SIGTERM, then SIGKILL after 2 seconds. Each stream captures 256 KiB; you see at most 64 KiB, with a truncation marker beyond it. Do not use head or tail to shorten output.\n\nNever assign startup or injection keys (BASH_ENV, LD_PRELOAD, IFS, GIT_SSH_COMMAND, GIT_CONFIG_*); such assignments are always rejected. PAGER=cat, GIT_PAGER=cat, and TERM=dumb are already fixed.\n\nIf the sandbox denies an operation, retry the exact command with escalate naming the narrowest wider root. escalate needs a bounded sandbox (files and network); files-only does not offer it. Prefer fs.* for reading, searching, and editing files.\n\nPass yield_ms or pty: true to start the command as a process session instead of waiting for it: when the window ends with the process still running, the call returns a session handle and one status line, and shell.session wait or read collects the result afterwards. Do not poll a running session with sleep or repeated read: call wait to get the result, and use read only to look at output mid-way. shell.session describes the wait recipe. In session mode only an explicit timeout_ms applies; without it there is no hard deadline.\n\nExamples: command: \"ls -la src | wc -l > count.txt\" or \"if test -f Cargo.toml; then cargo test; fi\"; argv: [\"grep\", \"a; rm -rf /\", \"$HOME\"] stays literal.";
 
 const SHELL_COMMAND_DESCRIPTION: &str = "A shell command line run with bash -c. Mutually exclusive with argv; pipes, redirects, &&, ;, globs, variable expansion, and keyword scripts are allowed. Inline assignments to startup or injection keys (BASH_ENV, LD_PRELOAD, IFS, GIT_SSH_COMMAND, GIT_CONFIG_*) are rejected.";
 
@@ -28,7 +28,11 @@ const SHELL_ARGV_DESCRIPTION: &str = "Program and arguments executed literally w
 const SHELL_CWD_DESCRIPTION: &str =
     "Working directory; defaults to the session cwd. cd and export do not persist across calls.";
 
-const SHELL_TIMEOUT_DESCRIPTION: &str = "Deadline in milliseconds; defaults to 120000. On expiry the process group receives SIGTERM, then SIGKILL after 2 seconds. At most the tool budget.";
+const SHELL_TIMEOUT_DESCRIPTION: &str = "Deadline in milliseconds; defaults to 120000. On expiry the process group receives SIGTERM, then SIGKILL after 2 seconds. At most the tool budget. In session mode only an explicit timeout_ms applies: without it a session has no hard deadline.";
+
+const SHELL_YIELD_DESCRIPTION: &str = "Wait window in milliseconds before a running command is handed off as a process session. 0 hands off at once; other values are clamped to 250..=30000. Passing yield_ms enters session mode.";
+
+const SHELL_PTY_DESCRIPTION: &str = "Run the process session behind a pseudo-terminal (local host turns only). pty: true enters session mode; pty: false without yield_ms stays a one-shot call.";
 
 /// Builds the `shell.exec` spec.
 #[must_use]
@@ -58,6 +62,14 @@ pub fn shell_exec_spec() -> ToolSpec {
                 "timeout_ms": {
                     "type": "integer",
                     "description": SHELL_TIMEOUT_DESCRIPTION
+                },
+                "yield_ms": {
+                    "type": "integer",
+                    "description": SHELL_YIELD_DESCRIPTION
+                },
+                "pty": {
+                    "type": "boolean",
+                    "description": SHELL_PTY_DESCRIPTION
                 },
                 "escalate": {
                     "type": "object",
@@ -322,6 +334,7 @@ mod tests {
             primary: true,
         }];
         ShellToolProvider::new(ShellToolConfig {
+            sessions: None,
             policy: CommandPolicy::new(vec![ws.to_path_buf()], vec![ws.to_path_buf()], Vec::new()),
             cwd: ws.to_path_buf(),
             executor: recording_executor(),

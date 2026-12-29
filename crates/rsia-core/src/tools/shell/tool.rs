@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use rsia_extension::tool::output::{
     DEFAULT_MAX_LINES, OutputLimits, RedactionPolicy, Retention, SourceKind,
@@ -22,14 +23,17 @@ use super::audit::{
 use super::capture::merge_captures;
 use super::containment::bounded;
 use super::error::ShellError;
-use super::exec::{CommandExecutor, DenialReason, ExecRequest, SandboxRebinder};
+use super::exec::{CommandExecutor, DenialReason, ExecRequest, SIGTERM_GRACE_MS, SandboxRebinder};
 use super::policy::evaluate;
 use super::policy_paths::{PolicyIntegrity, PolicyIntegrityState};
 use super::provider::SHELL_MAX_OUTPUT_BYTES;
 use super::render;
+use super::session::{
+    SessionHandle, SessionManager, SessionSpawn, SessionStatus, TerminationReason,
+};
 use super::types::{
     CommandPolicy, ExecutionBackend, MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES,
-    OutputSpill, RULESET_V3, RiskLevel, SandboxCapabilities, ShellOrigin, ShellRequest,
+    OutputSpill, Plan, RULESET_V3, RiskLevel, SandboxCapabilities, ShellOrigin, ShellRequest,
 };
 
 /// Everything one `shell.exec` call needs.
@@ -61,6 +65,9 @@ pub struct ShellToolConfig {
     pub policy_integrity: Option<Arc<dyn PolicyIntegrity>>,
     /// The per-turn directory truncated output is spilled into (spec 52.3).
     pub spill_dir: Option<PathBuf>,
+    /// The turn's process session manager; `None` means sessions are
+    /// unavailable to this call (spec 52.1 D2).
+    pub sessions: Option<Arc<SessionManager>>,
 }
 
 /// The fixed model-facing copy for a sandbox denial (spec 53 §4.5 item 24).
@@ -121,6 +128,10 @@ pub struct ShellOutcome {
     /// The saved full output when the visible output was truncated (spec 52.3).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_spill: Option<OutputSpill>,
+    /// The process session handle once the command became a session
+    /// (spec 52.1 §3 rule 14); absent on the one-shot path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionHandle>,
 }
 
 /// The verdict summary kept in the outcome (spec 46.2 §3 rule 5).
@@ -212,6 +223,7 @@ fn assemble_outcome(
         output,
         risk,
         output_spill,
+        session: None,
     }
 }
 
@@ -248,7 +260,11 @@ pub fn execute_shell<'a>(
             });
             return Ok(ShellError::PolicyChanged.into_tool_result(call_id));
         }
-        let deadline = (ctx.limits.timeout_ms != u64::MAX).then_some(ctx.limits.timeout_ms);
+        let window = session_window(args.yield_ms, args.pty);
+        // Session mode only honours an explicit timeout_ms (spec 52.1 §3
+        // rule 8): the manager owns the deadline, so the evaluator sees none.
+        let deadline = (window.is_none() && ctx.limits.timeout_ms != u64::MAX)
+            .then_some(ctx.limits.timeout_ms);
         let plan = match evaluate(&args, &policy, &config.cwd, deadline) {
             Ok(plan) => plan,
             Err(ShellError::Blocked { verdict }) => {
@@ -376,19 +392,27 @@ pub fn execute_shell<'a>(
         };
         config.audit.record(executed.clone());
 
+        if let Some(window_ms) = window {
+            return run_session(
+                config,
+                call_id,
+                SessionRun {
+                    plan,
+                    pty: args.pty == Some(true),
+                    window_ms,
+                    timeout_ms: args.timeout_ms,
+                    protected_write,
+                    risk,
+                },
+                ctx,
+            )
+            .await;
+        }
+
         let capture = match config
             .executor
             .execute(
-                ExecRequest {
-                    plan,
-                    capture_max_bytes: MAX_CAPTURE_BYTES_PER_STREAM,
-                    git_author: config.git_author.clone(),
-                    client_env: config.client_env.clone(),
-                    grace_ms: super::exec::SIGTERM_GRACE_MS,
-                    identity_registry: None,
-                    call_id: Some(call_id),
-                    protected_write,
-                },
+                exec_request(config, call_id, plan, protected_write),
                 ctx.cancel.clone(),
             )
             .await
@@ -481,6 +505,156 @@ pub fn execute_shell<'a>(
         let output = render::render_model_visible(&outcome, guidance);
         Ok(ToolResult::new(call_id, output, is_error).with_output_meta(processed.meta))
     })
+}
+
+/// The wait window in milliseconds when a call enters session mode
+/// (spec 52.1 §3 rule 6).
+///
+/// `yield_ms = 0` hands off at once and is never clamped. A non-zero value is
+/// clamped to `250..=30_000`. `pty: true` without `yield_ms` uses the fixed
+/// 10-second window. `None` keeps the one-shot path.
+#[must_use]
+pub fn session_window(yield_ms: Option<u64>, pty: Option<bool>) -> Option<u64> {
+    match (yield_ms, pty) {
+        (Some(0), _) => Some(0),
+        (Some(milliseconds), _) => Some(milliseconds.clamp(250, 30_000)),
+        (None, Some(true)) => Some(10_000),
+        (None, _) => None,
+    }
+}
+
+/// Everything the session handoff of one `shell.exec` call needs.
+struct SessionRun {
+    plan: Plan,
+    pty: bool,
+    window_ms: u64,
+    timeout_ms: Option<u64>,
+    protected_write: Option<rsia_extension::ProtectedWritePlan>,
+    risk: RiskSummary,
+}
+
+/// The execution request one call sends to its executor, shared by the
+/// one-shot path and the session path.
+fn exec_request(
+    config: &ShellToolConfig,
+    call_id: ToolCallId,
+    plan: Plan,
+    protected_write: Option<rsia_extension::ProtectedWritePlan>,
+) -> ExecRequest {
+    ExecRequest {
+        plan,
+        capture_max_bytes: MAX_CAPTURE_BYTES_PER_STREAM,
+        git_author: config.git_author.clone(),
+        client_env: config.client_env.clone(),
+        grace_ms: SIGTERM_GRACE_MS,
+        identity_registry: None,
+        call_id: Some(call_id),
+        protected_write,
+    }
+}
+
+/// Starts the command as a process session and hands off or returns its end.
+async fn run_session(
+    config: &ShellToolConfig,
+    call_id: ToolCallId,
+    run: SessionRun,
+    ctx: &CallCtx<'_>,
+) -> Result<ToolResult, ToolError> {
+    let Some(manager) = config.sessions.as_ref() else {
+        let field = if run.pty { "pty" } else { "yield_ms" };
+        let error = ShellError::InvalidParams {
+            field: field.to_owned(),
+            message: "process sessions are available only to an agent turn".to_owned(),
+        };
+        return Ok(error.into_tool_result(call_id));
+    };
+    let SessionRun {
+        mut plan,
+        pty,
+        window_ms,
+        timeout_ms,
+        protected_write,
+        risk,
+    } = run;
+    // A session has no hard deadline unless the model set one (rule 8).
+    plan.timeout_ms = timeout_ms.unwrap_or(u64::MAX);
+    let started = Instant::now();
+    let handle = match manager
+        .open(
+            SessionSpawn {
+                executor: Arc::clone(&config.executor),
+                request: exec_request(config, call_id, plan, protected_write),
+                pty,
+                settle_ms: window_ms,
+            },
+            ctx,
+        )
+        .await
+    {
+        Ok(handle) => handle,
+        Err(error) => return error.into_result(call_id),
+    };
+    // The settle wait `open` already spent is part of the same window: the
+    // handoff happens `yield_ms` after the start, not after the settle.
+    let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let remaining_window = window_ms.saturating_sub(elapsed);
+    let remaining_timeout = timeout_ms.map(|timeout| timeout.saturating_sub(elapsed));
+    let handle = match manager
+        .await_exit_or_yield(
+            &handle.id,
+            remaining_window,
+            remaining_timeout,
+            ctx.cancel.clone(),
+        )
+        .await
+    {
+        Ok(handle) => handle,
+        Err(error) => return error.into_result(call_id),
+    };
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    // The handoff output is the processed buffer at the handoff watermark; the
+    // read also moves the default cursor past it, so a later `shell.session
+    // read` or `wait` without `offset` returns only new output (spec 52.1 §3
+    // rules 7 and 9).
+    let output = match manager.read_handoff(&handle.id, ctx.limits.max_output_bytes) {
+        Ok((_, slice)) => slice.output,
+        Err(error) => return error.into_result(call_id),
+    };
+    let timed_out = matches!(
+        &handle.status,
+        SessionStatus::Terminated {
+            reason: TerminationReason::Timeout
+        }
+    );
+    let exit_code = match &handle.status {
+        SessionStatus::Exited { exit_code } => *exit_code,
+        SessionStatus::Running => -1,
+        SessionStatus::Terminated { .. } if timed_out => 124,
+        SessionStatus::Terminated { .. } => -1,
+    };
+    let mut outcome = assemble_outcome(
+        OutcomeInput {
+            status: exit_code,
+            timed_out,
+            duration_ms,
+            denied: false,
+            denial_reason: None,
+            denied_hosts: Vec::new(),
+            backend: config.execution,
+        },
+        output,
+        None,
+        &config.policy.capabilities,
+        risk,
+        None,
+    );
+    let is_error = match handle.status {
+        SessionStatus::Running => false,
+        _ => exit_code != 0 || timed_out,
+    };
+    outcome.session = Some(handle);
+    let text = render::render_model_visible(&outcome, None);
+    Ok(ToolResult::new(call_id, text, is_error))
 }
 
 #[cfg(test)]

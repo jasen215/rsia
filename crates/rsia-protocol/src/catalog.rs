@@ -149,6 +149,27 @@ error_codes! {
         Provider,
         "provider quota exceeded"
     ),
+    (
+        SessionLimit,
+        "session_limit",
+        1053,
+        Conflict,
+        "process session limit reached"
+    ),
+    (
+        PtyUnavailable,
+        "pty_unavailable",
+        1054,
+        Sandbox,
+        "pty is unavailable"
+    ),
+    (
+        KillUnconfirmed,
+        "kill_unconfirmed",
+        1055,
+        Conflict,
+        "process group termination was not confirmed"
+    ),
 }
 
 impl ErrorCode {
@@ -209,12 +230,12 @@ mod tests {
         numbers.sort_unstable();
         numbers.dedup();
         assert_eq!(numbers.len(), total, "integer codes must be unique");
-        assert_eq!(total, 58);
+        assert_eq!(total, 61);
         for code in ErrorCode::ALL {
             let number = code.number();
             let protocol = matches!(number, -32700 | -32600 | -32601 | -32602 | -32001 | -32002);
             assert!(
-                protocol || (1001..=1052).contains(&number),
+                protocol || (1001..=1055).contains(&number),
                 "{code} has {number}"
             );
         }

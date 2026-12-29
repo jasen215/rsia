@@ -27,6 +27,7 @@ use support::shell::{RecordingAudit, RecordingExecutor, fixture, redaction};
 fn config() -> (ShellToolConfig, tempfile::TempDir) {
     let fixture = fixture();
     let config = ShellToolConfig {
+        sessions: None,
         policy: fixture.policy,
         cwd: fixture.rw,
         executor: Arc::new(RecordingExecutor::new(b"", b"")),
