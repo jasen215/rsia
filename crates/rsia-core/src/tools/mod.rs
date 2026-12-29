@@ -19,7 +19,9 @@ pub mod todo;
 pub mod turn;
 pub mod wire;
 
-pub use builtin::{BuiltinToolProvider, builtin_tool_specs};
+pub use builtin::{
+    BuiltinToolProvider, builtin_tool_specs, builtin_tool_specs_with_default_handoff,
+};
 pub use cron::cron_tool_specs;
 pub use git::{
     GIT_FETCH_ID, GIT_FETCH_NAME, GIT_PUSH_ID, GIT_PUSH_NAME, GitFetchArgs, GitPushArgs,

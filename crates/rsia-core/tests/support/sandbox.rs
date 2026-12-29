@@ -397,6 +397,7 @@ pub async fn prepare_shell_tool_config(
     let audit = Arc::new(super::shell::RecordingAudit::default());
     let config = ShellToolConfig {
         sessions: None,
+        foreground_budget_ms: None,
         policy,
         cwd: std::fs::canonicalize(&fixture.workspace)
             .unwrap_or_else(|_| fixture.workspace.clone()),

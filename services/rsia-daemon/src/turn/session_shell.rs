@@ -135,6 +135,7 @@ pub(crate) async fn session_shell_config(
     );
     let config = ShellToolConfig {
         sessions: None,
+        foreground_budget_ms: None,
         policy: command_policy(
             &generation.roots,
             mode,

@@ -13,7 +13,9 @@ pub mod types;
 pub use buffer::{BufferedWindow, HeadTailBuffer};
 pub use error::SessionError;
 pub use hook::{ShellSessionPolicyHook, ShellSessionPreExecution};
-pub use manager::{SETTLE_WINDOW_MS, SessionLimits, SessionManager, SessionSpawn, WaitOutcome};
+pub use manager::{
+    SETTLE_WINDOW_MS, SessionLimits, SessionManager, SessionOneShot, SessionSpawn, WaitOutcome,
+};
 pub use provider::ShellSessionProvider;
 pub use render::render_session_outcome;
 pub use spec::{

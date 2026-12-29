@@ -1185,6 +1185,12 @@ impl TurnContextService {
             visible
         };
         drop(snapshot_guard);
+        // The persistent builtin provider carries the `shell.exec` description
+        // for the default foreground budget; any other operator value replaces
+        // that paragraph with the one the operator's budget states
+        // (spec 52.4 §2.1 item 5).
+        let mut tools = tools;
+        patch_shell_handoff_description(&mut tools, deployment.foreground_budget());
 
         // The constructors cannot see the preset's visible ids, so the subset
         // proof runs once the view has selected the turn's tools. A failure is
@@ -1983,6 +1989,24 @@ fn channel_timeout_ms(secs: Option<u64>) -> u64 {
     }
 }
 
+/// Rewrites a tool snapshot's `shell.exec` description for the operator's
+/// foreground budget (spec 52.4 §2.1 item 5).
+///
+/// The persistent builtin provider builds every spec for the default budget;
+/// an operator who sets `0` or a custom budget gets the matching description so
+/// the frozen snapshot agrees with the turn's frozen-table check.
+fn patch_shell_handoff_description(tools: &mut [ToolSpec], budget: Option<u64>) {
+    if budget == Some(rsia_core::config::DEFAULT_FOREGROUND_BUDGET_MS) {
+        return;
+    }
+    let patched = rsia_core::tools::shell::shell_exec_spec_with_default_handoff(budget);
+    for spec in tools {
+        if spec.id.as_str() == rsia_core::tools::shell::SHELL_EXEC_ID {
+            spec.description.clone_from(&patched.description);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1994,8 +2018,55 @@ mod tests {
 
     use super::{
         TurnContextError, TurnGate, budget_from_override, channel_timeout_ms,
-        resolve_max_tool_rounds,
+        patch_shell_handoff_description, resolve_max_tool_rounds,
     };
+
+    #[test]
+    fn the_snapshot_description_states_the_operators_own_budget() {
+        let default_spec = rsia_core::tools::shell::shell_exec_spec();
+        let mut custom = rsia_core::tools::builtin_tool_specs();
+        patch_shell_handoff_description(&mut custom, Some(400));
+        let shell = custom
+            .iter()
+            .find(|spec| spec.id.as_str() == rsia_core::tools::shell::SHELL_EXEC_ID)
+            .expect("shell.exec is a builtin");
+        assert!(
+            shell.description.contains("400 ms"),
+            "{}",
+            shell.description
+        );
+        assert_eq!(
+            shell.description,
+            rsia_core::tools::shell::shell_exec_spec_with_default_handoff(Some(400)).description
+        );
+
+        let mut off = rsia_core::tools::builtin_tool_specs();
+        patch_shell_handoff_description(&mut off, None);
+        let shell = off
+            .iter()
+            .find(|spec| spec.id.as_str() == rsia_core::tools::shell::SHELL_EXEC_ID)
+            .expect("shell.exec is a builtin");
+        assert!(
+            !shell.description.contains("default window"),
+            "{}",
+            shell.description
+        );
+        assert_eq!(
+            shell.description,
+            rsia_core::tools::shell::shell_exec_spec_with_default_handoff(None).description
+        );
+
+        let mut untouched = rsia_core::tools::builtin_tool_specs();
+        patch_shell_handoff_description(
+            &mut untouched,
+            Some(rsia_core::config::DEFAULT_FOREGROUND_BUDGET_MS),
+        );
+        let shell = untouched
+            .iter()
+            .find(|spec| spec.id.as_str() == rsia_core::tools::shell::SHELL_EXEC_ID)
+            .expect("shell.exec is a builtin");
+        assert_eq!(shell.description, default_spec.description);
+    }
 
     #[test]
     fn a_channel_timeout_is_clamped_and_zero_means_the_default() {

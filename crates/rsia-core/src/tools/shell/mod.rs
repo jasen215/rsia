@@ -53,7 +53,8 @@ pub use env_scan::{ENV_ASSIGNMENT_RULE_ID, first_assignment, scan_assignments};
 pub use error::ShellError;
 pub use exec::{
     CommandCapture, CommandExecutor, DenialReason, ExecRequest, ExecutorAudit, SIGTERM_GRACE_MS,
-    SandboxExecutor, SandboxRebinder, TokioExecutor, UnavailableRebinder, read_bounded,
+    SandboxExecutor, SandboxRebinder, SessionDenialFacts, TokioExecutor, UnavailableRebinder,
+    read_bounded,
 };
 pub use gitignore::gitignored;
 pub use hardline_scan::{scan_text, scan_words};
@@ -74,6 +75,7 @@ pub use posture::WorkspaceBoundExecution;
 pub use precondition::ShellPreExecution;
 pub use provider::{
     SHELL_EXEC_ID, SHELL_EXEC_NAME, SHELL_MAX_OUTPUT_BYTES, ShellToolProvider, shell_exec_spec,
+    shell_exec_spec_with_default_handoff,
 };
 pub use render::{
     DENIED_HOSTS_PREFIX, EXIT_CODE_PREFIX, NO_OUTPUT_PLACEHOLDER, TIMED_OUT_STATUS_LINE,

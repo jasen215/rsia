@@ -470,6 +470,7 @@ fn shell_config(
     policy.execution = execution;
     ShellToolConfig {
         sessions: None,
+        foreground_budget_ms: None,
         policy,
         cwd: workspace.to_path_buf(),
         executor,
@@ -641,6 +642,7 @@ fn a_one_shot_mount_that_the_backend_cannot_build_fails_closed() {
     let executor = Arc::new(CountingExecutor::default());
     let provider = ShellToolProvider::new(ShellToolConfig {
         sessions: None,
+        foreground_budget_ms: None,
         policy: CommandPolicy::new(vec![cwd.clone()], vec![], vec![]),
         cwd,
         executor: executor.clone(),

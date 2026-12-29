@@ -3,18 +3,20 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rsia_core::process::lifecycle::GroupKill;
+use rsia_core::tools::shell::session::{SessionLimits, SessionManager};
 use rsia_core::tools::shell::{
     CapturedStream, CommandCapture, CommandExecutor, CommandPolicy, DenialReason, ExecRequest,
     ExecutionBackend, SandboxCapabilities, ShellAuditEvent, ShellAuditSink, ShellError,
-    ShellRequest, StreamCapture,
+    ShellOrigin, ShellRequest, ShellToolConfig, StreamCapture, UnavailableRebinder, execute_shell,
 };
 
 use rsia_core::tools::output::default_policy;
 use rsia_extension::tool::output::{RedactionMode, RedactionPolicy, SourceKind};
-use rsia_extension::{CancelToken, SeamFuture};
+use rsia_extension::{CallCtx, CancelToken, Limits, SeamFuture, ToolError, ToolResult};
+use rsia_protocol::ToolCallId;
 use tempfile::TempDir;
 
 /// A minimal `shell.exec` request carrying only the argv under test.
@@ -175,4 +177,63 @@ impl ShellAuditSink for RecordingAudit {
 #[must_use]
 pub fn redaction() -> RedactionPolicy {
     default_policy(SourceKind::Terminal, RedactionMode::Mask)
+}
+
+/// A session manager with the given limits.
+#[must_use]
+pub fn session_manager_with(limits: SessionLimits) -> Arc<SessionManager> {
+    Arc::new(SessionManager::new(limits, redaction(), None))
+}
+
+/// A session manager with the default test limits.
+#[must_use]
+pub fn session_manager() -> Arc<SessionManager> {
+    session_manager_with(SessionLimits {
+        max_active: 8,
+        buffer_bytes: 1_048_576,
+    })
+}
+
+/// A `shell.exec` configuration over `executor`, `sessions`, and the
+/// operator's foreground budget, with the standard two-root workspace.
+#[must_use]
+pub fn shell_config_with(
+    executor: Arc<dyn CommandExecutor>,
+    sessions: Option<Arc<SessionManager>>,
+    foreground_budget_ms: Option<u64>,
+) -> (ShellToolConfig, TempDir) {
+    let fixture = fixture();
+    let config = ShellToolConfig {
+        policy: fixture.policy.clone(),
+        cwd: fixture.rw.clone(),
+        executor,
+        audit: Arc::new(RecordingAudit::default()),
+        redaction: redaction(),
+        roots: Vec::new(),
+        rebind: Arc::new(UnavailableRebinder),
+        git_author: None,
+        client_env: None,
+        origin: ShellOrigin::Agent,
+        execution: ExecutionBackend::Process,
+        policy_integrity: None,
+        spill_dir: None,
+        sessions,
+        foreground_budget_ms,
+    };
+    (config, fixture.temp)
+}
+
+/// Runs one `shell.exec` request through `config`.
+///
+/// # Errors
+///
+/// Returns the tool error the call raises.
+pub async fn run_shell(
+    config: &ShellToolConfig,
+    request: ShellRequest,
+) -> Result<ToolResult, ToolError> {
+    let limits = Limits::new(30_000, 64 * 1024);
+    let cancel = CancelToken::new();
+    let ctx = CallCtx::new(None, None, &limits, &cancel);
+    execute_shell(config, ToolCallId::new(), request, &ctx).await
 }

@@ -335,6 +335,7 @@ fn shell_hook_with(fixture: &ShellFixture, write_approval: WriteApproval) -> She
     policy.write_approval = write_approval;
     let config = ShellToolConfig {
         sessions: None,
+        foreground_budget_ms: None,
         policy,
         cwd: fixture.rw.clone(),
         executor: Arc::new(RecordingExecutor::new(b"", b"")),
@@ -2067,6 +2068,7 @@ fn host_shell_hook() -> (ShellPolicyHook, tempfile::TempDir) {
     policy.capabilities = rsia_core::tools::shell::SandboxCapabilities::host();
     let config = ShellToolConfig {
         sessions: None,
+        foreground_budget_ms: None,
         policy,
         cwd: fixture.rw,
         executor: Arc::new(RecordingExecutor::new(b"", b"")),
