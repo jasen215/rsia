@@ -205,11 +205,13 @@ fn audit_event(spill: Option<SpillAudit>) -> ShellAuditEvent {
         rule_ids: Vec::new(),
         fingerprint: "fp".into(),
         spill,
+        session_write: None,
     }
 }
 
 fn outcome(spill: Option<OutputSpill>) -> ShellOutcome {
     ShellOutcome {
+        session: None,
         exit_code: 0,
         timed_out: false,
         duration_ms: 1,
@@ -226,7 +228,6 @@ fn outcome(spill: Option<OutputSpill>) -> ShellOutcome {
             rule_ids: Vec::new(),
         },
         output_spill: spill,
-        session: None,
     }
 }
 

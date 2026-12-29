@@ -402,12 +402,11 @@ pub async fn run_job(runtime: Arc<TurnRuntime>, plan: JobPlan) -> JobOutcome {
     };
     // The child turn is the hard boundary for its process sessions too
     // (spec 52.1 §3 rules 4 and 13): nothing it started outlives its turn.
-    let reason = if cell.cause().is_some() {
-        rsia_core::tools::shell::TerminationReason::Cancelled
-    } else {
-        rsia_core::tools::shell::TerminationReason::Killed
-    };
-    tooling.shutdown_sessions(reason).await;
+    tooling
+        .shutdown_sessions(rsia_core::tools::shell::TerminationReason::for_turn_end(
+            cell.cause().is_some(),
+        ))
+        .await;
 
     drop(registration);
     watcher.abort();

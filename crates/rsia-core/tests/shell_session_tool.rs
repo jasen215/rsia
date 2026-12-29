@@ -9,9 +9,9 @@ use rsia_core::tools::schema::validate_tool_schema;
 use rsia_core::tools::shell::session::SessionSummary;
 use rsia_core::tools::shell::session::spec::{ShellSessionArgs, ValidatedAction};
 use rsia_core::tools::shell::session::{
-    SHELL_SESSION_DESCRIPTION, SHELL_SESSION_ID, SHELL_SESSION_NAME, SessionError, SessionLimits,
-    SessionManager, SessionOutcome, SessionSpawn, SessionStatus, ShellSessionProvider,
-    TerminationReason, WaitStop, render_session_outcome, shell_session_spec,
+    SHELL_SESSION_ID, SHELL_SESSION_NAME, SessionError, SessionLimits, SessionManager,
+    SessionOutcome, SessionSpawn, SessionStatus, ShellSessionProvider, TerminationReason, WaitStop,
+    render_session_outcome, shell_session_description, shell_session_spec,
 };
 use rsia_core::tools::shell::{
     ExecRequest, HostExecutor, Launch, MAX_CAPTURE_BYTES_PER_STREAM, Plan, SIGTERM_GRACE_MS,
@@ -124,7 +124,7 @@ fn the_shell_session_spec_is_valid_in_the_44_subset_and_has_the_documented_shape
     assert_eq!(schema["additionalProperties"], json!(false));
     assert_eq!(
         schema["properties"]["action"]["enum"],
-        json!(["read", "wait", "kill", "close", "list"])
+        json!(["read", "write", "wait", "kill", "close", "list"])
     );
     assert_eq!(SHELL_SESSION_NAME, "shell_session");
 }
@@ -140,12 +140,15 @@ fn the_model_description_carries_the_no_poll_rule_and_the_wait_recipe() {
         "Keep one command per result",
     ] {
         assert!(
-            SHELL_SESSION_DESCRIPTION.contains(anchor),
+            shell_session_description().contains(anchor),
             "missing anchor: {anchor}"
         );
     }
-    assert!(SHELL_SESSION_DESCRIPTION.starts_with(
-        "Manage a process session started by shell.exec with yield_ms or pty. read returns output after offset (default: after the last returned watermark). wait blocks until the process exits"
+    assert!(shell_session_description().starts_with(
+        "Manage a process session started by shell.exec with yield_ms or pty. read returns output after offset (default: after the last returned watermark). write sends stdin text to a session and needs approval;"
+    ));
+    assert!(shell_session_description().contains(
+        "wait blocks until the process exits, is terminated, its output has been idle for idle_ms, or timeout_ms expires"
     ));
 }
 
@@ -558,4 +561,141 @@ fn a_list_summary_renders_id_status_and_command() {
         limit: 8,
     });
     assert_eq!(text, "Sessions: 0/8 active\nps-1 exited:2 make test");
+}
+
+#[test]
+fn the_schema_declares_keys_and_paste() {
+    let spec = shell_session_spec();
+    let keys = &spec.schema["properties"]["keys"];
+    assert_eq!(keys["type"], json!("array"));
+    assert_eq!(keys["items"]["type"], json!("string"));
+    assert!(keys["description"].as_str().is_some_and(|d| !d.is_empty()));
+    let paste = &spec.schema["properties"]["paste"];
+    assert_eq!(paste["type"], json!("boolean"));
+    assert!(paste["description"].as_str().is_some_and(|d| !d.is_empty()));
+    assert_eq!(spec.schema["properties"]["text"]["type"], json!("string"));
+    assert_eq!(
+        spec.schema["properties"]["submit"]["type"],
+        json!("boolean")
+    );
+    validate_tool_schema(&spec).expect("the spec stays inside the 44 subset");
+}
+
+#[test]
+fn the_description_lists_every_key_name_and_the_paste_rules() {
+    use rsia_core::tools::shell::session::KEY_NAMES;
+    for name in KEY_NAMES {
+        assert!(
+            shell_session_description().contains(name),
+            "description misses {name}"
+        );
+    }
+    assert!(shell_session_description().contains("keys cannot be combined with paste"));
+    assert!(shell_session_description().contains("bracketed paste"));
+    assert!(shell_session_description().contains("no enter key"));
+    assert!(shell_session_description().contains("submit: true"));
+    assert!(shell_session_description().contains("needs approval"));
+}
+
+#[test]
+fn keys_alone_is_a_valid_write() {
+    match parse(json!({"action": "write", "session_id": "ps-1", "keys": ["up"]})) {
+        Ok(ValidatedAction::Write {
+            session_id,
+            text,
+            keys,
+            paste,
+            submit,
+        }) => {
+            assert_eq!(session_id, "ps-1");
+            assert!(text.is_none());
+            assert_eq!(keys, vec!["up".to_owned()]);
+            assert!(!paste);
+            assert!(!submit);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
+fn keys_and_paste_are_mutually_exclusive_but_paste_false_is_absent() {
+    let error = parse(json!({"action": "write", "session_id": "ps-1", "keys": ["up"], "paste": true, "text": "x"}))
+        .expect_err("mutually exclusive");
+    assert!(matches!(error, SessionError::InvalidParams { ref field, .. } if field == "paste"));
+    let action =
+        parse(json!({"action": "write", "session_id": "ps-1", "keys": ["up"], "paste": false}))
+            .expect("paste: false equals absent");
+    assert!(matches!(
+        action,
+        ValidatedAction::Write { paste: false, .. }
+    ));
+}
+
+#[test]
+fn paste_requires_non_empty_text() {
+    for args in [
+        json!({"action": "write", "session_id": "ps-1", "paste": true}),
+        json!({"action": "write", "session_id": "ps-1", "text": "", "paste": true}),
+    ] {
+        let error = parse(args).expect_err("paste needs text");
+        assert!(matches!(error, SessionError::InvalidParams { ref field, .. } if field == "text"));
+    }
+}
+
+#[test]
+fn an_empty_write_is_rejected_and_pure_submit_text_is_kept() {
+    for args in [
+        json!({"action": "write", "session_id": "ps-1"}),
+        json!({"action": "write", "session_id": "ps-1", "keys": []}),
+        json!({"action": "write", "session_id": "ps-1", "keys": [], "submit": true}),
+    ] {
+        let error = parse(args).expect_err("nothing to write");
+        assert!(matches!(error, SessionError::InvalidParams { ref field, .. } if field == "text"));
+    }
+    assert!(
+        parse(json!({"action": "write", "session_id": "ps-1", "text": "", "submit": true})).is_ok()
+    );
+}
+
+#[test]
+fn unknown_key_names_are_rejected_with_the_whitelist() {
+    for name in ["enter", "ctrl-i", "ctrl-j", "ctrl-m", "Up"] {
+        let error = parse(json!({"action": "write", "session_id": "ps-1", "keys": [name]}))
+            .expect_err("unknown key name");
+        match error {
+            SessionError::InvalidParams { field, message } => {
+                assert_eq!(field, "keys");
+                assert!(message.contains(name), "{message}");
+                assert!(message.contains("escape"), "{message}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn the_payload_limit_applies_to_text_keys_and_markers() {
+    assert!(parse(json!({"action": "write", "session_id": "ps-1", "text": "a".repeat(8180), "keys": ["up"]})).is_ok());
+    assert!(parse(json!({"action": "write", "session_id": "ps-1", "text": "a".repeat(8182), "keys": ["up"]})).is_ok());
+    let error = parse(
+        json!({"action": "write", "session_id": "ps-1", "text": "a".repeat(8190), "keys": ["up"]}),
+    )
+    .expect_err("too large");
+    assert!(matches!(error, SessionError::InvalidParams { ref field, .. } if field == "keys"));
+    let error = parse(
+        json!({"action": "write", "session_id": "ps-1", "text": "a".repeat(8181), "paste": true}),
+    )
+    .expect_err("too large with markers");
+    assert!(matches!(error, SessionError::InvalidParams { ref field, .. } if field == "text"));
+    assert!(parse(json!({"action": "write", "session_id": "ps-1", "text": "a".repeat(8180), "keys": ["up"], "submit": true})).is_ok());
+}
+
+#[test]
+fn keys_and_paste_are_only_valid_for_write() {
+    let error = parse(json!({"action": "read", "session_id": "ps-1", "keys": ["up"]}))
+        .expect_err("keys on read");
+    assert!(matches!(error, SessionError::InvalidParams { ref field, .. } if field == "keys"));
+    let error = parse(json!({"action": "wait", "session_id": "ps-1", "paste": true}))
+        .expect_err("paste on wait");
+    assert!(matches!(error, SessionError::InvalidParams { ref field, .. } if field == "paste"));
 }

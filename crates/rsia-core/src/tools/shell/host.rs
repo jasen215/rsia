@@ -56,6 +56,10 @@ impl CommandExecutor for HostExecutor {
             super::session::spawn::spawn_host(&request.plan, request.git_author.as_ref(), registry)
         })
     }
+
+    fn supports_pty(&self) -> bool {
+        true
+    }
 }
 
 impl HostExecutor {

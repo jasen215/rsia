@@ -25,7 +25,7 @@ pub(crate) struct HostChild {
 
 impl HostChild {
     /// Owns `child` and records its identity for orphan recovery.
-    fn new(child: Child, registry: Option<Arc<IdentityRegistry>>) -> Self {
+    pub(crate) fn new(child: Child, registry: Option<Arc<IdentityRegistry>>) -> Self {
         let identity = match registry.as_ref() {
             Some(registry) => ProcessIdentity::capture(child.id()).inspect(|identity| {
                 let _ = registry.record(identity);
@@ -104,19 +104,37 @@ pub(crate) fn spawn_host(
     git_author: Option<&GitAuthor>,
     identity_registry: Option<Arc<IdentityRegistry>>,
 ) -> Result<Box<dyn SandboxProcess>, ShellError> {
-    let mut command = crate::tools::shell::command::launch_command(plan)?;
+    let mut command = session_command(plan, git_author)?;
     command
-        .current_dir(&plan.cwd)
-        .env_clear()
-        .envs(plan.env.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(author) = git_author {
-        command.envs(crate::sandbox::git::agent_env(author));
-    }
     let child = exec::spawn_std_command(&mut command).map_err(|error| ShellError::Spawn {
         detail: error.to_string(),
     })?;
     Ok(Box::new(HostChild::new(child, identity_registry)))
+}
+
+/// The command shape every session spawn shares: the launch command, the
+/// plan's working directory and environment, and the git author override. The
+/// caller only adds the standard streams and the child setup.
+///
+/// # Errors
+///
+/// Returns [`ShellError`] the same way [`launch_command`] does.
+///
+/// [`launch_command`]: crate::tools::shell::command::launch_command
+pub(crate) fn session_command(
+    plan: &Plan,
+    git_author: Option<&GitAuthor>,
+) -> Result<std::process::Command, ShellError> {
+    let mut command = crate::tools::shell::command::launch_command(plan)?;
+    command
+        .current_dir(&plan.cwd)
+        .env_clear()
+        .envs(plan.env.iter().map(|(key, value)| (key, value)));
+    if let Some(author) = git_author {
+        command.envs(crate::sandbox::git::agent_env(author));
+    }
+    Ok(command)
 }

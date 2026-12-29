@@ -605,8 +605,24 @@ impl ShellAuditSink for DaemonSandboxAudit {
             None => ("-", None, "-"),
         };
         let spill_bytes = spill_bytes.map_or_else(|| "-".to_owned(), |bytes| bytes.to_string());
+        // Only a `SessionWrite` carries the write payload, so every other line
+        // keeps its columns unchanged (spec 52.5 §3 rule 7).
+        let write_fields = match &event.session_write {
+            Some(write) => format!(
+                " write_session={} write_text={} write_keys={} write_paste={}",
+                write.session,
+                write.text.as_deref().unwrap_or("-"),
+                if write.keys.is_empty() {
+                    "-".to_owned()
+                } else {
+                    write.keys.join(",")
+                },
+                write.paste
+            ),
+            None => String::new(),
+        };
         self.log.line(&format!(
-            "shell.audit kind={:?} {} session={} origin={} backend={} isolation={} authorization={} roots_fingerprint={} generation={} approval={} started={} group_kill={} run_id={} level={} ruleset={} rule_ids={} fingerprint={} spill_path={} spill_bytes={} spill_failure={}",
+            "shell.audit kind={:?} {} session={} origin={} backend={} isolation={} authorization={} roots_fingerprint={} generation={} approval={} started={} group_kill={} run_id={} level={} ruleset={} rule_ids={} fingerprint={} spill_path={} spill_bytes={} spill_failure={}{write_fields}",
             event.kind,
             turn_fields(self.turn_id, self.run_id),
             self.session_id,
@@ -950,6 +966,7 @@ mod tests {
             rule_ids: Vec::new(),
             fingerprint: "fp".into(),
             spill,
+            session_write: None,
         };
         audit.record(event(Some(SpillAudit::Saved(OutputSpill {
             path: "/tmp/p.log".into(),

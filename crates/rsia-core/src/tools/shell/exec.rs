@@ -176,6 +176,12 @@ pub trait CommandExecutor: Send + Sync {
     fn timeout_is_error(&self) -> bool {
         false
     }
+
+    /// Whether this executor can start a process behind a pseudo-terminal
+    /// (spec 52.1 §3 rule 12). Only the local host backend can.
+    fn supports_pty(&self) -> bool {
+        false
+    }
 }
 
 /// The seam that rebuilds the turn's sandbox when external roots are mounted.
@@ -248,6 +254,10 @@ impl CommandExecutor for TokioExecutor {
                 request.identity_registry,
             )
         })
+    }
+
+    fn supports_pty(&self) -> bool {
+        true
     }
 }
 

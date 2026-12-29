@@ -277,6 +277,7 @@ pub fn execute_shell<'a>(
                 rule_ids: vec!["shell.policy.changed".to_owned()],
                 fingerprint: fingerprint(&args, &config.cwd, RULESET_V3, &writable),
                 spill: None,
+                session_write: None,
             });
             return Ok(ShellError::PolicyChanged.into_tool_result(call_id));
         }
@@ -317,6 +318,7 @@ pub fn execute_shell<'a>(
                     rule_ids: verdict.rule_ids(),
                     fingerprint: fingerprint(&args, &config.cwd, RULESET_V3, &writable),
                     spill: None,
+                    session_write: None,
                 });
                 return Ok(ShellError::Blocked { verdict }.into_tool_result(call_id));
             }
@@ -376,6 +378,7 @@ pub fn execute_shell<'a>(
                         rule_ids: vec!["shell.protected.freeze".to_owned()],
                         fingerprint: fingerprint(&args, &config.cwd, RULESET_V3, &writable),
                         spill: None,
+                        session_write: None,
                     });
                     return Ok(ShellError::SandboxUnavailable {
                         diagnosis: crate::sandbox::SandboxUnavailableDiagnosis {
@@ -420,6 +423,7 @@ pub fn execute_shell<'a>(
             rule_ids: plan.verdict.rule_ids(),
             fingerprint: fingerprint(&args, &config.cwd, RULESET_V3, &writable),
             spill: None,
+            session_write: None,
         };
         config.audit.record(executed.clone());
 

@@ -229,6 +229,7 @@ pub mod policy;
 pub mod policy_clock;
 pub mod proxy;
 pub mod sandbox;
+pub mod session;
 pub mod shell;
 pub mod ssh;
 pub mod tools;

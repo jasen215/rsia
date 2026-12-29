@@ -66,9 +66,11 @@ async fn a_history_at_the_waterline_trims_whole_groups_once() {
     // The total must be large enough that the builtin tool table fits its
     // quarter share (spec 44 §3.3.1): `shell_exec` grew with
     // `wait_for_previous` (spec 52.8 §3 rule 6) and the session parameters and
-    // default-handoff paragraph (52.1, 52.4), so the fixture budget keeps the
-    // history far past the waterline while leaving the tool table its quarter.
-    let fixture = fixture.with_context_budget_total(28_000);
+    // default-handoff paragraph (52.1, 52.4), and `shell.session` grew with
+    // the key and paste parameters (spec 52.5 §3 rule 9), so the fixture
+    // budget keeps the history far past the waterline while leaving the tool
+    // table its quarter.
+    let fixture = fixture.with_context_budget_total(30_000);
     fixture.run(next).await.expect("the turn runs");
     let events = fixture.events();
     let built = context_builts(&events);

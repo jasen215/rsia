@@ -327,8 +327,26 @@ unsafe fn child_setup(max_fd: i32, parent_death_signal: Option<bool>) -> std::io
     if unsafe { libc::setpgid(0, 0) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: the child runs between fork and exec.
+    unsafe { close_fds_and_parent_death(max_fd, parent_death_signal.unwrap_or(true)) }
+}
+
+/// The tail every spawn path shares after its session or process-group setup:
+/// the parent-death signal on Linux and the close-on-exec sweep. A PTY child is
+/// a session leader already, so it cannot join a process group with `setpgid`
+/// and calls this tail directly.
+///
+/// # Safety
+///
+/// Runs between `fork` and `exec`, so it stays async-signal-safe.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn close_fds_and_parent_death(
+    max_fd: i32,
+    parent_death_signal: bool,
+) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
-    if parent_death_signal.unwrap_or(true) {
+    if parent_death_signal {
         // SAFETY: the child calls prctl before exec; see the caller's contract.
         unsafe { lifecycle::install_parent_death_signal() };
     }

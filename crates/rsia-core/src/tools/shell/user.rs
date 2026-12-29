@@ -129,6 +129,7 @@ pub async fn execute_user_shell(
             rule_ids: vec!["shell.policy.changed".to_owned()],
             fingerprint: fingerprint(&request, &config.cwd, RULESET_V3, &writable),
             spill: None,
+            session_write: None,
         });
     }
     let plan = match evaluate(&request, &policy, &config.cwd, None).map_err(unwrap_escalation) {
@@ -152,6 +153,7 @@ pub async fn execute_user_shell(
                 rule_ids: verdict.rule_ids(),
                 fingerprint: fingerprint(&request, &config.cwd, RULESET_V3, &writable),
                 spill: None,
+                session_write: None,
             });
             let denial = verdict.findings.first().map_or_else(
                 || "command blocked".to_owned(),
@@ -193,6 +195,7 @@ pub async fn execute_user_shell(
         rule_ids: plan.verdict.rule_ids(),
         fingerprint: fingerprint(&request, &config.cwd, RULESET_V3, &writable),
         spill: None,
+        session_write: None,
     });
 
     let started = Instant::now();
