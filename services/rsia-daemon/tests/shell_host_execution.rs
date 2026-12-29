@@ -333,10 +333,107 @@ fn an_escalation_is_refused_on_host() {
     };
     let error = evaluate(&request, &policy, &root.path, None)
         .expect_err("the host backend has no roots to escalate");
+    let ShellError::EscalationUnavailable(inner) = &error else {
+        panic!("the host refusal is wrapped: {error:?}");
+    };
     assert!(
-        matches!(&error, ShellError::Forbidden { message } if message == "there is no sandbox to escalate"),
+        matches!(inner.as_ref(), ShellError::Forbidden { message } if message == "there is no sandbox to escalate"),
         "{error:?}"
     );
+    assert_eq!(error.code(), rsia_protocol::ErrorCode::Forbidden);
+    let body = body(&error.into_tool_result(ToolCallId::new()));
+    assert_eq!(body["error"]["code"], "forbidden");
+    assert_eq!(body["error"]["message"], "there is no sandbox to escalate");
+    assert_eq!(
+        body["error"]["remediation"],
+        "This cannot be widened for this call. Use a narrower command inside what is allowed, or stop and tell the user what you need and why."
+    );
+}
+
+#[test]
+fn a_host_shell_escalation_request_renders_the_cannot_widen_remediation() {
+    let temp = tempfile::tempdir().expect("a temp directory");
+    let root = workspace(&temp);
+    let outside = tempfile::tempdir().expect("an external directory");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider = ShellToolProvider::new(config(
+        &root,
+        ExecutionBackend::Host,
+        Arc::new(CountingExecutor {
+            calls: Arc::clone(&calls),
+        }),
+        Arc::new(RecordingAudit::default()),
+    ));
+    let result = call(
+        &provider,
+        serde_json::json!({
+            "command": "python3 -c 'print(1)'",
+            "cwd": root.path.to_string_lossy(),
+            "escalate": {
+                "root": outside.path().to_string_lossy(),
+                "access": "read",
+            },
+        }),
+    );
+    assert!(result.is_error, "{}", result.output);
+    let payload = body(&result);
+    assert_eq!(payload["error"]["code"], "forbidden");
+    assert_eq!(
+        payload["error"]["message"],
+        "there is no sandbox to escalate"
+    );
+    assert_eq!(
+        payload["error"]["remediation"],
+        "This cannot be widened for this call. Use a narrower command inside what is allowed, or stop and tell the user what you need and why."
+    );
+    assert_eq!(
+        payload["error"]["details"],
+        serde_json::json!({ "message": "there is no sandbox to escalate", "started": false })
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_host_shell_hardline_command_renders_the_hardline_remediation() {
+    let temp = tempfile::tempdir().expect("a temp directory");
+    let root = workspace(&temp);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider = ShellToolProvider::new(config(
+        &root,
+        ExecutionBackend::Host,
+        Arc::new(CountingExecutor {
+            calls: Arc::clone(&calls),
+        }),
+        Arc::new(RecordingAudit::default()),
+    ));
+    let result = call(
+        &provider,
+        serde_json::json!({"argv": ["sudo", "true"], "cwd": root.path.to_string_lossy()}),
+    );
+    assert!(result.is_error, "{}", result.output);
+    let payload = body(&result);
+    assert_eq!(payload["error"]["code"], "command_blocked");
+    let rules = payload["error"]["details"]["rule_ids"]
+        .as_array()
+        .expect("the refusal names its rules");
+    assert!(
+        rules.iter().any(|rule| rule
+            .as_str()
+            .is_some_and(|rule| rule.starts_with("shell.hardline"))),
+        "{}",
+        result.output
+    );
+    let remediation = payload["error"]["remediation"]
+        .as_str()
+        .expect("the hardline sentence is present");
+    for anchor in [
+        "no approval can unlock",
+        "outside the agent",
+        "different command",
+    ] {
+        assert!(remediation.contains(anchor), "{anchor}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 /// A baseline checker that always reports one changed path.

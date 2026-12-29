@@ -7,7 +7,9 @@ use rsia_protocol::SandboxMode;
 
 use crate::permissions::RiskKind;
 
-use super::containment::{bounded, containable, containable_single_axis, leading_kind};
+use super::containment::{
+    bounded, containable, containable_single_axis, is_hardline, leading_kind,
+};
 use super::env::build_env;
 use super::error::ShellError;
 use super::parse::{ParseError, ParsedScript, Segment, literal_argv, parse_command};
@@ -384,16 +386,20 @@ pub fn evaluate(
         // roots to widen: its filesystem access is the daemon user's own, so
         // the field would silently mean nothing while looking like a grant.
         if policy.execution == ExecutionBackend::Host {
-            return Err(ShellError::Forbidden {
-                message: "there is no sandbox to escalate".to_owned(),
-            });
+            return Err(ShellError::EscalationUnavailable(Box::new(
+                ShellError::Forbidden {
+                    message: "there is no sandbox to escalate".to_owned(),
+                },
+            )));
         }
         if !bounded(&policy.capabilities) {
-            return Err(ShellError::InvalidParams {
-                field: "escalate".to_owned(),
-                message: "requires a file-enforcing sandbox with bounded network and sockets"
-                    .to_owned(),
-            });
+            return Err(ShellError::EscalationUnavailable(Box::new(
+                ShellError::InvalidParams {
+                    field: "escalate".to_owned(),
+                    message: "requires a file-enforcing sandbox with bounded network and sockets"
+                        .to_owned(),
+                },
+            )));
         }
         if escalation.access == Access::Both {
             return Err(ShellError::InvalidParams {
@@ -403,11 +409,13 @@ pub fn evaluate(
         }
         let access = escalation.access;
         if access == Access::Write && policy.sandbox_mode == SandboxMode::ReadOnly {
-            return Err(ShellError::Forbidden {
-                message:
-                    "the current security profile is read-only, so a write root cannot be escalated"
-                        .to_owned(),
-            });
+            return Err(ShellError::EscalationUnavailable(Box::new(
+                ShellError::Forbidden {
+                    message:
+                        "the current security profile is read-only, so a write root cannot be escalated"
+                            .to_owned(),
+                },
+            )));
         }
         let checked = if access == Access::Write {
             checker.check_write(&escalation.root, &cwd)
@@ -650,7 +658,7 @@ fn classify_unwrapped_with(
         );
     }
     for finding in &unwrapped.findings {
-        let level = if finding.rule_id.starts_with("shell.hardline") {
+        let level = if is_hardline(&finding.rule_id) {
             RiskLevel::Deny
         } else {
             RiskLevel::Confirm

@@ -15,6 +15,10 @@ pub const DENIAL_MESSAGE: &str = "The user did not approve this tool call. Do no
 /// The message handed back when an approval expired without an answer.
 pub const EXPIRED_MESSAGE: &str = "The approval expired before anyone answered, so the tool did not run. Tell the user it expired and ask whether to retry.";
 
+/// The message handed back when an approval ended without a decision
+/// (spec 52.12 §2.1 sentence H): nobody decided, so this is not a user denial.
+pub const UNDECIDED_MESSAGE: &str = "The approval was not decided, so the tool did not run; this was not a decision by the user. Stop, or ask the user how to proceed.";
+
 /// Appended to `DENIAL_MESSAGE` after a run of consecutive denials.
 pub const BREAKER_MESSAGE: &str =
     " Three tool approvals in a row were denied. Stop trying and report the blocker to the user.";
@@ -228,4 +232,41 @@ pub fn denial_message(streak: u32, user_reason: Option<&str>) -> String {
         message.push_str(BREAKER_MESSAGE);
     }
     message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DENIAL_MESSAGE, EXPIRED_MESSAGE, UNDECIDED_MESSAGE};
+
+    #[test]
+    fn undecided_message_is_the_no_decision_sentence() {
+        assert_eq!(
+            UNDECIDED_MESSAGE,
+            "The approval was not decided, so the tool did not run; this was not a decision by the user. Stop, or ask the user how to proceed."
+        );
+        for anchor in [
+            "not a decision by the user",
+            "Stop, or ask the user how to proceed",
+        ] {
+            assert!(UNDECIDED_MESSAGE.contains(anchor), "{anchor}");
+        }
+        for forbidden in [
+            "The user did not approve",
+            "escalate",
+            "permission.request",
+            "resend this exact command",
+            "retry this exact call",
+            "cannot be widened",
+            "rsia permissions add",
+            "approval settings",
+            "shell policy",
+        ] {
+            assert!(!UNDECIDED_MESSAGE.contains(forbidden), "{forbidden}");
+        }
+        assert!(DENIAL_MESSAGE.contains("Do not retry with a different command or tool"));
+        assert_eq!(
+            EXPIRED_MESSAGE,
+            "The approval expired before anyone answered, so the tool did not run. Tell the user it expired and ask whether to retry."
+        );
+    }
 }

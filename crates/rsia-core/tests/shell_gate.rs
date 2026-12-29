@@ -587,6 +587,12 @@ fn an_unknown_command_with_no_approver_is_denied_before_dispatch() {
     assert_eq!(calls, 0);
 }
 
+/// The tightening sentence a hardline shell denial carries (spec 52.12 §2.1).
+const HARDLINE_SENTENCE: &str = "This is never authorizable: no approval can unlock it, and the user must handle it outside the agent. Do not retry, and do not reach the same result with a different command.";
+
+/// The non-widening sentence an escalate refusal or unbound denial carries.
+const CANNOT_WIDEN_SENTENCE: &str = "This cannot be widened for this call. Use a narrower command inside what is allowed, or stop and tell the user what you need and why.";
+
 #[test]
 fn deny_is_returned_before_approval_and_never_dispatches_in_the_gate() {
     let (outcome, calls) = run_gate(json!({"command": "rm -rf /"}));
@@ -594,6 +600,23 @@ fn deny_is_returned_before_approval_and_never_dispatches_in_the_gate() {
         panic!("hardline must fail")
     };
     assert_eq!(failure.code, ErrorCode::CommandBlocked);
+    assert_eq!(failure.remediation, Some(HARDLINE_SENTENCE));
+    assert!(!failure.message.contains("shell policy"));
+    assert_eq!(calls, 0);
+}
+
+/// A hardline verdict that the non-hardline refusal path also carries keeps
+/// the tightening sentence: the deny is never authorizable, so no widening
+/// route may be offered (spec 52.12 §2.1).
+#[test]
+fn a_hardline_verdict_offers_no_widening_route() {
+    let (outcome, calls) = run_gate(json!({"argv": ["sudo", "true"]}));
+    let ToolGateOutcome::Failed(failure) = outcome else {
+        panic!("hardline must fail")
+    };
+    assert_eq!(failure.code, ErrorCode::CommandBlocked);
+    assert_eq!(failure.remediation, Some(HARDLINE_SENTENCE));
+    assert_ne!(failure.remediation, Some(CANNOT_WIDEN_SENTENCE));
     assert_eq!(calls, 0);
 }
 

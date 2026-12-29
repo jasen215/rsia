@@ -19,6 +19,8 @@ use support::shell::{
     FailingExecutor, RecordingAudit, RecordingExecutor, fixture, redaction, request,
 };
 
+const CANNOT_WIDEN: &str = "This cannot be widened for this call. Use a narrower command inside what is allowed, or stop and tell the user what you need and why.";
+
 fn config(
     executor: Arc<dyn rsia_core::tools::shell::CommandExecutor>,
     audit: Arc<RecordingAudit>,
@@ -108,7 +110,11 @@ fn a_denied_command_carries_the_fixed_sandbox_copy() {
     let result = run(&config, &request(&["python3", "-c", "print(1)"])).unwrap();
     let denial = denial_line(&result.output).expect("a denial copy");
     assert!(denial.starts_with(SANDBOX_DENIAL_NOTICE), "{denial}");
-    assert!(denial.contains("sandbox policy denial"), "{denial}");
+    assert!(
+        denial.ends_with(CANNOT_WIDEN),
+        "the next step is the constant, verbatim: {denial}"
+    );
+    assert!(!denial.contains("escalate"), "{denial}");
     assert!(!denial.contains("(unverified): /secret"), "{denial}");
     assert!(
         denial.contains("Do not try to bypass the sandbox"),
@@ -133,6 +139,12 @@ fn an_ordinary_failure_has_no_denial_copy() {
     assert!(result.output.contains("boom"), "{}", result.output);
     assert!(
         result.output.ends_with(&format!("\n{EXIT_CODE_PREFIX}7")),
+        "{}",
+        result.output
+    );
+    assert!(!result.output.contains(CANNOT_WIDEN), "{}", result.output);
+    assert!(
+        !result.output.contains(ESCALATE_GUIDANCE),
         "{}",
         result.output
     );
@@ -254,7 +266,6 @@ fn an_enforced_denial_teaches_escalate() {
     let result = run(&config, &request(&["python3", "-c", "print(1)"])).unwrap();
     let denial = denial_line(&result.output).expect("a denial copy");
     assert!(denial.starts_with(SANDBOX_DENIAL_NOTICE), "{denial}");
-    assert!(denial.contains("sandbox policy denial"), "{denial}");
     assert!(
         denial.ends_with(rsia_core::tools::shell::ESCALATE_GUIDANCE),
         "the guidance line is the constant, verbatim: {denial}"
@@ -262,14 +273,17 @@ fn an_enforced_denial_teaches_escalate() {
 }
 
 #[test]
-fn a_files_only_allow_denial_keeps_the_old_copy() {
+fn a_files_only_allow_denial_cannot_be_widened() {
     let mut executor = RecordingExecutor::new(b"", b"Permission denied\n");
     executor.status = 1;
     executor.denied = true;
     let audit = Arc::new(RecordingAudit::default());
     let (config, _temp) = config(Arc::new(executor), audit);
     let result = run(&config, &request(&["python3", "-c", "print(1)"])).unwrap();
-    assert_eq!(denial_line(&result.output), Some(SANDBOX_DENIAL_NOTICE));
+    let expected = format!("{SANDBOX_DENIAL_NOTICE} {CANNOT_WIDEN}");
+    assert_eq!(denial_line(&result.output), Some(expected.as_str()));
+    assert!(!result.output.contains(ESCALATE_GUIDANCE));
+    assert!(!result.output.contains("(unverified)"));
 }
 
 #[test]
@@ -295,7 +309,9 @@ fn a_proxy_denial_does_not_teach_escalate() {
     let (mut config, _temp) = config(Arc::new(executor), Arc::new(RecordingAudit::default()));
     config.policy.capabilities = SandboxCapabilities::files_only_proxy();
     let result = run(&config, &request(&["curl", "https://denied.example"])).unwrap();
-    assert_eq!(denial_line(&result.output), Some(PROXY_DENIAL_NOTICE));
+    let denial = denial_line(&result.output).expect("a denial copy");
+    assert!(denial.starts_with(PROXY_DENIAL_NOTICE), "{denial}");
+    assert!(denial.ends_with(CANNOT_WIDEN), "{denial}");
     assert!(
         !result.output.contains(ESCALATE_GUIDANCE),
         "{}",
@@ -402,7 +418,8 @@ fn proxy_denials_never_gain_a_path_hint() {
     let (mut config, _temp) = config(Arc::new(executor), Arc::new(RecordingAudit::default()));
     config.policy.capabilities = SandboxCapabilities::files_only_proxy();
     let result = run(&config, &request(&["python3", "-c", "print(1)"])).unwrap();
-    assert_eq!(denial_line(&result.output), Some(PROXY_DENIAL_NOTICE));
+    let expected = format!("{PROXY_DENIAL_NOTICE} {CANNOT_WIDEN}");
+    assert_eq!(denial_line(&result.output), Some(expected.as_str()));
     assert!(!result.output.contains("(unverified)"), "{}", result.output);
 }
 
@@ -418,7 +435,8 @@ fn unbounded_denials_never_gain_a_path_hint() {
         let (mut config, _temp) = config(Arc::new(executor), Arc::new(RecordingAudit::default()));
         config.policy.capabilities = capabilities;
         let result = run(&config, &request(&["python3", "-c", "print(1)"])).unwrap();
-        assert_eq!(denial_line(&result.output), Some(SANDBOX_DENIAL_NOTICE));
+        let expected = format!("{SANDBOX_DENIAL_NOTICE} {CANNOT_WIDEN}");
+        assert_eq!(denial_line(&result.output), Some(expected.as_str()));
     }
 }
 
@@ -518,7 +536,183 @@ fn a_proxy_denial_lists_the_denied_hosts_after_the_copy() {
     config.policy.capabilities = SandboxCapabilities::files_only_proxy();
     let result = run(&config, &request(&["curl", "https://denied.example"])).unwrap();
     let expected = format!(
-        "\n=== stdout ===\n\n=== stderr ===\nblocked\n{PROXY_DENIAL_NOTICE}\n{DENIED_HOSTS_PREFIX}a.example, b.example\n{EXIT_CODE_PREFIX}1"
+        "\n=== stdout ===\n\n=== stderr ===\nblocked\n{PROXY_DENIAL_NOTICE} {CANNOT_WIDEN}\n{DENIED_HOSTS_PREFIX}a.example, b.example\n{EXIT_CODE_PREFIX}1"
     );
     assert_eq!(result.output, expected);
+}
+
+#[test]
+fn the_sandbox_denial_notice_is_the_narrowed_cause_and_constraint() {
+    assert_eq!(
+        SANDBOX_DENIAL_NOTICE,
+        "The sandbox denied this operation. Do not try to bypass the sandbox."
+    );
+    for gone in [
+        "Choose a different command",
+        "sandbox policy denial",
+        "tell the user",
+    ] {
+        assert!(!SANDBOX_DENIAL_NOTICE.contains(gone), "{gone}");
+    }
+    assert!(SANDBOX_DENIAL_NOTICE.contains("Do not try to bypass the sandbox"));
+    assert_eq!(
+        PROXY_DENIAL_NOTICE,
+        "The connection was blocked by the network policy (host not in the allowlist). This is a policy denial, not a command error. Do not attempt to bypass the sandbox."
+    );
+}
+
+#[test]
+fn the_escalate_guidance_names_the_approval_prompt() {
+    assert_eq!(
+        ESCALATE_GUIDANCE,
+        "To retry with the narrowest wider access, resend this exact command with escalate {\"root\": \"<abs path>\", \"access\": \"read|write\"}; the retry asks the user for approval. Otherwise stop and explain."
+    );
+    assert!(ESCALATE_GUIDANCE.contains("the retry asks the user for approval"));
+    assert_eq!(
+        ESCALATE_GUIDANCE
+            .matches("resend this exact command")
+            .count(),
+        1
+    );
+    assert!(!ESCALATE_GUIDANCE.contains("retry this exact call"));
+    assert!(!ESCALATE_GUIDANCE.contains("permission.request"));
+    assert!(ESCALATE_GUIDANCE.split_whitespace().count() <= 40);
+}
+
+#[test]
+fn each_executed_denial_key_appends_its_one_next() {
+    let mut files_unbounded = SandboxCapabilities::files_only_proxy();
+    files_unbounded.files = false;
+    let cases: Vec<(SandboxCapabilities, Option<DenialReason>, &str, &str)> = vec![
+        (
+            SandboxCapabilities::files_only_proxy(),
+            Some(DenialReason::Sandbox),
+            SANDBOX_DENIAL_NOTICE,
+            ESCALATE_GUIDANCE,
+        ),
+        (
+            SandboxCapabilities::enforced(),
+            Some(DenialReason::Sandbox),
+            SANDBOX_DENIAL_NOTICE,
+            ESCALATE_GUIDANCE,
+        ),
+        (
+            SandboxCapabilities::files_only_allow(),
+            Some(DenialReason::Sandbox),
+            SANDBOX_DENIAL_NOTICE,
+            CANNOT_WIDEN,
+        ),
+        (
+            files_unbounded,
+            Some(DenialReason::Sandbox),
+            SANDBOX_DENIAL_NOTICE,
+            CANNOT_WIDEN,
+        ),
+        (
+            SandboxCapabilities::files_only_proxy(),
+            Some(DenialReason::ProxyDenied),
+            PROXY_DENIAL_NOTICE,
+            CANNOT_WIDEN,
+        ),
+        (
+            SandboxCapabilities::files_only_allow(),
+            Some(DenialReason::ProxyDenied),
+            PROXY_DENIAL_NOTICE,
+            CANNOT_WIDEN,
+        ),
+        (
+            SandboxCapabilities::files_only_allow(),
+            None,
+            SANDBOX_DENIAL_NOTICE,
+            CANNOT_WIDEN,
+        ),
+        (
+            SandboxCapabilities::files_only_proxy(),
+            None,
+            SANDBOX_DENIAL_NOTICE,
+            ESCALATE_GUIDANCE,
+        ),
+    ];
+    for (capabilities, reason, base, next) in cases {
+        let mut executor = RecordingExecutor::new(b"out", b"");
+        executor.status = 1;
+        executor.denied = true;
+        executor.denial_reason = reason;
+        let executor = Arc::new(executor);
+        let (mut config, _temp) = config(executor.clone(), Arc::new(RecordingAudit::default()));
+        config.policy.capabilities = capabilities;
+        let result = run(&config, &request(&["python3", "-c", "print(1)"])).unwrap();
+        assert!(result.is_error);
+        assert_eq!(executor.call_count(), 1);
+        let denial = denial_line(&result.output).expect("a denial copy");
+        assert!(denial.starts_with(base), "{denial}");
+        assert!(denial.ends_with(next), "{denial}");
+        assert_eq!(denial.matches(next).count(), 1, "{denial}");
+        assert!(!denial.contains("(unverified)"), "{denial}");
+        if next == CANNOT_WIDEN {
+            assert!(!denial.contains("escalate"), "{denial}");
+        } else {
+            assert!(!denial.contains(CANNOT_WIDEN), "{denial}");
+        }
+    }
+}
+
+#[test]
+fn a_bounded_sandbox_denial_places_the_path_hint_between_the_notice_and_the_next() {
+    let mut executor = RecordingExecutor::new(b"", b"cat: /secret: Permission denied\n");
+    executor.status = 1;
+    executor.denied = true;
+    executor.denial_reason = Some(DenialReason::Sandbox);
+    let (mut config, _temp) = config(Arc::new(executor), Arc::new(RecordingAudit::default()));
+    config.policy.capabilities = SandboxCapabilities::files_only_proxy();
+    let result = run(&config, &request(&["touch", "a.txt"])).unwrap();
+    let denial = denial_line(&result.output).expect("a denial copy");
+    assert_eq!(
+        denial,
+        format!(
+            "{SANDBOX_DENIAL_NOTICE} Suspected denied path from stderr (unverified): /secret {ESCALATE_GUIDANCE}"
+        )
+    );
+    assert_eq!(denial.matches("(unverified): /secret").count(), 1);
+}
+
+#[test]
+fn a_narrowed_denial_line_stays_within_the_word_budget() {
+    let hinted = format!(
+        "{SANDBOX_DENIAL_NOTICE} Suspected denied path from stderr (unverified): /secret {ESCALATE_GUIDANCE}"
+    );
+    for line in [
+        format!("{SANDBOX_DENIAL_NOTICE} {ESCALATE_GUIDANCE}"),
+        format!("{SANDBOX_DENIAL_NOTICE} {CANNOT_WIDEN}"),
+        format!("{PROXY_DENIAL_NOTICE} {CANNOT_WIDEN}"),
+        hinted,
+    ] {
+        assert!(
+            line.split_whitespace().count() <= 60,
+            "{} words: {line}",
+            line.split_whitespace().count()
+        );
+    }
+    assert!(ESCALATE_GUIDANCE.split_whitespace().count() <= 40);
+    assert!(CANNOT_WIDEN.split_whitespace().count() <= 40);
+}
+
+#[test]
+fn repeated_denials_carry_the_same_next() {
+    for (capabilities, expected) in [
+        (SandboxCapabilities::files_only_allow(), CANNOT_WIDEN),
+        (SandboxCapabilities::files_only_proxy(), ESCALATE_GUIDANCE),
+    ] {
+        let mut executor = RecordingExecutor::new(b"out", b"");
+        executor.status = 1;
+        executor.denied = true;
+        executor.denial_reason = Some(DenialReason::Sandbox);
+        let (mut config, _temp) = config(Arc::new(executor), Arc::new(RecordingAudit::default()));
+        config.policy.capabilities = capabilities;
+        let first = run(&config, &request(&["touch", "a.txt"])).unwrap();
+        let second = run(&config, &request(&["touch", "a.txt"])).unwrap();
+        assert_eq!(first.output, second.output);
+        let denial = denial_line(&first.output).expect("a denial copy");
+        assert!(denial.ends_with(expected), "{denial}");
+    }
 }

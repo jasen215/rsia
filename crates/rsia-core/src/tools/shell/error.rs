@@ -9,7 +9,9 @@ use rsia_protocol::{ErrorCode, ToolCallId};
 use serde_json::json;
 
 use crate::tools::policy::ToolFailure;
+use crate::tools::remediation::{CANNOT_WIDEN_REMEDIATION, HARDLINE_REMEDIATION};
 
+use super::containment::is_hardline;
 use super::types::RiskVerdict;
 
 /// A failure from the shell tool, before it is normalized for the model.
@@ -33,6 +35,10 @@ pub enum ShellError {
         /// Why the profile refuses it.
         message: String,
     },
+    /// An escalate request refused because this call cannot be widened
+    /// (spec 52.12 §2.1): `code`, `details`, and `message` delegate to the
+    /// inner refusal unchanged, and the rendered failure carries sentence C.
+    EscalationUnavailable(Box<ShellError>),
     /// The policy baseline changed since this turn started.
     PolicyChanged,
     /// An approval was required and denied.
@@ -83,6 +89,7 @@ impl ShellError {
             Self::InvalidParams { .. } => ErrorCode::InvalidParams,
             Self::Blocked { .. } => ErrorCode::CommandBlocked,
             Self::Forbidden { .. } | Self::PolicyChanged => ErrorCode::Forbidden,
+            Self::EscalationUnavailable(inner) => inner.code(),
             Self::ApprovalDenied => ErrorCode::ApprovalDenied,
             Self::SandboxUnavailable { .. } | Self::ExecutionBackendUnavailable { .. } => {
                 ErrorCode::SandboxUnavailable
@@ -111,6 +118,7 @@ impl ShellError {
                 "started": false,
             }),
             Self::Forbidden { message } => json!({ "message": message, "started": false }),
+            Self::EscalationUnavailable(inner) => inner.details(),
             Self::ToolTimeout { timeout_ms } => json!({ "timeout_ms": timeout_ms }),
             Self::Spawn { detail } => json!({ "detail": detail, "started": false }),
             Self::Io { detail } | Self::Internal { detail } => json!({ "detail": detail }),
@@ -145,6 +153,7 @@ impl ShellError {
                 |finding| format!("command blocked: {}", finding.reason),
             ),
             Self::Forbidden { message } => message.clone(),
+            Self::EscalationUnavailable(inner) => inner.message(),
             Self::PolicyChanged => "policy files changed since the turn started".to_owned(),
             Self::Spawn { detail } => format!("failed to start the command: {detail}"),
             Self::Io { detail } => format!("command I/O failed: {detail}"),
@@ -162,6 +171,23 @@ impl ShellError {
     /// Renders this failure as the tool result the model sees.
     #[must_use]
     pub fn into_tool_result(self, tool_call_id: ToolCallId) -> ToolResult {
-        ToolFailure::new(self.code(), self.message(), self.details()).into_tool_result(tool_call_id)
+        let remediation = match &self {
+            Self::EscalationUnavailable(_) => Some(CANNOT_WIDEN_REMEDIATION),
+            Self::Blocked { verdict }
+                if verdict
+                    .findings
+                    .iter()
+                    .any(|finding| is_hardline(&finding.rule_id)) =>
+            {
+                Some(HARDLINE_REMEDIATION)
+            }
+            _ => None,
+        };
+        let failure = ToolFailure::new(self.code(), self.message(), self.details());
+        let failure = match remediation {
+            Some(sentence) => failure.with_remediation(sentence),
+            None => failure,
+        };
+        failure.into_tool_result(tool_call_id)
     }
 }

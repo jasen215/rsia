@@ -11,8 +11,19 @@ use rsia_core::tools::shell::{
     Access, CommandPolicy, Launch, Plan, RiskLevel, RiskVerdict, ShellError, ShellRequest,
     WriteApproval, build_env, evaluate,
 };
-use rsia_protocol::{ErrorCode, SandboxMode};
+use rsia_protocol::{ErrorCode, SandboxMode, ToolCallId};
 use support::shell::{command_request, fixture, request as request_argv};
+
+const CANNOT_WIDEN: &str = "This cannot be widened for this call. Use a narrower command inside what is allowed, or stop and tell the user what you need and why.";
+const INVALID_PARAMS_REMEDIATION: &str = "Fix the arguments to match the tool schema, then retry.";
+
+/// Renders the failure envelope's `error` object.
+fn error_body(error: ShellError) -> serde_json::Value {
+    let result = error.into_tool_result(ToolCallId::new());
+    let envelope: serde_json::Value =
+        serde_json::from_str(&result.output).expect("a tool error envelope");
+    envelope["error"].clone()
+}
 
 fn escalating(root: &str, access: Access) -> ShellRequest {
     ShellRequest {
@@ -48,15 +59,24 @@ fn an_escalation_needs_bounded_files_and_network() {
         policy.capabilities = caps;
         let error = evaluate(&escalating(root, Access::Read), &policy, &fixture.rw, None)
             .expect_err("an unbounded network rejects escalate");
+        let ShellError::EscalationUnavailable(inner) = &error else {
+            panic!("{caps:?}: the refusal is wrapped: {error:?}");
+        };
         assert!(
             matches!(
-                &error,
+                inner.as_ref(),
                 ShellError::InvalidParams { field, message }
                     if field == "escalate"
                         && message == "requires a file-enforcing sandbox with bounded network and sockets"
             ),
             "{caps:?}: {error:?}"
         );
+        assert_eq!(error.code(), ErrorCode::InvalidParams);
+        let body = error_body(error);
+        assert_eq!(body["code"], "invalid_params");
+        assert_eq!(body["details"]["field"], "escalate");
+        assert_eq!(body["details"]["started"], false);
+        assert_eq!(body["remediation"], CANNOT_WIDEN);
     }
 }
 
@@ -74,13 +94,25 @@ fn an_escalation_is_refused_on_host() {
         None,
     )
     .expect_err("the host backend has no sandbox roots");
+    let ShellError::EscalationUnavailable(inner) = &error else {
+        panic!("the host refusal is wrapped: {error:?}");
+    };
     assert!(
         matches!(
-            &error,
+            inner.as_ref(),
             ShellError::Forbidden { message } if message == "there is no sandbox to escalate"
         ),
         "{error:?}"
     );
+    assert_eq!(error.code(), ErrorCode::Forbidden);
+    let body = error_body(error);
+    assert_eq!(body["code"], "forbidden");
+    assert_eq!(body["message"], "there is no sandbox to escalate");
+    assert_eq!(
+        body["details"],
+        serde_json::json!({ "message": "there is no sandbox to escalate", "started": false })
+    );
+    assert_eq!(body["remediation"], CANNOT_WIDEN);
 }
 
 #[test]
@@ -96,9 +128,12 @@ fn an_escalation_with_both_access_is_invalid() {
     )
     .expect_err("both is not a v1 access");
     assert!(matches!(
-        error,
-        ShellError::InvalidParams { ref field, .. } if field == "escalate.access"
+        &error,
+        ShellError::InvalidParams { field, .. } if field == "escalate.access"
     ));
+    let body = error_body(error);
+    assert_eq!(body["remediation"], INVALID_PARAMS_REMEDIATION);
+    assert_ne!(body["remediation"], CANNOT_WIDEN);
 }
 
 #[test]
@@ -189,10 +224,16 @@ fn an_escalation_write_into_a_read_only_root_is_denied() {
         None,
     )
     .expect_err("a write into an RO root is a Deny");
-    let ShellError::Blocked { verdict } = error else {
+    let ShellError::Blocked { verdict } = &error else {
         panic!("the RO write must be blocked")
     };
     assert_eq!(verdict.level, RiskLevel::Deny);
+    let body = error_body(error);
+    assert_eq!(body["code"], "command_blocked");
+    assert_eq!(
+        body["remediation"],
+        "Use an allowed command, or ask the user to change the shell policy."
+    );
 }
 
 #[test]
@@ -204,9 +245,11 @@ fn an_unresolvable_escalation_root_is_invalid_params() {
         let error = evaluate(&escalating(root, Access::Read), &policy, &fixture.rw, None)
             .expect_err("an unresolvable root is invalid");
         assert!(
-            matches!(error, ShellError::InvalidParams { ref field, .. } if field == "escalate.root"),
+            matches!(&error, ShellError::InvalidParams { field, .. } if field == "escalate.root"),
             "{root}: {error:?}"
         );
+        let body = error_body(error);
+        assert_eq!(body["remediation"], INVALID_PARAMS_REMEDIATION);
     }
 }
 
@@ -220,12 +263,17 @@ fn ac6_a_read_only_profile_refuses_a_write_root_escalation() {
 
     let error = evaluate(&escalating(root, Access::Write), &policy, &fixture.rw, None)
         .expect_err("a write root cannot be escalated under read-only");
+    let ShellError::EscalationUnavailable(inner) = &error else {
+        panic!("the read-only refusal is wrapped: {error:?}");
+    };
     assert!(
-        matches!(&error, ShellError::Forbidden { message }
+        matches!(inner.as_ref(), ShellError::Forbidden { message }
             if message.contains("read-only")),
         "{error:?}"
     );
     assert_eq!(error.code(), ErrorCode::Forbidden);
+    let body = error_body(error);
+    assert_eq!(body["remediation"], CANNOT_WIDEN);
 
     evaluate(&escalating(root, Access::Read), &policy, &fixture.rw, None)
         .expect("a read root escalation stays available");

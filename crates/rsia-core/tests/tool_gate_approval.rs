@@ -13,13 +13,15 @@ use rsia_core::permissions::{
     PermissionSnapshot, RuleAuthor,
 };
 use rsia_core::tools::policy::{
-    ApprovalDenyReason, ApprovalRequirement, DENIAL_MESSAGE, EXPIRED_MESSAGE, PolicyError,
-    RouteError, ToolGateOutcome, denial_message, normalize_always_ask,
+    ApprovalDenyReason, ApprovalRequirement, DENIAL_MESSAGE, EXPIRED_MESSAGE,
+    MAX_PENDING_APPROVALS_PER_SESSION, PolicyError, RouteError, ToolGateOutcome, UNDECIDED_MESSAGE,
+    denial_message, normalize_always_ask,
 };
 use rsia_core::turn::{AbortCause, AbortCell};
 use rsia_extension::{Capability, ToolSource, ToolSpec};
 use rsia_protocol::{
     ApprovalDecision, ApprovalKind, ApprovalPolicy, ErrorCode, PermissionRuleId, Timestamp,
+    ToolCallId,
 };
 use serde_json::json;
 use support::gate_fixtures::{
@@ -235,7 +237,7 @@ fn no_approver_refuses_before_the_execution_slot() {
         ToolGateOutcome::Failed(
             PolicyError::ApprovalDenied {
                 reason: ApprovalDenyReason::NoApprover,
-                message: denial_message(0, None)
+                message: UNDECIDED_MESSAGE.to_string()
             }
             .into_failure()
         )
@@ -603,4 +605,32 @@ fn a_deny_rule_still_refuses_an_mcp_tool_without_prompting() {
     assert_eq!(failure.code, ErrorCode::Forbidden);
     assert!(deps.sender.requests.lock().unwrap().is_empty());
     assert_eq!(deps.dispatch.calls(), 0);
+}
+
+#[test]
+fn too_many_pending_uses_the_undecided_message() {
+    let deps = fake_deps();
+    let aborts: Vec<AbortCell> = (0..MAX_PENDING_APPROVALS_PER_SESSION)
+        .map(|_| AbortCell::new())
+        .collect();
+    let mut pending = Vec::new();
+    for abort in &aborts {
+        let mut future = Box::pin(deps.call(force_write_invocation(), abort));
+        assert!(poll_once(&mut future).is_pending());
+        pending.push(future);
+    }
+    let outcome = deps.invoke(force_write_invocation(), &AbortCell::new());
+    drop(pending);
+    let ToolGateOutcome::Failed(failure) = outcome else {
+        panic!("the pending cap must fail the call");
+    };
+    assert_eq!(failure.code, ErrorCode::ApprovalDenied);
+    assert_eq!(failure.details["reason"], "too_many_pending");
+    assert_eq!(failure.message, UNDECIDED_MESSAGE);
+    assert_eq!(failure.remediation, None);
+    let rendered = failure.into_tool_result(ToolCallId::new());
+    let body: serde_json::Value =
+        serde_json::from_str(&rendered.output).expect("a tool error envelope");
+    assert!(body["error"].get("remediation").is_none(), "{body}");
+    assert!(!rendered.output.contains("too many pending approvals"));
 }
