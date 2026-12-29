@@ -170,6 +170,13 @@ error_codes! {
         Conflict,
         "process group termination was not confirmed"
     ),
+    (
+        SessionPostureNarrowed,
+        "session_posture_narrowed",
+        1056,
+        Sandbox,
+        "process session boundary is wider than the current policy allows"
+    ),
 }
 
 impl ErrorCode {
@@ -230,12 +237,12 @@ mod tests {
         numbers.sort_unstable();
         numbers.dedup();
         assert_eq!(numbers.len(), total, "integer codes must be unique");
-        assert_eq!(total, 61);
+        assert_eq!(total, 62);
         for code in ErrorCode::ALL {
             let number = code.number();
             let protocol = matches!(number, -32700 | -32600 | -32601 | -32602 | -32001 | -32002);
             assert!(
-                protocol || (1001..=1055).contains(&number),
+                protocol || (1001..=1056).contains(&number),
                 "{code} has {number}"
             );
         }

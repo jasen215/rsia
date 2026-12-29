@@ -263,20 +263,23 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
     } else {
         None
     };
+    let policy = command_policy(
+        roots,
+        mode,
+        capabilities,
+        deps.permissions.defaults().workspace_write,
+        execution,
+        origin,
+        policy_paths,
+        writable,
+        workspace_bound,
+    );
+    let current_policy = Arc::new(policy.clone());
     let config = ShellToolConfig {
+        session_policy: Some(Arc::clone(&current_policy)),
         sessions: Some(Arc::clone(&sessions)),
         foreground_budget_ms,
-        policy: command_policy(
-            roots,
-            mode,
-            capabilities,
-            deps.permissions.defaults().workspace_write,
-            execution,
-            origin,
-            policy_paths,
-            writable,
-            workspace_bound,
-        ),
+        policy,
         cwd: cwd.to_path_buf(),
         executor,
         audit,
@@ -290,11 +293,11 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
         policy_integrity,
         spill_dir,
     };
-    let session_provider = Arc::new(ShellSessionProvider::new(Arc::clone(&sessions)).with_audit(
-        Arc::clone(&config.audit),
-        config.origin,
-        config.execution,
-    ));
+    let session_provider = Arc::new(
+        ShellSessionProvider::new(Arc::clone(&sessions))
+            .with_policy(current_policy)
+            .with_audit(Arc::clone(&config.audit), config.origin, config.execution),
+    );
     BuiltShell {
         hook: ShellPolicyHook::from_config(&config),
         precondition: ShellPreExecution::from_config(&config),
@@ -740,6 +743,26 @@ mod tests {
             listed.output.contains("Sessions: 1/8 active"),
             "{}",
             listed.output
+        );
+
+        // `shell.session read` passes the posture guard, so the provider
+        // holds this turn's command policy (spec 52.14 §3 rule 1).
+        let session_id = shell.sessions.list().0[0].id.clone();
+        let read_call = ToolCall::new(
+            ToolCallId::new(),
+            ToolId::new("shell.session").expect("tool id"),
+            serde_json::json!({ "action": "read", "session_id": session_id }),
+        );
+        let read = shell
+            .session_provider
+            .run(read_call, &call_ctx)
+            .await
+            .expect("read returns");
+        assert!(!read.is_error, "{}", read.output);
+        assert!(
+            read.output.contains(&session_id),
+            "the read is a session text: {}",
+            read.output
         );
         shell
             .sessions

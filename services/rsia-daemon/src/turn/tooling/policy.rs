@@ -431,6 +431,7 @@ mod tests {
             external_read_audit: Arc::new(rsia_core::tools::fs::NoopExternalReadSink),
         };
         let shell_config = ShellToolConfig {
+            session_policy: None,
             sessions: None,
             foreground_budget_ms: None,
             policy: CommandPolicy::new(Vec::new(), Vec::new(), Vec::new()),
@@ -776,6 +777,7 @@ mod tests {
         // The precondition refuses a malformed call before approval, naming
         // the field the provider would name.
         let shell_config = ShellToolConfig {
+            session_policy: None,
             sessions: None,
             foreground_budget_ms: None,
             policy: CommandPolicy::new(Vec::new(), Vec::new(), Vec::new()),

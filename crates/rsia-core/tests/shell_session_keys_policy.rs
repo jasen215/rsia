@@ -19,7 +19,7 @@ use rsia_core::tools::shell::{ExecutionBackend, RiskLevel, ShellOrigin};
 use rsia_extension::CancelToken;
 use rsia_protocol::{ErrorCode, ToolCallId};
 use serde_json::json;
-use support::session::{Call, hex_bytes, manager, read_until, spawn, write_call};
+use support::session::{Call, hex_bytes, manager, policy, read_until, spawn, write_call};
 
 fn message(error: &rsia_core::tools::policy::PolicyError) -> String {
     error.details()["message"].as_str().unwrap_or("").to_owned()
@@ -249,7 +249,7 @@ async fn a_frozen_write_reaches_the_pty_even_after_a_mode_flip() {
         strip_ansi_bytes(b"\x1b[?1l", &mut ansi);
         assert_eq!(ansi.modes(), SessionModes::default());
     }
-    let provider = ShellSessionProvider::new(Arc::clone(&manager));
+    let provider = ShellSessionProvider::new(Arc::clone(&manager)).with_policy(Arc::new(policy()));
     let result = provider.run(write, &ctx).await.expect("write runs");
     assert!(!result.is_error, "{}", result.output);
     let output = read_until(&manager, &session.id, "1b").await;
@@ -278,11 +278,13 @@ async fn a_keyed_write_records_one_audit_event_with_redacted_text() {
         .expect("pty session opens");
     read_until(&manager, &session.id, "ready").await;
     let audit = Arc::new(RecordingAudit::default());
-    let provider = ShellSessionProvider::new(Arc::clone(&manager)).with_audit(
-        Arc::clone(&audit) as Arc<dyn ShellAuditSink>,
-        ShellOrigin::Agent,
-        ExecutionBackend::Host,
-    );
+    let provider = ShellSessionProvider::new(Arc::clone(&manager))
+        .with_policy(Arc::new(policy()))
+        .with_audit(
+            Arc::clone(&audit) as Arc<dyn ShellAuditSink>,
+            ShellOrigin::Agent,
+            ExecutionBackend::Host,
+        );
     let write = write_call(
         ToolCallId::new(),
         json!({"action": "write", "session_id": session.id, "text": "password=hunter2", "keys": ["up", "tab"]}),
@@ -314,11 +316,13 @@ async fn a_keyed_write_records_one_audit_event_with_redacted_text() {
 
     // A write that never passes the precondition records nothing.
     let audit2 = Arc::new(RecordingAudit::default());
-    let provider = ShellSessionProvider::new(Arc::clone(&manager)).with_audit(
-        Arc::clone(&audit2) as Arc<dyn ShellAuditSink>,
-        ShellOrigin::Agent,
-        ExecutionBackend::Host,
-    );
+    let provider = ShellSessionProvider::new(Arc::clone(&manager))
+        .with_policy(Arc::new(policy()))
+        .with_audit(
+            Arc::clone(&audit2) as Arc<dyn ShellAuditSink>,
+            ShellOrigin::Agent,
+            ExecutionBackend::Host,
+        );
     let bad = write_call(
         ToolCallId::new(),
         json!({"action": "write", "session_id": session.id, "keys": ["enter"]}),
@@ -433,7 +437,7 @@ async fn a_pipe_text_write_still_works_through_the_provider() {
         )
         .await
         .expect("pipe session opens");
-    let provider = ShellSessionProvider::new(Arc::clone(&manager));
+    let provider = ShellSessionProvider::new(Arc::clone(&manager)).with_policy(Arc::new(policy()));
     let write = write_call(
         ToolCallId::new(),
         json!({"action": "write", "session_id": session.id, "text": "hello", "submit": true}),

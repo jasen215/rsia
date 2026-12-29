@@ -268,6 +268,7 @@ use support::shell::{RecordingAudit, RecordingExecutor, redaction};
 fn hook_config() -> (ShellToolConfig, tempfile::TempDir) {
     let fixture = fixture();
     let config = ShellToolConfig {
+        session_policy: None,
         policy: fixture.policy,
         cwd: fixture.rw,
         executor: Arc::new(RecordingExecutor::new(b"", b"")),

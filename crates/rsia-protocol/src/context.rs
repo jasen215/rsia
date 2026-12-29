@@ -53,7 +53,11 @@ impl PromptRole {
 }
 
 /// How much access to the workspace a turn's context grants (spec 37).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// The declaration order is the boundary order the session posture guard
+/// compares (spec 52.14 §3 rule 2): `ReadOnly` < `WorkspaceWrite` <
+/// `DangerFullAccess`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxMode {
     ReadOnly,

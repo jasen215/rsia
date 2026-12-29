@@ -14,7 +14,7 @@ use rsia_core::tools::shell::session::{
 use rsia_extension::{CallCtx, CancelToken, Limits, ToolCall, ToolId};
 use rsia_protocol::ToolCallId;
 use serde_json::json;
-use support::session::{hex_bytes, manager, spawn, write_call};
+use support::session::{hex_bytes, manager, policy, spawn, write_call};
 
 struct Harness {
     manager: Arc<SessionManager>,
@@ -71,6 +71,7 @@ impl Harness {
             .expect("precondition passes");
         let ctx = self.ctx();
         let result = ShellSessionProvider::new(Arc::clone(&self.manager))
+            .with_policy(Arc::new(policy()))
             .run(call, &ctx)
             .await
             .expect("write runs");

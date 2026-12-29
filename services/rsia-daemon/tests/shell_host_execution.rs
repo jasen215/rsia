@@ -131,6 +131,7 @@ fn config(
     policy.origin = ShellOrigin::Agent;
     policy.sandbox_mode = SandboxMode::WorkspaceWrite;
     ShellToolConfig {
+        session_policy: None,
         sessions: None,
         foreground_budget_ms: None,
         policy,

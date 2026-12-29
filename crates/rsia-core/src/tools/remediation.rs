@@ -29,6 +29,14 @@ narrower command inside what is allowed, or stop and tell the user what you need
 pub(crate) const UNRESOLVABLE_REMEDIATION: &str = "The path could not be resolved inside the \
 roots this tool can use. If the path looks correct, report it to the user instead of retrying.";
 
+/// The next step for a process session that needs a wider boundary: the
+/// `error.remediation` of `session_posture_narrowed` and the denied-block
+/// `next` of a finished session read or wait (spec 52.14 §3 rules 1 and 3,
+/// D8; sentence J).
+pub(crate) const SESSION_ESCALATE_REMEDIATION: &str = "To widen the sandbox, close this \
+session and resend the command with shell.exec and escalate; the retry asks the user for \
+approval.";
+
 /// The next step the model can take after this failure code.
 ///
 /// Static by construction: the text never interpolates the failure message,
@@ -71,6 +79,7 @@ pub(crate) fn remediation_for(code: ErrorCode) -> Option<&'static str> {
         ErrorCode::ToolFailed => {
             Some("Retry once; if it fails again, report the error to the user.")
         }
+        ErrorCode::SessionPostureNarrowed => Some(SESSION_ESCALATE_REMEDIATION),
         _ => None,
     }
 }
@@ -81,7 +90,8 @@ mod tests {
 
     use super::{
         CANNOT_WIDEN_REMEDIATION, HARDLINE_REMEDIATION, NEEDS_RULE_REMEDIATION,
-        READ_ONLY_ROOT_REMEDIATION, UNRESOLVABLE_REMEDIATION, remediation_for,
+        READ_ONLY_ROOT_REMEDIATION, SESSION_ESCALATE_REMEDIATION, UNRESOLVABLE_REMEDIATION,
+        remediation_for,
     };
     use rsia_protocol::ErrorCode;
 
@@ -106,6 +116,7 @@ mod tests {
         ErrorCode::IndexRebuilding,
         ErrorCode::CronInvalidRule,
         ErrorCode::CronTimeout,
+        ErrorCode::SessionPostureNarrowed,
     ];
 
     #[test]
@@ -255,6 +266,25 @@ mod tests {
             "resend this exact command",
         ] {
             assert!(!NEEDS_RULE_REMEDIATION.contains(forbidden), "{forbidden}");
+        }
+    }
+
+    #[test]
+    fn session_escalate_remediation_names_close_resend_with_escalate_and_approval() {
+        assert_eq!(
+            remediation_for(ErrorCode::SessionPostureNarrowed),
+            Some(SESSION_ESCALATE_REMEDIATION)
+        );
+        assert_eq!(
+            SESSION_ESCALATE_REMEDIATION,
+            "To widen the sandbox, close this session and resend the command with shell.exec and escalate; the retry asks the user for approval."
+        );
+        for anchor in [
+            "close this session",
+            "shell.exec and escalate",
+            "the retry asks the user for approval",
+        ] {
+            assert!(SESSION_ESCALATE_REMEDIATION.contains(anchor), "{anchor}");
         }
     }
 

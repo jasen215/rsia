@@ -6,6 +6,7 @@ pub mod error;
 pub mod hook;
 pub mod keys;
 pub mod manager;
+pub mod posture;
 pub mod provider;
 pub mod pty;
 pub mod render;

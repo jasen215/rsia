@@ -469,6 +469,7 @@ fn shell_config(
     );
     policy.execution = execution;
     ShellToolConfig {
+        session_policy: None,
         sessions: None,
         foreground_budget_ms: None,
         policy,
@@ -641,6 +642,7 @@ fn a_one_shot_mount_that_the_backend_cannot_build_fails_closed() {
     let cwd = std::fs::canonicalize(dir.path()).expect("a canonical cwd");
     let executor = Arc::new(CountingExecutor::default());
     let provider = ShellToolProvider::new(ShellToolConfig {
+        session_policy: None,
         sessions: None,
         foreground_budget_ms: None,
         policy: CommandPolicy::new(vec![cwd.clone()], vec![], vec![]),

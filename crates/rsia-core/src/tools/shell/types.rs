@@ -80,7 +80,11 @@ impl SandboxPromise {
 }
 
 /// How far the network axis is bounded (spec 45.9 §3.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The declaration order is the boundary order the session posture guard
+/// compares (spec 52.14 §3 rule 2): `Isolated` < `Allowlisted` < `Open` <
+/// `Unavailable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NetworkBoundary {
     /// Egress deny; IP and sockets both isolated.
     Isolated,
@@ -538,6 +542,17 @@ impl ExecutionBackend {
         match self {
             Self::Host => "none",
             Self::Process => "process",
+        }
+    }
+
+    /// The boundary rank the session posture guard compares (spec 52.14 §3
+    /// rule 2): a higher rank is a wider boundary, so `Host` is wider than
+    /// `Process` even though it is declared first.
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Process => 0,
+            Self::Host => 1,
         }
     }
 }

@@ -7,8 +7,8 @@ use std::time::Duration;
 use rsia_core::tools::output::default_policy;
 use rsia_core::tools::shell::session::{SessionLimits, SessionManager, SessionSpawn};
 use rsia_core::tools::shell::{
-    ExecRequest, HostExecutor, Launch, MAX_CAPTURE_BYTES_PER_STREAM, Plan, RiskLevel, RiskVerdict,
-    SIGTERM_GRACE_MS,
+    CommandPolicy, ExecRequest, HostExecutor, Launch, MAX_CAPTURE_BYTES_PER_STREAM, Plan,
+    RiskLevel, RiskVerdict, SIGTERM_GRACE_MS, SandboxCapabilities,
 };
 use rsia_extension::tool::output::{RedactionMode, SourceKind};
 use rsia_extension::{CallCtx, CancelToken, Limits, ToolCall, ToolId};
@@ -24,6 +24,13 @@ pub fn manager() -> Arc<SessionManager> {
         default_policy(SourceKind::Terminal, RedactionMode::Mask),
         None,
     ))
+}
+
+/// The command policy the `shell.session` suites start and judge with.
+pub fn policy() -> CommandPolicy {
+    let mut policy = CommandPolicy::new(Vec::new(), Vec::new(), Vec::new());
+    policy.capabilities = SandboxCapabilities::enforced();
+    policy
 }
 
 /// A host-backend spawn of `/bin/sh -c command`, behind a pty when `pty`.
@@ -59,6 +66,7 @@ pub fn spawn(command: &str, pty: bool) -> SessionSpawn {
         },
         pty,
         settle_ms: 200,
+        policy: Some(policy()),
     }
 }
 

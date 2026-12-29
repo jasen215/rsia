@@ -225,6 +225,7 @@ fn f06_a_shell_pre_approval_carries_the_hook_overlap_fact() {
     policy.execution = ExecutionBackend::Process;
     policy.sandbox_mode = SandboxMode::WorkspaceWrite;
     let config = ShellToolConfig {
+        session_policy: None,
         policy,
         cwd: fixture.rw.clone(),
         executor: Arc::new(RecordingExecutor::new(b"", b"")),

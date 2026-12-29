@@ -28,9 +28,13 @@ pub const SESSIONS_HEADER_PREFIX: &str = "Sessions: ";
 /// The fixed suffix of the list header line.
 pub const SESSIONS_HEADER_SUFFIX: &str = " active";
 
-/// Renders the model-visible text of one `shell.session` result (spec 52.1 D6).
+/// Renders the model-visible text of one `shell.session` result (spec 52.1 D6,
+/// spec 52.14 §3 rule 3).
+///
+/// `denial` is the one-line denied block of a finished `read` or `wait`
+/// (spec 52.14 D9); it is appended after the output body and the status lines.
 #[must_use]
-pub fn render_session_outcome(outcome: &SessionOutcome) -> String {
+pub fn render_session_outcome(outcome: &SessionOutcome, denial: Option<&str>) -> String {
     let mut blocks: Vec<String> = Vec::new();
     match outcome {
         SessionOutcome::Read { handle, slice } => {
@@ -80,6 +84,9 @@ pub fn render_session_outcome(outcome: &SessionOutcome) -> String {
                 blocks.push(list_row(summary));
             }
         }
+    }
+    if let Some(denial) = denial {
+        blocks.push(denial.to_owned());
     }
     if blocks.is_empty() {
         return NO_OUTPUT_PLACEHOLDER.to_owned();
