@@ -84,6 +84,7 @@ impl ShellPreExecution {
                         RULESET_V3,
                         &policy.writable_fingerprint(),
                     ),
+                    spill: None,
                 });
                 let message = verdict.findings.first().map_or_else(
                     || "command blocked".to_owned(),

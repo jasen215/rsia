@@ -7,9 +7,10 @@
 //! truncating is what keeps a secret that straddles a cut point from leaking
 //! either half.
 //!
-//! This module owns the contract plumbing ([`process`], [`effective_max_bytes`])
-//! and re-exports the redaction primitive for callers that need it directly:
-//! [`redact`], [`RedactedText`], and [`default_policy`].
+//! This module owns the contract plumbing ([`process`],
+//! [`process_with_window`], [`effective_max_bytes`]) and re-exports the
+//! redaction primitive for callers that need it directly: [`redact`],
+//! [`RedactedText`], and [`default_policy`].
 
 mod decode;
 mod marker;
@@ -40,12 +41,46 @@ pub fn process(
     limits: &OutputLimits,
     policy: &RedactionPolicy,
 ) -> Result<ProcessedOutput, ProcessError> {
+    pipeline(raw, capture, limits, policy, Window::Skip).map(|(output, _)| output)
+}
+
+/// Run the full output pipeline and, when the model-visible result was
+/// truncated without a capture-side cut, return the sanitized full redacted
+/// text as the spill window (spec 52.3 §3.3).
+///
+/// The window is the same redacted text the visible result comes from, with
+/// the stream headers and no truncation marker. `process` never builds it.
+pub fn process_with_window(
+    raw: &[u8],
+    capture: &CaptureFacts,
+    limits: &OutputLimits,
+    policy: &RedactionPolicy,
+) -> Result<(ProcessedOutput, Option<String>), ProcessError> {
+    pipeline(raw, capture, limits, policy, Window::Build)
+}
+
+/// Whether the shared pipeline builds the spill window.
+#[derive(Clone, Copy)]
+enum Window {
+    Build,
+    Skip,
+}
+
+/// The shared pipeline body. `window` gates building the spill window so
+/// `process` never sanitizes or copies the full redacted text.
+fn pipeline(
+    raw: &[u8],
+    capture: &CaptureFacts,
+    limits: &OutputLimits,
+    policy: &RedactionPolicy,
+    window: Window,
+) -> Result<(ProcessedOutput, Option<String>), ProcessError> {
     validate_limits(limits)?;
     validate_capture(raw, capture, limits)?;
     redact::validate_policy(policy)?;
 
     if raw.is_empty() {
-        return Ok(empty_output(capture, policy));
+        return Ok((empty_output(capture, policy), None));
     }
 
     let trimmed = if capture.capture_truncated {
@@ -192,7 +227,9 @@ pub fn process(
         lines_kept,
         next_start_line,
     };
-    Ok(ProcessedOutput { text, meta })
+    let window = (matches!(window, Window::Build) && truncated && !capture.capture_truncated)
+        .then(|| sanitize::sanitize_terminal_text(&redacted.text));
+    Ok((ProcessedOutput { text, meta }, window))
 }
 
 /// The header, omission marker, and next-page footer for a line read.

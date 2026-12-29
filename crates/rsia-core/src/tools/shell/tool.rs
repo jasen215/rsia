@@ -13,11 +13,11 @@ use serde::Serialize;
 
 use crate::domain::WorkspaceRoot;
 use crate::sandbox::classify::denied_path_hint;
-use crate::tools::output::{effective_max_bytes, process};
+use crate::tools::output::{effective_max_bytes, process, process_with_window};
 
 use super::audit::{
-    ApprovalDisclosure, ShellAuditEvent, ShellAuditKind, ShellAuditSink, fingerprint,
-    posture_fields,
+    ApprovalDisclosure, ShellAuditEvent, ShellAuditKind, ShellAuditSink, SpillAudit, SpillFailure,
+    fingerprint, posture_fields,
 };
 use super::capture::merge_captures;
 use super::containment::bounded;
@@ -29,7 +29,7 @@ use super::provider::SHELL_MAX_OUTPUT_BYTES;
 use super::render;
 use super::types::{
     CommandPolicy, ExecutionBackend, MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES,
-    RULESET_V3, RiskLevel, SandboxCapabilities, ShellOrigin, ShellRequest,
+    OutputSpill, RULESET_V3, RiskLevel, SandboxCapabilities, ShellOrigin, ShellRequest,
 };
 
 /// Everything one `shell.exec` call needs.
@@ -59,6 +59,8 @@ pub struct ShellToolConfig {
     pub execution: ExecutionBackend,
     /// The policy baseline the daemon checked before execution.
     pub policy_integrity: Option<Arc<dyn PolicyIntegrity>>,
+    /// The per-turn directory truncated output is spilled into (spec 52.3).
+    pub spill_dir: Option<PathBuf>,
 }
 
 /// The fixed model-facing copy for a sandbox denial (spec 53 §4.5 item 24).
@@ -116,6 +118,9 @@ pub struct ShellOutcome {
     pub isolation: &'static str,
     /// The verdict summary.
     pub risk: RiskSummary,
+    /// The saved full output when the visible output was truncated (spec 52.3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_spill: Option<OutputSpill>,
 }
 
 /// The verdict summary kept in the outcome (spec 46.2 §3 rule 5).
@@ -170,6 +175,7 @@ fn assemble_outcome(
     path_hint: Option<&str>,
     capabilities: &SandboxCapabilities,
     risk: RiskSummary,
+    output_spill: Option<OutputSpill>,
 ) -> ShellOutcome {
     let denial = capture.denied.then(|| {
         let base = if capture.denial_reason == Some(DenialReason::ProxyDenied) {
@@ -205,6 +211,7 @@ fn assemble_outcome(
         denied_hosts: capture.denied_hosts,
         output,
         risk,
+        output_spill,
     }
 }
 
@@ -237,6 +244,7 @@ pub fn execute_shell<'a>(
                 ruleset: RULESET_V3.to_owned(),
                 rule_ids: vec!["shell.policy.changed".to_owned()],
                 fingerprint: fingerprint(&args, &config.cwd, RULESET_V3, &writable),
+                spill: None,
             });
             return Ok(ShellError::PolicyChanged.into_tool_result(call_id));
         }
@@ -261,6 +269,7 @@ pub fn execute_shell<'a>(
                     ruleset: verdict.ruleset.clone(),
                     rule_ids: verdict.rule_ids(),
                     fingerprint: fingerprint(&args, &config.cwd, RULESET_V3, &writable),
+                    spill: None,
                 });
                 return Ok(ShellError::Blocked { verdict }.into_tool_result(call_id));
             }
@@ -319,6 +328,7 @@ pub fn execute_shell<'a>(
                         ruleset: RULESET_V3.to_owned(),
                         rule_ids: vec!["shell.protected.freeze".to_owned()],
                         fingerprint: fingerprint(&args, &config.cwd, RULESET_V3, &writable),
+                        spill: None,
                     });
                     return Ok(ShellError::SandboxUnavailable {
                         diagnosis: crate::sandbox::SandboxUnavailableDiagnosis {
@@ -340,7 +350,12 @@ pub fn execute_shell<'a>(
             } else {
                 ApprovalDisclosure::NotRequired
             };
-        config.audit.record(ShellAuditEvent {
+        let risk = RiskSummary {
+            level: plan.verdict.level.as_str().to_owned(),
+            ruleset: plan.verdict.ruleset.clone(),
+            rule_ids: plan.verdict.rule_ids(),
+        };
+        let executed = ShellAuditEvent {
             kind: ShellAuditKind::Executed,
             origin: config.origin,
             backend: config.execution,
@@ -357,12 +372,9 @@ pub fn execute_shell<'a>(
             ruleset: plan.verdict.ruleset.clone(),
             rule_ids: plan.verdict.rule_ids(),
             fingerprint: fingerprint(&args, &config.cwd, RULESET_V3, &writable),
-        });
-        let risk = RiskSummary {
-            level: plan.verdict.level.as_str().to_owned(),
-            ruleset: plan.verdict.ruleset.clone(),
-            rule_ids: plan.verdict.rule_ids(),
+            spill: None,
         };
+        config.audit.record(executed.clone());
 
         let capture = match config
             .executor
@@ -414,8 +426,42 @@ pub fn execute_shell<'a>(
         };
         let mut redaction = config.redaction.clone();
         redaction.source = SourceKind::Terminal;
-        let processed = process(&merged.raw, &merged.facts, &limits, &redaction)
-            .map_err(|_| ToolError::InternalError)?;
+        let group_kill = capture.group_kill;
+        let can_spill = config.spill_dir.is_some() && ctx.turn_id.is_some();
+        let (processed, window) = if can_spill {
+            process_with_window(&merged.raw, &merged.facts, &limits, &redaction)
+                .map_err(|_| ToolError::InternalError)?
+        } else {
+            (
+                process(&merged.raw, &merged.facts, &limits, &redaction)
+                    .map_err(|_| ToolError::InternalError)?,
+                None,
+            )
+        };
+        // 52.1: a call that enters a session returns here without a spill (spec 52.3 §3.2 item 10).
+        let (output_spill, spill_audit) = if let Some(text) = window {
+            match super::spill::write_capture(config.spill_dir.as_deref(), &text) {
+                Ok(saved) => (Some(saved.clone()), Some(SpillAudit::Saved(saved))),
+                Err(kind) => (None, Some(SpillAudit::Failed { kind })),
+            }
+        } else if processed.meta.truncated && !processed.meta.capture_truncated {
+            (
+                None,
+                Some(SpillAudit::Failed {
+                    kind: SpillFailure::NoTurn,
+                }),
+            )
+        } else {
+            (None, None)
+        };
+        if let Some(spill) = spill_audit {
+            config.audit.record(ShellAuditEvent {
+                kind: ShellAuditKind::OutputSpill,
+                group_kill,
+                spill: Some(spill),
+                ..executed
+            });
+        }
 
         let outcome = assemble_outcome(
             outcome_input,
@@ -423,6 +469,7 @@ pub fn execute_shell<'a>(
             path_hint.as_deref(),
             &policy.capabilities,
             risk,
+            output_spill,
         );
         let is_error = outcome.exit_code != 0 || outcome.timed_out;
         // 52.1 background handles and handed-off sessions must pass `None`
@@ -470,6 +517,7 @@ mod tests {
             Some("/secret"),
             &SandboxCapabilities::files_only_proxy(),
             risk(),
+            None,
         );
         assert!(outcome.denied);
         assert_eq!(outcome.denial_reason.as_deref(), Some("sandbox"));
@@ -490,6 +538,7 @@ mod tests {
             Some("/secret"),
             &SandboxCapabilities::files_only_proxy(),
             risk(),
+            None,
         );
         assert_eq!(outcome.denial.as_deref(), Some(PROXY_DENIAL_NOTICE));
         assert_eq!(outcome.denial_reason.as_deref(), Some("proxy_denied"));
@@ -513,6 +562,7 @@ mod tests {
                 Some("/secret"),
                 &capabilities,
                 risk(),
+                None,
             );
             assert_eq!(outcome.denial.as_deref(), Some(SANDBOX_DENIAL_NOTICE));
         }
@@ -532,6 +582,7 @@ mod tests {
             None,
             &SandboxCapabilities::files_only_proxy(),
             risk(),
+            None,
         );
         assert_eq!(outcome.exit_code, 9);
         assert!(outcome.timed_out);
@@ -554,6 +605,7 @@ mod tests {
             None,
             &SandboxCapabilities::files_only_proxy(),
             risk(),
+            None,
         );
         assert!(outcome.denial.is_none());
         assert!(outcome.denial_reason.is_none());
@@ -568,6 +620,7 @@ mod tests {
             Some("/secret"),
             &SandboxCapabilities::files_only_proxy(),
             risk(),
+            None,
         );
         let rendered = super::super::render::render_model_visible(&outcome, None);
         assert!(rendered.contains(SANDBOX_DENIAL_NOTICE), "{rendered}");

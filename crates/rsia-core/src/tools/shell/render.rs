@@ -44,6 +44,9 @@ pub fn render_model_visible(outcome: &ShellOutcome, guidance: Option<&'static st
     }
     // The 52.3 spill line and then the 52.1 session handoff line join here,
     // after the exit code line, in that order (spec 46.2 §4).
+    if let Some(spill) = &outcome.output_spill {
+        blocks.push(super::spill::status_line(&spill.path));
+    }
 
     let has_output = !has_no_command_output(&outcome.output);
     let mut text = String::new();

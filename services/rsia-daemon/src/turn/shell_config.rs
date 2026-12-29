@@ -6,7 +6,7 @@
 //! made here so `tooling.rs` stays a bundle assembler rather than a second
 //! policy surface.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -43,6 +43,7 @@ pub(super) struct ShellSetup<'a> {
     pub(super) execution: ExecutionBackend,
     pub(super) workspace_bound: Option<WorkspaceBoundExecution>,
     pub(super) policy_paths: PolicyPathSet,
+    pub(super) spill_dir: Option<PathBuf>,
 }
 
 /// The shell pieces one turn keeps alive.
@@ -66,6 +67,7 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
         execution,
         workspace_bound,
         policy_paths,
+        spill_dir,
     } = setup;
     let audit = Arc::new(DaemonSandboxAudit {
         log: Arc::clone(deps.log),
@@ -253,6 +255,7 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
         origin,
         execution,
         policy_integrity,
+        spill_dir,
     };
     BuiltShell {
         hook: ShellPolicyHook::from_config(&config),
@@ -522,6 +525,7 @@ mod tests {
             execution: ExecutionBackend::Process,
             workspace_bound: None,
             policy_paths,
+            spill_dir: None,
         })
         .await;
         // The policy and the initial executor must read the snapshot the

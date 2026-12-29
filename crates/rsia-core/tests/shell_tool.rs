@@ -37,6 +37,7 @@ fn config(
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
+        spill_dir: None,
     };
     (config, fixture.temp)
 }

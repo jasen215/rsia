@@ -851,6 +851,15 @@ pub struct Plan {
     pub policy_writes: Vec<String>,
 }
 
+/// The full redacted output saved to disk (spec 52.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputSpill {
+    /// The absolute path of the spill file.
+    pub path: String,
+    /// The exact number of bytes written.
+    pub bytes: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

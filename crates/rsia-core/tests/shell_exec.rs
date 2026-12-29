@@ -252,6 +252,7 @@ fn the_session_client_env_reaches_the_executor() {
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
+        spill_dir: None,
     };
     let limits = Limits::new(30_000, 64 * 1024);
     let cancel = CancelToken::new();

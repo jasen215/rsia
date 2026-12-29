@@ -14,7 +14,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::capture::sha256_hex;
-use super::types::{ExecutionBackend, RiskLevel, ShellOrigin, ShellRequest};
+use super::types::{ExecutionBackend, OutputSpill, RiskLevel, ShellOrigin, ShellRequest};
 use crate::process::lifecycle::GroupKill;
 
 /// Which audit event this is.
@@ -27,6 +27,45 @@ pub enum ShellAuditKind {
     Executed,
     /// A policy-carrying path was written, or the baseline changed.
     PolicyChanged,
+    /// Truncated output was spilled to a per-turn file (spec 52.3).
+    OutputSpill,
+}
+
+/// Why a truncated output spill did not happen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpillFailure {
+    /// The call had no turn, so there is no per-turn directory.
+    NoTurn,
+    /// The turn directory is missing, not private, or not owned by this user.
+    PrivateDir,
+    /// The file could not be created or written.
+    Write,
+}
+
+impl SpillFailure {
+    /// The frozen audit spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoTurn => "no_turn",
+            Self::PrivateDir => "private_dir",
+            Self::Write => "write",
+        }
+    }
+}
+
+/// The outcome of one spill attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpillAudit {
+    /// The full redacted output was written to `path`.
+    Saved(OutputSpill),
+    /// The spill attempt failed with `kind`.
+    Failed {
+        /// Why the spill did not happen.
+        kind: SpillFailure,
+    },
 }
 
 /// The approval outcome an audit line reports.
@@ -109,6 +148,9 @@ pub struct ShellAuditEvent {
     pub rule_ids: Vec<String>,
     /// SHA-256 of the request, cwd, and rule set.
     pub fingerprint: String,
+    /// The spill outcome of a truncated `shell.exec` output (spec 52.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill: Option<SpillAudit>,
 }
 
 /// The sink spec 47 implements.

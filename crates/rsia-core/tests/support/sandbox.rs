@@ -409,6 +409,7 @@ pub async fn prepare_shell_tool_config(
         origin: ShellOrigin::Agent,
         execution: ExecutionBackend::Process,
         policy_integrity: None,
+        spill_dir: None,
     };
     (config, audit, rebinder, actual_baseline)
 }

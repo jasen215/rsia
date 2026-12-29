@@ -36,6 +36,7 @@ mod session_shell;
 mod session_store;
 mod session_warning;
 mod shell_config;
+mod spill_dir;
 mod tooling;
 mod tooling_hooks;
 
