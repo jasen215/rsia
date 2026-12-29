@@ -15,9 +15,13 @@ use std::time::Duration;
 
 use rsia_core::config::DeploymentConfig;
 use rsia_core::tools::shell::TerminationReason;
+use rsia_core::tools::shell::session::SESSION_NOTICE_PRODUCER;
 use rsia_core::turn::AbortCell;
 use rsia_extension::{ToolCall, ToolId};
-use rsia_protocol::{ApprovalPolicy, ToolCallId};
+use rsia_protocol::{
+    ApprovalPolicy, ContentBlock, ContextForm, MessageRole, SessionEvent, SessionMessage,
+    ToolCallId,
+};
 use serde_json::{Value, json};
 use support::session_harness::{
     Harness, audit_lines, call_tool, deployment_from, executed, failed, host_deployment,
@@ -25,6 +29,7 @@ use support::session_harness::{
     read_hex_until, running_id, sleeper, wait_for_output, wait_until_alive, wait_until_gone,
     write_requests,
 };
+use support::turn_fixture::TurnFixture;
 
 #[tokio::test]
 async fn a_running_handoff_reads_and_waits_through_shell_session() {
@@ -574,4 +579,300 @@ async fn a_custom_budget_hands_off_after_its_own_window() {
         waited.output
     );
     tooling.shutdown_sessions(TerminationReason::Killed).await;
+}
+
+#[tokio::test]
+async fn a_resident_session_survives_the_turn_and_is_usable_in_the_next_turn() {
+    let harness = Harness::new(host_deployment());
+    let first = harness.build().await;
+    let ctx = harness.fixture.build.context.as_ref();
+
+    let handoff = call_tool(
+        &first,
+        ctx,
+        "shell_exec",
+        json!({"command": "sleep 30", "yield_ms": 0}),
+    )
+    .await;
+    assert!(!handoff.is_error, "{}", handoff.output);
+    let id = running_id(&handoff.output);
+
+    let resided = call_tool(
+        &first,
+        ctx,
+        "shell_session",
+        json!({"action": "reside", "session_id": id}),
+    )
+    .await;
+    assert!(!resided.is_error, "{}", resided.output);
+    assert!(
+        resided
+            .output
+            .contains(&format!("Session {id} is resident until ")),
+        "{}",
+        resided.output
+    );
+
+    // The turn ends, whether it finished or was cancelled.
+    first.shutdown_sessions(TerminationReason::Cancelled).await;
+    drop(first);
+
+    // The next turn's tooling shares the daemon registry and still sees it.
+    let second = harness.build().await;
+    let listed = call_tool(&second, ctx, "shell_session", json!({"action": "list"})).await;
+    assert!(!listed.is_error, "{}", listed.output);
+    assert!(listed.output.contains(&id), "{}", listed.output);
+    assert!(
+        listed.output.contains(" resident until "),
+        "{}",
+        listed.output
+    );
+
+    let read = call_tool(
+        &second,
+        ctx,
+        "shell_session",
+        json!({"action": "read", "session_id": id}),
+    )
+    .await;
+    assert!(!read.is_error, "{}", read.output);
+    assert!(read.output.contains(" is running."), "{}", read.output);
+
+    let killed = call_tool(
+        &second,
+        ctx,
+        "shell_session",
+        json!({"action": "kill", "session_id": id}),
+    )
+    .await;
+    assert!(!killed.is_error, "{}", killed.output);
+    assert!(
+        killed.output.contains(" was terminated: killed."),
+        "{}",
+        killed.output
+    );
+}
+
+#[tokio::test]
+async fn a_non_resident_session_still_ends_with_its_turn() {
+    let harness = Harness::new(host_deployment());
+    let first = harness.build().await;
+    let ctx = harness.fixture.build.context.as_ref();
+
+    let handoff = call_tool(
+        &first,
+        ctx,
+        "shell_exec",
+        json!({"command": "sleep 30", "yield_ms": 0}),
+    )
+    .await;
+    assert!(!handoff.is_error, "{}", handoff.output);
+    let id = running_id(&handoff.output);
+    first.shutdown_sessions(TerminationReason::Killed).await;
+    drop(first);
+
+    let second = harness.build().await;
+    let listed = call_tool(&second, ctx, "shell_session", json!({"action": "list"})).await;
+    assert!(!listed.is_error, "{}", listed.output);
+    assert!(!listed.output.contains(&id), "{}", listed.output);
+    let read = call_tool(
+        &second,
+        ctx,
+        "shell_session",
+        json!({"action": "read", "session_id": id}),
+    )
+    .await;
+    assert!(read.is_error, "{}", read.output);
+    assert!(read.output.contains("not_found"), "{}", read.output);
+}
+
+/// Every completion notice the fixture's session log holds, in order.
+fn notice_messages(fixture: &TurnFixture) -> Vec<SessionMessage> {
+    fixture
+        .events()
+        .into_iter()
+        .filter_map(|event| match event.event {
+            SessionEvent::Message(message)
+                if message.source.producer == SESSION_NOTICE_PRODUCER =>
+            {
+                Some(message)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The text blocks of one notice message joined for assertions.
+fn notice_text(message: &SessionMessage) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn a_resident_session_ending_while_idle_hands_one_notice_to_the_next_turn() {
+    let harness = Harness::new(host_deployment());
+    let tooling = harness.build().await;
+    let ctx = harness.fixture.build.context.as_ref();
+    let handoff = call_tool(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({"command": "sleep 0.4; printf boom; exit 2", "yield_ms": 0}),
+    )
+    .await;
+    assert!(!handoff.is_error, "{}", handoff.output);
+    let id = running_id(&handoff.output);
+    let resided = call_tool(
+        &tooling,
+        ctx,
+        "shell_session",
+        json!({"action": "reside", "session_id": id}),
+    )
+    .await;
+    assert!(!resided.is_error, "{}", resided.output);
+    tooling
+        .shutdown_sessions(TerminationReason::Cancelled)
+        .await;
+    drop(tooling);
+
+    let notices = harness.shell_sessions.notices().expect("notices are wired");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while notice_messages(&harness.fixture).is_empty() {
+        notices.deliver_idle();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the resident notice never arrived"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let messages = notice_messages(&harness.fixture);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0].role, MessageRole::User);
+    assert_eq!(messages[0].source.producer, SESSION_NOTICE_PRODUCER);
+    assert_eq!(messages[0].source.form, Some(ContextForm::Notice));
+    let text = notice_text(&messages[0]);
+    assert!(text.contains(&format!("Session {id} exited:2.")), "{text}");
+    assert!(text.contains("Last output:\nboom"), "{text}");
+
+    // A second idle delivery never repeats the notice.
+    notices.deliver_idle();
+    assert_eq!(notice_messages(&harness.fixture).len(), 1);
+}
+
+#[tokio::test]
+async fn reading_the_terminal_state_in_the_next_turn_suppresses_the_notice() {
+    let harness = Harness::new(host_deployment());
+    let first = harness.build().await;
+    let ctx = harness.fixture.build.context.as_ref();
+    let handoff = call_tool(
+        &first,
+        ctx,
+        "shell_exec",
+        json!({"command": "sleep 0.3; printf boom; exit 2", "yield_ms": 0}),
+    )
+    .await;
+    assert!(!handoff.is_error, "{}", handoff.output);
+    let id = running_id(&handoff.output);
+    let resided = call_tool(
+        &first,
+        ctx,
+        "shell_session",
+        json!({"action": "reside", "session_id": id}),
+    )
+    .await;
+    assert!(!resided.is_error, "{}", resided.output);
+    first.shutdown_sessions(TerminationReason::Cancelled).await;
+    drop(first);
+
+    // The next turn waits for the end, which observes the terminal state.
+    let second = harness.build().await;
+    let waited = call_tool(
+        &second,
+        ctx,
+        "shell_session",
+        json!({"action": "wait", "session_id": id, "timeout_ms": 5_000}),
+    )
+    .await;
+    assert!(!waited.is_error, "{}", waited.output);
+    assert!(
+        waited.output.contains("Wait returned: exited after "),
+        "{}",
+        waited.output
+    );
+
+    let notices = harness.shell_sessions.notices().expect("notices are wired");
+    let owner = harness.fixture.session_id;
+    notices.flush_after_turn(owner);
+    notices.deliver_idle();
+    assert!(
+        notice_messages(&harness.fixture).is_empty(),
+        "an observed terminal state must not notify"
+    );
+    second.shutdown_sessions(TerminationReason::Cancelled).await;
+}
+
+#[tokio::test]
+async fn a_notice_waits_for_the_owners_open_turn_and_flushes_at_settlement() {
+    let harness = Harness::new(host_deployment());
+    let tooling = harness.build().await;
+    let ctx = harness.fixture.build.context.as_ref();
+    let handoff = call_tool(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({"command": "sleep 0.3; printf late; exit 1", "yield_ms": 0}),
+    )
+    .await;
+    assert!(!handoff.is_error, "{}", handoff.output);
+    let id = running_id(&handoff.output);
+    let resided = call_tool(
+        &tooling,
+        ctx,
+        "shell_session",
+        json!({"action": "reside", "session_id": id}),
+    )
+    .await;
+    assert!(!resided.is_error, "{}", resided.output);
+    tooling
+        .shutdown_sessions(TerminationReason::Cancelled)
+        .await;
+    drop(tooling);
+
+    let owner = harness.fixture.session_id;
+    let notices = harness.shell_sessions.notices().expect("notices are wired");
+    let lease = harness.gate.begin(owner).expect("the gate is free");
+    // While a turn holds the gate, the ended session delivers nothing.
+    for _ in 0..100 {
+        notices.deliver_idle();
+        assert!(
+            notice_messages(&harness.fixture).is_empty(),
+            "a notice was delivered under an open turn"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(lease);
+
+    // Settlement flushes the unobserved notice exactly once.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while notice_messages(&harness.fixture).is_empty() {
+        notices.flush_after_turn(owner);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "settlement never flushed the notice"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let messages = notice_messages(&harness.fixture);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(notice_text(&messages[0]).contains("Last output:\nlate"));
+    notices.flush_after_turn(owner);
+    notices.deliver_idle();
+    assert_eq!(notice_messages(&harness.fixture).len(), 1);
 }

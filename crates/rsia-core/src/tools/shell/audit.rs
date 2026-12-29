@@ -31,6 +31,9 @@ pub enum ShellAuditKind {
     OutputSpill,
     /// Input was written to a process session stdin (spec 52.1 rule 2).
     SessionWrite,
+    /// A resident process session was declared, terminated, or evicted (spec
+    /// 52.7 §3 rule 5).
+    SessionLifecycle,
 }
 
 /// Why a truncated output spill did not happen.
@@ -157,6 +160,133 @@ pub struct ShellAuditEvent {
     /// rule 2, spec 52.5 §3 rule 7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_write: Option<SessionWriteAudit>,
+    /// The resident session lifecycle fact, present only on a
+    /// `SessionLifecycle` event (spec 52.7 §3 rule 5, plan P-9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_lifecycle: Option<SessionLifecycleAudit>,
+}
+
+/// The lifecycle action a resident session audit records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionLifecycleAction {
+    /// The session was declared resident across turns.
+    Resided,
+    /// The session's termination was confirmed.
+    Terminated,
+    /// The session record and buffer were evicted.
+    Evicted,
+}
+
+impl SessionLifecycleAction {
+    /// The frozen audit spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Resided => "resided",
+            Self::Terminated => "terminated",
+            Self::Evicted => "evicted",
+        }
+    }
+}
+
+/// Why a terminated session record was evicted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionEvictionCause {
+    /// The retention deadline passed (spec 52.7 §3 rule 1).
+    Expired,
+    /// The owner closed the session or its turn ended without residency (spec
+    /// 52.7 §3 rule 8).
+    Closed,
+}
+
+impl SessionEvictionCause {
+    /// The frozen audit spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Expired => "expired",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+/// The resident session lifecycle fact one `SessionLifecycle` audit event
+/// carries (spec 52.7 §3 rule 5, plan P-9).
+///
+/// `source` and `reason` hold the frozen [`TerminationSource::as_str`] and
+/// [`TerminationReason::as_str`] spellings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLifecycleAudit {
+    /// The process session id.
+    pub session: String,
+    /// The owner Session that declared residency.
+    pub owner: String,
+    /// What happened to the record.
+    pub action: SessionLifecycleAction,
+    /// What ended the session, on a `Terminated` event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The termination reason, on a `Terminated` event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The residency TTL in milliseconds, on a resident record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    /// The wall-clock deadline, on a resident record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    /// Why the record was evicted, on an `Evicted` event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<SessionEvictionCause>,
+}
+
+impl ShellAuditEvent {
+    /// The one `SessionLifecycle` event a lifecycle audit produces (spec 52.7
+    /// §3 rule 5, plan P-9).
+    #[must_use]
+    pub fn session_lifecycle(audit: SessionLifecycleAudit) -> Self {
+        let fingerprint = session_lifecycle_fingerprint(&audit);
+        Self {
+            kind: ShellAuditKind::SessionLifecycle,
+            origin: ShellOrigin::Agent,
+            backend: ExecutionBackend::Process,
+            isolation: ExecutionBackend::Process.isolation().to_owned(),
+            approval: ApprovalDisclosure::NotRequired,
+            started: false,
+            group_kill: GroupKill::Unobserved,
+            policy_writes: Vec::new(),
+            run_id: None,
+            authorization: None,
+            roots_fingerprint: None,
+            generation: None,
+            level: RiskLevel::Low,
+            ruleset: "rsia.shell.session.v1".to_owned(),
+            rule_ids: vec!["shell.session.lifecycle".to_owned()],
+            fingerprint,
+            spill: None,
+            session_write: None,
+            session_lifecycle: Some(audit),
+        }
+    }
+}
+
+/// The digest recorded with a `SessionLifecycle` event: the lifecycle fact
+/// without the raw command or output.
+#[must_use]
+pub fn session_lifecycle_fingerprint(audit: &SessionLifecycleAudit) -> String {
+    let material = serde_json::json!({
+        "session": audit.session,
+        "owner": audit.owner,
+        "action": audit.action,
+        "source": audit.source,
+        "reason": audit.reason,
+        "ttl_ms": audit.ttl_ms,
+        "expires_at_ms": audit.expires_at_ms,
+        "cause": audit.cause,
+    });
+    canonical_digest(&material)
 }
 
 /// The payload a `SessionWrite` event carries (spec 52.1 rule 2, spec 52.5 §3
@@ -206,6 +336,11 @@ pub(super) fn posture_fields(
     }
 }
 
+/// The canonical JSON digest shared by the audit fingerprints.
+fn canonical_digest(material: &serde_json::Value) -> String {
+    sha256_hex(crate::context::canonical_json(material).as_bytes())
+}
+
 /// Hashes the request shape, cwd, rule set, and writable-root view without
 /// storing the command.
 #[must_use]
@@ -217,7 +352,7 @@ pub fn fingerprint(request: &ShellRequest, cwd: &Path, ruleset: &str, writable: 
         "ruleset": ruleset,
         "writable": writable,
     });
-    sha256_hex(crate::context::canonical_json(&material).as_bytes())
+    canonical_digest(&material)
 }
 
 /// The digest recorded with a `SessionWrite` event (spec 52.1 rule 2, spec
@@ -232,5 +367,87 @@ pub fn session_write_fingerprint(write: &SessionWriteAudit, submit: bool) -> Str
         "paste": write.paste,
         "submit": submit,
     });
-    sha256_hex(crate::context::canonical_json(&material).as_bytes())
+    canonical_digest(&material)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_lifecycle_event_serializes_with_frozen_names_and_omits_absent_fields() {
+        let audit = SessionLifecycleAudit {
+            session: "ps-1".to_owned(),
+            owner: "s-1".to_owned(),
+            action: SessionLifecycleAction::Terminated,
+            source: Some("ttl_sweep".to_owned()),
+            reason: Some("timeout".to_owned()),
+            ttl_ms: Some(60_000),
+            expires_at_ms: Some(120_000),
+            cause: None,
+        };
+        let event = ShellAuditEvent::session_lifecycle(audit.clone());
+        let json = serde_json::to_value(&event).expect("serializes");
+        assert_eq!(json["kind"], "session_lifecycle");
+        let lifecycle = &json["session_lifecycle"];
+        assert_eq!(lifecycle["session"], "ps-1");
+        assert_eq!(lifecycle["owner"], "s-1");
+        assert_eq!(lifecycle["action"], "terminated");
+        assert_eq!(lifecycle["source"], "ttl_sweep");
+        assert_eq!(lifecycle["reason"], "timeout");
+        assert_eq!(lifecycle["ttl_ms"], 60_000);
+        assert_eq!(lifecycle["expires_at_ms"], 120_000);
+        assert!(lifecycle.get("cause").is_none(), "{lifecycle:?}");
+        assert_eq!(event.kind, ShellAuditKind::SessionLifecycle);
+        assert_eq!(
+            serde_json::to_value(ShellAuditKind::SessionLifecycle).expect("kind"),
+            "session_lifecycle"
+        );
+        assert_eq!(
+            serde_json::to_value(SessionLifecycleAction::Resided).expect("action"),
+            "resided"
+        );
+        assert_eq!(
+            serde_json::to_value(SessionLifecycleAction::Evicted).expect("action"),
+            "evicted"
+        );
+        assert_eq!(
+            serde_json::to_value(SessionEvictionCause::Expired).expect("cause"),
+            "expired"
+        );
+        assert_eq!(
+            serde_json::to_value(SessionEvictionCause::Closed).expect("cause"),
+            "closed"
+        );
+
+        // An event without a lifecycle fact omits the field entirely.
+        let mut plain = event;
+        plain.session_lifecycle = None;
+        let json = serde_json::to_value(&plain).expect("serializes");
+        assert!(json.get("session_lifecycle").is_none(), "{json:?}");
+    }
+
+    #[test]
+    fn a_lifecycle_fingerprint_is_stable_and_changes_with_the_fact() {
+        let base = SessionLifecycleAudit {
+            session: "ps-1".to_owned(),
+            owner: "s-1".to_owned(),
+            action: SessionLifecycleAction::Resided,
+            source: None,
+            reason: None,
+            ttl_ms: Some(60_000),
+            expires_at_ms: Some(120_000),
+            cause: None,
+        };
+        assert_eq!(
+            session_lifecycle_fingerprint(&base),
+            session_lifecycle_fingerprint(&base)
+        );
+        let mut other = base.clone();
+        other.ttl_ms = Some(120_000);
+        assert_ne!(
+            session_lifecycle_fingerprint(&base),
+            session_lifecycle_fingerprint(&other)
+        );
+    }
 }

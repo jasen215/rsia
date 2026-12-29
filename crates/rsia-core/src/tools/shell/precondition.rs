@@ -88,6 +88,7 @@ impl ShellPreExecution {
                     ),
                     spill: None,
                     session_write: None,
+                    session_lifecycle: None,
                 });
                 let message = verdict.findings.first().map_or_else(
                     || "command blocked".to_owned(),

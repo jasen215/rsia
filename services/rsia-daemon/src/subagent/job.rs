@@ -261,6 +261,7 @@ pub async fn run_job(runtime: Arc<TurnRuntime>, plan: JobPlan) -> JobOutcome {
                     writer: &runtime.writer,
                     todo_store: &runtime.todo,
                     goal_store: &runtime.goal,
+                    shell_sessions: &runtime.shell_sessions,
                     goal_turn: rsia_core::tools::goal::GoalToolFacts {
                         input_is_user: false,
                         goal_round: false,

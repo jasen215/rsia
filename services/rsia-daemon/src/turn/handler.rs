@@ -1363,6 +1363,7 @@ impl TurnStartHandler {
                     writer: &self.runtime.writer,
                     todo_store: &self.runtime.todo,
                     goal_store: &self.runtime.goal,
+                    shell_sessions: &self.runtime.shell_sessions,
                     goal_turn,
                     memory: self.runtime.context.memory(),
                     sandbox: &sandbox_service,
@@ -1582,6 +1583,11 @@ impl TurnStartHandler {
             }
             drop(lease);
             drop(registration);
+            // A resident session that ended during this turn notifies now that
+            // the turn is settled and its gate is free (spec 52.7 §3 rule 6).
+            if let Some(notices) = runtime.shell_sessions.notices() {
+                notices.flush_after_turn(session);
+            }
             match outcome {
                 Ok(outcome) => {
                     // Only a normal finish hands the next turn the queue: a

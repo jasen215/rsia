@@ -31,6 +31,7 @@ use crate::turn::inputs::SessionInputQueue;
 use crate::turn::route::RouteCooldowns;
 use crate::turn::session_meter::SessionMeterService;
 use crate::turn::session_warning::SessionWarningTracker;
+use crate::turn::shell_sessions::DaemonShellSessions;
 use crate::turn_context::TurnContextService;
 use crate::workspace_lease::WorkspaceLeases;
 
@@ -107,6 +108,9 @@ pub struct TurnRuntime {
     pub sandbox: Arc<SandboxService>,
     /// The recorded host processes this daemon started.
     pub host_processes: Arc<rsia_core::process::identity::IdentityRegistry>,
+    /// The daemon-held process session registry every turn scopes (spec 52.7
+    /// §3 rule 10).
+    pub shell_sessions: Arc<DaemonShellSessions>,
     /// The per-session proxy a `proxy` egress turn reaches.
     pub sandbox_proxy: Arc<crate::sandbox_proxy::SandboxProxyRegistry>,
     /// The daemon's cross-session write lease adapter.

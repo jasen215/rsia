@@ -596,55 +596,112 @@ impl SandboxAuditSink for DaemonSandboxAudit {
 
 impl ShellAuditSink for DaemonSandboxAudit {
     fn record(&self, event: ShellAuditEvent) {
-        let generation = event
-            .generation
-            .map_or_else(|| "-".to_owned(), |value| value.to_string());
-        let (spill_path, spill_bytes, spill_failure) = match &event.spill {
-            Some(SpillAudit::Saved(saved)) => (saved.path.as_str(), Some(saved.bytes), "-"),
-            Some(SpillAudit::Failed { kind }) => ("-", None, kind.as_str()),
-            None => ("-", None, "-"),
-        };
-        let spill_bytes = spill_bytes.map_or_else(|| "-".to_owned(), |bytes| bytes.to_string());
-        // Only a `SessionWrite` carries the write payload, so every other line
-        // keeps its columns unchanged (spec 52.5 §3 rule 7).
-        let write_fields = match &event.session_write {
-            Some(write) => format!(
-                " write_session={} write_text={} write_keys={} write_paste={}",
-                write.session,
-                write.text.as_deref().unwrap_or("-"),
-                if write.keys.is_empty() {
-                    "-".to_owned()
-                } else {
-                    write.keys.join(",")
-                },
-                write.paste
-            ),
-            None => String::new(),
-        };
-        self.log.line(&format!(
-            "shell.audit kind={:?} {} session={} origin={} backend={} isolation={} authorization={} roots_fingerprint={} generation={} approval={} started={} group_kill={} run_id={} level={} ruleset={} rule_ids={} fingerprint={} spill_path={} spill_bytes={} spill_failure={}{write_fields}",
-            event.kind,
-            turn_fields(self.turn_id, self.run_id),
-            self.session_id,
-            event.origin.as_str(),
-            event.backend.as_str(),
-            event.isolation,
-            event.authorization.as_deref().unwrap_or("-"),
-            event.roots_fingerprint.as_deref().unwrap_or("-"),
-            generation,
-            event.approval.as_str(),
-            event.started,
-            event.group_kill.as_str(),
-            event.run_id.as_deref().unwrap_or("-"),
-            event.level.as_str(),
-            event.ruleset,
-            event.rule_ids.join(","),
-            event.fingerprint,
-            spill_path,
-            spill_bytes,
-            spill_failure
-        ));
+        let turn = turn_fields(self.turn_id, self.run_id);
+        let session = session_field(Some(self.session_id));
+        let line = shell_audit_line(&event, Some((&turn, &session)));
+        self.log.line(&line);
     }
+}
+
+/// The lifecycle audit sink of the daemon-held process session registry (spec
+/// 52.7 §3 rule 5, plan P-9): it has no turn, and `session=` is the recorded
+/// owner.
+pub struct DaemonSessionLifecycleAudit {
+    pub(crate) log: Arc<DaemonLog>,
+}
+
+impl DaemonSessionLifecycleAudit {
+    /// A sink over the daemon log.
+    #[must_use]
+    pub fn new(log: Arc<DaemonLog>) -> Self {
+        Self { log }
+    }
+}
+
+impl ShellAuditSink for DaemonSessionLifecycleAudit {
+    fn record(&self, event: ShellAuditEvent) {
+        let line = shell_audit_line(&event, None);
+        self.log.line(&line);
+    }
+}
+
+/// One `shell.audit` line of a shell or session lifecycle event.
+///
+/// A `SessionLifecycle` event has no turn and names its owner as `session=`,
+/// whatever the sink's own scope; every other event keeps the sink's turn and
+/// session fields byte for byte (spec 52.5 §3 rule 7, spec 52.7 §3 rule 5).
+fn shell_audit_line(event: &ShellAuditEvent, scope: Option<(&str, &str)>) -> String {
+    let generation = event
+        .generation
+        .map_or_else(|| "-".to_owned(), |value| value.to_string());
+    let (spill_path, spill_bytes, spill_failure) = match &event.spill {
+        Some(SpillAudit::Saved(saved)) => (saved.path.as_str(), Some(saved.bytes), "-"),
+        Some(SpillAudit::Failed { kind }) => ("-", None, kind.as_str()),
+        None => ("-", None, "-"),
+    };
+    let spill_bytes = spill_bytes.map_or_else(|| "-".to_owned(), |bytes| bytes.to_string());
+    // Only a `SessionWrite` carries the write payload, so every other line
+    // keeps its columns unchanged (spec 52.5 §3 rule 7).
+    let write_fields = match &event.session_write {
+        Some(write) => format!(
+            " write_session={} write_text={} write_keys={} write_paste={}",
+            write.session,
+            write.text.as_deref().unwrap_or("-"),
+            if write.keys.is_empty() {
+                "-".to_owned()
+            } else {
+                write.keys.join(",")
+            },
+            write.paste
+        ),
+        None => String::new(),
+    };
+    // A `SessionLifecycle` event has no turn and names its owner as
+    // `session=`, whatever the sink's own scope; every other event keeps the
+    // sink's turn and session fields byte for byte (spec 52.5 §3 rule 7, spec
+    // 52.7 §3 rule 5).
+    let (turn, session, lifecycle_fields) = match &event.session_lifecycle {
+        Some(lifecycle) => (
+            "turn=-",
+            lifecycle.owner.as_str(),
+            format!(
+                " lifecycle_session={} lifecycle_owner={} lifecycle_action={} lifecycle_source={} lifecycle_reason={} lifecycle_ttl_ms={} lifecycle_expires_at_ms={} lifecycle_cause={}",
+                lifecycle.session,
+                lifecycle.owner,
+                lifecycle.action.as_str(),
+                lifecycle.source.as_deref().unwrap_or("-"),
+                lifecycle.reason.as_deref().unwrap_or("-"),
+                lifecycle
+                    .ttl_ms
+                    .map_or_else(|| "-".to_owned(), |value| value.to_string()),
+                lifecycle
+                    .expires_at_ms
+                    .map_or_else(|| "-".to_owned(), |value| value.to_string()),
+                lifecycle.cause.map_or("-", |cause| cause.as_str()),
+            ),
+        ),
+        None => {
+            let (turn, session) = scope.unwrap_or(("turn=-", "-"));
+            (turn, session, String::new())
+        }
+    };
+    format!(
+        "shell.audit kind={:?} {turn} session={session} origin={} backend={} isolation={} authorization={} roots_fingerprint={} generation={generation} approval={} started={} group_kill={} run_id={} level={} ruleset={} rule_ids={} fingerprint={} spill_path={spill_path} spill_bytes={spill_bytes} spill_failure={spill_failure}{write_fields}{lifecycle_fields}",
+        event.kind,
+        event.origin.as_str(),
+        event.backend.as_str(),
+        event.isolation,
+        event.authorization.as_deref().unwrap_or("-"),
+        event.roots_fingerprint.as_deref().unwrap_or("-"),
+        event.approval.as_str(),
+        event.started,
+        event.group_kill.as_str(),
+        event.run_id.as_deref().unwrap_or("-"),
+        event.level.as_str(),
+        event.ruleset,
+        event.rule_ids.join(","),
+        event.fingerprint,
+    )
 }
 
 #[cfg(test)]
@@ -967,6 +1024,7 @@ mod tests {
             fingerprint: "fp".into(),
             spill,
             session_write: None,
+            session_lifecycle: None,
         };
         audit.record(event(Some(SpillAudit::Saved(OutputSpill {
             path: "/tmp/p.log".into(),
@@ -997,6 +1055,78 @@ mod tests {
             lines[2].ends_with("spill_path=- spill_bytes=- spill_failure=-"),
             "{}",
             lines[2]
+        );
+    }
+
+    #[test]
+    fn lifecycle_audit_lines_name_the_owner_as_session_and_append_their_columns() {
+        use rsia_core::tools::shell::{
+            SessionEvictionCause, SessionLifecycleAction, SessionLifecycleAudit, ShellAuditEvent,
+            ShellAuditSink,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = std::sync::Arc::new(DaemonLog::open(dir.path()).unwrap());
+        let owner = SessionId::new();
+        let sink = super::DaemonSessionLifecycleAudit::new(std::sync::Arc::clone(&log));
+        sink.record(ShellAuditEvent::session_lifecycle(SessionLifecycleAudit {
+            session: "ps-1".to_owned(),
+            owner: owner.to_string(),
+            action: SessionLifecycleAction::Terminated,
+            source: Some("ttl_sweep".to_owned()),
+            reason: Some("timeout".to_owned()),
+            ttl_ms: Some(60_000),
+            expires_at_ms: Some(120_000),
+            cause: None,
+        }));
+        // A lifecycle event routed through a turn-scoped sink still has no
+        // turn and names the owner, not the sink's own session.
+        let turn = TurnId::new();
+        let other = SessionId::new();
+        let turn_sink = super::DaemonSandboxAudit {
+            log: std::sync::Arc::clone(&log),
+            turn_id: Some(turn),
+            session_id: other,
+            run_id: None,
+        };
+        turn_sink.record(ShellAuditEvent::session_lifecycle(SessionLifecycleAudit {
+            session: "ps-2".to_owned(),
+            owner: owner.to_string(),
+            action: SessionLifecycleAction::Evicted,
+            source: None,
+            reason: None,
+            ttl_ms: Some(60_000),
+            expires_at_ms: Some(120_000),
+            cause: Some(SessionEvictionCause::Expired),
+        }));
+        log.flush();
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        let lines: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("shell.audit kind=SessionLifecycle"))
+            .collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        for line in &lines {
+            assert!(
+                line.contains(&format!(
+                    "shell.audit kind=SessionLifecycle turn=- session={owner} "
+                )),
+                "{line}"
+            );
+        }
+        assert!(
+            lines[0].ends_with(&format!(
+                " lifecycle_session=ps-1 lifecycle_owner={owner} lifecycle_action=terminated lifecycle_source=ttl_sweep lifecycle_reason=timeout lifecycle_ttl_ms=60000 lifecycle_expires_at_ms=120000 lifecycle_cause=-"
+            )),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].ends_with(&format!(
+                " lifecycle_session=ps-2 lifecycle_owner={owner} lifecycle_action=evicted lifecycle_source=- lifecycle_reason=- lifecycle_ttl_ms=60000 lifecycle_expires_at_ms=120000 lifecycle_cause=expired"
+            )),
+            "{}",
+            lines[1]
         );
     }
 }

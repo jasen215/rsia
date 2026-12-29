@@ -15,6 +15,7 @@ use crate::router::Router;
 use crate::server::serve;
 use crate::signals;
 use crate::startup::prepare;
+use crate::turn::DaemonShellSessions;
 
 /// Prepare the daemon, serve it, and drain it on the first signal.
 ///
@@ -53,6 +54,21 @@ pub async fn run(config: DaemonRunConfig) -> u8 {
 
     let router = Router::from_catalog(Arc::clone(&prepared.shared));
     let log = Arc::clone(&prepared.log);
+    let shell_sessions = prepared
+        .shared
+        .turn
+        .as_ref()
+        .map(|turn| Arc::clone(&turn.shell_sessions));
+    let mut sweeper = shell_sessions.as_ref().map(|sessions| {
+        tokio::spawn(crate::turn::session_sweep::run(
+            Arc::clone(sessions.registry()),
+            Arc::clone(&log),
+            prepared.shared.shutdown.subscribe(),
+        ))
+    });
+    let mut notice_delivery = shell_sessions
+        .as_ref()
+        .and_then(|sessions| sessions.notices().map(|notices| notices.run()));
     // The ready line is already written and `serve` has not been polled yet.
     // `start` logs every bot failure internally and returns `()`, so it cannot
     // abort the daemon.
@@ -85,6 +101,13 @@ pub async fn run(config: DaemonRunConfig) -> u8 {
                 // platform lock before the log and the process go away.
                 let _ = handle.await;
             }
+            drain_shell_sessions(
+                shell_sessions.as_ref(),
+                sweeper.take(),
+                notice_delivery.take(),
+                &log,
+            )
+            .await;
             log.shutdown();
             return 1;
         }
@@ -105,8 +128,42 @@ pub async fn run(config: DaemonRunConfig) -> u8 {
     if let Some(handle) = power.take() {
         let _ = handle.await;
     }
+    drain_shell_sessions(
+        shell_sessions.as_ref(),
+        sweeper.take(),
+        notice_delivery.take(),
+        &log,
+    )
+    .await;
     log.shutdown();
     0
+}
+
+/// Terminates every resident process session before an ordered daemon exit
+/// and stops the residency sweep (spec 52.7 §3 rule 5).
+async fn drain_shell_sessions(
+    shell_sessions: Option<&Arc<DaemonShellSessions>>,
+    sweeper: Option<tokio::task::JoinHandle<()>>,
+    notice_delivery: Option<tokio::task::JoinHandle<()>>,
+    log: &Arc<crate::log::DaemonLog>,
+) {
+    if let Some(sessions) = shell_sessions {
+        sessions
+            .shutdown_resident(
+                rsia_core::tools::shell::session::ResidentShutdown::DaemonExit,
+                None,
+                log,
+            )
+            .await;
+    }
+    if let Some(handle) = sweeper {
+        handle.abort();
+        let _ = handle.await;
+    }
+    if let Some(handle) = notice_delivery {
+        handle.abort();
+        let _ = handle.await;
+    }
 }
 
 /// Print every line a startup failure reports, then return its exit code.

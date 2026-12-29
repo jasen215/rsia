@@ -31,7 +31,7 @@ use rsia_core::tools::{
 };
 use rsia_core::turn::{AbortCell, Meter};
 use rsia_daemon::approval::ApprovalHub;
-use rsia_daemon::turn::{ToolingDeps, ToolingError, build_turn_tooling};
+use rsia_daemon::turn::{DaemonShellSessions, ToolingDeps, ToolingError, build_turn_tooling};
 use rsia_daemon::{McpHost, MemoryStore, TodoWriteStore, WorkspaceLeases};
 use rsia_extension::{Capability, ModuleId, ToolCall, ToolError, ToolId, ToolSource, ToolSpec};
 use rsia_protocol::security::ReadScope;
@@ -499,6 +499,7 @@ impl Harness {
             None,
         ));
         let deployment = self.deployment.clone();
+        let shell_sessions = Arc::new(DaemonShellSessions::detached());
         build_turn_tooling(
             &fixture.build,
             &self.binding,
@@ -508,6 +509,7 @@ impl Harness {
                 writer: &fixture.writer,
                 todo_store: &self.todo,
                 goal_store: &goal_store,
+                shell_sessions: &shell_sessions,
                 goal_turn: rsia_core::tools::goal::GoalToolFacts::default(),
                 memory: &self.memory,
                 sandbox: &self.sandbox,
@@ -2866,6 +2868,7 @@ max_output_tokens = 8192
         None,
     ));
     let deployment = child_harness.deployment.clone();
+    let shell_sessions = Arc::new(DaemonShellSessions::detached());
     let child_tooling = build_turn_tooling(
         &parts.build,
         &child_harness.binding,
@@ -2875,6 +2878,7 @@ max_output_tokens = 8192
             writer: &fixture.writer,
             todo_store: &child_harness.todo,
             goal_store: &goal_store,
+            shell_sessions: &shell_sessions,
             goal_turn: rsia_core::tools::goal::GoalToolFacts::default(),
             memory: &child_harness.memory,
             sandbox: &child_harness.sandbox,

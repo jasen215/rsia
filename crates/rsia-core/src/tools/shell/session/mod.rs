@@ -5,11 +5,13 @@ pub mod buffer;
 pub mod error;
 pub mod hook;
 pub mod keys;
-pub mod manager;
+pub mod notice;
 pub mod posture;
 pub mod provider;
 pub mod pty;
+pub mod registry;
 pub mod render;
+pub mod scope;
 pub(crate) mod spawn;
 pub mod spec;
 pub mod types;
@@ -23,16 +25,22 @@ pub use keys::{
     MAX_WRITE_PAYLOAD_BYTES, PayloadRejection, count_payload, key_name_is_whitelisted,
     key_name_list, parse_keys, submit_byte, write_payload,
 };
-pub use manager::{
-    FrozenWrite, SETTLE_WINDOW_MS, SessionLimits, SessionManager, SessionOneShot, SessionSpawn,
-    WaitOutcome, WriteSurface,
+pub use notice::{
+    NOTICE_TAIL_LIMIT_CHARS, SESSION_NOTICE_FORM, SESSION_NOTICE_PRODUCER, SessionNotice,
+    render_session_notice, tail_excerpt,
 };
 pub use provider::ShellSessionProvider;
+pub use registry::{
+    DEFAULT_SESSION_TTL_MS, FrozenWrite, ResideOutcome, SESSION_TTL_MAX_MS, SESSION_TTL_MIN_MS,
+    SETTLE_WINDOW_MS, SWEEP_BATCH_MAX, SessionLimits, SessionOneShot, SessionRegistry,
+    SessionSpawn, SweepReport, WaitOutcome, WriteSurface,
+};
 pub use render::render_session_outcome;
+pub use scope::SessionManager;
 pub use spec::{
     SHELL_SESSION_ID, SHELL_SESSION_NAME, shell_session_description, shell_session_spec,
 };
 pub use types::{
-    OutputSlice, ProcessSessionId, SessionHandle, SessionOutcome, SessionStatus, SessionSummary,
-    TerminationReason, WaitStop, new_session_id,
+    OutputSlice, ProcessSessionId, ResidentShutdown, SessionHandle, SessionOutcome, SessionStatus,
+    SessionSummary, TerminationReason, TerminationSource, WaitStop, new_session_id,
 };

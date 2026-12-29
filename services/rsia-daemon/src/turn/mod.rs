@@ -32,10 +32,13 @@ mod sandbox_policy;
 mod sandbox_prep;
 mod sandbox_rebind;
 mod session_meter;
+mod session_notice;
 mod session_shell;
 mod session_store;
+pub(crate) mod session_sweep;
 mod session_warning;
 mod shell_config;
+mod shell_sessions;
 mod spill_dir;
 mod tooling;
 mod tooling_hooks;
@@ -68,13 +71,16 @@ pub use rsia_runtime::TurnSink;
 pub use run::{TurnInput, TurnPorts, run_turn};
 pub use runtime::{ApprovalDeniedSink, TurnRuntime};
 pub use session_meter::SessionMeterService;
+pub use session_notice::DaemonSessionNotices;
 pub(crate) use session_shell::session_shell_config;
 pub use session_store::DaemonSessionStore;
 pub use session_warning::SessionWarningTracker;
+pub use shell_sessions::{DaemonShellSessions, session_redaction_policy};
 pub use tooling::{
     ToolingDeps, ToolingError, TurnTooling, build_turn_tooling, turn_tool_policy,
     workspace_bound_posture,
 };
+pub use tooling_hooks::DaemonSessionLifecycleAudit;
 pub(crate) use tooling_hooks::{DaemonPolicyClock, ProxyAuditLog};
 pub use tooling_hooks::{GroupAuditFacts, audit_line};
 

@@ -25,7 +25,8 @@ use rsia_core::turn::Meter;
 use rsia_daemon::approval::ApprovalHub;
 use rsia_daemon::turn::{
     DaemonCompaction, DaemonEventSink, DaemonLogSink, DaemonNoticeSink, DaemonProvider,
-    DaemonSessionStore, GroupAuditFacts, ToolingDeps, TurnTooling, audit_line, build_turn_tooling,
+    DaemonSessionStore, DaemonShellSessions, GroupAuditFacts, ToolingDeps, TurnTooling, audit_line,
+    build_turn_tooling,
 };
 use rsia_daemon::{McpHost, MemoryStore, TodoWriteStore, WorkspaceLeases};
 use rsia_extension::{Capability, ToolCall, ToolId};
@@ -235,6 +236,7 @@ impl Harness {
             None,
         ));
         let deployment = empty_deployment();
+        let shell_sessions = Arc::new(DaemonShellSessions::detached());
         build_turn_tooling(
             &fixture.build,
             &self.binding,
@@ -244,6 +246,7 @@ impl Harness {
                 writer: &fixture.writer,
                 todo_store: &self.todo,
                 goal_store: &goal_store,
+                shell_sessions: &shell_sessions,
                 goal_turn: rsia_core::tools::goal::GoalToolFacts::default(),
                 memory: &self.memory,
                 sandbox: &self.sandbox,

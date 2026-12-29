@@ -7,7 +7,7 @@
 
 use super::ansi::SessionModes;
 use super::error::SessionError;
-use super::manager::WriteSurface;
+use super::registry::WriteSurface;
 
 /// Every accepted key name, in the order the model description lists them
 /// (spec 52.5 §3 rule 2, D30).

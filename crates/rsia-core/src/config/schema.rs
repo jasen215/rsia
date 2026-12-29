@@ -17,7 +17,9 @@ use super::tui::TuiConfig;
 use super::{ConfigError, SecretSource, is_valid_env_name};
 use crate::context::budget::{BudgetRef, ContextBudget, ContextBudgetOverrides};
 use crate::permissions::{ExternalDefault, PermissionDefaults, WorkspaceWriteDefault};
-use crate::tools::shell::session::SessionLimits;
+use crate::tools::shell::session::{
+    DEFAULT_SESSION_TTL_MS, SESSION_TTL_MAX_MS, SESSION_TTL_MIN_MS, SessionLimits,
+};
 
 /// The deployment document. `config.toml` has no `schema` key; the builtin
 /// layer supplies this constant (spec 28 rule 11, accepted reconciliation).
@@ -403,6 +405,10 @@ pub struct ShellTable {
     /// milliseconds; `0` disables the default handoff (spec 52.4 §2.1 item 1).
     #[serde(default)]
     pub foreground_budget_ms: Option<u64>,
+    /// The default residency TTL of a `shell.session reside` in milliseconds
+    /// (spec 52.7 §3 rule 1); absent keeps the 30 minute default.
+    #[serde(default)]
+    pub session_ttl_ms: Option<u64>,
 }
 
 impl ShellTable {
@@ -411,7 +417,8 @@ impl ShellTable {
     /// # Errors
     ///
     /// Returns `ConfigInvalid` naming `shell.session_max_active`,
-    /// `shell.session_buffer_bytes`, or `shell.foreground_budget_ms`.
+    /// `shell.session_buffer_bytes`, `shell.foreground_budget_ms`, or
+    /// `shell.session_ttl_ms`.
     pub fn resolve(&self) -> Result<(), ConfigError> {
         if let Some(max_active) = self.session_max_active
             && !(SESSION_MAX_ACTIVE_MIN..=SESSION_MAX_ACTIVE_MAX).contains(&max_active)
@@ -447,6 +454,17 @@ impl ShellTable {
                 ),
             ));
         }
+        if let Some(ttl) = self.session_ttl_ms
+            && !(SESSION_TTL_MIN_MS..=SESSION_TTL_MAX_MS).contains(&ttl)
+        {
+            return Err(ConfigError::invalid(
+                "shell.session_ttl_ms",
+                format!(
+                    "session_ttl_ms must be between {SESSION_TTL_MIN_MS} and \
+                     {SESSION_TTL_MAX_MS}, got {ttl}"
+                ),
+            ));
+        }
         Ok(())
     }
 
@@ -457,6 +475,13 @@ impl ShellTable {
     pub fn foreground_budget_ms(&self) -> u64 {
         self.foreground_budget_ms
             .unwrap_or(DEFAULT_FOREGROUND_BUDGET_MS)
+    }
+
+    /// The effective residency TTL in milliseconds (spec 52.7 §3 rule 1); an
+    /// absent field keeps the 30 minute default.
+    #[must_use]
+    pub fn session_ttl_ms(&self) -> u64 {
+        self.session_ttl_ms.unwrap_or(DEFAULT_SESSION_TTL_MS)
     }
 
     /// Resolves the table into the limits a turn's manager is built with.
@@ -702,6 +727,15 @@ impl DeploymentConfig {
             .as_ref()
             .map_or_else(ShellTable::default, Clone::clone)
             .shell_config()
+    }
+
+    /// The effective residency TTL in milliseconds (spec 52.7 §3 rule 1); an
+    /// absent table or field keeps the 30 minute default.
+    #[must_use]
+    pub fn session_ttl_ms(&self) -> u64 {
+        self.shell
+            .as_ref()
+            .map_or(DEFAULT_SESSION_TTL_MS, ShellTable::session_ttl_ms)
     }
 
     /// The effective default foreground budget in milliseconds (spec 52.4
@@ -2020,5 +2054,36 @@ mod append_only_budget_config_tests {
             ..Default::default()
         };
         assert!(too_wide.apply(&ContextBudget::default(), &capped).is_err());
+    }
+
+    #[test]
+    fn shell_session_ttl_defaults_and_validates_its_range() {
+        let absent: ShellTable = serde_json::from_str("{}").expect("absent");
+        assert_eq!(absent.session_ttl_ms(), 1_800_000);
+        assert!(absent.resolve().is_ok());
+
+        let configured: ShellTable =
+            serde_json::from_str(r#"{"session_ttl_ms": 60000}"#).expect("configured");
+        assert_eq!(configured.session_ttl_ms(), 60_000);
+        assert!(configured.resolve().is_ok());
+
+        let max: ShellTable = serde_json::from_str(r#"{"session_ttl_ms": 10800000}"#).expect("max");
+        assert!(max.resolve().is_ok());
+
+        let too_short: ShellTable =
+            serde_json::from_str(r#"{"session_ttl_ms": 59999}"#).expect("too short");
+        let error = too_short.resolve().expect_err("too short is refused");
+        assert!(
+            error.to_string().contains("shell.session_ttl_ms"),
+            "{error}"
+        );
+
+        let too_long: ShellTable =
+            serde_json::from_str(r#"{"session_ttl_ms": 10800001}"#).expect("too long");
+        let error = too_long.resolve().expect_err("too long is refused");
+        assert!(
+            error.to_string().contains("shell.session_ttl_ms"),
+            "{error}"
+        );
     }
 }

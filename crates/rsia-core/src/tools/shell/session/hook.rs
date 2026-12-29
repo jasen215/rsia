@@ -28,7 +28,8 @@ use crate::tools::policy::types::{
 
 use super::error::SessionError;
 use super::keys;
-use super::manager::{FrozenWrite, SessionManager};
+use super::registry::{FrozenWrite, truncate_summary};
+use super::scope::SessionManager;
 use super::spec::{SHELL_SESSION_ID, SessionAction, ShellSessionArgs, ValidatedAction};
 
 /// The +redaction policy used for the approval summary and the audit row.
@@ -64,7 +65,7 @@ pub(crate) fn write_approval_summary(
     keys: &[String],
     paste: bool,
 ) -> String {
-    let command = super::manager::truncate_summary(command_summary);
+    let command = truncate_summary(command_summary);
     let keys_text = if keys.is_empty() {
         "-".to_owned()
     } else {

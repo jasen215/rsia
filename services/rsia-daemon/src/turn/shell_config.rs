@@ -14,7 +14,6 @@ use rsia_core::config::SecurityProfile;
 use rsia_core::domain::WorkspaceRoot;
 use rsia_core::sandbox::writable::EffectiveWritableRoots;
 use rsia_core::sandbox::{HandleProtected, NetworkOnDenied, SandboxAuditSink, diagnose};
-use rsia_core::tools::output::default_policy;
 use rsia_core::tools::policy::ApprovalRoute;
 use rsia_core::tools::shell::session::{
     SessionManager, ShellSessionPolicyHook, ShellSessionPreExecution, ShellSessionProvider,
@@ -25,7 +24,6 @@ use rsia_core::tools::shell::{
     ShellPolicyHook, ShellPreExecution, ShellToolConfig, ShellToolProvider, UnavailableRebinder,
     WorkspaceBoundExecution,
 };
-use rsia_extension::tool::output::{RedactionMode, SourceKind};
 use rsia_protocol::{ApprovalPolicy, SandboxMode};
 
 use crate::sandbox_proxy::{DaemonNetworkApprover, NetworkApproverGuard, NetworkTurnFacts};
@@ -240,13 +238,10 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
             protected,
         })
     };
-    // One manager per turn, over the operator's `[shell]` limits (spec 52.1 D2).
-    let redaction = default_policy(SourceKind::Terminal, RedactionMode::Sentinel);
-    let sessions = Arc::new(SessionManager::new(
-        deps.deployment.shell_config(),
-        redaction.clone(),
-        deps.host_processes.map(Arc::clone),
-    ));
+    // One view of the daemon-held registry per turn (spec 52.1 D2; spec 52.7
+    // §3 rule 10): resident sessions outlive this view.
+    let redaction = super::shell_sessions::session_redaction_policy();
+    let sessions = deps.shell_sessions.scope(context.session_id());
     let workspace_bound = workspace_bound.filter(|_| {
         execution == ExecutionBackend::Process
             && mode == SandboxMode::WorkspaceWrite
@@ -549,6 +544,7 @@ mod tests {
         let mcp_specs: Vec<rsia_extension::tool::ToolSpec> = Vec::new();
         let add_dirs: Vec<rsia_core::permissions::OneShotRoot> = Vec::new();
         let write_locks = Arc::new(rsia_core::tools::fs::WriteLocks::default());
+        let shell_sessions = Arc::new(crate::turn::DaemonShellSessions::detached());
         let deps = ToolingDeps {
             index: &index,
             writer: &writer,
@@ -563,6 +559,7 @@ mod tests {
             lease_holder: ctx.session_id(),
             approval_root: ctx.session_id(),
             host_processes: None,
+            shell_sessions: &shell_sessions,
             approval_anchor: None,
             parent_tool_policy_hash: ctx.tool_policy_hash().clone(),
             write_locks: &write_locks,

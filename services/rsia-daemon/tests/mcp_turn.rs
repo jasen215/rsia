@@ -34,7 +34,7 @@ use rsia_core::tools::{
 };
 use rsia_core::turn::{AbortCell, Meter};
 use rsia_daemon::approval::ApprovalHub;
-use rsia_daemon::turn::{ToolingDeps, build_turn_tooling};
+use rsia_daemon::turn::{DaemonShellSessions, ToolingDeps, build_turn_tooling};
 use rsia_daemon::{DaemonLog, McpHost, MemoryStore, TodoWriteStore, WorkspaceLeases};
 use rsia_extension::{
     CallCtx, CancelToken, Capability, Limits, ToolCall, ToolError, ToolId, ToolSource, ToolSpec,
@@ -288,6 +288,7 @@ impl Harness {
             None,
         ));
         let deployment = empty_deployment();
+        let shell_sessions = Arc::new(DaemonShellSessions::detached());
         build_turn_tooling(
             &fixture.build,
             &self.binding,
@@ -297,6 +298,7 @@ impl Harness {
                 writer: &fixture.writer,
                 todo_store: &self.todo,
                 goal_store: &goal_store,
+                shell_sessions: &shell_sessions,
                 goal_turn: rsia_core::tools::goal::GoalToolFacts::default(),
                 memory: &self.memory,
                 sandbox: &self.sandbox,

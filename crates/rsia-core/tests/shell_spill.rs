@@ -206,6 +206,7 @@ fn audit_event(spill: Option<SpillAudit>) -> ShellAuditEvent {
         fingerprint: "fp".into(),
         spill,
         session_write: None,
+        session_lifecycle: None,
     }
 }
 

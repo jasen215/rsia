@@ -1,12 +1,15 @@
-//! Per-turn process session management (spec 52.1 §3, D2, D5, D6).
+//! The daemon-held process session registry (spec 52.1 §3, D2, D5, D6; spec
+//! 52.7 §3 rule 10).
 //!
-//! One manager belongs to one turn. Every session it starts is a child whose
+//! One registry is shared by every turn, so a session can outlive the turn
+//! that started it. Every record carries the `owner: SessionId` that started
+//! it; a [`super::scope::SessionManager`] view forwards every action with its
+//! owner and can only see that owner's records. Every session is a child whose
 //! output a blocking reader appends to a bounded head-tail buffer and whose
 //! exit a blocking wait observes. Waits wake on a version channel the readers
 //! and the exit wake bump, so a waiter never polls. `Drop` terminates what is
-//! still running, so a cancelled turn cannot leak a process group.
+//! still running, so a daemon exit cannot leak a process group.
 
-use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -17,13 +20,17 @@ use rsia_extension::tool::output::{
     Retention,
 };
 use rsia_extension::{CallCtx, CancelToken};
-use rsia_protocol::{Timestamp, ToolCallId};
+use rsia_protocol::{SessionId, Timestamp};
 use tokio::sync::watch;
 
 use crate::process::identity::IdentityRegistry;
 use crate::process::lifecycle::{self, GroupKill};
 use crate::sandbox::clock::{Clock, SystemClock};
 use crate::tools::output::{effective_max_bytes, process, trim_partial_utf8_prefix};
+use crate::tools::shell::audit::{
+    SessionEvictionCause, SessionLifecycleAction, SessionLifecycleAudit, ShellAuditEvent,
+    ShellAuditSink,
+};
 use crate::tools::shell::capture::{CapturedStream, StreamCapture, sha256_hex};
 use crate::tools::shell::error::ShellError;
 use crate::tools::shell::exec::{
@@ -35,10 +42,11 @@ use crate::tools::shell::types::{CommandPolicy, SandboxCapabilities};
 use super::ansi::{AnsiState, SessionModes, strip_ansi_bytes};
 use super::buffer::{BufferedWindow, HeadTailBuffer};
 use super::error::SessionError;
+use super::notice::{SessionNotice, tail_excerpt};
 use super::posture;
 use super::types::{
-    OutputSlice, ProcessSessionId, SessionHandle, SessionStatus, SessionSummary, TerminationReason,
-    WaitStop, new_session_id,
+    OutputSlice, ProcessSessionId, ResidentShutdown, SessionHandle, SessionStatus, SessionSummary,
+    TerminationReason, TerminationSource, WaitStop, new_session_id,
 };
 
 /// The longest `open` waits for the first output or an immediate exit.
@@ -106,7 +114,28 @@ pub struct SessionDenialView {
     pub stderr_tail: Vec<u8>,
 }
 
-/// The configured limits of one manager (spec 52.1 §3 rules 3 and 13).
+/// The default residency TTL in milliseconds: 30 minutes (spec 52.7 §3 rule
+/// 1, D1).
+pub const DEFAULT_SESSION_TTL_MS: u64 = 1_800_000;
+/// The shortest residency TTL in milliseconds: 1 minute (spec 52.7 §3 rule 1).
+pub const SESSION_TTL_MIN_MS: u64 = 60_000;
+/// The longest residency TTL in milliseconds: 3 hours (spec 52.7 §3 rule 1).
+pub const SESSION_TTL_MAX_MS: u64 = 10_800_000;
+/// The most sessions one TTL sweep tick terminates or evicts (spec 52.7 §6,
+/// borrowing the shape of spec 120 §4.2).
+pub const SWEEP_BATCH_MAX: usize = 16;
+/// The retained buffer window a notice tail summary is cut from (spec 52.7
+/// §3 rule 3).
+const NOTICE_TAIL_WINDOW_BYTES: u64 = 64 * 1024;
+
+/// Clamps a residency TTL into the documented 1 minute to 3 hour range (spec
+/// 52.7 §3 rule 1).
+#[must_use]
+pub(crate) fn clamp_session_ttl(ttl_ms: u64) -> u64 {
+    ttl_ms.clamp(SESSION_TTL_MIN_MS, SESSION_TTL_MAX_MS)
+}
+
+/// The configured limits of one registry (spec 52.1 §3 rules 3 and 13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionLimits {
     /// The concurrent `Running` session ceiling.
@@ -144,6 +173,26 @@ pub struct WaitOutcome {
     pub stop: WaitStop,
 }
 
+/// The result of one `reside` (spec 52.7 §3 rule 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResideOutcome {
+    /// The session handle after the declaration.
+    pub handle: SessionHandle,
+    /// The residency deadline in milliseconds since the Unix epoch.
+    pub expires_at_ms: u64,
+}
+
+/// What one TTL sweep tick did (spec 52.7 §6).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SweepReport {
+    /// Whether the tick was skipped because the table was busy.
+    pub skipped: bool,
+    /// The ids of running resident sessions this tick terminated.
+    pub terminated: Vec<ProcessSessionId>,
+    /// The ids of terminated resident records this tick evicted.
+    pub evicted: Vec<ProcessSessionId>,
+}
+
 /// The session surface a key or paste write reads before approval (spec 52.5
 /// §3 rule 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,29 +213,34 @@ pub struct FrozenWrite {
     pub bytes: Vec<u8>,
 }
 
-/// The per-turn process session registry.
-pub struct SessionManager {
+/// The daemon-held, cross-turn process session registry (spec 52.7 §3 rule
+/// 10).
+pub struct SessionRegistry {
     limits: SessionLimits,
     redaction: RedactionPolicy,
     identity_registry: Option<Arc<IdentityRegistry>>,
+    /// The default residency TTL in milliseconds (spec 52.7 §3 rule 1).
+    residency_ttl_ms: u64,
     table: Mutex<SessionTable>,
-    /// Payloads encoded before approval, keyed by the call that will write them.
-    frozen: Mutex<FrozenWrites>,
+    /// Bumped whenever a session may have become noticeable (spec 52.7 §3
+    /// rule 6).
+    notice_version: watch::Sender<u64>,
+    /// The lifecycle audit sink (spec 52.7 §3 rule 5, plan P-9).
+    audit: Option<Arc<dyn ShellAuditSink>>,
 }
 
-/// How many frozen payloads one manager keeps. A denied or timed-out approval
-/// never reaches the provider, so the oldest entry is evicted once the map is
-/// full instead of holding up to 8 KiB per refused call for the whole turn.
-const MAX_FROZEN_WRITES: usize = 16;
-
-/// The frozen payloads of one manager in insertion order.
-#[derive(Default)]
-struct FrozenWrites {
-    entries: HashMap<ToolCallId, FrozenWrite>,
-    order: VecDeque<ToolCallId>,
+/// Whether a resident session's completion notice was claimed yet (spec 52.7
+/// §3 rules 6 and 7). A claim is final: it either delivered the notice or
+/// suppressed it, and a delivery failure is not retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeState {
+    /// No notice was claimed yet; the next claim decides.
+    Idle,
+    /// The notice was claimed; this session never notifies again.
+    Claimed,
 }
 
-/// The session records of one manager in creation order.
+/// The session records of the registry in creation order.
 #[derive(Default)]
 struct SessionTable {
     sessions: Vec<Arc<SessionSlot>>,
@@ -195,6 +249,8 @@ struct SessionTable {
 /// One session record: its process identity, its stdin, and its state.
 struct SessionSlot {
     id: ProcessSessionId,
+    /// The Session that owns this record (spec 52.7 §3 rule 10).
+    owner: SessionId,
     command_summary: String,
     cwd: PathBuf,
     started_at_ms: u64,
@@ -220,6 +276,11 @@ struct SessionSlot {
     state: Mutex<SlotState>,
     /// Bumped on every output append, exit, and status change.
     version: watch::Sender<u64>,
+    /// The registry's notice channel, shared by every record (spec 52.7 §3
+    /// rule 6).
+    notice_version: watch::Sender<u64>,
+    /// The lifecycle audit sink, shared by every record (spec 52.7 §3 rule 5).
+    audit: Option<Arc<dyn ShellAuditSink>>,
 }
 
 /// The state a session record guards.
@@ -241,6 +302,33 @@ struct SlotState {
     stderr: StreamCapture,
     /// When the process was observed to exit.
     ended_at: Option<Instant>,
+    /// Whether the session was declared resident across turns (spec 52.7 §3
+    /// rule 1).
+    resident: bool,
+    /// The residency TTL in milliseconds (spec 52.7 §3 rule 1).
+    ttl_ms: u64,
+    /// The wall-clock residency or retention deadline (spec 52.7 §3 rule 1).
+    expires_at_ms: Option<u64>,
+    /// The monotonic instant the running residency ends (spec 52.7 §3 rule
+    /// 1), so the TTL sweep never depends on the wall clock.
+    reside_deadline: Option<Instant>,
+    /// The monotonic instant a terminated resident record is evicted (spec
+    /// 52.7 §3 rules 1 and 8).
+    retain_deadline: Option<Instant>,
+    /// When the process was observed to end, in milliseconds since the Unix
+    /// epoch (spec 52.7 §3 rule 1).
+    ended_at_ms: Option<u64>,
+    /// What ended the session (spec 52.7 §3 rule 5).
+    termination_source: Option<TerminationSource>,
+    /// Whether the model already observed the terminal state (spec 52.7 §3
+    /// rule 6). Generation checks it and never resets it.
+    terminal_observed: bool,
+    /// How many output reader tasks still hold a pipe (spec 52.7 §3 rule 6).
+    readers_open: usize,
+    /// The completion notice state (spec 52.7 §3 rules 6 and 7).
+    notice: NoticeState,
+    /// Whether the termination audit event was already recorded.
+    termination_audited: bool,
 }
 
 impl SlotState {
@@ -250,6 +338,21 @@ impl SlotState {
             StreamKind::Stdout => &mut self.stdout,
             StreamKind::Stderr => &mut self.stderr,
         }
+    }
+
+    /// Whether the status is terminal.
+    fn is_terminal(&self) -> bool {
+        !matches!(self.status, SessionStatus::Running)
+    }
+
+    /// Whether a completion notice could still be claimed for this record
+    /// (spec 52.7 §3 rule 6): resident, unclaimed, terminal, and every output
+    /// reader drained.
+    fn notice_pending(&self) -> bool {
+        self.resident
+            && self.notice == NoticeState::Idle
+            && self.readers_open == 0
+            && self.is_terminal()
     }
 }
 
@@ -264,9 +367,23 @@ impl SessionSlot {
         }
     }
 
+    /// Wakes the daemon's notice task (spec 52.7 §3 rule 6).
+    fn notify_notices(&self) {
+        self.notice_version.send_modify(|version| {
+            *version = version.wrapping_add(1);
+        });
+    }
+
     /// Whether this record still counts against the active limit.
     fn is_running(&self) -> bool {
         matches!(lock(&self.state).status, SessionStatus::Running)
+    }
+
+    /// Whether this record still runs and is not resident across turns (spec
+    /// 52.7 §3 rules 1 and 5).
+    fn is_running_and_not_resident(&self) -> bool {
+        let state = lock(&self.state);
+        matches!(state.status, SessionStatus::Running) && !state.resident
     }
 
     /// Wakes every waiter subscribed to this record.
@@ -316,8 +433,8 @@ enum AwaitStep {
     Wait(Option<Instant>),
 }
 
-impl SessionManager {
-    /// Builds an empty manager with its limits and redaction policy.
+impl SessionRegistry {
+    /// Builds an empty registry with its limits and redaction policy.
     #[must_use]
     pub fn new(
         limits: SessionLimits,
@@ -328,9 +445,32 @@ impl SessionManager {
             limits,
             redaction,
             identity_registry,
+            residency_ttl_ms: DEFAULT_SESSION_TTL_MS,
             table: Mutex::new(SessionTable::default()),
-            frozen: Mutex::new(FrozenWrites::default()),
+            notice_version: watch::channel(0_u64).0,
+            audit: None,
         }
+    }
+
+    /// Sets the lifecycle audit sink (spec 52.7 §3 rule 5, plan P-9).
+    #[must_use]
+    pub fn with_audit(mut self, audit: Arc<dyn ShellAuditSink>) -> Self {
+        self.audit = Some(audit);
+        self
+    }
+
+    /// Sets the default residency TTL in milliseconds (spec 52.7 §3 rule 1),
+    /// clamped to [`SESSION_TTL_MIN_MS`]..=[`SESSION_TTL_MAX_MS`].
+    #[must_use]
+    pub fn with_residency_ttl(mut self, ttl_ms: u64) -> Self {
+        self.residency_ttl_ms = clamp_session_ttl(ttl_ms);
+        self
+    }
+
+    /// The default residency TTL in milliseconds (spec 52.7 §3 rule 1).
+    #[must_use]
+    pub fn residency_ttl_ms(&self) -> u64 {
+        self.residency_ttl_ms
     }
 
     /// Starts one session and returns its handle (spec 52.1 §3 rule 7).
@@ -343,6 +483,7 @@ impl SessionManager {
     /// process cannot start.
     pub async fn open(
         &self,
+        owner: &SessionId,
         spawn: SessionSpawn,
         ctx: &CallCtx<'_>,
     ) -> Result<SessionHandle, SessionError> {
@@ -355,7 +496,7 @@ impl SessionManager {
         // Refused before a process starts (rule 13: a new session is not
         // created over the limit), and checked again under the table lock once
         // it started, because two opens can pass the first check together.
-        self.ensure_capacity()?;
+        self.ensure_capacity(owner)?;
         let settle_ms = spawn.settle_ms;
         let start_policy = spawn.policy;
         let mut request = spawn.request;
@@ -385,9 +526,11 @@ impl SessionManager {
         let stdin = process.take_stdin();
         let stdout = process.take_stdout();
         let stderr = process.take_stderr();
+        let readers_open = usize::from(stdout.is_some()) + usize::from(stderr.is_some());
         let (version, _) = watch::channel(0_u64);
         let slot = Arc::new(SessionSlot {
             id: new_session_id(),
+            owner: *owner,
             command_summary,
             cwd,
             started_at_ms,
@@ -401,6 +544,7 @@ impl SessionManager {
             start_policy,
             stdin: Mutex::new(stdin),
             state: Mutex::new(SlotState {
+                notice: NoticeState::Idle,
                 buffer: HeadTailBuffer::new(self.limits.buffer_bytes),
                 status: SessionStatus::Running,
                 last_output_at: Instant::now(),
@@ -409,12 +553,24 @@ impl SessionManager {
                 stdout: StreamCapture::new(capture_max),
                 stderr: StreamCapture::new(capture_max),
                 ended_at: None,
+                resident: false,
+                ttl_ms: self.residency_ttl_ms,
+                expires_at_ms: None,
+                reside_deadline: None,
+                retain_deadline: None,
+                ended_at_ms: None,
+                termination_source: None,
+                terminal_observed: false,
+                readers_open,
+                termination_audited: false,
             }),
             version,
+            notice_version: self.notice_version.clone(),
+            audit: self.audit.clone(),
         });
         let limit_hit = {
             let mut table = lock(&self.table);
-            let running = running_ids(&table);
+            let running = running_ids(&table, owner);
             if running.len() >= self.limits.max_active {
                 Some(running)
             } else {
@@ -450,10 +606,20 @@ impl SessionManager {
                         exit_code: code.unwrap_or(-1),
                     },
                 };
+                if matches!(state.status, SessionStatus::Exited { .. })
+                    && state.termination_source.is_none()
+                {
+                    state.termination_source = Some(TerminationSource::Natural);
+                }
             }
-            state.ended_at = Some(Instant::now());
+            mark_ended(&mut state);
+            let audit = take_terminated_audit(&exit_slot, &mut state);
             drop(state);
             exit_slot.bump();
+            exit_slot.notify_notices();
+            if let Some(audit) = audit {
+                record_slot_lifecycle(&exit_slot, audit);
+            }
         });
         self.settle_initial_output(&slot, settle_ms).await;
         let state = lock(&slot.state);
@@ -468,11 +634,12 @@ impl SessionManager {
     /// Returns [`SessionError::NotFound`] for an unknown or closed id.
     pub fn read(
         &self,
+        owner: &SessionId,
         id: &str,
         offset: Option<u64>,
         max_output_bytes: usize,
     ) -> Result<(SessionHandle, OutputSlice), SessionError> {
-        let slot = self.slot(id)?;
+        let slot = self.slot_for(owner, id)?;
         let (handle, window) = {
             let mut state = lock(&slot.state);
             let from = offset.unwrap_or(state.last_returned_watermark);
@@ -497,10 +664,11 @@ impl SessionManager {
     /// Returns [`SessionError::NotFound`] for an unknown or closed id.
     pub fn read_handoff(
         &self,
+        owner: &SessionId,
         id: &str,
         max_output_bytes: usize,
     ) -> Result<(SessionHandle, OutputSlice), SessionError> {
-        let slot = self.slot(id)?;
+        let slot = self.slot_for(owner, id)?;
         let (handle, window) = {
             let mut state = lock(&slot.state);
             let window = state.buffer.read_from(0);
@@ -525,13 +693,14 @@ impl SessionManager {
     /// [`SessionError::Cancelled`] when `cancel` fires.
     pub async fn wait(
         &self,
+        owner: &SessionId,
         id: &str,
         timeout_ms: u64,
         idle_ms: u64,
         max_output_bytes: usize,
         cancel: CancelToken,
     ) -> Result<WaitOutcome, SessionError> {
-        let slot = self.slot(id)?;
+        let slot = self.slot_for(owner, id)?;
         let started = Instant::now();
         // A model-supplied `u64` deadline that overflows `Instant` means "no
         // deadline", never a panic (spec 52.1 §4).
@@ -603,12 +772,13 @@ impl SessionManager {
     /// [`SessionError::Cancelled`] when `cancel` fires.
     pub async fn await_exit_or_yield(
         &self,
+        owner: &SessionId,
         id: &str,
         yield_ms: u64,
         timeout_ms: Option<u64>,
         cancel: CancelToken,
     ) -> Result<SessionHandle, SessionError> {
-        let slot = self.slot(id)?;
+        let slot = self.slot_for(owner, id)?;
         let started = Instant::now();
         let yield_at = started
             .checked_add(Duration::from_millis(yield_ms))
@@ -634,7 +804,13 @@ impl SessionManager {
             match step {
                 AwaitStep::Done(handle) => return Ok(handle),
                 AwaitStep::ExpireTimeout => {
-                    let _ = self.terminate(&slot, TerminationReason::Timeout).await;
+                    let _ = self
+                        .terminate(
+                            &slot,
+                            TerminationReason::Timeout,
+                            TerminationSource::ExplicitTimeout,
+                        )
+                        .await;
                     let mut state = lock(&slot.state);
                     state.last_returned_watermark = state.buffer.total();
                     return Ok(slot.handle(&state));
@@ -662,9 +838,15 @@ impl SessionManager {
     /// # Errors
     ///
     /// Returns [`SessionError::NotFound`] for an unknown or closed id.
-    pub async fn kill(&self, id: &str) -> Result<(SessionHandle, Option<GroupKill>), SessionError> {
-        let slot = self.slot(id)?;
-        let group_kill = self.terminate(&slot, TerminationReason::Killed).await;
+    pub async fn kill(
+        &self,
+        owner: &SessionId,
+        id: &str,
+    ) -> Result<(SessionHandle, Option<GroupKill>), SessionError> {
+        let slot = self.slot_for(owner, id)?;
+        let group_kill = self
+            .terminate(&slot, TerminationReason::Killed, TerminationSource::Kill)
+            .await;
         let state = lock(&slot.state);
         Ok((slot.handle(&state), group_kill))
     }
@@ -679,10 +861,13 @@ impl SessionManager {
     /// disappear.
     pub async fn close(
         &self,
+        owner: &SessionId,
         id: &str,
     ) -> Result<(ProcessSessionId, Option<GroupKill>), SessionError> {
-        let slot = self.slot(id)?;
-        let group_kill = self.terminate(&slot, TerminationReason::Killed).await;
+        let slot = self.slot_for(owner, id)?;
+        let group_kill = self
+            .terminate(&slot, TerminationReason::Killed, TerminationSource::Close)
+            .await;
         if let Some(group_kill) = group_kill
             && group_kill != GroupKill::Ok
         {
@@ -693,6 +878,11 @@ impl SessionManager {
         }
         let mut table = lock(&self.table);
         table.sessions.retain(|record| record.id != slot.id);
+        drop(table);
+        let state = lock(&slot.state);
+        let audit = eviction_audit(&slot, &state, SessionEvictionCause::Closed);
+        drop(state);
+        record_slot_lifecycle(&slot, audit);
         Ok((slot.id.clone(), group_kill))
     }
 
@@ -707,11 +897,12 @@ impl SessionManager {
     /// [`SessionError::Internal`] when stdin is closed or the write fails.
     pub fn write(
         &self,
+        owner: &SessionId,
         id: &str,
         text: &str,
         submit: bool,
     ) -> Result<(SessionHandle, u64), SessionError> {
-        let slot = self.slot(id)?;
+        let slot = self.slot_for(owner, id)?;
         let mut bytes = Vec::with_capacity(text.len() + usize::from(submit));
         bytes.extend_from_slice(text.as_bytes());
         if submit {
@@ -730,10 +921,11 @@ impl SessionManager {
     /// [`SessionError::Internal`] when stdin is closed or the write fails.
     pub fn write_payload(
         &self,
+        owner: &SessionId,
         id: &str,
         bytes: &[u8],
     ) -> Result<(SessionHandle, u64), SessionError> {
-        let slot = self.slot(id)?;
+        let slot = self.slot_for(owner, id)?;
         write_to_slot(&slot, bytes)
     }
 
@@ -743,8 +935,8 @@ impl SessionManager {
     /// # Errors
     ///
     /// Returns [`SessionError::NotFound`] for an unknown or closed id.
-    pub fn write_surface(&self, id: &str) -> Result<WriteSurface, SessionError> {
-        let slot = self.slot(id)?;
+    pub fn write_surface(&self, owner: &SessionId, id: &str) -> Result<WriteSurface, SessionError> {
+        let slot = self.slot_for(owner, id)?;
         if !matches!(lock(&slot.state).status, SessionStatus::Running) {
             return Err(SessionError::InvalidParams {
                 field: "session_id".to_owned(),
@@ -764,31 +956,131 @@ impl SessionManager {
 
     /// The launch command summary of one session, for the approval card.
     #[must_use]
-    pub fn command_summary(&self, id: &str) -> Option<String> {
-        let slot = self.slot(id).ok()?;
+    pub fn command_summary(&self, owner: &SessionId, id: &str) -> Option<String> {
+        let slot = self.slot_for(owner, id).ok()?;
         Some(slot.command_summary.clone())
     }
 
-    /// Freezes the bytes of one key or paste write for `call_id` so the write
-    /// after approval sends exactly what was approved (spec 52.5 §3 rule 3).
-    pub fn freeze_write(&self, call_id: &ToolCallId, write: FrozenWrite) {
-        let mut frozen = lock(&self.frozen);
-        if frozen.entries.insert(*call_id, write).is_none() {
-            frozen.order.push_back(*call_id);
+    /// Declares a running session resident across turns (spec 52.7 §3 rule
+    /// 1). Repeating the action refreshes the TTL and is idempotent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::NotFound`] for an unknown, closed, or other
+    /// owner's id, and [`SessionError::InvalidParams`] when the session has
+    /// already exited or been terminated.
+    pub fn reside(
+        &self,
+        owner: &SessionId,
+        id: &str,
+        ttl_ms: Option<u64>,
+    ) -> Result<ResideOutcome, SessionError> {
+        let slot = self.slot_for(owner, id)?;
+        let ttl_ms = clamp_session_ttl(ttl_ms.unwrap_or(self.residency_ttl_ms));
+        let mut state = lock(&slot.state);
+        if !matches!(state.status, SessionStatus::Running) {
+            return Err(SessionError::InvalidParams {
+                field: "session_id".to_owned(),
+                message: "session has exited".to_owned(),
+            });
         }
-        while frozen.entries.len() > MAX_FROZEN_WRITES {
-            let Some(oldest) = frozen.order.pop_front() else {
-                break;
-            };
-            frozen.entries.remove(&oldest);
-        }
+        let expires_at_ms = slot.started_at_ms.saturating_add(ttl_ms);
+        state.resident = true;
+        state.ttl_ms = ttl_ms;
+        state.expires_at_ms = Some(expires_at_ms);
+        // TTL starts at session creation, the same base `expires_at_ms` uses
+        // (spec 52.7 §3 rule 1).
+        state.reside_deadline = Some(slot.started + Duration::from_millis(ttl_ms));
+        let handle = slot.handle(&state);
+        let audit = SessionLifecycleAudit {
+            session: slot.id.clone(),
+            owner: slot.owner.to_string(),
+            action: SessionLifecycleAction::Resided,
+            source: None,
+            reason: None,
+            ttl_ms: Some(ttl_ms),
+            expires_at_ms: Some(expires_at_ms),
+            cause: None,
+        };
+        drop(state);
+        record_slot_lifecycle(&slot, audit);
+        Ok(ResideOutcome {
+            handle,
+            expires_at_ms,
+        })
     }
 
-    /// Takes the frozen write for `call_id`, if any. Only the first taker
-    /// receives it.
-    #[must_use]
-    pub fn take_frozen_write(&self, call_id: &ToolCallId) -> Option<FrozenWrite> {
-        lock(&self.frozen).entries.remove(call_id)
+    /// Marks the terminal state observed by a `wait` that returned `Exited`
+    /// or `Terminated` (spec 52.7 §3 rule 6).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::NotFound`] for an unknown, closed, or other
+    /// owner's id.
+    pub fn mark_observed(&self, owner: &SessionId, id: &str) -> Result<(), SessionError> {
+        let slot = self.slot_for(owner, id)?;
+        lock(&slot.state).terminal_observed = true;
+        Ok(())
+    }
+
+    /// Marks the terminal state observed by a `read` that returned terminal
+    /// output, only once every output reader has drained (spec 52.7 §3 rule
+    /// 6).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::NotFound`] for an unknown, closed, or other
+    /// owner's id.
+    pub fn mark_observed_if_drained(
+        &self,
+        owner: &SessionId,
+        id: &str,
+    ) -> Result<(), SessionError> {
+        let slot = self.slot_for(owner, id)?;
+        let mut state = lock(&slot.state);
+        if !matches!(state.status, SessionStatus::Running) && state.readers_open == 0 {
+            state.terminal_observed = true;
+        }
+        Ok(())
+    }
+
+    /// Whether the terminal state was already observed (spec 52.7 §3 rule 6).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::NotFound`] for an unknown, closed, or other
+    /// owner's id.
+    pub fn terminal_observed(&self, owner: &SessionId, id: &str) -> Result<bool, SessionError> {
+        let slot = self.slot_for(owner, id)?;
+        Ok(lock(&slot.state).terminal_observed)
+    }
+
+    /// What ended the session, or `None` while it still runs (spec 52.7 §3
+    /// rule 5).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::NotFound`] for an unknown, closed, or other
+    /// owner's id.
+    pub fn termination_source(
+        &self,
+        owner: &SessionId,
+        id: &str,
+    ) -> Result<Option<TerminationSource>, SessionError> {
+        let slot = self.slot_for(owner, id)?;
+        Ok(lock(&slot.state).termination_source)
+    }
+
+    /// When the session ended, in milliseconds since the Unix epoch (spec
+    /// 52.7 §3 rule 1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::NotFound`] for an unknown, closed, or other
+    /// owner's id.
+    pub fn ended_at_ms(&self, owner: &SessionId, id: &str) -> Result<Option<u64>, SessionError> {
+        let slot = self.slot_for(owner, id)?;
+        Ok(lock(&slot.state).ended_at_ms)
     }
 
     /// The one-shot shape of an exited session (spec 52.4 §3 rule 9, D27).
@@ -802,8 +1094,12 @@ impl SessionManager {
     /// # Errors
     ///
     /// Returns [`SessionError::NotFound`] for an unknown or closed id.
-    pub async fn one_shot_view(&self, id: &str) -> Result<SessionOneShot, SessionError> {
-        let slot = self.slot(id)?;
+    pub async fn one_shot_view(
+        &self,
+        owner: &SessionId,
+        id: &str,
+    ) -> Result<SessionOneShot, SessionError> {
+        let slot = self.slot_for(owner, id)?;
         drain_readers(&slot).await;
         let (status, duration_ms, stdout, stderr) = {
             let state = lock(&slot.state);
@@ -832,18 +1128,23 @@ impl SessionManager {
         })
     }
 
-    /// The status, denial facts, and stderr tail of session `id`
-    /// (spec 52.14 §3 rule 3).
+    /// The status, denial facts, and stderr tail of one session (spec 52.14
+    /// §3 rule 3).
     ///
     /// The same reader drain and fact resolution as
-    /// [`SessionManager::one_shot_view`], without copying or hashing the
+    /// [`SessionRegistry::one_shot_view`], without copying or hashing the
     /// stdout stream: the session denial diagnostic never reads stdout.
     ///
     /// # Errors
     ///
-    /// Returns [`SessionError::NotFound`] for an unknown or closed id.
-    pub async fn denial_view(&self, id: &str) -> Result<SessionDenialView, SessionError> {
-        let slot = self.slot(id)?;
+    /// Returns [`SessionError::NotFound`] for an unknown, closed, or other
+    /// owner's id.
+    pub async fn denial_view(
+        &self,
+        owner: &SessionId,
+        id: &str,
+    ) -> Result<SessionDenialView, SessionError> {
+        let slot = self.slot_for(owner, id)?;
         drain_readers(&slot).await;
         let (status, stderr) = {
             let state = lock(&slot.state);
@@ -869,13 +1170,15 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Returns [`SessionError::NotFound`] for an unknown or closed id.
+    /// Returns [`SessionError::NotFound`] for an unknown, closed, or other
+    /// owner's id.
     pub fn posture_narrowed(
         &self,
+        owner: &SessionId,
         id: &str,
         current: Option<&CommandPolicy>,
     ) -> Result<bool, SessionError> {
-        let slot = self.slot(id)?;
+        let slot = self.slot_for(owner, id)?;
         Ok(posture::refuses(slot.start_policy.as_ref(), current))
     }
 
@@ -884,23 +1187,27 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Returns [`SessionError::NotFound`] for an unknown or closed id.
+    /// Returns [`SessionError::NotFound`] for an unknown, closed, or other
+    /// owner's id.
     pub fn start_capabilities(
         &self,
+        owner: &SessionId,
         id: &str,
     ) -> Result<Option<SandboxCapabilities>, SessionError> {
-        let slot = self.slot(id)?;
+        let slot = self.slot_for(owner, id)?;
         Ok(slot.start_policy.as_ref().map(|policy| policy.capabilities))
     }
 
-    /// Lists this manager's sessions, the active count, and the active limit.
+    /// Lists `owner`'s sessions, its active count, and the active limit (spec
+    /// 52.7 §3 rules 9 and 10).
     #[must_use]
-    pub fn list(&self) -> (Vec<SessionSummary>, usize, usize) {
+    pub fn list(&self, owner: &SessionId) -> (Vec<SessionSummary>, usize, usize) {
         let table = lock(&self.table);
         let mut active = 0;
         let summaries = table
             .sessions
             .iter()
+            .filter(|slot| slot.owner == *owner)
             .map(|slot| {
                 let state = lock(&slot.state);
                 if matches!(state.status, SessionStatus::Running) {
@@ -913,42 +1220,292 @@ impl SessionManager {
                     status: state.status.clone(),
                     started_at_ms: slot.started_at_ms,
                     watermark: state.buffer.total(),
+                    resident: state.resident,
+                    expires_at_ms: state.expires_at_ms,
+                    persist: false,
                 }
             })
             .collect();
         (summaries, active, self.limits.max_active)
     }
 
-    /// Terminates every running session of this manager (spec 52.1 §3 rules 4
-    /// and 13).
-    pub async fn shutdown_all(&self, reason: TerminationReason) {
-        let slots: Vec<Arc<SessionSlot>> = lock(&self.table).sessions.clone();
+    /// Terminates every running session owned by `owner` (spec 52.1 §3 rules
+    /// 4 and 13; spec 52.7 §3 rule 10).
+    pub async fn shutdown_owned(&self, owner: &SessionId, reason: TerminationReason) {
+        let slots: Vec<Arc<SessionSlot>> = lock(&self.table)
+            .sessions
+            .iter()
+            .filter(|slot| slot.owner == *owner)
+            .cloned()
+            .collect();
         // One signal round trip per session is independent of the others, and
         // each can wait out the whole grace period, so they run together.
         let mut pending = Vec::with_capacity(slots.len());
         for slot in slots {
+            // Resident sessions outlive the turn boundary (spec 52.7 §3 rules
+            // 1 and 5); only sessions that never declared residency end here.
+            if !slot.is_running_and_not_resident() {
+                continue;
+            }
             pending.push(async move {
-                let _ = self.terminate(&slot, reason).await;
+                let _ = self
+                    .terminate(&slot, reason, TerminationSource::Close)
+                    .await;
             });
         }
         futures_util::future::join_all(pending).await;
+        // 52.1 rule 4: a non-resident session ends with its turn, records
+        // included (spec 52.7 §3 rule 8). Resident records stay until `close`
+        // or their retention deadline.
+        let removed: Vec<Arc<SessionSlot>> = {
+            let mut table = lock(&self.table);
+            let mut removed = Vec::new();
+            table.sessions.retain(|slot| {
+                let keep = slot.owner != *owner || lock(&slot.state).resident;
+                if !keep {
+                    removed.push(Arc::clone(slot));
+                }
+                keep
+            });
+            removed
+        };
+        for slot in removed {
+            let state = lock(&slot.state);
+            let audit = eviction_audit(&slot, &state, SessionEvictionCause::Closed);
+            drop(state);
+            record_slot_lifecycle(&slot, audit);
+        }
     }
 
-    /// The session record for `id`.
-    fn slot(&self, id: &str) -> Result<Arc<SessionSlot>, SessionError> {
+    /// Terminates every running resident session for an estop or an ordered
+    /// daemon shutdown (spec 52.7 §3 rule 5). `owners` narrows the set for a
+    /// session or agent scoped estop; `None` covers every owner.
+    ///
+    /// Returns each attempted session id and what the termination observed,
+    /// so a failed or unconfirmed group kill is reported instead of hidden.
+    pub async fn shutdown_resident(
+        &self,
+        shutdown: ResidentShutdown,
+        owners: Option<&std::collections::HashSet<SessionId>>,
+    ) -> Vec<(ProcessSessionId, Option<GroupKill>)> {
+        let reason = shutdown.reason();
+        let source = shutdown.source();
+        let slots: Vec<Arc<SessionSlot>> = lock(&self.table)
+            .sessions
+            .iter()
+            .filter(|slot| owners.is_none_or(|set| set.contains(&slot.owner)))
+            .filter(|slot| {
+                let state = lock(&slot.state);
+                matches!(state.status, SessionStatus::Running) && state.resident
+            })
+            .cloned()
+            .collect();
+        let pending = slots.into_iter().map(|slot| async move {
+            let id = slot.id.clone();
+            let group_kill = self.terminate(&slot, reason, source).await;
+            (id, group_kill)
+        });
+        futures_util::future::join_all(pending).await
+    }
+
+    /// Subscribes to the registry's notice wakeups (spec 52.7 §3 rule 6).
+    #[must_use]
+    pub fn subscribe_notices(&self) -> watch::Receiver<u64> {
+        self.notice_version.subscribe()
+    }
+
+    /// The owners with a resident terminal session whose notice was not
+    /// claimed yet and whose output readers have drained (spec 52.7 §3 rule
+    /// 6).
+    #[must_use]
+    pub fn owners_with_pending_notices(&self) -> Vec<SessionId> {
+        let table = lock(&self.table);
+        let mut owners = Vec::new();
+        for slot in &table.sessions {
+            let state = lock(&slot.state);
+            if state.notice_pending() && !owners.contains(&slot.owner) {
+                owners.push(slot.owner);
+            }
+        }
+        owners
+    }
+
+    /// Claims the owner's pending notices and returns what to append (spec
+    /// 52.7 §3 rules 6 and 7). Each claim is final: the record moves to `Sent`
+    /// or `Suppressed`, and a second claim returns nothing.
+    ///
+    /// The caller must hold the owner's turn gate lease, so the terminal state
+    /// it reads cannot change under an open turn.
+    #[must_use]
+    pub fn claim_due_notices_for(&self, owner: &SessionId) -> Vec<SessionNotice> {
+        let mut claimed = Vec::new();
+        {
+            let table = lock(&self.table);
+            for slot in &table.sessions {
+                if slot.owner != *owner {
+                    continue;
+                }
+                let mut state = lock(&slot.state);
+                if !state.notice_pending() {
+                    continue;
+                }
+                let eligible = match state.termination_source {
+                    Some(TerminationSource::Natural) | Some(TerminationSource::TtlSweep) => {
+                        !state.terminal_observed
+                            && !(matches!(state.status, SessionStatus::Exited { exit_code: 0 })
+                                && state.buffer.total() == 0)
+                    }
+                    _ => false,
+                };
+                if !eligible {
+                    state.notice = NoticeState::Claimed;
+                    continue;
+                }
+                // Only the buffer window is copied under the locks; redaction
+                // runs after both are released, like `read` (spec 52.7 §3
+                // rule 3).
+                let total = state.buffer.total();
+                let window = state
+                    .buffer
+                    .read_from(total.saturating_sub(NOTICE_TAIL_WINDOW_BYTES))
+                    .bytes;
+                state.notice = NoticeState::Claimed;
+                claimed.push((
+                    slot.id.clone(),
+                    slot.command_summary.clone(),
+                    state.status.clone(),
+                    window,
+                ));
+            }
+        }
+        claimed
+            .into_iter()
+            .map(
+                |(session_id, command_summary, status, window)| SessionNotice {
+                    session_id,
+                    status,
+                    command_summary,
+                    tail: self.notice_tail(window),
+                    handoff_note: None,
+                },
+            )
+            .collect()
+    }
+
+    /// The redacted tail summary of one claimed window (spec 52.7 §3 rule 3):
+    /// the recent retained bytes, run through the redaction policy, cut to the
+    /// notice limit.
+    fn notice_tail(&self, window: Vec<u8>) -> String {
+        let raw = trim_partial_utf8_suffix(trim_partial_utf8_prefix(&window));
+        let text = String::from_utf8_lossy(raw);
+        let redacted = crate::tools::output::redact(&text, &self.redaction)
+            .map(|redacted| redacted.text)
+            .unwrap_or_else(|_| "[unavailable]".to_owned());
+        tail_excerpt(&redacted)
+    }
+
+    /// Terminates due running resident sessions and evicts terminated resident
+    /// records whose retention deadline passed (spec 52.7 §3 rules 1, 5 and
+    /// 8; §6).
+    ///
+    /// `now` is a monotonic instant: the sweep never compares wall clocks, so
+    /// a system time change cannot extend or cut a residency. A contended
+    /// table skips the tick, and one tick handles at most [`SWEEP_BATCH_MAX`]
+    /// sessions.
+    pub async fn sweep(&self, now: Instant) -> SweepReport {
+        let due: Vec<Arc<SessionSlot>> = {
+            let table = match self.table.try_lock() {
+                Ok(table) => table,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return SweepReport {
+                        skipped: true,
+                        ..SweepReport::default()
+                    };
+                }
+            };
+            table
+                .sessions
+                .iter()
+                .filter(|slot| {
+                    let state = lock(&slot.state);
+                    matches!(state.status, SessionStatus::Running)
+                        && state.resident
+                        && state
+                            .reside_deadline
+                            .is_some_and(|deadline| deadline <= now)
+                })
+                .take(SWEEP_BATCH_MAX)
+                .cloned()
+                .collect()
+        };
+        let mut report = SweepReport::default();
+        // Each termination can wait out the TERM and KILL grace, so they run
+        // together like `shutdown_resident` (spec 52.7 §6).
+        let pending = due.into_iter().map(|slot| async move {
+            let terminated = self
+                .terminate(
+                    &slot,
+                    TerminationReason::Timeout,
+                    TerminationSource::TtlSweep,
+                )
+                .await
+                .is_some();
+            (slot.id.clone(), terminated)
+        });
+        for (id, terminated) in futures_util::future::join_all(pending).await {
+            if terminated {
+                report.terminated.push(id);
+            }
+        }
+        let budget = SWEEP_BATCH_MAX.saturating_sub(report.terminated.len());
+        if budget > 0 {
+            let mut table = lock(&self.table);
+            let mut evicted = Vec::new();
+            let mut audits = Vec::new();
+            table.sessions.retain(|slot| {
+                let state = lock(&slot.state);
+                let expired = state.resident
+                    && !matches!(state.status, SessionStatus::Running)
+                    && state
+                        .retain_deadline
+                        .is_some_and(|deadline| deadline <= now);
+                if expired && evicted.len() < budget {
+                    evicted.push(slot.id.clone());
+                    audits.push((
+                        Arc::clone(slot),
+                        eviction_audit(slot, &state, SessionEvictionCause::Expired),
+                    ));
+                    false
+                } else {
+                    true
+                }
+            });
+            drop(table);
+            for (slot, audit) in audits {
+                record_slot_lifecycle(&slot, audit);
+            }
+            report.evicted = evicted;
+        }
+        report
+    }
+
+    /// The session record for `id` when `owner` owns it (spec 52.7 §3 rule
+    /// 10); an unknown id and another owner's id both return `NotFound`.
+    fn slot_for(&self, owner: &SessionId, id: &str) -> Result<Arc<SessionSlot>, SessionError> {
         lock(&self.table)
             .sessions
             .iter()
-            .find(|slot| slot.id == id)
+            .find(|slot| slot.owner == *owner && slot.id == id)
             .cloned()
             .ok_or_else(|| SessionError::NotFound {
                 session_id: id.to_owned(),
             })
     }
 
-    /// Fails fast when the active limit is already reached.
-    fn ensure_capacity(&self) -> Result<(), SessionError> {
-        let running = running_ids(&lock(&self.table));
+    /// Fails fast when `owner`'s active limit is already reached.
+    fn ensure_capacity(&self, owner: &SessionId) -> Result<(), SessionError> {
+        let running = running_ids(&lock(&self.table), owner);
         if running.len() >= self.limits.max_active {
             return Err(SessionError::SessionLimit {
                 limit: self.limits.max_active,
@@ -995,7 +1552,12 @@ impl SessionManager {
     /// already exited, and the observed [`GroupKill`] otherwise. A termination
     /// the exit wake observed is reported as `Terminated { reason }`; one that
     /// was not confirmed leaves the handle `Running`.
-    async fn terminate(&self, slot: &SessionSlot, reason: TerminationReason) -> Option<GroupKill> {
+    async fn terminate(
+        &self,
+        slot: &SessionSlot,
+        reason: TerminationReason,
+        source: TerminationSource,
+    ) -> Option<GroupKill> {
         let pid = slot.pid?;
         {
             let mut state = lock(&slot.state);
@@ -1003,6 +1565,9 @@ impl SessionManager {
                 return None;
             }
             state.terminating = Some(reason);
+            if state.termination_source.is_none() {
+                state.termination_source = Some(source);
+            }
         }
         let report = terminate_pid(Some(pid), SIGTERM_GRACE_MS).await;
         let confirmed = report.group_kill == GroupKill::Ok;
@@ -1012,8 +1577,14 @@ impl SessionManager {
                 state.status = SessionStatus::Terminated { reason };
             }
             state.terminating = None;
+            mark_ended(&mut state);
+            let audit = take_terminated_audit(slot, &mut state);
             drop(state);
             slot.bump();
+            slot.notify_notices();
+            if let Some(audit) = audit {
+                record_slot_lifecycle(slot, audit);
+            }
         } else {
             // Unconfirmed: the handle must not claim an exit nobody observed.
             state.terminating = None;
@@ -1022,7 +1593,7 @@ impl SessionManager {
     }
 }
 
-impl Drop for SessionManager {
+impl Drop for SessionRegistry {
     fn drop(&mut self) {
         let table = self.table.get_mut().unwrap_or_else(PoisonError::into_inner);
         let mut orphans = Vec::new();
@@ -1041,7 +1612,7 @@ impl Drop for SessionManager {
             return;
         }
         // `Drop` can run on a tokio worker (a turn that ended without
-        // `shutdown_all`), and one termination waits out a grace period plus a
+        // `shutdown_owned`), and one termination waits out a grace period plus a
         // confirm window. The groups are still terminated, off the worker.
         let _ = std::thread::Builder::new()
             .name("rsia-session-reap".into())
@@ -1057,12 +1628,84 @@ impl Drop for SessionManager {
     }
 }
 
-/// The ids of every running session of `table`.
-fn running_ids(table: &SessionTable) -> Vec<String> {
+/// The lifecycle audit event of a confirmed end, recorded once per record
+/// (spec 52.7 §3 rule 5, plan P-9).
+fn take_terminated_audit(
+    slot: &SessionSlot,
+    state: &mut SlotState,
+) -> Option<SessionLifecycleAudit> {
+    if state.termination_audited {
+        return None;
+    }
+    state.termination_audited = true;
+    slot.audit.as_ref()?;
+    let reason = match &state.status {
+        SessionStatus::Terminated { reason } => Some(reason.as_str().to_owned()),
+        _ => None,
+    };
+    Some(SessionLifecycleAudit {
+        session: slot.id.clone(),
+        owner: slot.owner.to_string(),
+        action: SessionLifecycleAction::Terminated,
+        source: state
+            .termination_source
+            .map(|source| source.as_str().to_owned()),
+        reason,
+        ttl_ms: state.resident.then_some(state.ttl_ms),
+        expires_at_ms: state.expires_at_ms,
+        cause: None,
+    })
+}
+
+/// The lifecycle audit event of an evicted record (spec 52.7 §3 rules 5 and
+/// 8, plan P-9).
+fn eviction_audit(
+    slot: &SessionSlot,
+    state: &SlotState,
+    cause: SessionEvictionCause,
+) -> SessionLifecycleAudit {
+    SessionLifecycleAudit {
+        session: slot.id.clone(),
+        owner: slot.owner.to_string(),
+        action: SessionLifecycleAction::Evicted,
+        source: None,
+        reason: None,
+        ttl_ms: state.resident.then_some(state.ttl_ms),
+        expires_at_ms: state.expires_at_ms,
+        cause: Some(cause),
+    }
+}
+
+/// Sends one lifecycle audit event to the record's sink, when one is wired.
+fn record_slot_lifecycle(slot: &SessionSlot, audit: SessionLifecycleAudit) {
+    if let Some(sink) = slot.audit.as_ref() {
+        sink.record(ShellAuditEvent::session_lifecycle(audit));
+    }
+}
+
+/// Records the wall-clock end of `state` and recomputes a resident session's
+/// retention deadline as `ended_at_ms + ttl_ms` (spec 52.7 §3 rule 1).
+fn mark_ended(state: &mut SlotState) {
+    if state.ended_at.is_none() {
+        state.ended_at = Some(Instant::now());
+    }
+    if state.ended_at_ms.is_some() {
+        return;
+    }
+    let ended_ms = u64::try_from(SystemClock.now().as_millis()).unwrap_or(0);
+    state.ended_at_ms = Some(ended_ms);
+    if state.resident {
+        state.expires_at_ms = Some(ended_ms.saturating_add(state.ttl_ms));
+        state.retain_deadline = Some(Instant::now() + Duration::from_millis(state.ttl_ms));
+    }
+}
+
+/// The ids of every running session of `table` owned by `owner`.
+fn running_ids(table: &SessionTable, owner: &SessionId) -> Vec<String> {
     table
         .sessions
         .iter()
-        .filter(|slot| slot.is_running())
+        .filter(|slot| slot.owner == *owner && slot.is_running())
         .map(|slot| slot.id.clone())
         .collect()
 }
@@ -1144,6 +1787,11 @@ fn spawn_reader(
                 Err(_) => break,
             }
         }
+        let mut state = lock(&slot.state);
+        state.readers_open = state.readers_open.saturating_sub(1);
+        drop(state);
+        slot.bump();
+        slot.notify_notices();
     })
 }
 
@@ -1282,5 +1930,42 @@ fn map_spawn_error(error: ShellError) -> SessionError {
             message: other.message(),
             details: other.details(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rsia_extension::tool::output::{RedactionMode, SourceKind};
+
+    use super::*;
+    use crate::tools::output::default_policy;
+
+    fn empty_registry() -> Arc<SessionRegistry> {
+        Arc::new(SessionRegistry::new(
+            SessionLimits {
+                max_active: 8,
+                buffer_bytes: 1_048_576,
+            },
+            default_policy(SourceKind::Terminal, RedactionMode::Mask),
+            None,
+        ))
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the test holds the table lock across the tick to prove try_lock skips it"
+    )]
+    async fn a_contended_table_skips_the_tick_without_waiting() {
+        let registry = empty_registry();
+        let held = lock(&registry.table);
+        let report = registry.sweep(Instant::now()).await;
+        assert!(report.skipped);
+        assert!(report.terminated.is_empty());
+        assert!(report.evicted.is_empty());
+        drop(held);
+        assert!(!registry.sweep(Instant::now()).await.skipped);
     }
 }
