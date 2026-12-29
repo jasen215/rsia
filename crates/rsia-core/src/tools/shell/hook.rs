@@ -118,6 +118,7 @@ impl ShellPolicyHook {
             paths,
             containment,
             rule_ids: plan.verdict.rule_ids(),
+            overlap: super::admission::may_overlap(&plan, &request),
         })
     }
 }

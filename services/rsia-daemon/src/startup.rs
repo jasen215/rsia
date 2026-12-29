@@ -1129,6 +1129,7 @@ async fn probe_host(cwd: &std::path::Path) -> String {
         cwd: Some(cwd.to_string_lossy().into_owned()),
         timeout_ms: Some(5_000),
         escalate: None,
+        wait_for_previous: false,
     };
     let plan = match evaluate(&request, &policy, cwd, None) {
         Ok(plan) => plan,

@@ -14,14 +14,16 @@ use rsia_core::permissions::{
     PathAccess, PermissionDefaults, PermissionEffect, PermissionMatcher, PermissionRule,
     PermissionScope, PermissionSnapshot, RuleAuthor,
 };
-use rsia_core::tools::policy::{ApprovalRequirement, ToolGateOutcome, ToolInvocation};
+use rsia_core::tools::policy::{
+    ApprovalRequirement, OverlapAdmission, OverlapReason, ToolGateOutcome, ToolInvocation,
+};
 use rsia_core::turn::AbortCell;
 use rsia_extension::Capability;
 use rsia_protocol::{ApprovalDecision, ApprovalPolicy, PermissionRuleId, RootMode, Timestamp};
 use serde_json::json;
 use support::gate_fixtures::{
-    FixedPermissions, fake_deps_with_hook_calls, fake_deps_with_paths, invocation_with_args,
-    invocation_with_caps,
+    FixedPermissions, fake_deps_with_hook, fake_deps_with_hook_calls, fake_deps_with_paths,
+    invocation_with_args, invocation_with_caps,
 };
 
 /// An always-exempt builtin call, so pre-approval never prompts.
@@ -193,4 +195,73 @@ fn invoke_evaluates_pre_approval_once() {
     assert!(matches!(outcome, ToolGateOutcome::Executed(_)));
     assert_eq!(deps.snapshot_reads(), 1, "invoke reads the snapshot once");
     assert_eq!(deps.hook_fact_calls(), 1, "invoke calls the hook once");
+}
+
+#[test]
+fn f05_the_frozen_pre_approval_carries_the_default_overlap_fact() {
+    let deps = fake_deps_with_hook_calls();
+    let abort = AbortCell::new();
+    let inv = exempt_invocation();
+    let pre = deps
+        .pre_approval(&inv, &abort)
+        .expect("the exempt call passes pre-approval");
+    assert_eq!(
+        pre.overlap,
+        OverlapAdmission::Barrier(OverlapReason::FactsMissing)
+    );
+}
+
+#[test]
+fn f06_a_shell_pre_approval_carries_the_hook_overlap_fact() {
+    use rsia_core::tools::shell::{
+        ExecutionBackend, ShellPolicyHook, ShellToolConfig, UnavailableRebinder,
+    };
+    use rsia_protocol::SandboxMode;
+    use std::sync::Arc;
+    use support::shell::{RecordingAudit, RecordingExecutor, fixture, redaction};
+
+    let fixture = fixture();
+    let mut policy = fixture.policy.clone();
+    policy.execution = ExecutionBackend::Process;
+    policy.sandbox_mode = SandboxMode::WorkspaceWrite;
+    let config = ShellToolConfig {
+        policy,
+        cwd: fixture.rw.clone(),
+        executor: Arc::new(RecordingExecutor::new(b"", b"")),
+        audit: Arc::new(RecordingAudit::default()),
+        redaction: redaction(),
+        roots: Vec::new(),
+        rebind: Arc::new(UnavailableRebinder),
+        git_author: None,
+        client_env: None,
+        origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        execution: ExecutionBackend::Process,
+        policy_integrity: None,
+        sessions: None,
+        foreground_budget_ms: None,
+        spill_dir: None,
+    };
+    let deps = fake_deps_with_hook(Box::new(ShellPolicyHook::from_config(&config)));
+    let abort = AbortCell::new();
+    let pre_for = |args: serde_json::Value| {
+        let inv = invocation_with_caps(
+            "shell.exec",
+            vec![Capability::CodeExecute],
+            vec![Capability::CodeExecute],
+            ApprovalPolicy::Never,
+            args,
+        );
+        deps.pre_approval(&inv, &abort)
+            .expect("the shell call passes pre-approval")
+            .overlap
+    };
+    assert_eq!(pre_for(json!({"argv": ["ls"]})), OverlapAdmission::Allow);
+    assert_eq!(
+        pre_for(json!({"argv": ["rm", "-rf", "x"]})),
+        OverlapAdmission::Barrier(OverlapReason::NotSafe)
+    );
+    assert_eq!(
+        pre_for(json!({"argv": ["ls"], "wait_for_previous": true})),
+        OverlapAdmission::Barrier(OverlapReason::Dependency)
+    );
 }

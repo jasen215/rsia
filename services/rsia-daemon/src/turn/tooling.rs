@@ -13,14 +13,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rsia_core::config::{DeploymentConfig, SecurityProfile};
-use rsia_core::context::skill_tool::SKILL_MANAGE_ID;
 use rsia_core::domain::{ResolvedWorkspace, SessionBinding, WorkspaceRoot};
 use rsia_core::permissions::OneShotRoot;
 use rsia_core::sandbox::SandboxService;
-use rsia_core::tools::fs::{FS_LIST_ID, FS_READ_ID, WriteLocks};
-use rsia_core::tools::goal::GOAL_READ_ID;
+use rsia_core::tools::fs::WriteLocks;
 use rsia_core::tools::policy::ApprovalDenyReason;
-use rsia_core::tools::policy::ApprovalRequirement;
 use rsia_core::tools::policy::GroupToolScope;
 use rsia_core::tools::policy::{
     DEFAULT_APPROVAL_TIMEOUT_MS, GateDeps, PathDenySet, PreApproval, RootsGuard, ToolGate,
@@ -30,7 +27,6 @@ use rsia_core::tools::shell::session::{SHELL_SESSION_ID, SessionManager};
 use rsia_core::tools::shell::{
     ExecutionBackend, PolicyPathSet, TerminationReason, WorkspaceBoundExecution,
 };
-use rsia_core::tools::task::TASK_DELEGATE_ID;
 use rsia_core::tools::{
     BuiltinToolProvider, META_DESCRIBE_ID, META_DESCRIBE_NAME, META_SEARCH_ID, META_SEARCH_NAME,
     ToolRegistry, ToolView, TurnToolSet, tool_token_budget, validate_call_args,
@@ -63,6 +59,7 @@ use crate::turn::tooling_hooks::{
     TurnDispatchBudget,
 };
 
+mod admission;
 pub(super) mod git;
 mod git_discovery;
 mod git_fetch;
@@ -72,6 +69,7 @@ mod skill_roots;
 mod ssh;
 mod visible;
 
+use self::admission::{from_pre_approval, is_concurrent_safe};
 use self::policy::DaemonPolicyHook;
 pub use self::policy::turn_tool_policy;
 use self::visible::validate_frozen;
@@ -79,27 +77,6 @@ use crate::workspace_lease::WorkspaceLeases;
 
 /// The approval timeout a client-origin turn freezes.
 pub(crate) const APPROVAL_TIMEOUT_MS: u64 = DEFAULT_APPROVAL_TIMEOUT_MS;
-
-/// The builtin tools a concurrent segment may run together (spec 44.4 §4.2).
-///
-/// `skill.manage` has only `read` and `list` today; a v2 write action must be
-/// admitted per action instead of by tool id. External and MCP tools stay
-/// exclusive barriers, as do `tool.search`, `tool.describe` and
-/// `session.search`.
-const CONCURRENT_TOOL_IDS: [&str; 7] = [
-    FS_READ_ID,
-    FS_LIST_ID,
-    SKILL_MANAGE_ID,
-    GOAL_READ_ID,
-    "cron.list",
-    "cron.get",
-    TASK_DELEGATE_ID,
-];
-
-/// Whether one tool id may share a concurrent segment.
-fn is_concurrent_safe(tool_id: &str) -> bool {
-    CONCURRENT_TOOL_IDS.contains(&tool_id)
-}
 
 /// The posture one turn starts with, or `None` when any condition fails.
 /// The shell builder must also require actual Process containment.
@@ -442,27 +419,20 @@ impl TurnTooling {
         })
     }
 
-    /// Admits one call in model order (spec 44.4 §4.1).
+    /// Admits one call in model order (spec 44.4 §4.1, spec 52.8 §3 rule 1).
     ///
-    /// Only a whitelisted builtin whose pre-approval says `NotRequired` takes
-    /// a pool slot. Every other call is a barrier: one outside the whitelist
-    /// is refused before any evaluation, and a whitelisted call that needs
-    /// approval or a refusal is handed to the serial path, which evaluates
-    /// it once more. Admission builds the same `GateDeps` execution does, so
-    /// the frozen decision describes the same facts.
+    /// The whitelist and the pre-approval mapping live in [`admission`].
+    /// Admission builds the same `GateDeps` execution does, so the frozen
+    /// decision describes the same facts.
     pub fn admit(&self, invocation: &ToolInvocation<'_>, abort: &AbortCell) -> ToolAdmission {
-        if !is_concurrent_safe(invocation.spec.id.as_str()) {
+        let tool_id = invocation.spec.id.as_str();
+        if !is_concurrent_safe(tool_id) {
             return ToolAdmission::Barrier;
         }
         let budget = self.dispatch_budget();
         let clock = self.policy_clock();
         let deps = self.gate_deps(&budget, &clock);
-        match self.gate.pre_approval(invocation, &deps, abort) {
-            Ok(pre) if matches!(pre.requirement, ApprovalRequirement::NotRequired { .. }) => {
-                ToolAdmission::Concurrent(pre)
-            }
-            Ok(_) | Err(_) => ToolAdmission::Barrier,
-        }
+        from_pre_approval(tool_id, self.gate.pre_approval(invocation, &deps, abort))
     }
 
     /// Runs one admitted call through the gate with its frozen pre-approval.

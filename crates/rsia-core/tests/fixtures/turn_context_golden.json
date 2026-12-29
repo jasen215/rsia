@@ -9,8 +9,8 @@
     "system_caps": { "base_prompt": 8000, "agent_instructions": 8000, "preset_instructions": 4000, "skill_catalog": 2000 }
   },
   "hashes": {
-    "prompt_inputs_hash": "93bfdea8a69b1726a0dbcc7087199f19bbe8329517037591bcc4201e6913241d",
-    "system_prompt_hash": "c93b9725f8dd02f55ea070cb3f8c15c93600db723d7d7ac714dd3678add98357",
+    "prompt_inputs_hash": "7adae6cc44ba779212f8ebe9d7df3a077dceee0cffcd01b0d46a27f7b93365c3",
+    "system_prompt_hash": "b80edc995c31655888373d3873390cf56d16f97cc43e04b90f64bb4eab0c7487",
     "skill_snapshot_hash": "5b2a2eb40ea4553cec4c4d39b8ea34005636ecbce90aaf779d7c4ae47422f9f8",
     "tool_policy_hash": "0c8f5a0ffc35fdc4c85c06e99a72c9af40bb8bb78c5fd916feff26a709615a43"
   }

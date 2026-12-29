@@ -96,6 +96,7 @@ mod tests {
             cwd: None,
             timeout_ms: None,
             escalate: None,
+            wait_for_previous: false,
         }
     }
 
@@ -108,6 +109,7 @@ mod tests {
             cwd: None,
             timeout_ms: None,
             escalate: None,
+            wait_for_previous: false,
         }
     }
 
@@ -258,6 +260,7 @@ mod tests {
             cwd: None,
             timeout_ms: None,
             escalate: None,
+            wait_for_previous: false,
         };
         assert!(!detects_in_place_file_edit(&empty));
     }

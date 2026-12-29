@@ -17,7 +17,7 @@ use rsia_core::permissions::{
 };
 use rsia_core::tools::policy::{
     Access, ApprovalContext, ApprovalNeed, ApprovalReason, ApprovalRequestMeta,
-    ApprovalRequirement, HookFacts, PathCheck, PolicyError, ToolPolicyHook,
+    ApprovalRequirement, HookFacts, OverlapAdmission, PathCheck, PolicyError, ToolPolicyHook,
 };
 use rsia_core::turn::AbortCell;
 use rsia_extension::{Capability, ToolCall};
@@ -79,6 +79,7 @@ impl ToolPolicyHook for SyntheticApprovalHook {
             paths: self.path_checks(call, ctx),
             containment: None,
             rule_ids: Vec::new(),
+            overlap: OverlapAdmission::default(),
         }
     }
 }

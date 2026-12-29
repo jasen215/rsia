@@ -109,3 +109,35 @@ fn the_provider_rejects_an_unknown_tool_id() {
     .unwrap_err();
     assert_eq!(error, ToolError::ToolNotFound);
 }
+
+#[test]
+fn s02b_the_provider_accepts_wait_for_previous() {
+    let spec = rsia_core::tools::shell::shell_exec_spec();
+    assert!(spec.schema["properties"]["wait_for_previous"].is_object());
+    let (provider, _temp) = provider();
+    let result = invoke(
+        &provider,
+        ToolCall::new(
+            ToolCallId::new(),
+            ToolId::new("shell.exec").unwrap(),
+            serde_json::json!({"argv": ["true"], "wait_for_previous": true}),
+        ),
+    )
+    .expect("the provider accepts wait_for_previous");
+    assert!(!result.is_error, "{}", result.output);
+}
+
+#[test]
+fn s03b_the_provider_rejects_a_non_boolean_wait_for_previous() {
+    let (provider, _temp) = provider();
+    let error = invoke(
+        &provider,
+        ToolCall::new(
+            ToolCallId::new(),
+            ToolId::new("shell.exec").unwrap(),
+            serde_json::json!({"command": "ls", "wait_for_previous": 1}),
+        ),
+    )
+    .unwrap_err();
+    assert!(matches!(error, ToolError::InvalidParams { .. }));
+}

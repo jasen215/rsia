@@ -51,7 +51,9 @@ use rsia_core::context::turn_context::{TurnBuild, TurnContextError, history_entr
 use rsia_core::context::wire::{InlineImages, map_messages};
 use rsia_core::surface::project;
 use rsia_core::todo::{active_only, project_todos};
-use rsia_core::tools::policy::{ApprovalNotice, ToolGateOutcome, ToolInvocation};
+use rsia_core::tools::policy::{
+    ApprovalNotice, PreApproval, ToolFailure, ToolGateOutcome, ToolInvocation,
+};
 use rsia_core::turn::{
     AbortCause, AbortCell, BudgetDimension, Clock, CompletionClass, ContinuationCounter,
     ContinuationPrompt, DELTA_FLUSH_BYTES, DELTA_FLUSH_MS, DeltaFrame, IdSource,
@@ -2144,6 +2146,7 @@ async fn run_tool_batch(
     };
     let mut index = 0;
     while index < calls.len() {
+        let segment_start = index;
         // A cancellation or estop raised during the batch leaves no call
         // unpaired: the rest are placeholders the model can still read.
         if deps.abort.cause().is_some() {
@@ -2160,6 +2163,15 @@ async fn run_tool_batch(
         // stop signal, or the end of the batch, so a barrier is admitted
         // exactly once and then runs on the serial path below.
         let mut terminal: Option<bool> = None;
+        // A `Serial` admission stops the segment but keeps its frozen
+        // pre-approval: the serial path below runs it through
+        // `invoke_admitted`, so the gate is never evaluated twice (spec 52.8
+        // §3 rule 7).
+        let mut serial_pre: Option<PreApproval> = None;
+        // A `Refused` admission stops the segment too and keeps the refusal:
+        // the serial path pairs it as it stands, so the pre-approval that
+        // refused the call runs once (spec 52.8 §3 rule 7).
+        let mut serial_refused: Option<ToolFailure> = None;
         drive_concurrent_pool(
             max_parallel,
             || {
@@ -2174,8 +2186,22 @@ async fn run_tool_batch(
                 }
                 let invocation =
                     tool_invocation(tooling, context, deps, call.clone(), assistant_seq);
-                let ToolAdmission::Concurrent(pre) = tooling.admit(&invocation, deps.abort) else {
-                    return None;
+                let pre = match tooling.admit(&invocation, deps.abort) {
+                    ToolAdmission::Concurrent(pre) => pre,
+                    ToolAdmission::Serial(pre) => {
+                        deps.log_line(format!(
+                            "tool.admission_barrier reason={} tool={} turn={turn_id}",
+                            pre.overlap.as_str(),
+                            call.tool_id.as_str(),
+                        ));
+                        serial_pre = Some(pre);
+                        return None;
+                    }
+                    ToolAdmission::Refused(failure) => {
+                        serial_refused = Some(failure);
+                        return None;
+                    }
+                    ToolAdmission::Barrier => return None,
                 };
                 announce_tool_call(
                     deps,
@@ -2219,10 +2245,25 @@ async fn run_tool_batch(
             }
             return Ok(());
         }
+        let pre = serial_pre.take();
+        let refused = serial_refused.take();
+        let barrier_admitted = pre.is_some() || refused.is_some();
         // A stop that landed while the segment ran leaves the rest of the
         // batch to the loop's abort check, which pairs every call left.
+        // A barrier admission taken for the call at `index` is dropped here:
+        // the stop path pairs it as a placeholder, and the audit line the
+        // admission wrote (`allowed` or `Blocked`) stays as the record of that
+        // decision (spec 52.8 §3 rule 7).
         if deps.abort.cause().is_some() {
             continue;
+        }
+        // The segment that just converged, so the log shows a barrier's
+        // admission moment relative to the calls before it (spec 52.8 AC-7).
+        let converged = index - segment_start;
+        if converged > 0 || barrier_admitted {
+            deps.log_line(format!(
+                "tool.segment_converged turn={turn_id} calls={converged}"
+            ));
         }
         // The call at `index` is a barrier or a leftover, and the serial path
         // pairs it. Checkpoint c is the dispatch gate's own `charge_tool_call`:
@@ -2249,7 +2290,11 @@ async fn run_tool_batch(
             continue;
         }
         let invocation = tool_invocation(tooling, context, deps, call.clone(), assistant_seq);
-        let outcome = tooling.invoke(&invocation, deps.abort).await;
+        let outcome = match (pre, refused) {
+            (Some(pre), _) => tooling.invoke_admitted(&invocation, &pre, deps.abort).await,
+            (None, Some(failure)) => ToolGateOutcome::Failed(failure),
+            (None, None) => tooling.invoke(&invocation, deps.abort).await,
+        };
         index += 1;
         let cancelled = deps.abort.cause().is_some();
         if !batch.settle(&call, outcome, cancelled)? {

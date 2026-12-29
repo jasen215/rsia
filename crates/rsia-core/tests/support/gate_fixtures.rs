@@ -12,10 +12,10 @@ use rsia_core::permissions::{
 };
 use rsia_core::tools::policy::{
     Access, ApprovalBroker, ApprovalCache, ApprovalNeed, ApprovalNotice, ApprovalReason,
-    ApprovalRoute, ApprovalRouter, DenialBreaker, DispatchBudget, GateDeps, HookFacts, PathCheck,
-    PathDenySet, PermissionEvaluator, PolicyError, PolicyObserver, PreApproval, PreExecutionPolicy,
-    Responder, RootsGuard, ToolDispatch, ToolFailure, ToolGate, ToolGateOutcome, ToolInvocation,
-    ToolPolicy, ToolPolicyHook, WorkspaceRoots,
+    ApprovalRoute, ApprovalRouter, DenialBreaker, DispatchBudget, GateDeps, HookFacts,
+    OverlapAdmission, PathCheck, PathDenySet, PermissionEvaluator, PolicyError, PolicyObserver,
+    PreApproval, PreExecutionPolicy, Responder, RootsGuard, ToolDispatch, ToolFailure, ToolGate,
+    ToolGateOutcome, ToolInvocation, ToolPolicy, ToolPolicyHook, WorkspaceRoots,
 };
 use rsia_core::turn::AbortCell;
 use rsia_extension::{
@@ -183,6 +183,7 @@ impl ToolPolicyHook for CountingHook {
             paths: self.inner.path_checks(call, ctx),
             containment: None,
             rule_ids: Vec::new(),
+            overlap: OverlapAdmission::default(),
         }
     }
 }
@@ -579,6 +580,13 @@ pub fn fake_deps_with_paths(roots: Vec<WorkspaceRoot>) -> FakeDeps {
         hook_fact_calls: None,
         full_disk_read: false,
     }
+}
+
+/// A `FakeDeps` over the given policy hook.
+pub fn fake_deps_with_hook(hook: Box<dyn ToolPolicyHook>) -> FakeDeps {
+    let mut deps = fake_deps();
+    deps.hook = hook;
+    deps
 }
 
 /// A `FakeDeps` whose hook and rule layer count their calls.

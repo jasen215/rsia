@@ -15,7 +15,7 @@ use crate::context::turn_context::TurnContext;
 use crate::permissions::EffectiveRoots;
 use crate::tools::policy::PreExecutionPolicy;
 use crate::tools::policy::error::PolicyError;
-use crate::tools::policy::hook::{HookFacts, ToolPolicyHook};
+use crate::tools::policy::hook::{HookFacts, OverlapAdmission, ToolPolicyHook};
 use crate::tools::policy::types::{
     ApprovalContext, ApprovalNeed, ApprovalReason, ApprovalRequestMeta,
 };
@@ -66,6 +66,7 @@ impl ToolPolicyHook for ShellSessionPolicyHook {
             paths: Vec::new(),
             containment: None,
             rule_ids: Vec::new(),
+            overlap: OverlapAdmission::default(),
         }
     }
 }

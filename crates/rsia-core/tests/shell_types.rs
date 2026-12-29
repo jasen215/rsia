@@ -95,6 +95,7 @@ fn a_shell_request_rejects_unknown_and_missing_fields() {
         cwd: None,
         timeout_ms: None,
         escalate: None,
+        wait_for_previous: false,
     };
     assert!(both.validate_shape(64 * 1024).is_err());
 }
@@ -420,4 +421,58 @@ fn a_hardline_verdict_with_mixed_rule_ids_uses_the_hardline_sentence() {
         body["remediation"],
         "Use an allowed command, or ask the user to change the shell policy."
     );
+}
+
+#[test]
+fn s04_the_description_states_the_parallel_and_dependency_rule() {
+    let description = shell_exec_spec().description;
+    for needle in [
+        "wait_for_previous",
+        "run in parallel by default",
+        "never infers dependencies",
+    ] {
+        assert!(
+            description.contains(needle),
+            "missing {needle}: {description}"
+        );
+    }
+}
+
+#[test]
+fn s05_the_schema_documents_wait_for_previous_as_an_optional_boolean() {
+    let spec = shell_exec_spec();
+    let property = &spec.schema["properties"]["wait_for_previous"];
+    assert_eq!(property["type"], "boolean");
+    let description = property["description"]
+        .as_str()
+        .expect("a wait_for_previous description");
+    assert!(description.contains("Defaults to false"), "{description}");
+    assert_eq!(spec.schema["additionalProperties"], false);
+    let required = spec.schema["required"].as_array();
+    assert!(
+        required.is_none_or(|fields| !fields.iter().any(|field| field == "wait_for_previous")),
+        "wait_for_previous is optional"
+    );
+}
+
+#[test]
+fn s06_a_shell_request_reads_wait_for_previous_and_rejects_bad_shapes() {
+    let default: ShellRequest = serde_json::from_value(serde_json::json!({"argv": ["true"]}))
+        .expect("a request without wait_for_previous parses");
+    assert!(!default.wait_for_previous);
+    let dependent: ShellRequest = serde_json::from_value(serde_json::json!({
+        "argv": ["true"],
+        "wait_for_previous": true
+    }))
+    .expect("a request with wait_for_previous parses");
+    assert!(dependent.wait_for_previous);
+    for bad in [
+        serde_json::json!({"command": "ls", "wait_for_previous": "yes"}),
+        serde_json::json!({"argv": ["true"], "wait_for_previous": true, "extra": 1}),
+    ] {
+        assert!(
+            serde_json::from_value::<ShellRequest>(bad.clone()).is_err(),
+            "{bad} must be rejected"
+        );
+    }
 }

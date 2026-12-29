@@ -3616,3 +3616,185 @@ async fn the_turn_spill_dir_is_removed_when_the_turn_tooling_drops() {
         "the base is empty after the turn"
     );
 }
+
+// --- D group: the daemon's admission of shell.exec (spec 52.8 §3 rule 1) ---
+
+use rsia_core::tools::policy::{OverlapAdmission, OverlapReason};
+use rsia_runtime::ToolAdmission;
+
+#[tokio::test]
+async fn d02_a_safe_shell_call_is_admitted_with_allow() {
+    let harness = Harness::shell_harness(true);
+    let workspace = harness.workspace();
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+    let inv = invocation(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({"argv": ["ls"], "cwd": workspace.to_string_lossy()}),
+    );
+    match tooling.admit(&inv, &abort) {
+        ToolAdmission::Concurrent(pre) => assert_eq!(pre.overlap, OverlapAdmission::Allow),
+        other => panic!("a safe shell call must take a pool slot, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn d03_a_low_write_shell_call_is_serial_not_safe() {
+    let harness = Harness::shell_harness(true);
+    let workspace = harness.workspace();
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+    let inv = invocation(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({"argv": ["touch", "out.txt"], "cwd": workspace.to_string_lossy()}),
+    );
+    match tooling.admit(&inv, &abort) {
+        ToolAdmission::Serial(pre) => assert_eq!(
+            pre.overlap,
+            OverlapAdmission::Barrier(OverlapReason::NotSafe)
+        ),
+        other => panic!("a bounded write must be a serial barrier, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn d04_wait_for_previous_is_serial_dependency() {
+    let harness = Harness::shell_harness(true);
+    let workspace = harness.workspace();
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+    let inv = invocation(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({
+            "argv": ["ls"],
+            "cwd": workspace.to_string_lossy(),
+            "wait_for_previous": true
+        }),
+    );
+    match tooling.admit(&inv, &abort) {
+        ToolAdmission::Serial(pre) => assert_eq!(
+            pre.overlap,
+            OverlapAdmission::Barrier(OverlapReason::Dependency)
+        ),
+        other => panic!("a dependent call must be a serial barrier, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn d05_an_escalated_shell_call_never_takes_a_pool_slot() {
+    let harness = Harness::shell_harness(true);
+    let workspace = harness.workspace();
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+    let inv = invocation(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({
+            "argv": ["ls"],
+            "cwd": workspace.to_string_lossy(),
+            "escalate": {"root": workspace.to_string_lossy(), "access": "read"}
+        }),
+    );
+    let admission = tooling.admit(&inv, &abort);
+    assert!(
+        !matches!(admission, ToolAdmission::Concurrent(_)),
+        "an escalated call never takes a pool slot: {admission:?}"
+    );
+    // The host backend's sandbox promise is `Unavailable`, so the hook has no
+    // plan and the fact is `FactsMissing`; the C2 order is pinned at the core
+    // level by H-04 and A-03.
+    if let ToolAdmission::Serial(pre) = admission {
+        assert!(
+            matches!(
+                pre.overlap,
+                OverlapAdmission::Barrier(OverlapReason::Session | OverlapReason::FactsMissing)
+            ),
+            "the escalated call is a barrier: {:?}",
+            pre.overlap
+        );
+    }
+}
+
+#[tokio::test]
+async fn d05b_explicit_session_parameters_never_take_a_pool_slot() {
+    let harness = Harness::shell_harness(true);
+    let workspace = harness.workspace();
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+    for args in [
+        json!({"argv": ["ls"], "cwd": workspace.to_string_lossy(), "yield_ms": 0}),
+        json!({"argv": ["ls"], "cwd": workspace.to_string_lossy(), "pty": true}),
+    ] {
+        let inv = invocation(&tooling, ctx, "shell_exec", args.clone());
+        let admission = tooling.admit(&inv, &abort);
+        assert!(
+            !matches!(admission, ToolAdmission::Concurrent(_)),
+            "an explicit session call never takes a pool slot ({args}): {admission:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn d06_the_fs_read_whitelist_is_unaffected_by_the_overlap_default() {
+    let harness = Harness::shell_harness(true);
+    let workspace = harness.workspace();
+    std::fs::write(workspace.join("inside.txt"), "inside\n").expect("the workspace file");
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+    let inv = invocation(
+        &tooling,
+        ctx,
+        "fs_read",
+        json!({"path": workspace.join("inside.txt").to_string_lossy()}),
+    );
+    assert!(
+        matches!(tooling.admit(&inv, &abort), ToolAdmission::Concurrent(_)),
+        "fs.read still takes a pool slot when it needs no approval"
+    );
+    let write = invocation(
+        &tooling,
+        ctx,
+        "fs_write",
+        json!({"path": workspace.join("out.txt").to_string_lossy(), "content": "x"}),
+    );
+    assert!(
+        matches!(tooling.admit(&write, &abort), ToolAdmission::Barrier),
+        "fs.write stays an exclusive barrier"
+    );
+}
+
+#[tokio::test]
+async fn d07_a_refused_shell_call_keeps_its_refusal() {
+    let harness = Harness::shell_harness(true);
+    let workspace = harness.workspace();
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+    let inv = invocation(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({"argv": ["rm", "-rf", "/"], "cwd": workspace.to_string_lossy()}),
+    );
+    match tooling.admit(&inv, &abort) {
+        ToolAdmission::Refused(failure) => assert_eq!(
+            failure.code,
+            rsia_protocol::ErrorCode::CommandBlocked,
+            "the shell precondition refusal is carried as it stands"
+        ),
+        other => panic!("a denied shell call must keep its refusal, got {other:?}"),
+    }
+}

@@ -36,7 +36,7 @@ use super::dispatch::{
 };
 use super::display::build_display;
 use super::error::{PolicyError, ToolFailure, ToolGateOutcome};
-use super::hook::{Access, Containment, ToolPolicyHook, check_capabilities};
+use super::hook::{Access, Containment, OverlapAdmission, ToolPolicyHook, check_capabilities};
 use super::paths::PathGuard;
 use super::summary::{sanitize_summary, with_fs_model_note};
 use super::types::{
@@ -173,6 +173,11 @@ pub struct PreApproval {
     pub matched_rule: Option<rsia_protocol::PermissionRuleId>,
     /// The facts the request (or allow) audit line reports.
     pub audit: ApprovalAudit,
+    /// Whether the call may share a concurrent segment, from the same
+    /// `hook_facts` evaluation that produced the approval context (spec 52.8
+    /// §3 rule 1). `HookFacts` defaults to `Barrier(OverlapReason::FactsMissing)`
+    /// so a hook without the fact fails closed.
+    pub overlap: OverlapAdmission,
 }
 
 /// The decision facts one audit line reports, frozen before the prompt.
@@ -593,6 +598,7 @@ impl ToolGate {
             approval_key,
             matched_rule,
             audit,
+            overlap: facts.overlap,
         })
     }
 

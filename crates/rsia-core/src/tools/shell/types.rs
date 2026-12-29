@@ -220,6 +220,12 @@ pub struct ShellRequest {
     pub pty: Option<bool>,
     /// A declared wider root this retry asks the approver to mount.
     pub escalate: Option<ShellEscalation>,
+    /// Whether this call depends on the output or side effect of an earlier
+    /// `shell.exec` call in the same step. `true` keeps it an exclusive
+    /// barrier that waits for every earlier call to settle (spec 52.8 §3 rule
+    /// 5); the runtime never infers dependencies. Defaults to `false`.
+    #[serde(default)]
+    pub wait_for_previous: bool,
 }
 
 /// One declared wider root a retry asks to mount (spec 45.7 §3.1).

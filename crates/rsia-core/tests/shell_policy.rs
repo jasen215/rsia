@@ -37,6 +37,7 @@ fn escalating(root: &str, access: Access) -> ShellRequest {
             root: root.to_owned(),
             access,
         }),
+        wait_for_previous: false,
     }
 }
 
@@ -374,6 +375,7 @@ fn both_argv_and_command_is_invalid() {
         cwd: None,
         timeout_ms: None,
         escalate: None,
+        wait_for_previous: false,
     };
     assert!(matches!(
         evaluate(&request, &policy, &rw, None),
@@ -736,6 +738,7 @@ fn the_timeout_is_the_smaller_of_the_request_and_the_call_deadline() {
         cwd: None,
         timeout_ms: Some(5_000),
         escalate: None,
+        wait_for_previous: false,
     };
     assert_eq!(
         evaluate(&request, &policy, &rw, Some(1_000))
@@ -1358,6 +1361,7 @@ fn an_assignment_word_in_argv_is_not_stripped() {
             cwd: None,
             timeout_ms: None,
             escalate: None,
+            wait_for_previous: false,
         },
         &fixture.policy,
         &fixture.rw,
@@ -1390,6 +1394,7 @@ fn a_hardline_anchor_anywhere_in_argv_is_denied() {
             cwd: None,
             timeout_ms: None,
             escalate: None,
+            wait_for_previous: false,
         },
         &fixture.policy,
         &fixture.rw,

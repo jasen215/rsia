@@ -398,6 +398,7 @@ impl ShellExecutor for HostShellExecutor {
                 cwd: None,
                 timeout_ms: Some(timeout_ms),
                 escalate: None,
+                wait_for_previous: false,
             };
             let plan = match evaluate(&shell_request, &policy, &cwd, None) {
                 Ok(plan) => plan,

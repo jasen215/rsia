@@ -98,6 +98,7 @@ fn an_agent_write_to_a_policy_path_needs_confirmation() {
         cwd: None,
         timeout_ms: None,
         escalate: None,
+        wait_for_previous: false,
     };
     let plan = evaluate(&request, &policy, temp.path(), None).expect("evaluation");
     assert_eq!(plan.verdict.level, RiskLevel::Confirm);
