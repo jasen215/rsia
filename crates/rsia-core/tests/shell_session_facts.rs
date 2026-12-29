@@ -87,6 +87,7 @@ fn spawn(command: &str) -> SessionSpawn {
         request: request(command),
         pty: false,
         settle_ms: SETTLE_WINDOW_MS,
+        policy: None,
     }
 }
 
@@ -296,6 +297,7 @@ async fn the_probe_facts_reach_the_view() {
         request: request("exit 1"),
         pty: false,
         settle_ms: SETTLE_WINDOW_MS,
+        policy: None,
     };
     let handle = manager.open(spawn, &ctx.call()).await.expect("opens");
     assert_eq!(

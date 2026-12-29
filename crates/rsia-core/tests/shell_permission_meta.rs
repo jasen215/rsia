@@ -27,6 +27,7 @@ use support::shell::{RecordingAudit, RecordingExecutor, fixture, redaction};
 fn config() -> (ShellToolConfig, tempfile::TempDir) {
     let fixture = fixture();
     let config = ShellToolConfig {
+        session_policy: None,
         sessions: None,
         foreground_budget_ms: None,
         policy: fixture.policy,

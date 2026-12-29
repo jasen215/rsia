@@ -230,6 +230,15 @@ pub(super) fn canonical_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
     roots.iter().map(|root| canonical_path(root)).collect()
 }
 
+/// Whether `candidate` is inside any of `roots` when both sides are already
+/// canonical.
+///
+/// Use this after [`canonical_roots`] when comparing many pairs: the
+/// [`under_any_root`] form resolves the roots on every call.
+pub(super) fn under_any_canonical_root(candidate: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| contains(candidate, root))
+}
+
 fn contains(candidate: &Path, prefix: &Path) -> bool {
     candidate.starts_with(prefix)
 }

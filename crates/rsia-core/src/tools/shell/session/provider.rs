@@ -8,18 +8,22 @@ use rsia_extension::{
 use rsia_protocol::ToolCallId;
 
 use crate::process::lifecycle::GroupKill;
+use crate::sandbox::classify::denied_path_hint;
 use crate::tools::shell::audit::{
     ApprovalDisclosure, NoopAudit, SessionWriteAudit, ShellAuditEvent, ShellAuditKind,
     ShellAuditSink, session_write_fingerprint,
 };
-use crate::tools::shell::types::{ExecutionBackend, RiskLevel, ShellOrigin};
+use crate::tools::shell::tool::{DenialPath, denial_line};
+use crate::tools::shell::types::{
+    CommandPolicy, ExecutionBackend, RiskLevel, SandboxCapabilities, ShellOrigin,
+};
 
 use super::error::SessionError;
 use super::hook::display_text;
 use super::manager::SessionManager;
 use super::render::render_session_outcome;
 use super::spec::{SHELL_SESSION_ID, ShellSessionArgs, ValidatedAction, shell_session_spec};
-use super::types::{SessionHandle, SessionOutcome};
+use super::types::{SessionHandle, SessionOutcome, SessionStatus};
 
 /// Owns the `shell.session` manager of one turn.
 pub struct ShellSessionProvider {
@@ -27,6 +31,10 @@ pub struct ShellSessionProvider {
     audit: Arc<dyn ShellAuditSink>,
     origin: ShellOrigin,
     execution: ExecutionBackend,
+    /// The turn's command policy the posture guard judges against
+    /// (spec 52.14 §3 rule 1). `None` is an unreadable policy and fails the
+    /// guard closed.
+    policy: Option<Arc<CommandPolicy>>,
 }
 
 impl ShellSessionProvider {
@@ -38,7 +46,39 @@ impl ShellSessionProvider {
             audit: Arc::new(NoopAudit),
             origin: ShellOrigin::Agent,
             execution: ExecutionBackend::Host,
+            policy: None,
         }
+    }
+
+    /// Attaches the turn's command policy, so `read`, `wait`, and `write`
+    /// refuse with `session_posture_narrowed` once the policy no longer covers
+    /// a session's start boundary (spec 52.14 §3 rule 1).
+    #[must_use]
+    pub fn with_policy(mut self, policy: Arc<CommandPolicy>) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// The posture guard of one guarded action (spec 52.14 §3 rule 1).
+    ///
+    /// An unknown id keeps the manager's `not_found`; a missing start snapshot
+    /// or an unreadable current policy refuses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::PostureNarrowed`] when the current policy no
+    /// longer covers the session's start boundary, and
+    /// [`SessionError::NotFound`] for an unknown id.
+    fn guard(&self, session_id: &str) -> Result<(), SessionError> {
+        if self
+            .manager
+            .posture_narrowed(session_id, self.policy.as_deref())?
+        {
+            return Err(SessionError::PostureNarrowed {
+                session_id: session_id.to_owned(),
+            });
+        }
+        Ok(())
     }
 
     /// Attaches the turn's audit sink and execution disclosure, so a
@@ -84,8 +124,8 @@ impl ShellSessionProvider {
         let max_output_bytes = ctx.limits.max_output_bytes;
         let outcome = match action {
             ValidatedAction::Read { session_id, offset } => self
-                .manager
-                .read(&session_id, offset, max_output_bytes)
+                .guard(&session_id)
+                .and_then(|()| self.manager.read(&session_id, offset, max_output_bytes))
                 .map(|(handle, slice)| SessionOutcome::Read { handle, slice }),
             ValidatedAction::Write {
                 session_id,
@@ -94,7 +134,10 @@ impl ShellSessionProvider {
                 paste,
                 submit,
             } => self
-                .write(&call_id, &session_id, text.as_deref(), &keys, paste, submit)
+                .guard(&session_id)
+                .and_then(|()| {
+                    self.write(&call_id, &session_id, text.as_deref(), &keys, paste, submit)
+                })
                 .map(|(handle, written_bytes)| SessionOutcome::Write {
                     handle,
                     written_bytes,
@@ -103,22 +146,25 @@ impl ShellSessionProvider {
                 session_id,
                 timeout_ms,
                 idle_ms,
-            } => self
-                .manager
-                .wait(
-                    &session_id,
-                    timeout_ms,
-                    idle_ms,
-                    max_output_bytes,
-                    ctx.cancel.clone(),
-                )
-                .await
-                .map(|outcome| SessionOutcome::Wait {
-                    handle: outcome.handle,
-                    slice: outcome.slice,
-                    waited_ms: outcome.waited_ms,
-                    stop: outcome.stop,
-                }),
+            } => match self.guard(&session_id) {
+                Ok(()) => self
+                    .manager
+                    .wait(
+                        &session_id,
+                        timeout_ms,
+                        idle_ms,
+                        max_output_bytes,
+                        ctx.cancel.clone(),
+                    )
+                    .await
+                    .map(|outcome| SessionOutcome::Wait {
+                        handle: outcome.handle,
+                        slice: outcome.slice,
+                        waited_ms: outcome.waited_ms,
+                        stop: outcome.stop,
+                    }),
+                Err(error) => Err(error),
+            },
             ValidatedAction::Kill { session_id } => self
                 .manager
                 .kill(&session_id)
@@ -143,13 +189,51 @@ impl ShellSessionProvider {
             }
         };
         match outcome {
-            Ok(outcome) => Ok(ToolResult::new(
-                call_id,
-                render_session_outcome(&outcome),
-                false,
-            )),
+            Ok(outcome) => {
+                let denial = self.denial_of(&outcome).await;
+                Ok(ToolResult::new(
+                    call_id,
+                    render_session_outcome(&outcome, denial.as_deref()),
+                    false,
+                ))
+            }
             Err(error) => SessionError::into_result(error, call_id),
         }
+    }
+
+    /// The denied block a finished `read` or `wait` appends (spec 52.14 §3
+    /// rule 3).
+    ///
+    /// Only a session whose process already left `Running` is judged: the
+    /// denial facts and the path hint come from the one-shot view, and the
+    /// boundaries from the frozen start snapshot. Diagnostics never change
+    /// authorization and never fail the call.
+    async fn denial_of(&self, outcome: &SessionOutcome) -> Option<String> {
+        let handle = match outcome {
+            SessionOutcome::Read { handle, .. } | SessionOutcome::Wait { handle, .. } => handle,
+            _ => return None,
+        };
+        if matches!(handle.status, SessionStatus::Running) {
+            return None;
+        }
+        let view = self.manager.denial_view(&handle.id).await.ok()?;
+        if !view.denials.denied {
+            return None;
+        }
+        let capabilities = self
+            .manager
+            .start_capabilities(&handle.id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(SandboxCapabilities::unavailable);
+        let hint = denied_path_hint(&view.stderr_tail);
+        denial_line(
+            view.denials.denied,
+            view.denials.denial_reason,
+            hint.as_deref(),
+            &capabilities,
+            DenialPath::Session,
+        )
     }
 
     /// Writes one `write` action and records its audit event (spec 52.1 D10,

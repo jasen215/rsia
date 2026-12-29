@@ -134,6 +134,7 @@ pub(crate) async fn session_shell_config(
         ),
     );
     let config = ShellToolConfig {
+        session_policy: None,
         sessions: None,
         foreground_budget_ms: None,
         policy: command_policy(

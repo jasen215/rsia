@@ -25,6 +25,13 @@ fn spec_id() -> ToolId {
     ToolId::new(SHELL_SESSION_ID).expect("the tool id is valid")
 }
 
+fn policy() -> rsia_core::tools::shell::CommandPolicy {
+    let mut policy =
+        rsia_core::tools::shell::CommandPolicy::new(Vec::new(), Vec::new(), Vec::new());
+    policy.capabilities = rsia_core::tools::shell::SandboxCapabilities::enforced();
+    policy
+}
+
 fn manager() -> Arc<SessionManager> {
     Arc::new(SessionManager::new(
         SessionLimits {
@@ -71,6 +78,7 @@ fn parse(args: serde_json::Value) -> Result<ValidatedAction, SessionError> {
 
 fn spawn(command: &str) -> SessionSpawn {
     SessionSpawn {
+        policy: Some(policy()),
         executor: Arc::new(HostExecutor::new(SIGTERM_GRACE_MS, None)),
         request: ExecRequest {
             plan: Plan {
@@ -252,7 +260,7 @@ fn the_three_new_error_codes_are_in_the_catalog() {
     assert_eq!(ErrorCode::KillUnconfirmed.number(), 1055);
     assert_eq!(ErrorCode::KillUnconfirmed.class(), ErrorClass::Conflict);
     assert!(ErrorCode::KillUnconfirmed.retryable());
-    assert_eq!(ErrorCode::ALL.len(), 61);
+    assert_eq!(ErrorCode::ALL.len(), 62);
 }
 
 #[tokio::test]
@@ -289,7 +297,7 @@ async fn unknown_or_closed_sessions_are_not_found_errors() {
 #[tokio::test]
 async fn read_and_wait_render_text_with_fixed_lines_and_no_json() {
     let manager = manager();
-    let provider = ShellSessionProvider::new(Arc::clone(&manager));
+    let provider = ShellSessionProvider::new(Arc::clone(&manager)).with_policy(Arc::new(policy()));
     let ctx = Call::new();
     let handle = manager
         .open(spawn("printf abc; exit 3"), &ctx.ctx())
@@ -380,30 +388,39 @@ fn slice(output: &str) -> rsia_core::tools::shell::session::OutputSlice {
 
 #[test]
 fn the_running_status_line_is_the_spec_literal() {
-    let text = render_session_outcome(&SessionOutcome::Read {
-        handle: running("ps-1"),
-        slice: slice("hi"),
-    });
+    let text = render_session_outcome(
+        &SessionOutcome::Read {
+            handle: running("ps-1"),
+            slice: slice("hi"),
+        },
+        None,
+    );
     assert_eq!(
         text,
         "hi\nSession ps-1 is running. Do not poll it, and do not start another command for the same result."
     );
-    let closed = render_session_outcome(&SessionOutcome::Close {
-        session_id: "ps-1".to_owned(),
-        group_kill: None,
-    });
-    assert_eq!(closed, "Session ps-1 closed.");
-    let killed = render_session_outcome(&SessionOutcome::Kill {
-        handle: rsia_core::tools::shell::session::SessionHandle {
-            id: "ps-1".to_owned(),
-            watermark: 1,
-            status: SessionStatus::Terminated {
-                reason: TerminationReason::Killed,
-            },
-            started_at_ms: 1,
+    let closed = render_session_outcome(
+        &SessionOutcome::Close {
+            session_id: "ps-1".to_owned(),
+            group_kill: None,
         },
-        group_kill: Some(rsia_core::process::lifecycle::GroupKill::Ok),
-    });
+        None,
+    );
+    assert_eq!(closed, "Session ps-1 closed.");
+    let killed = render_session_outcome(
+        &SessionOutcome::Kill {
+            handle: rsia_core::tools::shell::session::SessionHandle {
+                id: "ps-1".to_owned(),
+                watermark: 1,
+                status: SessionStatus::Terminated {
+                    reason: TerminationReason::Killed,
+                },
+                started_at_ms: 1,
+            },
+            group_kill: Some(rsia_core::process::lifecycle::GroupKill::Ok),
+        },
+        None,
+    );
     assert_eq!(
         killed,
         "Session ps-1 was terminated: killed.\nProcess group: ok"
@@ -418,12 +435,15 @@ fn wait_renders_every_stop_token_and_the_waited_duration() {
         (WaitStop::Idle, "idle"),
         (WaitStop::WaitExpired, "wait_expired"),
     ] {
-        let text = render_session_outcome(&SessionOutcome::Wait {
-            handle: running("ps-1"),
-            slice: slice(""),
-            waited_ms: 7,
-            stop,
-        });
+        let text = render_session_outcome(
+            &SessionOutcome::Wait {
+                handle: running("ps-1"),
+                slice: slice(""),
+                waited_ms: 7,
+                stop,
+            },
+            None,
+        );
         assert!(
             text.contains(&format!("Wait returned: {token} after 7 ms")),
             "{text}"
@@ -431,39 +451,48 @@ fn wait_renders_every_stop_token_and_the_waited_duration() {
         assert!(text.starts_with("(no output)\n"));
         assert!(text.contains(" is running. Do not poll it,"), "{text}");
     }
-    let exited = render_session_outcome(&SessionOutcome::Wait {
-        handle: rsia_core::tools::shell::session::SessionHandle {
-            id: "ps-1".to_owned(),
-            watermark: 1,
-            status: SessionStatus::Exited { exit_code: 0 },
-            started_at_ms: 1,
-        },
-        slice: slice("x"),
-        waited_ms: 5,
-        stop: WaitStop::Exited,
-    });
-    assert!(!exited.contains("Exit code:"));
-    let failed = render_session_outcome(&SessionOutcome::Read {
-        handle: rsia_core::tools::shell::session::SessionHandle {
-            id: "ps-1".to_owned(),
-            watermark: 1,
-            status: SessionStatus::Exited { exit_code: 7 },
-            started_at_ms: 1,
-        },
-        slice: slice("x"),
-    });
-    assert!(failed.contains("Exit code: 7"), "{failed}");
-    let timed_out = render_session_outcome(&SessionOutcome::Read {
-        handle: rsia_core::tools::shell::session::SessionHandle {
-            id: "ps-1".to_owned(),
-            watermark: 1,
-            status: SessionStatus::Terminated {
-                reason: TerminationReason::Timeout,
+    let exited = render_session_outcome(
+        &SessionOutcome::Wait {
+            handle: rsia_core::tools::shell::session::SessionHandle {
+                id: "ps-1".to_owned(),
+                watermark: 1,
+                status: SessionStatus::Exited { exit_code: 0 },
+                started_at_ms: 1,
             },
-            started_at_ms: 1,
+            slice: slice("x"),
+            waited_ms: 5,
+            stop: WaitStop::Exited,
         },
-        slice: slice(""),
-    });
+        None,
+    );
+    assert!(!exited.contains("Exit code:"));
+    let failed = render_session_outcome(
+        &SessionOutcome::Read {
+            handle: rsia_core::tools::shell::session::SessionHandle {
+                id: "ps-1".to_owned(),
+                watermark: 1,
+                status: SessionStatus::Exited { exit_code: 7 },
+                started_at_ms: 1,
+            },
+            slice: slice("x"),
+        },
+        None,
+    );
+    assert!(failed.contains("Exit code: 7"), "{failed}");
+    let timed_out = render_session_outcome(
+        &SessionOutcome::Read {
+            handle: rsia_core::tools::shell::session::SessionHandle {
+                id: "ps-1".to_owned(),
+                watermark: 1,
+                status: SessionStatus::Terminated {
+                    reason: TerminationReason::Timeout,
+                },
+                started_at_ms: 1,
+            },
+            slice: slice(""),
+        },
+        None,
+    );
     assert!(timed_out.contains("Session ps-1 was terminated: timeout."));
 }
 
@@ -507,7 +536,7 @@ fn shell_session_errors_use_the_toolfailure_envelope() {
 #[tokio::test]
 async fn a_cancelled_wait_is_a_tool_error_not_a_result() {
     let manager = manager();
-    let provider = ShellSessionProvider::new(Arc::clone(&manager));
+    let provider = ShellSessionProvider::new(Arc::clone(&manager)).with_policy(Arc::new(policy()));
     let ctx = Call::new();
     let handle = manager
         .open(spawn("sleep 5"), &ctx.ctx())
@@ -528,7 +557,7 @@ async fn a_cancelled_wait_is_a_tool_error_not_a_result() {
 #[tokio::test]
 async fn the_tool_result_is_not_an_error_for_a_running_handle() {
     let manager = manager();
-    let provider = ShellSessionProvider::new(Arc::clone(&manager));
+    let provider = ShellSessionProvider::new(Arc::clone(&manager)).with_policy(Arc::new(policy()));
     let ctx = Call::new();
     let handle = manager
         .open(spawn("sleep 5"), &ctx.ctx())
@@ -548,18 +577,21 @@ async fn the_tool_result_is_not_an_error_for_a_running_handle() {
 
 #[test]
 fn a_list_summary_renders_id_status_and_command() {
-    let text = render_session_outcome(&SessionOutcome::List {
-        sessions: vec![SessionSummary {
-            id: "ps-1".to_owned(),
-            command_summary: "make test".to_owned(),
-            cwd: PathBuf::from("/tmp"),
-            status: SessionStatus::Exited { exit_code: 2 },
-            started_at_ms: 1,
-            watermark: 3,
-        }],
-        active: 0,
-        limit: 8,
-    });
+    let text = render_session_outcome(
+        &SessionOutcome::List {
+            sessions: vec![SessionSummary {
+                id: "ps-1".to_owned(),
+                command_summary: "make test".to_owned(),
+                cwd: PathBuf::from("/tmp"),
+                status: SessionStatus::Exited { exit_code: 2 },
+                started_at_ms: 1,
+                watermark: 3,
+            }],
+            active: 0,
+            limit: 8,
+        },
+        None,
+    );
     assert_eq!(text, "Sessions: 0/8 active\nps-1 exited:2 make test");
 }
 

@@ -17,7 +17,7 @@ use crate::domain::WorkspaceRoot;
 use crate::process::lifecycle::GroupKill;
 use crate::sandbox::classify::denied_path_hint;
 use crate::tools::output::{effective_max_bytes, process, process_with_window};
-use crate::tools::remediation::CANNOT_WIDEN_REMEDIATION;
+use crate::tools::remediation::{CANNOT_WIDEN_REMEDIATION, SESSION_ESCALATE_REMEDIATION};
 
 use super::audit::{
     ApprovalDisclosure, ShellAuditEvent, ShellAuditKind, ShellAuditSink, SpillAudit, SpillFailure,
@@ -76,6 +76,11 @@ pub struct ShellToolConfig {
     /// (spec 52.4 §2.1 item 1). The daemon resolves it once per turn from the
     /// operator config and the three enable conditions.
     pub foreground_budget_ms: Option<u64>,
+    /// The turn-level command policy a new process session records as its
+    /// start snapshot (spec 52.14 §3 rules 1 and 2). `None` means `policy` is
+    /// still the turn-level policy: an invocation that mounts external roots
+    /// replaces `policy` and keeps the pre-mount value here.
+    pub session_policy: Option<Arc<CommandPolicy>>,
 }
 
 /// The fixed model-facing copy for a sandbox denial (spec 53 §4.5 item 24,
@@ -186,6 +191,76 @@ struct OutcomeInput {
     backend: ExecutionBackend,
 }
 
+/// Which path reached a denial block (spec 52.12 §2.1, spec 52.14 D8).
+///
+/// The two paths differ only in the `next` sentence a bounded, non-proxy
+/// denial teaches: sentence A for a one-shot call, sentence J for a process
+/// session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DenialPath {
+    /// A one-shot `shell.exec` call.
+    OneShot,
+    /// A finished `shell.session` read or wait.
+    Session,
+}
+
+impl DenialPath {
+    /// The `next` sentence this path teaches for a bounded, non-proxy denial.
+    fn next(self) -> &'static str {
+        match self {
+            Self::OneShot => ESCALATE_GUIDANCE,
+            Self::Session => SESSION_ESCALATE_REMEDIATION,
+        }
+    }
+}
+
+/// Builds the one-line model-visible denial block shared by `shell.exec` and
+/// `shell.session` (spec 52.12 §2.1, spec 52.14 §3 rule 3, D8).
+///
+/// The block is the cause notice (sandbox or proxy), the unverified path hint
+/// when the sandbox is bounded and the denial is not a proxy denial, and one
+/// `next` sentence, joined with single spaces. An unbounded sandbox or a
+/// proxy denial always gets `CANNOT_WIDEN_REMEDIATION` and no path hint.
+pub(crate) fn denial_line(
+    denied: bool,
+    reason: Option<DenialReason>,
+    path_hint: Option<&str>,
+    capabilities: &SandboxCapabilities,
+    path: DenialPath,
+) -> Option<String> {
+    if !denied {
+        return None;
+    }
+    let widenable = bounded(capabilities);
+    let proxy_denied = reason == Some(DenialReason::ProxyDenied);
+    let notice = if proxy_denied {
+        PROXY_DENIAL_NOTICE
+    } else {
+        SANDBOX_DENIAL_NOTICE
+    };
+    // The hint is only actionable when `escalate` would be accepted, which
+    // is the same predicate (spec 45.9 §3.7).
+    let hint = if widenable && !proxy_denied {
+        path_hint.map(|path| format!("{DENIED_PATH_HINT_PREFIX}{path}"))
+    } else {
+        None
+    };
+    // One next step per denial (spec 52.12 §2.1): a bounded sandbox denial
+    // teaches the widening route; a proxy denial or an unbounded sandbox
+    // cannot be widened.
+    let next = if !widenable || proxy_denied {
+        CANNOT_WIDEN_REMEDIATION
+    } else {
+        path.next()
+    };
+    let mut parts = vec![notice];
+    if let Some(hint) = hint.as_deref() {
+        parts.push(hint);
+    }
+    parts.push(next);
+    Some(parts.join(" "))
+}
+
 /// Builds the structured outcome for one executed call (spec 46.2 §4).
 ///
 /// `render_model_visible` is the only model-visible reader; audit and approval
@@ -198,36 +273,13 @@ fn assemble_outcome(
     risk: RiskSummary,
     output_spill: Option<OutputSpill>,
 ) -> ShellOutcome {
-    let widenable = bounded(capabilities);
-    let proxy_denied = capture.denial_reason == Some(DenialReason::ProxyDenied);
-    let denial = capture.denied.then(|| {
-        let base = if proxy_denied {
-            PROXY_DENIAL_NOTICE
-        } else {
-            SANDBOX_DENIAL_NOTICE
-        };
-        // The hint is only actionable when `escalate` would be accepted, which
-        // is the same predicate (spec 45.9 §3.7).
-        let hint = if widenable && !proxy_denied {
-            path_hint.map(|path| format!("{DENIED_PATH_HINT_PREFIX}{path}"))
-        } else {
-            None
-        };
-        // One next step per denial (spec 52.12 §2.1): a bounded sandbox denial
-        // teaches the escalate shape; a proxy denial or an unbounded sandbox
-        // cannot be widened for this call.
-        let next = if !widenable || proxy_denied {
-            CANNOT_WIDEN_REMEDIATION
-        } else {
-            ESCALATE_GUIDANCE
-        };
-        let mut parts = vec![base];
-        if let Some(hint) = hint.as_deref() {
-            parts.push(hint);
-        }
-        parts.push(next);
-        parts.join(" ")
-    });
+    let denial = denial_line(
+        capture.denied,
+        capture.denial_reason,
+        path_hint,
+        capabilities,
+        DenialPath::OneShot,
+    );
     ShellOutcome {
         exit_code: capture.status,
         timed_out: capture.timed_out,
@@ -704,6 +756,13 @@ async fn run_session(
                 request: exec_request(config, call_id, plan, protected_write),
                 pty,
                 settle_ms: window_ms,
+                policy: Some(
+                    config
+                        .session_policy
+                        .as_deref()
+                        .unwrap_or(&config.policy)
+                        .clone(),
+                ),
             },
             ctx,
         )
@@ -839,6 +898,81 @@ mod tests {
             ruleset: "ruleset-token".to_owned(),
             rule_ids: vec!["rule-token".to_owned()],
         }
+    }
+
+    #[test]
+    fn the_two_denial_paths_share_one_builder_and_differ_only_in_the_next() {
+        let bounded = SandboxCapabilities::enforced();
+        let one_shot = denial_line(
+            true,
+            Some(DenialReason::Sandbox),
+            Some("/secret"),
+            &bounded,
+            DenialPath::OneShot,
+        )
+        .expect("a denial line");
+        let session = denial_line(
+            true,
+            Some(DenialReason::Sandbox),
+            Some("/secret"),
+            &bounded,
+            DenialPath::Session,
+        )
+        .expect("a denial line");
+        assert_eq!(
+            one_shot.strip_suffix(ESCALATE_GUIDANCE),
+            session.strip_suffix(SESSION_ESCALATE_REMEDIATION)
+        );
+        assert!(one_shot.starts_with(SANDBOX_DENIAL_NOTICE), "{one_shot}");
+
+        // An unbounded sandbox and a proxy denial ignore the path, so both
+        // paths produce the same line there.
+        for (capabilities, reason) in [
+            (
+                SandboxCapabilities::unavailable(),
+                Some(DenialReason::Sandbox),
+            ),
+            (bounded, Some(DenialReason::ProxyDenied)),
+        ] {
+            assert_eq!(
+                denial_line(
+                    true,
+                    reason,
+                    Some("/secret"),
+                    &capabilities,
+                    DenialPath::OneShot
+                ),
+                denial_line(
+                    true,
+                    reason,
+                    Some("/secret"),
+                    &capabilities,
+                    DenialPath::Session
+                )
+            );
+        }
+        assert_eq!(
+            denial_line(
+                false,
+                Some(DenialReason::Sandbox),
+                Some("/secret"),
+                &bounded,
+                DenialPath::OneShot
+            ),
+            None
+        );
+        let unbounded = denial_line(
+            true,
+            Some(DenialReason::Sandbox),
+            Some("/secret"),
+            &SandboxCapabilities::unavailable(),
+            DenialPath::OneShot,
+        )
+        .expect("a denial line");
+        assert_eq!(
+            unbounded,
+            format!("{SANDBOX_DENIAL_NOTICE} {CANNOT_WIDEN_REMEDIATION}")
+        );
     }
 
     #[test]

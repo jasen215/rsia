@@ -76,6 +76,7 @@ fn spawn(command: &str) -> SessionSpawn {
         },
         pty: false,
         settle_ms: SETTLE_WINDOW_MS,
+        policy: None,
     }
 }
 

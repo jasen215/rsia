@@ -30,10 +30,12 @@ use crate::tools::shell::exec::{
     CommandExecutor, ExecRequest, SIGTERM_GRACE_MS, SessionDenialFacts,
 };
 use crate::tools::shell::provider::SHELL_MAX_OUTPUT_BYTES;
+use crate::tools::shell::types::{CommandPolicy, SandboxCapabilities};
 
 use super::ansi::{AnsiState, SessionModes, strip_ansi_bytes};
 use super::buffer::{BufferedWindow, HeadTailBuffer};
 use super::error::SessionError;
+use super::posture;
 use super::types::{
     OutputSlice, ProcessSessionId, SessionHandle, SessionStatus, SessionSummary, TerminationReason,
     WaitStop, new_session_id,
@@ -92,6 +94,18 @@ pub struct SessionOneShot {
     pub denials: SessionDenialFacts,
 }
 
+/// The part of the one-shot view that a session denial diagnostic reads
+/// (spec 52.14 §3 rule 3): the final status, the denial facts, and the stderr
+/// tail. The stdout stream and the run duration are not copied.
+pub struct SessionDenialView {
+    /// The final session status.
+    pub status: SessionStatus,
+    /// The denial facts the executor reports for this exit.
+    pub denials: SessionDenialFacts,
+    /// The bounded stderr tail the unverified path hint is extracted from.
+    pub stderr_tail: Vec<u8>,
+}
+
 /// The configured limits of one manager (spec 52.1 §3 rules 3 and 13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionLimits {
@@ -113,6 +127,9 @@ pub struct SessionSpawn {
     /// [`SETTLE_WINDOW_MS`] and never longer than this, so `0` starts the
     /// process in the background and hands the handle off at once.
     pub settle_ms: u64,
+    /// The start command-policy snapshot the posture guard judges against
+    /// (spec 52.14 §3 rules 1 and 2). `None` fails the guard closed.
+    pub policy: Option<CommandPolicy>,
 }
 
 /// The result of one `wait` (spec 52.1 §3 rule 9).
@@ -195,6 +212,9 @@ struct SessionSlot {
     /// The bounded ANSI state of a pty session; its modes feed key encoding
     /// (spec 52.5 §3 rule 5) and never change for a pipe session.
     ansi: Arc<Mutex<AnsiState>>,
+    /// The command policy the session was started under (spec 52.14 §3 rule
+    /// 2); only the posture guard reads it.
+    start_policy: Option<CommandPolicy>,
     /// Held open for the session lifetime; the write action sends through it.
     stdin: Mutex<Option<Box<dyn Write + Send>>>,
     state: Mutex<SlotState>,
@@ -257,6 +277,30 @@ impl SessionSlot {
     }
 }
 
+/// Awaits the reader tasks of `slot` up to [`READER_DRAIN_MS`], consuming the
+/// handles so the drain runs once per record (spec 52.4 §3 rule 9).
+async fn drain_readers(slot: &SessionSlot) {
+    let readers: Vec<tokio::task::JoinHandle<()>> = {
+        let mut guard = lock(&slot.readers);
+        guard.drain(..).collect()
+    };
+    let drain = async {
+        for handle in readers {
+            let _ = handle.await;
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(READER_DRAIN_MS), drain).await;
+}
+
+/// The process exit code, or `-1` when the session is still running or was
+/// terminated without one.
+fn status_code(status: &SessionStatus) -> i32 {
+    match status {
+        SessionStatus::Exited { exit_code } => *exit_code,
+        SessionStatus::Running | SessionStatus::Terminated { .. } => -1,
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -313,6 +357,7 @@ impl SessionManager {
         // it started, because two opens can pass the first check together.
         self.ensure_capacity()?;
         let settle_ms = spawn.settle_ms;
+        let start_policy = spawn.policy;
         let mut request = spawn.request;
         request.identity_registry = self.identity_registry.clone();
         let command_summary = truncate_summary(&request.plan.launch.display_command());
@@ -353,6 +398,7 @@ impl SessionManager {
             readers: Mutex::new(Vec::new()),
             pty,
             ansi: Arc::new(Mutex::new(AnsiState::default())),
+            start_policy,
             stdin: Mutex::new(stdin),
             state: Mutex::new(SlotState {
                 buffer: HeadTailBuffer::new(self.limits.buffer_bytes),
@@ -758,16 +804,7 @@ impl SessionManager {
     /// Returns [`SessionError::NotFound`] for an unknown or closed id.
     pub async fn one_shot_view(&self, id: &str) -> Result<SessionOneShot, SessionError> {
         let slot = self.slot(id)?;
-        let readers: Vec<tokio::task::JoinHandle<()>> = {
-            let mut guard = lock(&slot.readers);
-            guard.drain(..).collect()
-        };
-        let drain = async {
-            for handle in readers {
-                let _ = handle.await;
-            }
-        };
-        let _ = tokio::time::timeout(Duration::from_millis(READER_DRAIN_MS), drain).await;
+        drain_readers(&slot).await;
         let (status, duration_ms, stdout, stderr) = {
             let state = lock(&slot.state);
             let ended = state.ended_at.unwrap_or_else(Instant::now);
@@ -781,13 +818,11 @@ impl SessionManager {
                 state.stderr.clone().finish(),
             )
         };
-        let status_code = match &status {
-            SessionStatus::Exited { exit_code } => *exit_code,
-            SessionStatus::Running | SessionStatus::Terminated { .. } => -1,
-        };
-        let denials =
-            slot.executor
-                .session_denial_facts(slot.started_wall, status_code, &stderr.tail);
+        let denials = slot.executor.session_denial_facts(
+            slot.started_wall,
+            status_code(&status),
+            &stderr.tail,
+        );
         Ok(SessionOneShot {
             status,
             duration_ms,
@@ -795,6 +830,67 @@ impl SessionManager {
             stderr,
             denials,
         })
+    }
+
+    /// The status, denial facts, and stderr tail of session `id`
+    /// (spec 52.14 §3 rule 3).
+    ///
+    /// The same reader drain and fact resolution as
+    /// [`SessionManager::one_shot_view`], without copying or hashing the
+    /// stdout stream: the session denial diagnostic never reads stdout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::NotFound`] for an unknown or closed id.
+    pub async fn denial_view(&self, id: &str) -> Result<SessionDenialView, SessionError> {
+        let slot = self.slot(id)?;
+        drain_readers(&slot).await;
+        let (status, stderr) = {
+            let state = lock(&slot.state);
+            (state.status.clone(), state.stderr.clone().finish())
+        };
+        let denials = slot.executor.session_denial_facts(
+            slot.started_wall,
+            status_code(&status),
+            &stderr.tail,
+        );
+        Ok(SessionDenialView {
+            status,
+            denials,
+            stderr_tail: stderr.tail,
+        })
+    }
+
+    /// Whether `current` no longer covers the boundary session `id` started
+    /// under (spec 52.14 §3 rule 1).
+    ///
+    /// A missing start snapshot and an unreadable current policy both fail
+    /// closed; an unknown id is still [`SessionError::NotFound`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::NotFound`] for an unknown or closed id.
+    pub fn posture_narrowed(
+        &self,
+        id: &str,
+        current: Option<&CommandPolicy>,
+    ) -> Result<bool, SessionError> {
+        let slot = self.slot(id)?;
+        Ok(posture::refuses(slot.start_policy.as_ref(), current))
+    }
+
+    /// The sandbox capabilities session `id` started under, when its record
+    /// carries a start snapshot (spec 52.14 §3 rule 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::NotFound`] for an unknown or closed id.
+    pub fn start_capabilities(
+        &self,
+        id: &str,
+    ) -> Result<Option<SandboxCapabilities>, SessionError> {
+        let slot = self.slot(id)?;
+        Ok(slot.start_policy.as_ref().map(|policy| policy.capabilities))
     }
 
     /// Lists this manager's sessions, the active count, and the active limit.

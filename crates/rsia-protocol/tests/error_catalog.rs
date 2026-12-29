@@ -118,7 +118,17 @@ fn the_continuation_codes_are_appended_in_order() {
     assert_eq!(ErrorCode::KillUnconfirmed.as_str(), "kill_unconfirmed");
     assert_eq!(ErrorCode::KillUnconfirmed.class(), ErrorClass::Conflict);
     assert!(ErrorCode::KillUnconfirmed.retryable());
-    assert_eq!(ErrorCode::ALL.len(), 61);
+    assert_eq!(ErrorCode::SessionPostureNarrowed.number(), 1056);
+    assert_eq!(
+        ErrorCode::SessionPostureNarrowed.as_str(),
+        "session_posture_narrowed"
+    );
+    assert_eq!(
+        ErrorCode::SessionPostureNarrowed.class(),
+        ErrorClass::Sandbox
+    );
+    assert!(!ErrorCode::SessionPostureNarrowed.retryable());
+    assert_eq!(ErrorCode::ALL.len(), 62);
 }
 
 #[test]
@@ -193,9 +203,10 @@ fn appended_codes_keep_the_catalog_tail_in_order() {
     // p170 appended `provider_context_overflow` at index 56 (code 1051), and
     // p171 appended `provider_quota_exceeded` at index 57 (code 1052), and
     // 52.1 appended `session_limit`, `pty_unavailable`, and `kill_unconfirmed`
-    // at indices 58..60 (codes 1053 to 1055), for 61 in total. The indices are
-    // checked here so the frozen table cannot drift silently.
-    assert_eq!(ErrorCode::ALL.len(), 61);
+    // at indices 58..60 (codes 1053 to 1055), and 52.14 appended
+    // `session_posture_narrowed` at index 61 (code 1056), for 62 in total.
+    // The indices are checked here so the frozen table cannot drift silently.
+    assert_eq!(ErrorCode::ALL.len(), 62);
     let expected = [
         (
             ErrorCode::ContextBudgetTooSmall,
@@ -249,4 +260,5 @@ fn appended_codes_keep_the_catalog_tail_in_order() {
     assert_eq!(ErrorCode::ALL[58], ErrorCode::SessionLimit);
     assert_eq!(ErrorCode::ALL[59], ErrorCode::PtyUnavailable);
     assert_eq!(ErrorCode::ALL[60], ErrorCode::KillUnconfirmed);
+    assert_eq!(ErrorCode::ALL[61], ErrorCode::SessionPostureNarrowed);
 }

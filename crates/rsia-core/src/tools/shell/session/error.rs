@@ -51,6 +51,12 @@ pub enum SessionError {
         /// The backend's structured details.
         details: Value,
     },
+    /// The current policy no longer covers the boundary the session started
+    /// under (spec 52.14 §3 rule 1).
+    PostureNarrowed {
+        /// The session whose boundary is no longer covered.
+        session_id: String,
+    },
     /// The manager failed for a reason it does not classify further.
     Internal {
         /// The secret-free detail.
@@ -70,6 +76,7 @@ impl SessionError {
             Self::SessionLimit { .. } => ErrorCode::SessionLimit,
             Self::PtyUnavailable { .. } => ErrorCode::PtyUnavailable,
             Self::KillUnconfirmed { .. } => ErrorCode::KillUnconfirmed,
+            Self::PostureNarrowed { .. } => ErrorCode::SessionPostureNarrowed,
             Self::Backend { code, .. } => *code,
             Self::Internal { .. } | Self::Cancelled => ErrorCode::InternalError,
         }
@@ -97,6 +104,7 @@ impl SessionError {
                 "session_id": session_id,
                 "group_kill": group_kill,
             }),
+            Self::PostureNarrowed { session_id } => json!({ "session_id": session_id }),
             Self::Backend { details, .. } => details.clone(),
             Self::Internal { detail } => json!({ "detail": detail }),
             Self::Cancelled => Value::Null,
@@ -139,6 +147,9 @@ impl SessionError {
             Self::KillUnconfirmed { session_id, .. } => {
                 format!("process group termination was not confirmed for {session_id}")
             }
+            Self::PostureNarrowed { .. } => ErrorCode::SessionPostureNarrowed
+                .default_message()
+                .to_owned(),
             Self::Backend { message, .. } => message.clone(),
             Self::Internal { detail } => format!("internal error: {detail}"),
             Self::Cancelled => "cancelled".to_owned(),

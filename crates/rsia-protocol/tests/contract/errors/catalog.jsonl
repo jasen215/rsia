@@ -59,3 +59,4 @@
 {"code":1053,"message":"process session limit reached","data":{"class":"conflict","code":"session_limit","message":"process session limit reached","retryable":true}}
 {"code":1054,"message":"pty is unavailable","data":{"class":"sandbox","code":"pty_unavailable","message":"pty is unavailable","retryable":false}}
 {"code":1055,"message":"process group termination was not confirmed","data":{"class":"conflict","code":"kill_unconfirmed","message":"process group termination was not confirmed","retryable":true}}
+{"code":1056,"message":"process session boundary is wider than the current policy allows","data":{"class":"sandbox","code":"session_posture_narrowed","message":"process session boundary is wider than the current policy allows","retryable":false}}

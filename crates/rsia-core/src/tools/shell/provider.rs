@@ -1,6 +1,6 @@
 //! The `shell.exec` tool spec (spec 52).
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use rsia_extension::{
     CallCtx, Capability, SeamFuture, ToolCall, ToolError, ToolId, ToolProvider, ToolQuery,
@@ -210,6 +210,9 @@ impl ShellToolProvider {
             return Ok(self.config.clone());
         }
         let mut config = self.config.clone();
+        // The start snapshot of a new session is the turn-level policy, not
+        // the per-invocation mounts (spec 52.14 §3 rule 4, §6 item 3).
+        config.session_policy = Some(Arc::new(self.config.policy.clone()));
         let writable = crate::sandbox::writable::EffectiveWritableRoots::resolve(
             &roots.workspace,
             self.config.policy.sandbox_mode,
@@ -390,6 +393,7 @@ mod tests {
             primary: true,
         }];
         ShellToolProvider::new(ShellToolConfig {
+            session_policy: None,
             sessions: None,
             foreground_budget_ms: None,
             policy: CommandPolicy::new(vec![ws.to_path_buf()], vec![ws.to_path_buf()], Vec::new()),
