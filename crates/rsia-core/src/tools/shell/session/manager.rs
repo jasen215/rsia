@@ -6,6 +6,7 @@
 //! and the exit wake bump, so a waiter never polls. `Drop` terminates what is
 //! still running, so a cancelled turn cannot leak a process group.
 
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,7 +17,7 @@ use rsia_extension::tool::output::{
     Retention,
 };
 use rsia_extension::{CallCtx, CancelToken};
-use rsia_protocol::Timestamp;
+use rsia_protocol::{Timestamp, ToolCallId};
 use tokio::sync::watch;
 
 use crate::process::identity::IdentityRegistry;
@@ -30,6 +31,7 @@ use crate::tools::shell::exec::{
 };
 use crate::tools::shell::provider::SHELL_MAX_OUTPUT_BYTES;
 
+use super::ansi::{AnsiState, SessionModes, strip_ansi_bytes};
 use super::buffer::{BufferedWindow, HeadTailBuffer};
 use super::error::SessionError;
 use super::types::{
@@ -125,12 +127,46 @@ pub struct WaitOutcome {
     pub stop: WaitStop,
 }
 
+/// The session surface a key or paste write reads before approval (spec 52.5
+/// §3 rule 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteSurface {
+    /// Whether the session runs behind a pseudo-terminal.
+    pub pty: bool,
+    /// The DECCKM and bracketed paste modes recorded so far.
+    pub modes: SessionModes,
+}
+
+/// The bytes one key or paste write will send, frozen before approval (spec
+/// 52.5 §3 rule 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrozenWrite {
+    /// The session the payload was encoded for.
+    pub session_id: String,
+    /// The exact bytes to write.
+    pub bytes: Vec<u8>,
+}
+
 /// The per-turn process session registry.
 pub struct SessionManager {
     limits: SessionLimits,
     redaction: RedactionPolicy,
     identity_registry: Option<Arc<IdentityRegistry>>,
     table: Mutex<SessionTable>,
+    /// Payloads encoded before approval, keyed by the call that will write them.
+    frozen: Mutex<FrozenWrites>,
+}
+
+/// How many frozen payloads one manager keeps. A denied or timed-out approval
+/// never reaches the provider, so the oldest entry is evicted once the map is
+/// full instead of holding up to 8 KiB per refused call for the whole turn.
+const MAX_FROZEN_WRITES: usize = 16;
+
+/// The frozen payloads of one manager in insertion order.
+#[derive(Default)]
+struct FrozenWrites {
+    entries: HashMap<ToolCallId, FrozenWrite>,
+    order: VecDeque<ToolCallId>,
 }
 
 /// The session records of one manager in creation order.
@@ -154,8 +190,12 @@ struct SessionSlot {
     executor: Arc<dyn CommandExecutor>,
     /// The reader thread handles, joined before an exit projection.
     readers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Whether the process runs behind a pseudo-terminal (spec 52.1 §3 rule 12).
+    pty: bool,
+    /// The bounded ANSI state of a pty session; its modes feed key encoding
+    /// (spec 52.5 §3 rule 5) and never change for a pipe session.
+    ansi: Arc<Mutex<AnsiState>>,
     /// Held open for the session lifetime; the write action sends through it.
-    #[expect(dead_code, reason = "kept open so the process never sees stdin EOF")]
     stdin: Mutex<Option<Box<dyn Write + Send>>>,
     state: Mutex<SlotState>,
     /// Bumped on every output append, exit, and status change.
@@ -245,6 +285,7 @@ impl SessionManager {
             redaction,
             identity_registry,
             table: Mutex::new(SessionTable::default()),
+            frozen: Mutex::new(FrozenWrites::default()),
         }
     }
 
@@ -261,9 +302,10 @@ impl SessionManager {
         spawn: SessionSpawn,
         ctx: &CallCtx<'_>,
     ) -> Result<SessionHandle, SessionError> {
-        if spawn.pty {
+        let pty = spawn.pty;
+        if pty && !spawn.executor.supports_pty() {
             return Err(SessionError::PtyUnavailable {
-                reason: "pty is not available yet".to_owned(),
+                reason: "pty requires the local host backend".to_owned(),
             });
         }
         // Refused before a process starts (rule 13: a new session is not
@@ -280,11 +322,20 @@ impl SessionManager {
         let started_wall = SystemClock.now();
         let started_at_ms = u64::try_from(started_wall.as_millis()).unwrap_or(0);
         let executor = Arc::clone(&spawn.executor);
-        let mut process = spawn
-            .executor
-            .spawn_session(request, ctx.cancel.clone())
-            .await
-            .map_err(map_spawn_error)?;
+        let mut process = if pty {
+            super::pty::open_pty_child(
+                &request.plan,
+                request.git_author.as_ref(),
+                request.identity_registry.clone(),
+            )
+            .map_err(map_spawn_error)?
+        } else {
+            spawn
+                .executor
+                .spawn_session(request, ctx.cancel.clone())
+                .await
+                .map_err(map_spawn_error)?
+        };
         let pid = process.pid();
         let stdin = process.take_stdin();
         let stdout = process.take_stdout();
@@ -300,6 +351,8 @@ impl SessionManager {
             started_wall,
             executor,
             readers: Mutex::new(Vec::new()),
+            pty,
+            ansi: Arc::new(Mutex::new(AnsiState::default())),
             stdin: Mutex::new(stdin),
             state: Mutex::new(SlotState {
                 buffer: HeadTailBuffer::new(self.limits.buffer_bytes),
@@ -457,8 +510,13 @@ impl SessionManager {
                     }
                 };
                 if let Some(stop) = stop {
-                    let slice = claim_slice(&self.redaction, &mut state, max_output_bytes)?;
+                    // The window is claimed under the lock; the pipeline runs
+                    // after it is released so the reader task is never blocked
+                    // behind a large render (spec 52.1 D5).
+                    let window = claim_window(&mut state);
                     let handle = slot.handle(&state);
+                    drop(state);
+                    let slice = render_window(&self.redaction, window, max_output_bytes)?;
                     return Ok(WaitOutcome {
                         handle,
                         slice,
@@ -590,6 +648,101 @@ impl SessionManager {
         let mut table = lock(&self.table);
         table.sessions.retain(|record| record.id != slot.id);
         Ok((slot.id.clone(), group_kill))
+    }
+
+    /// Writes `text` and one optional submit byte to the session stdin (spec
+    /// 52.1 §3 rule 9). A pty session receives CR for submit, a pipe session
+    /// LF. The returned count includes the submit byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::NotFound`] for an unknown or closed id,
+    /// [`SessionError::InvalidParams`] when the session has exited, and
+    /// [`SessionError::Internal`] when stdin is closed or the write fails.
+    pub fn write(
+        &self,
+        id: &str,
+        text: &str,
+        submit: bool,
+    ) -> Result<(SessionHandle, u64), SessionError> {
+        let slot = self.slot(id)?;
+        let mut bytes = Vec::with_capacity(text.len() + usize::from(submit));
+        bytes.extend_from_slice(text.as_bytes());
+        if submit {
+            bytes.push(super::keys::submit_byte(slot.pty));
+        }
+        write_to_slot(&slot, &bytes)
+    }
+
+    /// Writes the exact bytes of a prepared payload to the session stdin
+    /// (spec 52.5 §3 rule 1) and reports how many bytes were written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::NotFound`] for an unknown or closed id,
+    /// [`SessionError::InvalidParams`] when the session has exited, and
+    /// [`SessionError::Internal`] when stdin is closed or the write fails.
+    pub fn write_payload(
+        &self,
+        id: &str,
+        bytes: &[u8],
+    ) -> Result<(SessionHandle, u64), SessionError> {
+        let slot = self.slot(id)?;
+        write_to_slot(&slot, bytes)
+    }
+
+    /// The surface a key or paste write reads before approval: whether the
+    /// session is a pty and its current mode bits (spec 52.5 §3 rules 4 and 5).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::NotFound`] for an unknown or closed id.
+    pub fn write_surface(&self, id: &str) -> Result<WriteSurface, SessionError> {
+        let slot = self.slot(id)?;
+        if !matches!(lock(&slot.state).status, SessionStatus::Running) {
+            return Err(SessionError::InvalidParams {
+                field: "session_id".to_owned(),
+                message: "session has exited".to_owned(),
+            });
+        }
+        let modes = if slot.pty {
+            lock(&slot.ansi).modes()
+        } else {
+            SessionModes::default()
+        };
+        Ok(WriteSurface {
+            pty: slot.pty,
+            modes,
+        })
+    }
+
+    /// The launch command summary of one session, for the approval card.
+    #[must_use]
+    pub fn command_summary(&self, id: &str) -> Option<String> {
+        let slot = self.slot(id).ok()?;
+        Some(slot.command_summary.clone())
+    }
+
+    /// Freezes the bytes of one key or paste write for `call_id` so the write
+    /// after approval sends exactly what was approved (spec 52.5 §3 rule 3).
+    pub fn freeze_write(&self, call_id: &ToolCallId, write: FrozenWrite) {
+        let mut frozen = lock(&self.frozen);
+        if frozen.entries.insert(*call_id, write).is_none() {
+            frozen.order.push_back(*call_id);
+        }
+        while frozen.entries.len() > MAX_FROZEN_WRITES {
+            let Some(oldest) = frozen.order.pop_front() else {
+                break;
+            };
+            frozen.entries.remove(&oldest);
+        }
+    }
+
+    /// Takes the frozen write for `call_id`, if any. Only the first taker
+    /// receives it.
+    #[must_use]
+    pub fn take_frozen_write(&self, call_id: &ToolCallId) -> Option<FrozenWrite> {
+        lock(&self.frozen).entries.remove(call_id)
     }
 
     /// The one-shot shape of an exited session (spec 52.4 §3 rule 9, D27).
@@ -833,6 +986,35 @@ async fn terminate_pid(pid: Option<u32>, grace_ms: u64) -> lifecycle::Terminatio
     }
 }
 
+/// Writes `bytes` to one slot's stdin (spec 52.1 §3 rule 9).
+fn write_to_slot(slot: &SessionSlot, bytes: &[u8]) -> Result<(SessionHandle, u64), SessionError> {
+    {
+        let state = lock(&slot.state);
+        if !matches!(state.status, SessionStatus::Running) {
+            return Err(SessionError::InvalidParams {
+                field: "session_id".to_owned(),
+                message: "session has exited".to_owned(),
+            });
+        }
+    }
+    {
+        let mut guard = lock(&slot.stdin);
+        let Some(stdin) = guard.as_mut() else {
+            return Err(SessionError::Internal {
+                detail: format!("stdin is closed for {}", slot.id),
+            });
+        };
+        if let Err(error) = stdin.write_all(bytes).and_then(|()| stdin.flush()) {
+            return Err(SessionError::Internal {
+                detail: format!("write to session stdin failed: {error}"),
+            });
+        }
+    }
+    let state = lock(&slot.state);
+    let written = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    Ok((slot.handle(&state), written))
+}
+
 /// Starts one blocking reader that appends to the session buffer and to the
 /// stream's bounded tail.
 fn spawn_reader(
@@ -846,9 +1028,18 @@ fn spawn_reader(
             match reader.read(&mut block) {
                 Ok(0) => break,
                 Ok(read) => {
+                    let plain = if slot.pty {
+                        let mut ansi = lock(&slot.ansi);
+                        strip_ansi_bytes(&block[..read], &mut ansi)
+                    } else {
+                        block[..read].to_vec()
+                    };
+                    if plain.is_empty() {
+                        continue;
+                    }
                     let mut state = lock(&slot.state);
-                    state.buffer.append(&block[..read]);
-                    state.stream_mut(kind).push(&block[..read]);
+                    state.buffer.append(&plain);
+                    state.stream_mut(kind).push(&plain);
                     state.last_output_at = Instant::now();
                     drop(state);
                     slot.bump();
@@ -860,16 +1051,12 @@ fn spawn_reader(
     })
 }
 
-/// Claims the new output for the default cursor and renders it.
-fn claim_slice(
-    redaction: &RedactionPolicy,
-    state: &mut SlotState,
-    max_output_bytes: usize,
-) -> Result<OutputSlice, SessionError> {
+/// Claims the unread window and moves the default cursor to the watermark.
+fn claim_window(state: &mut SlotState) -> BufferedWindow {
     let cursor = state.last_returned_watermark;
     let window = state.buffer.read_from(cursor);
     state.last_returned_watermark = state.buffer.total();
-    render_window(redaction, window, max_output_bytes)
+    window
 }
 
 /// Runs one output window through the output-processing pipeline (spec 46 and
@@ -975,7 +1162,7 @@ fn elapsed_ms(started: Instant) -> u64 {
 }
 
 /// The launch command truncated to 120 bytes at a character boundary.
-fn truncate_summary(command: &str) -> String {
+pub(crate) fn truncate_summary(command: &str) -> String {
     const LIMIT_BYTES: usize = 120;
     if command.len() <= LIMIT_BYTES {
         return command.to_owned();

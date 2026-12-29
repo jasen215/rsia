@@ -82,10 +82,6 @@ impl HeadTailBuffer {
 
     /// The configured capacity in bytes.
     #[must_use]
-    pub fn capacity(&self) -> usize {
-        self.capacity
-    }
-
     /// Reads the retained bytes at or after `offset`, counting dropped ones.
     ///
     /// An offset past the end yields an empty window; an offset inside a

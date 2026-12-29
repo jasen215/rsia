@@ -16,6 +16,7 @@ pub mod method_fixture;
 pub mod projection_failure;
 pub mod provider_fixture;
 pub mod sequence;
+pub mod session_harness;
 pub mod session_seed;
 pub mod turn_fixture;
 pub mod turn_flow;

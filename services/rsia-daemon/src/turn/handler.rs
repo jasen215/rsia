@@ -1558,12 +1558,11 @@ impl TurnStartHandler {
             // terminated, whether the turn finished, was cancelled, or was
             // stopped.
             if let Some(tooling) = tooling.as_ref() {
-                let reason = if cell.cause().is_some() {
-                    rsia_core::tools::shell::TerminationReason::Cancelled
-                } else {
-                    rsia_core::tools::shell::TerminationReason::Killed
-                };
-                tooling.shutdown_sessions(reason).await;
+                tooling
+                    .shutdown_sessions(rsia_core::tools::shell::TerminationReason::for_turn_end(
+                        cell.cause().is_some(),
+                    ))
+                    .await;
             }
             // The turn's spill directory is owned by the tooling guard:
             // dropping it here removes the turn's spill files before any

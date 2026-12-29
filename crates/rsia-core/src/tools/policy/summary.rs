@@ -17,6 +17,24 @@ fn is_sensitive_key(key: &str) -> bool {
         .any(|fragment| lower.contains(fragment))
 }
 
+/// Whether `value` is the `keys` array of a `shell.session` write whose every
+/// entry is a whitelisted key name. Those names are public constants the
+/// approval card must show (spec 52.5 §3 rule 8), so they are not secrets;
+/// any other value under a sensitive-looking field stays redactable.
+fn is_whitelisted_key_names(field: &str, value: &Value) -> bool {
+    if field != "keys" {
+        return false;
+    }
+    let Value::Array(items) = value else {
+        return false;
+    };
+    !items.is_empty()
+        && items.iter().all(|item| {
+            item.as_str()
+                .is_some_and(crate::tools::shell::session::key_name_is_whitelisted)
+        })
+}
+
 /// Collects every scalar string leaf under `value` into `out`.
 fn collect_string_leaves(value: &Value, out: &mut Vec<String>) {
     match value {
@@ -46,7 +64,9 @@ fn collect_sensitive_values(value: &Value, out: &mut Vec<String>) {
         Value::Object(map) => {
             for (key, nested) in map {
                 if is_sensitive_key(key) {
-                    collect_string_leaves(nested, out);
+                    if !is_whitelisted_key_names(key, nested) {
+                        collect_string_leaves(nested, out);
+                    }
                 } else {
                     collect_sensitive_values(nested, out);
                 }
@@ -202,6 +222,21 @@ mod tests {
         let args = json!({"reason": "why"});
         let summary = sanitize_summary(&with_fs_model_note("fs.read", &long_base, &args), &args);
         assert!(summary.len() <= 4096, "{}", summary.len());
+    }
+
+    #[test]
+    fn whitelisted_shell_key_names_survive_sanitizing() {
+        let args = json!({"action": "write", "keys": ["up", "ctrl-c"], "text": "x"});
+        let summary = "shell session write session=ps-1 text=x keys=up,ctrl-c paste=false";
+        assert_eq!(sanitize_summary(summary, &args), summary);
+        // One value outside the whitelist brings the scrub back for the field.
+        let args = json!({"action": "write", "keys": ["up", "hunter2"]});
+        let summary = sanitize_summary("keys=up,hunter2", &args);
+        assert!(!summary.contains("hunter2"), "{summary}");
+        // Only the exact `keys` field is exempt; another sensitive key with
+        // the same values is still scrubbed.
+        let args = json!({"token": ["up"]});
+        assert_eq!(sanitize_summary("token=up", &args), "token=[redacted]");
     }
 
     #[test]

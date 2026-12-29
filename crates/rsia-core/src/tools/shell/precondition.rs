@@ -87,6 +87,7 @@ impl ShellPreExecution {
                         &policy.writable_fingerprint(),
                     ),
                     spill: None,
+                    session_write: None,
                 });
                 let message = verdict.findings.first().map_or_else(
                     || "command blocked".to_owned(),

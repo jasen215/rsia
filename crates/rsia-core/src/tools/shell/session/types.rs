@@ -64,6 +64,18 @@ pub enum TerminationReason {
 }
 
 impl TerminationReason {
+    /// The reason a turn-end shutdown reports: a cancelled or stopped turn
+    /// reports `Cancelled`, a turn that simply finished reports `Killed`
+    /// (spec 52.1 §3 rule 4).
+    #[must_use]
+    pub const fn for_turn_end(interrupted: bool) -> Self {
+        if interrupted {
+            Self::Cancelled
+        } else {
+            Self::Killed
+        }
+    }
+
     /// The frozen spelling used in fixed status lines.
     #[must_use]
     pub const fn as_str(self) -> &'static str {

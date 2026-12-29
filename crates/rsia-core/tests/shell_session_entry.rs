@@ -59,6 +59,10 @@ impl CommandExecutor for CountingHost {
         self.spawns.fetch_add(1, Ordering::SeqCst);
         self.inner.spawn_session(request, cancel)
     }
+
+    fn supports_pty(&self) -> bool {
+        self.inner.supports_pty()
+    }
 }
 
 fn session_request(command: &str, yield_ms: Option<u64>, pty: Option<bool>) -> ShellRequest {
@@ -336,21 +340,19 @@ async fn session_mode_requires_a_manager() {
 }
 
 #[tokio::test]
-async fn pty_true_is_pty_unavailable_until_the_pty_slice() {
+async fn pty_true_spawns_a_pty_session_on_the_host_backend() {
     let manager = session_manager();
     let host = Arc::new(CountingHost::new());
     let (config, _temp) = shell_config_with(host.clone(), Some(Arc::clone(&manager)), None);
-    let result = run_shell(&config, session_request("true", None, Some(true)))
+    let result = run_shell(&config, session_request("printf ready", None, Some(true)))
         .await
-        .expect("a refusal is a result");
-    assert!(result.is_error);
-    let envelope: serde_json::Value =
-        serde_json::from_str(&result.output).expect("the envelope is JSON");
-    assert_eq!(envelope["error"]["code"], "pty_unavailable");
+        .expect("a pty session is a result");
+    assert!(!result.is_error, "pty session output: {}", result.output);
+    assert!(result.output.contains("ready"), "{}", result.output);
     assert_eq!(
         host.spawns(),
         0,
-        "an unavailable pty never falls back to a pipe session"
+        "a pty session is spawned by the pty path, not the pipe executor"
     );
 }
 

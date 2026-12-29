@@ -29,6 +29,8 @@ pub enum ShellAuditKind {
     PolicyChanged,
     /// Truncated output was spilled to a per-turn file (spec 52.3).
     OutputSpill,
+    /// Input was written to a process session stdin (spec 52.1 rule 2).
+    SessionWrite,
 }
 
 /// Why a truncated output spill did not happen.
@@ -151,6 +153,27 @@ pub struct ShellAuditEvent {
     /// The spill outcome of a truncated `shell.exec` output (spec 52.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spill: Option<SpillAudit>,
+    /// The write payload, present only on a `SessionWrite` event (spec 52.1
+    /// rule 2, spec 52.5 §3 rule 7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_write: Option<SessionWriteAudit>,
+}
+
+/// The payload a `SessionWrite` event carries (spec 52.1 rule 2, spec 52.5 §3
+/// rules 7 and 8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionWriteAudit {
+    /// The process session written to.
+    pub session: String,
+    /// The redacted, folded, capped write text; absent when no text was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The whitelisted key names sent, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
+    /// Whether the text was wrapped in bracketed paste markers.
+    #[serde(default)]
+    pub paste: bool,
 }
 
 /// The sink spec 47 implements.
@@ -193,6 +216,21 @@ pub fn fingerprint(request: &ShellRequest, cwd: &Path, ruleset: &str, writable: 
         "cwd": cwd.to_string_lossy(),
         "ruleset": ruleset,
         "writable": writable,
+    });
+    sha256_hex(crate::context::canonical_json(&material).as_bytes())
+}
+
+/// The digest recorded with a `SessionWrite` event (spec 52.1 rule 2, spec
+/// 52.5 §3 rule 7): the redacted text, key names, paste flag, and submit flag,
+/// never the raw text.
+#[must_use]
+pub fn session_write_fingerprint(write: &SessionWriteAudit, submit: bool) -> String {
+    let material = serde_json::json!({
+        "session": write.session,
+        "text": write.text.as_deref().unwrap_or(""),
+        "keys": write.keys,
+        "paste": write.paste,
+        "submit": submit,
     });
     sha256_hex(crate::context::canonical_json(&material).as_bytes())
 }

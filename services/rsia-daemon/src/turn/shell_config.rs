@@ -290,15 +290,20 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
         policy_integrity,
         spill_dir,
     };
+    let session_provider = Arc::new(ShellSessionProvider::new(Arc::clone(&sessions)).with_audit(
+        Arc::clone(&config.audit),
+        config.origin,
+        config.execution,
+    ));
     BuiltShell {
         hook: ShellPolicyHook::from_config(&config),
         precondition: ShellPreExecution::from_config(&config),
         workspace_bound: config.policy.workspace_bound.clone(),
         provider: Arc::new(ShellToolProvider::new(config)),
-        session_provider: Arc::new(ShellSessionProvider::new(Arc::clone(&sessions))),
+        session_provider,
+        session_hook: ShellSessionPolicyHook::with_sessions(Arc::clone(&sessions)),
+        session_precondition: ShellSessionPreExecution::with_sessions(Arc::clone(&sessions)),
         sessions,
-        session_hook: ShellSessionPolicyHook,
-        session_precondition: ShellSessionPreExecution,
         network_approver,
     }
 }

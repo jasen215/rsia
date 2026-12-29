@@ -243,7 +243,6 @@ mod tests {
         NoopGitFetchAudit, NoopGitPushAudit,
     };
     use rsia_core::tools::output::default_policy;
-    use rsia_core::tools::policy::error::PolicyError;
     use rsia_core::tools::policy::{Access, PolicyClock, PreExecutionPolicy};
     use rsia_core::tools::shell::{
         CommandPolicy, NoopAudit, ShellToolConfig, TokioExecutor, UnavailableRebinder,
@@ -481,7 +480,7 @@ mod tests {
         DaemonPolicyHook::new(
             FsWritePolicyHook::from_config(&fs_config),
             ShellPolicyHook::from_config(&shell_config),
-            ShellSessionPolicyHook,
+            ShellSessionPolicyHook::default(),
             SshExecPolicyHook::from_config(Arc::new(ssh_config)),
             GitPolicyHook::new(git_tool),
             rsia_core::tools::git::GitFetchPolicyHook::new(fetch_config, git_fetch),
@@ -750,11 +749,14 @@ mod tests {
         let write = session_call(
             serde_json::json!({"action": "write", "session_id": "ps-1", "text": "y\n"}),
         );
+        // The verdict is rememberable so an identical write hits the approval
+        // cache (spec 52.1 rule 2, spec 52.5 §3 rule 8); no rule suggestion is
+        // offered.
         assert!(
             matches!(
                 hook.approval_need(&write, &ctx),
                 ApprovalNeed::Required {
-                    rememberable: false,
+                    rememberable: true,
                     ..
                 }
             ),
@@ -811,7 +813,7 @@ mod tests {
         });
         let precondition = crate::turn::tooling_hooks::DaemonPreExecution {
             shell: rsia_core::tools::shell::ShellPreExecution::from_config(&shell_config),
-            shell_session: rsia_core::tools::shell::session::ShellSessionPreExecution,
+            shell_session: rsia_core::tools::shell::session::ShellSessionPreExecution::default(),
             ssh: rsia_core::tools::ssh::SshExecPreExecution::from_config(Arc::clone(&ssh_config)),
             git_fetch: rsia_core::tools::git::GitFetchPreExecution::from_config(fetch_config),
         };
@@ -820,12 +822,8 @@ mod tests {
         let error = precondition
             .check(&malformed, &spec, &ctx)
             .expect_err("an invalid shell.session call is refused");
-        assert_eq!(
-            error,
-            PolicyError::InvalidParams {
-                field: "session_id".into()
-            }
-        );
+        assert_eq!(error.code(), rsia_protocol::ErrorCode::InvalidParams);
+        assert_eq!(error.details()["field"], "session_id");
         let valid = session_call(serde_json::json!({ "action": "list" }));
         assert!(precondition.check(&valid, &spec, &ctx).is_ok());
         // Other tools are untouched by the shell.session route.

@@ -270,11 +270,11 @@ async fn pty_true_keeps_its_own_ten_second_window_and_pty_false_takes_the_budget
         },
     )
     .await
-    .expect("a refusal is a result");
-    assert!(pty.is_error);
-    let envelope: serde_json::Value =
-        serde_json::from_str(&pty.output).expect("the refusal is JSON");
-    assert_eq!(envelope["error"]["code"], "pty_unavailable");
+    .expect("a pty session is a result");
+    assert!(!pty.is_error, "pty session output: {}", pty.output);
+    manager
+        .shutdown_all(rsia_core::tools::shell::session::TerminationReason::Killed)
+        .await;
 
     let off = {
         let (config, _temp) = shell_config_with(host(), Some(Arc::clone(&manager)), None);
