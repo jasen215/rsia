@@ -9,6 +9,7 @@
 
 pub mod support;
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,6 +35,7 @@ use rsia_protocol::{
     ApprovalDecidedPayload, ApprovalDecision, ApprovalPolicy, ApprovalRequestedPayload, PromptRole,
     RootMode, Timestamp, ToolCallId,
 };
+use rustix::process::Pid;
 use serde_json::{Value, json};
 use support::turn_fixture::{TurnFixture, default_input, empty_deployment};
 
@@ -112,6 +114,11 @@ struct Harness {
 }
 
 impl Harness {
+    /// The turn's working directory inside the kept temp root.
+    fn workspace(&self) -> PathBuf {
+        self._workspace.path().join("workspace")
+    }
+
     fn new(deployment: DeploymentConfig) -> Self {
         let workspace_temp = tempfile::tempdir().expect("temp workspace");
         let workspace = workspace_temp.path().join("workspace");
@@ -332,28 +339,48 @@ fn running_id(text: &str) -> String {
         .expect("a running status line")
 }
 
-/// Whether a host process whose argument list is exactly `argv` is alive.
-///
-/// Each test picks a unique `sleep` argument, so a concurrent test's process
-/// can never satisfy the probe.
-fn process_alive(argv: &str) -> bool {
-    let output = std::process::Command::new("ps")
-        .args(["-eo", "args="])
-        .output()
-        .expect("ps runs");
-    let text = String::from_utf8_lossy(&output.stdout);
-    text.lines().any(|line| line.trim() == argv)
+/// Builds a command that records the session process id in `<name>.pid` under
+/// the harness workspace and replaces the shell with `sleep <secs>`, so the
+/// recorded id stays the session's own process.
+fn sleeper(name: &str, secs: u32) -> String {
+    format!("echo $$ > {name}.pid; exec sleep {secs}")
 }
 
-/// Waits until `probe` is false, up to `timeout`.
-async fn wait_until_gone(argv: &str, timeout: Duration) {
+/// Whether the process recorded for `name` in the harness workspace is alive.
+///
+/// `kill(pid, 0)` checks existence without signalling. `ps` is not usable
+/// here: the macOS network-denial wrapper refuses to execute `/bin/ps`.
+fn process_alive(workspace: &Path, name: &str) -> bool {
+    let text = std::fs::read_to_string(workspace.join(format!("{name}.pid"))).unwrap_or_default();
+    let Some(pid) = text.trim().parse::<i32>().ok().and_then(Pid::from_raw) else {
+        return false;
+    };
+    match rustix::process::test_kill_process(pid) {
+        Ok(()) => true,
+        Err(error) => error == rustix::io::Errno::PERM,
+    }
+}
+
+/// Waits until the process recorded for `name` is gone, up to `timeout`.
+async fn wait_until_gone(workspace: &Path, name: &str, timeout: Duration) {
     let deadline = std::time::Instant::now() + timeout;
-    while process_alive(argv) {
+    while process_alive(workspace, name) {
         assert!(
             std::time::Instant::now() < deadline,
-            "{argv} is still alive"
+            "{name} is still alive"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Waits until the process recorded for `name` is running, up to `timeout`.
+///
+/// A `yield_ms: 0` handoff returns before the shell has written its pid file.
+async fn wait_until_alive(workspace: &Path, name: &str, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    while !process_alive(workspace, name) {
+        assert!(std::time::Instant::now() < deadline, "{name} never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -423,7 +450,7 @@ async fn turn_end_kills_the_turn_sessions() {
         &tooling,
         ctx,
         "shell_exec",
-        json!({"command": "sleep 247", "yield_ms": 0}),
+        json!({"command": sleeper("turn-end", 247), "yield_ms": 0}),
     )
     .await;
     assert!(!handoff.is_error, "{}", handoff.output);
@@ -433,10 +460,10 @@ async fn turn_end_kills_the_turn_sessions() {
         "{}",
         list.output
     );
-    assert!(process_alive("sleep 247"), "the session process runs");
+    wait_until_alive(&harness.workspace(), "turn-end", Duration::from_secs(5)).await;
 
     tooling.shutdown_sessions(TerminationReason::Killed).await;
-    wait_until_gone("sleep 247", Duration::from_secs(5)).await;
+    wait_until_gone(&harness.workspace(), "turn-end", Duration::from_secs(5)).await;
     let list = call_tool(&tooling, ctx, "shell_session", json!({"action": "list"})).await;
     assert!(
         list.output.contains("Sessions: 0/8 active"),
@@ -455,17 +482,17 @@ async fn turn_cancel_and_estop_kill_the_turn_sessions() {
         &tooling,
         ctx,
         "shell_exec",
-        json!({"command": "sleep 249", "yield_ms": 0}),
+        json!({"command": sleeper("turn-cancel", 249), "yield_ms": 0}),
     )
     .await;
     assert!(!handoff.is_error, "{}", handoff.output);
-    assert!(process_alive("sleep 249"), "the session process runs");
+    wait_until_alive(&harness.workspace(), "turn-cancel", Duration::from_secs(5)).await;
 
     // Cancel and estop both call the same turn-end shutdown with `Cancelled`.
     tooling
         .shutdown_sessions(TerminationReason::Cancelled)
         .await;
-    wait_until_gone("sleep 249", Duration::from_secs(5)).await;
+    wait_until_gone(&harness.workspace(), "turn-cancel", Duration::from_secs(5)).await;
     let list = call_tool(&tooling, ctx, "shell_session", json!({"action": "list"})).await;
     assert!(
         list.output.contains("Sessions: 0/8 active"),
@@ -481,24 +508,24 @@ async fn session_limit_refuses_the_third_session_with_closeable_ids() {
     let ctx = harness.fixture.build.context.as_ref();
 
     let mut ids = Vec::new();
-    for (command, marker) in [("sleep 251", "sleep 251"), ("sleep 253", "sleep 253")] {
+    for (name, secs) in [("limit-one", 251), ("limit-two", 253)] {
         let handoff = call_tool(
             &tooling,
             ctx,
             "shell_exec",
-            json!({"command": command, "yield_ms": 0}),
+            json!({"command": sleeper(name, secs), "yield_ms": 0}),
         )
         .await;
         assert!(!handoff.is_error, "{}", handoff.output);
         ids.push(running_id(&handoff.output));
-        assert!(process_alive(marker), "the session process runs");
+        wait_until_alive(&harness.workspace(), name, Duration::from_secs(5)).await;
     }
 
     let third = call_tool(
         &tooling,
         ctx,
         "shell_exec",
-        json!({"command": "sleep 255", "yield_ms": 0}),
+        json!({"command": sleeper("limit-three", 255), "yield_ms": 0}),
     )
     .await;
     assert!(third.is_error, "{}", third.output);
@@ -520,11 +547,11 @@ async fn session_limit_refuses_the_third_session_with_closeable_ids() {
         "{}",
         list.output
     );
-    assert!(!process_alive("sleep 255"));
+    assert!(!process_alive(&harness.workspace(), "limit-three"));
 
     tooling.shutdown_sessions(TerminationReason::Killed).await;
-    wait_until_gone("sleep 251", Duration::from_secs(5)).await;
-    wait_until_gone("sleep 253", Duration::from_secs(5)).await;
+    wait_until_gone(&harness.workspace(), "limit-one", Duration::from_secs(5)).await;
+    wait_until_gone(&harness.workspace(), "limit-two", Duration::from_secs(5)).await;
 }
 
 #[tokio::test]
@@ -537,7 +564,7 @@ async fn explicit_timeout_kills_and_missing_timeout_does_not() {
         &tooling,
         ctx,
         "shell_exec",
-        json!({"command": "sleep 257", "yield_ms": 5_000, "timeout_ms": 200}),
+        json!({"command": sleeper("timeout", 257), "yield_ms": 5_000, "timeout_ms": 200}),
     )
     .await;
     assert!(timed_out.is_error, "{}", timed_out.output);
@@ -553,7 +580,10 @@ async fn explicit_timeout_kills_and_missing_timeout_does_not() {
         "{}",
         timed_out.output
     );
-    assert!(!process_alive("sleep 257"), "the group is gone");
+    assert!(
+        !process_alive(&harness.workspace(), "timeout"),
+        "the group is gone"
+    );
 
     // Without an explicit timeout_ms the session has no hard deadline: the
     // 5 s window collects the natural exit.
@@ -623,10 +653,16 @@ async fn an_invalid_action_combination_writes_no_audit_and_changes_nothing() {
         &tooling,
         ctx,
         "shell_exec",
-        json!({"command": "sleep 259", "yield_ms": 0}),
+        json!({"command": sleeper("invalid-action", 259), "yield_ms": 0}),
     )
     .await;
     assert!(!handoff.is_error, "{}", handoff.output);
+    wait_until_alive(
+        &harness.workspace(),
+        "invalid-action",
+        Duration::from_secs(5),
+    )
+    .await;
 
     let log_before = std::fs::read_to_string(harness.fixture.log.path()).expect("the log reads");
     let audits_before = log_before
@@ -659,7 +695,12 @@ async fn an_invalid_action_combination_writes_no_audit_and_changes_nothing() {
     );
 
     tooling.shutdown_sessions(TerminationReason::Killed).await;
-    wait_until_gone("sleep 259", Duration::from_secs(5)).await;
+    wait_until_gone(
+        &harness.workspace(),
+        "invalid-action",
+        Duration::from_secs(5),
+    )
+    .await;
 }
 
 #[tokio::test]
