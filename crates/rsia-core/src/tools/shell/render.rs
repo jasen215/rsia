@@ -12,18 +12,20 @@ pub const EXIT_CODE_PREFIX: &str = "Exit code: ";
 /// The fixed prefix of the proxy denial host list line (spec 46.2 §4).
 pub const DENIED_HOSTS_PREFIX: &str = "Denied hosts: ";
 
-/// Renders the model-visible text of one executed call (spec 46.2 §4).
+/// Renders the model-visible text of one executed call (spec 46.2 §4,
+/// spec 52.11 §3 rule 5).
 ///
 /// The text is the processed output, then the `(no output)` placeholder when
-/// the command produced nothing, then the fixed status lines in one order:
-/// denied block, timeout, non-zero exit, spill (52.3 slot), session (52.1
-/// slot). The 52.11 guidance slot sits between the output and the status
-/// lines. Structured fields never appear; callers do not parse this string.
+/// the command produced nothing, then the 52.11 guidance when supplied, then
+/// the fixed status lines in one order: denied block, timeout, non-zero exit,
+/// spill (52.3 slot), session (52.1 slot). Structured fields never appear;
+/// callers do not parse this string.
 #[must_use]
-pub fn render_model_visible(outcome: &ShellOutcome) -> String {
-    // 52.11 appends its misuse guidance here, between the output and the
-    // status lines (spec 46.2 §4).
+pub fn render_model_visible(outcome: &ShellOutcome, guidance: Option<&'static str>) -> String {
     let mut blocks: Vec<String> = Vec::new();
+    if let Some(guidance) = guidance {
+        blocks.push(guidance.to_owned());
+    }
     if let Some(denial) = &outcome.denial {
         blocks.push(denial.clone());
     }

@@ -425,7 +425,13 @@ pub fn execute_shell<'a>(
             risk,
         );
         let is_error = outcome.exit_code != 0 || outcome.timed_out;
-        let output = render::render_model_visible(&outcome);
+        // 52.1 background handles and handed-off sessions must pass `None`
+        // here; only one-shot Agent calls receive the misuse guidance.
+        let guidance = (config.origin == ShellOrigin::Agent
+            && !capture.denied
+            && super::misuse::detects_in_place_file_edit(&args))
+        .then_some(super::misuse::IN_PLACE_EDIT_GUIDANCE);
+        let output = render::render_model_visible(&outcome, guidance);
         Ok(ToolResult::new(call_id, output, is_error).with_output_meta(processed.meta))
     })
 }
@@ -563,7 +569,7 @@ mod tests {
             &SandboxCapabilities::files_only_proxy(),
             risk(),
         );
-        let rendered = super::super::render::render_model_visible(&outcome);
+        let rendered = super::super::render::render_model_visible(&outcome, None);
         assert!(rendered.contains(SANDBOX_DENIAL_NOTICE), "{rendered}");
         assert!(rendered.contains("Exit code: 1"), "{rendered}");
         for token in ["host", "process", "ruleset-token", "rule-token", "42"] {
