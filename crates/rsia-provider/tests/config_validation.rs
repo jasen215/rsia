@@ -22,6 +22,7 @@ fn spec(model: &str) -> ModelSpec {
 
 fn deployment_with_one_model() -> DeploymentConfig {
     DeploymentConfig {
+        shell: None,
         schema: DEPLOYMENT_SCHEMA.into(),
         context_budget: None,
         model: Some(ModelDefault {
@@ -242,6 +243,7 @@ fn secret_ref_prefixes_are_checked_but_keychain_is_accepted() {
 #[test]
 fn the_deployment_default_must_reference_a_configured_model() {
     let mut deployment = DeploymentConfig {
+        shell: None,
         schema: DEPLOYMENT_SCHEMA.into(),
         context_budget: None,
         model: Some(ModelDefault {

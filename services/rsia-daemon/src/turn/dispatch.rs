@@ -14,6 +14,7 @@ use rsia_core::tools::fs::FsToolProvider;
 use rsia_core::tools::git::{GIT_FETCH_ID, GIT_PUSH_ID, GitFetchTool, GitPushTool};
 use rsia_core::tools::goal::{GOAL_CREATE_ID, GOAL_READ_ID, GOAL_UPDATE_ID, GoalToolFacts};
 use rsia_core::tools::policy::ToolDispatch;
+use rsia_core::tools::shell::session::{SHELL_SESSION_ID, ShellSessionProvider};
 use rsia_core::tools::shell::{SHELL_EXEC_ID, ShellToolProvider};
 use rsia_core::tools::ssh::{SSH_EXEC_ID, SshExecToolProvider};
 use rsia_core::tools::task::{TASK_COMPLETE_ID, TASK_DELEGATE_ID};
@@ -50,6 +51,7 @@ struct MetaDescribeArgs {
 pub(crate) struct BuiltinDispatch {
     pub(crate) fs: Arc<FsToolProvider>,
     pub(crate) shell: Arc<ShellToolProvider>,
+    pub(crate) sessions: Arc<ShellSessionProvider>,
     pub(crate) ssh: Arc<SshExecToolProvider>,
     pub(crate) git_push: Arc<GitPushTool>,
     pub(crate) git_fetch: Arc<GitFetchTool>,
@@ -74,6 +76,7 @@ impl BuiltinDispatch {
     pub(crate) fn new(
         fs: Arc<FsToolProvider>,
         shell: Arc<ShellToolProvider>,
+        sessions: Arc<ShellSessionProvider>,
         ssh: Arc<SshExecToolProvider>,
         git_push: Arc<GitPushTool>,
         git_fetch: Arc<GitFetchTool>,
@@ -114,6 +117,7 @@ impl BuiltinDispatch {
         Self {
             fs,
             shell,
+            sessions,
             ssh,
             git_push,
             git_fetch,
@@ -217,6 +221,7 @@ impl ToolDispatch for BuiltinDispatch {
             }
             match id {
                 SHELL_EXEC_ID => self.shell.invoke_with_roots(call, ctx, roots).await,
+                SHELL_SESSION_ID => self.sessions.run(call, ctx).await,
                 SSH_EXEC_ID => self.ssh.invoke(call, ctx).await,
                 GIT_PUSH_ID => self.git_push.execute(call, ctx, roots).await,
                 GIT_FETCH_ID => self.git_fetch.execute(call, ctx, roots).await,

@@ -137,15 +137,10 @@ pub async fn run_with_options(
     cancel: CancelToken,
 ) -> Result<ProcessCapture, ProcessError> {
     let started = Instant::now();
-    command.kill_on_drop(true);
-    #[cfg(unix)]
-    {
-        install_child_hardening(command, options.parent_death_signal);
-    }
-
-    let mut child = command.spawn().map_err(|error| ProcessError::Spawn {
-        detail: error.to_string(),
-    })?;
+    let mut child =
+        spawn_child(command, options.parent_death_signal).map_err(|error| ProcessError::Spawn {
+            detail: error.to_string(),
+        })?;
     let pid = child.id();
     let group_registered = pid.is_some_and(lifecycle::group_ready);
     let registry = options.identity_registry.clone();
@@ -247,27 +242,99 @@ pub async fn run_with_options(
     }
 }
 
+/// Applies the mechanics this module owns and starts a running child.
+///
+/// # Errors
+///
+/// Returns the OS error when the child cannot start.
+pub(crate) fn spawn_child(
+    command: &mut Command,
+    parent_death_signal: bool,
+) -> std::io::Result<Child> {
+    command.kill_on_drop(true);
+    #[cfg(unix)]
+    install_child_hardening(command, parent_death_signal);
+    command.spawn()
+}
+
+/// Applies the same mechanics to a [`std::process::Command`] and starts the
+/// child (spec 52.1 §3 rule 5).
+///
+/// A started process lives past the call that created it, so its owner reaps it
+/// through `SandboxProcess` instead of a deadline task; the process group, the
+/// parent-death signal, and the close-on-exec sweep stay identical.
+///
+/// # Errors
+///
+/// Returns the OS error when the child cannot start.
+pub(crate) fn spawn_std_command(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    #[cfg(unix)]
+    install_std_child_hardening(command);
+    command.spawn()
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)] // pre_exec is the only place to set async-signal-safe child state.
+fn install_std_child_hardening(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: the closure only calls [`child_setup`], which makes
+    // async-signal-safe syscalls.
+    unsafe {
+        command.pre_exec(child_hardening(None));
+    }
+}
+
 #[cfg(unix)]
 #[allow(unsafe_code)] // pre_exec is the only place to set async-signal-safe child state.
 fn install_child_hardening(command: &mut Command, parent_death_signal: bool) {
+    // SAFETY: the closure only calls [`child_setup`], which makes
+    // async-signal-safe syscalls.
+    unsafe {
+        command.pre_exec(child_hardening(Some(parent_death_signal)));
+    }
+}
+
+/// The child-state closure both spawn paths register: the process group, the
+/// parent-death signal, and the close-on-exec sweep.
+///
+/// `parent_death_signal` is `None` for a process that outlives its call, so the
+/// signal is always installed; a one-shot run decides it per call.
+#[cfg(unix)]
+#[allow(unsafe_code)] // the returned closure is only ever called between fork and exec.
+fn child_hardening(
+    parent_death_signal: Option<bool>,
+) -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
     let max_fd = lifecycle::open_max();
+    move || {
+        // SAFETY: `pre_exec` runs between fork and exec, as `child_setup` requires.
+        unsafe { child_setup(max_fd, parent_death_signal) }
+    }
+}
+
+/// Sets the child's process group, parent-death signal, and close-on-exec flag.
+///
+/// # Safety
+///
+/// Runs between `fork` and `exec`, so it must stay async-signal-safe: it only
+/// calls `setpgid`, `prctl`, `close_range`, and `fcntl`, and performs no
+/// allocation and takes no lock.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+unsafe fn child_setup(max_fd: i32, parent_death_signal: Option<bool>) -> std::io::Result<()> {
+    // SAFETY: setpgid only changes the calling child's process group.
+    if unsafe { libc::setpgid(0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(target_os = "linux")]
+    if parent_death_signal.unwrap_or(true) {
+        // SAFETY: the child calls prctl before exec; see the caller's contract.
+        unsafe { lifecycle::install_parent_death_signal() };
+    }
     #[cfg(not(target_os = "linux"))]
     let _ = parent_death_signal;
-    // SAFETY: the closure only calls async-signal-safe syscalls: setpgid,
-    // prctl, close_range, and fcntl. It performs no allocation and no locks.
-    unsafe {
-        command.pre_exec(move || {
-            // SAFETY: setpgid only changes the calling child's process group.
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            #[cfg(target_os = "linux")]
-            if parent_death_signal {
-                lifecycle::install_parent_death_signal();
-            }
-            lifecycle::mark_fds_close_on_exec(max_fd)
-        });
-    }
+    lifecycle::mark_fds_close_on_exec(max_fd)
 }
 
 fn remove_identity(registry: Option<&Arc<IdentityRegistry>>, identity: Option<&ProcessIdentity>) {
@@ -340,7 +407,7 @@ fn join_capture(
     }
 }
 
-fn status_code(status: std::process::ExitStatus) -> i32 {
+pub(crate) fn status_code(status: std::process::ExitStatus) -> i32 {
     if let Some(code) = status.code() {
         return code;
     }

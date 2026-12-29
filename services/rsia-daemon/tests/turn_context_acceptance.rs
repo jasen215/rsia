@@ -434,7 +434,7 @@ fn the_frozen_preset_binding_and_tool_set_are_stored() {
     let context = &started.build.context;
 
     // AC-9 (frozen side): the deployment default preset is pinned, and the v1
-    // tool set is the fifteen parent builtins in `(source rank, ToolId)` order.
+    // tool set is the sixteen parent builtins in `(source rank, ToolId)` order.
     assert_eq!(context.preset_id(), builtin_preset_id());
     assert!(context.preset_generation() > 0);
     assert_eq!(context.prompt_mode(), PromptMode::Composed);
@@ -461,6 +461,7 @@ fn the_frozen_preset_binding_and_tool_set_are_stored() {
             "git.push",
             "memory.write",
             "shell.exec",
+            "shell.session",
             "skill.manage",
             "ssh.exec",
             "task.delegate",

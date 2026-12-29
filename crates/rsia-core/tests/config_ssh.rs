@@ -68,6 +68,7 @@ fn a_missing_identity_file_is_reported_at_runtime_not_at_load() {
 fn a_profile_change_advances_the_publication_digest() {
     let root = tempfile::tempdir().unwrap();
     let first = DeploymentConfig {
+                    shell: None,
         schema: DEPLOYMENT_SCHEMA.into(),
         model: None,
         context_budget: None,

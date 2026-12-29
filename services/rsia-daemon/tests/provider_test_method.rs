@@ -39,6 +39,7 @@ fn spec() -> ModelSpec {
 
 fn deployment() -> DeploymentConfig {
     DeploymentConfig {
+        shell: None,
         schema: "rsia.deployment/v1".into(),
         context_budget: None,
         model: None,

@@ -58,7 +58,7 @@ pub use registration::{
 pub use sandbox::{
     ApprovedPath, ClientEnv, GitAuthor, MAX_GIT_AUTHOR_VALUE_BYTES, ProtectedEntry, ProtectedKind,
     ProtectedWritePlan, ProxyEndpoint, Sandbox, SandboxCaptureTotals, SandboxEnforcement,
-    SandboxOrigin, SandboxOutput, SandboxRequest, git_author_value_is_valid,
+    SandboxOrigin, SandboxOutput, SandboxProcess, SandboxRequest, git_author_value_is_valid,
 };
 pub use secret::SecretValue;
 pub use snapshot::{

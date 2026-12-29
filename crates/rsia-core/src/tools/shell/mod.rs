@@ -6,6 +6,7 @@ pub(crate) mod args;
 pub mod audit;
 pub mod capture;
 mod cargo_args;
+mod command;
 pub mod containment;
 pub mod env;
 pub mod env_scan;
@@ -27,6 +28,7 @@ pub mod provider;
 pub mod render;
 pub mod rules;
 pub mod safe_set;
+pub mod session;
 pub mod shell_path;
 pub mod spill;
 pub mod ssh_deny;
@@ -82,11 +84,15 @@ pub use rules::{
     classify_redirect, hardline_script, path_args, payload_flag_risk, pipeline_findings,
 };
 pub use safe_set::{BoundedScope, SafeScope, exempts, exempts_bounded};
+pub use session::{
+    BufferedWindow, HeadTailBuffer, OutputSlice, ProcessSessionId, SessionHandle, SessionOutcome,
+    SessionStatus, SessionSummary, TerminationReason, WaitStop, new_session_id,
+};
 pub use shell_path::{default_shell, is_supported_shell, shell_args};
 pub use spill::{SPILL_STATUS_PREFIX, SPILL_STATUS_SUFFIX, status_line};
 pub use tool::{
     ESCALATE_GUIDANCE, RiskSummary, SANDBOX_DENIAL_NOTICE, ShellOutcome, ShellToolConfig,
-    execute_shell,
+    execute_shell, session_window,
 };
 pub use types::{
     Access, CommandPolicy, DEFAULT_MAX_COMMAND_BYTES, DEFAULT_TIMEOUT_MS, EnvModel,

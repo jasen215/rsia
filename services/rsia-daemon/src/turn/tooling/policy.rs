@@ -13,6 +13,7 @@ use rsia_core::tools::policy::{
     ApprovalContext, ApprovalNeed, ApprovalRequestMeta, ApprovalRoute, HookFacts, PathCheck,
     ToolPolicy, ToolPolicyHook,
 };
+use rsia_core::tools::shell::session::{SHELL_SESSION_ID, ShellSessionPolicyHook};
 use rsia_core::tools::shell::{SHELL_EXEC_ID, ShellPolicyHook};
 use rsia_core::tools::ssh::{SSH_EXEC_ID, SshExecPolicyHook};
 use rsia_core::tools::task::{TASK_COMPLETE_ID, TASK_DELEGATE_ID};
@@ -28,6 +29,7 @@ use super::git::GitPolicyHook;
 pub(crate) struct DaemonPolicyHook {
     fs: FsWritePolicyHook,
     shell: ShellPolicyHook,
+    shell_session: ShellSessionPolicyHook,
     ssh: SshExecPolicyHook,
     git: GitPolicyHook,
     git_fetch: GitFetchPolicyHook,
@@ -38,6 +40,7 @@ impl DaemonPolicyHook {
     pub(crate) fn new(
         fs: FsWritePolicyHook,
         shell: ShellPolicyHook,
+        shell_session: ShellSessionPolicyHook,
         ssh: SshExecPolicyHook,
         git: GitPolicyHook,
         git_fetch: GitFetchPolicyHook,
@@ -45,6 +48,7 @@ impl DaemonPolicyHook {
         Self {
             fs,
             shell,
+            shell_session,
             ssh,
             git,
             git_fetch,
@@ -64,6 +68,7 @@ impl ToolPolicyHook for DaemonPolicyHook {
             // same security decision.
             FS_WRITE_ID | FS_EDIT_ID => self.approval_context(call, ctx).need,
             SHELL_EXEC_ID => self.shell.approval_need(call, ctx),
+            SHELL_SESSION_ID => self.shell_session.approval_need(call, ctx),
             SSH_EXEC_ID => self.ssh.approval_need(call, ctx),
             GIT_PUSH_ID => self.git.approval_need(),
             GIT_FETCH_ID => self.git_fetch.approval_need(call, ctx),
@@ -95,6 +100,7 @@ impl ToolPolicyHook for DaemonPolicyHook {
             FS_WRITE_ID => self.fs.approval_context(call, ctx),
             FS_EDIT_ID => ApprovalContext::not_required(),
             SHELL_EXEC_ID => self.shell.approval_context(call, ctx),
+            SHELL_SESSION_ID => self.shell_session.approval_context(call, ctx),
             SSH_EXEC_ID => self.ssh.approval_context(call, ctx),
             // Without roots the commit cannot be frozen, so this entry never
             // writes the slot; the gate reads the frozen decision through
@@ -135,6 +141,7 @@ impl ToolPolicyHook for DaemonPolicyHook {
     ) -> HookFacts {
         match call.tool_id.as_str() {
             SHELL_EXEC_ID => self.shell.hook_facts(call, ctx, roots),
+            SHELL_SESSION_ID => self.shell_session.hook_facts(call, ctx, roots),
             SSH_EXEC_ID => self.ssh.hook_facts(call, ctx, roots),
             // The default branch calls the roots-free `approval_context`,
             // which cannot freeze the commit. A push must freeze here.
@@ -233,7 +240,8 @@ mod tests {
         NoopGitFetchAudit, NoopGitPushAudit,
     };
     use rsia_core::tools::output::default_policy;
-    use rsia_core::tools::policy::{Access, PolicyClock};
+    use rsia_core::tools::policy::error::PolicyError;
+    use rsia_core::tools::policy::{Access, PolicyClock, PreExecutionPolicy};
     use rsia_core::tools::shell::{
         CommandPolicy, NoopAudit, ShellToolConfig, TokioExecutor, UnavailableRebinder,
     };
@@ -421,6 +429,7 @@ mod tests {
             external_read_audit: Arc::new(rsia_core::tools::fs::NoopExternalReadSink),
         };
         let shell_config = ShellToolConfig {
+            sessions: None,
             policy: CommandPolicy::new(Vec::new(), Vec::new(), Vec::new()),
             cwd: world.root.clone(),
             executor: Arc::new(TokioExecutor::new()),
@@ -468,6 +477,7 @@ mod tests {
         DaemonPolicyHook::new(
             FsWritePolicyHook::from_config(&fs_config),
             ShellPolicyHook::from_config(&shell_config),
+            ShellSessionPolicyHook,
             SshExecPolicyHook::from_config(Arc::new(ssh_config)),
             GitPolicyHook::new(git_tool),
             rsia_core::tools::git::GitFetchPolicyHook::new(fetch_config, git_fetch),
@@ -717,6 +727,107 @@ mod tests {
                 access: Access::Read,
                 escalated: false,
             }]
+        );
+    }
+
+    #[test]
+    fn daemon_policy_and_precondition_route_shell_session() {
+        let world = World::new();
+        let hook = daemon_hook(&world);
+        let ctx = turn_context();
+        let roots = effective_roots(&world);
+        let session_call = |args: serde_json::Value| {
+            ToolCall::new(
+                ToolCallId::new(),
+                ToolId::new("shell.session").expect("a static tool id"),
+                args,
+            )
+        };
+        let write = session_call(
+            serde_json::json!({"action": "write", "session_id": "ps-1", "text": "y\n"}),
+        );
+        assert!(
+            matches!(
+                hook.approval_need(&write, &ctx),
+                ApprovalNeed::Required {
+                    rememberable: false,
+                    ..
+                }
+            ),
+            "{:?}",
+            hook.approval_need(&write, &ctx)
+        );
+        assert!(hook.hook_facts(&write, &ctx, &roots).paths.is_empty());
+        for action in ["read", "wait", "kill", "close", "list"] {
+            let call = session_call(serde_json::json!({ "action": action }));
+            assert_eq!(
+                hook.approval_need(&call, &ctx),
+                ApprovalNeed::NotRequired,
+                "{action}"
+            );
+        }
+
+        // The precondition refuses a malformed call before approval, naming
+        // the field the provider would name.
+        let shell_config = ShellToolConfig {
+            sessions: None,
+            policy: CommandPolicy::new(Vec::new(), Vec::new(), Vec::new()),
+            cwd: world.root.clone(),
+            executor: Arc::new(TokioExecutor::new()),
+            audit: Arc::new(NoopAudit),
+            redaction: default_policy(SourceKind::Terminal, RedactionMode::Sentinel),
+            roots: Vec::new(),
+            rebind: Arc::new(UnavailableRebinder),
+            git_author: None,
+            client_env: None,
+            origin: rsia_core::tools::shell::ShellOrigin::Agent,
+            execution: rsia_core::tools::shell::ExecutionBackend::Process,
+            policy_integrity: None,
+            spill_dir: None,
+        };
+        let ssh_config = Arc::new(SshExecToolConfig {
+            profiles: Arc::new(Default::default()),
+            ssh: None,
+            platform_supported: false,
+            write_roots: Vec::new(),
+            session_id: world.session,
+            audit: Arc::new(NoopSshAudit),
+            redaction: default_policy(SourceKind::Terminal, RedactionMode::Sentinel),
+        });
+        let fetch_config = Arc::new(rsia_core::tools::git::GitFetchToolConfig {
+            remotes: Arc::new(BTreeMap::new()),
+            cwd: world.root.clone(),
+            git: None,
+            ssh: None,
+            platform_supported: false,
+            write_roots: Vec::new(),
+            session_id: world.session,
+            audit: Arc::new(rsia_core::tools::git::NoopGitFetchAudit),
+        });
+        let precondition = crate::turn::tooling_hooks::DaemonPreExecution {
+            shell: rsia_core::tools::shell::ShellPreExecution::from_config(&shell_config),
+            shell_session: rsia_core::tools::shell::session::ShellSessionPreExecution,
+            ssh: rsia_core::tools::ssh::SshExecPreExecution::from_config(Arc::clone(&ssh_config)),
+            git_fetch: rsia_core::tools::git::GitFetchPreExecution::from_config(fetch_config),
+        };
+        let spec = rsia_core::tools::shell::session::shell_session_spec();
+        let malformed = session_call(serde_json::json!({ "action": "list", "session_id": "ps-1" }));
+        let error = precondition
+            .check(&malformed, &spec, &ctx)
+            .expect_err("an invalid shell.session call is refused");
+        assert_eq!(
+            error,
+            PolicyError::InvalidParams {
+                field: "session_id".into()
+            }
+        );
+        let valid = session_call(serde_json::json!({ "action": "list" }));
+        assert!(precondition.check(&valid, &spec, &ctx).is_ok());
+        // Other tools are untouched by the shell.session route.
+        assert!(
+            precondition
+                .check(&call("fs.read", "src/main.rs"), &spec, &ctx)
+                .is_ok()
         );
     }
 }

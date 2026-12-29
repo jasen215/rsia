@@ -90,6 +90,18 @@ impl CommandExecutor for CountingExecutor {
             })
         })
     }
+
+    fn spawn_session(
+        &self,
+        _request: ExecRequest,
+        _cancel: CancelToken,
+    ) -> SeamFuture<'_, Result<Box<dyn rsia_extension::SandboxProcess>, ShellError>> {
+        Box::pin(async {
+            Err(ShellError::Internal {
+                detail: "test executor cannot spawn sessions".to_owned(),
+            })
+        })
+    }
 }
 
 fn workspace(temp: &tempfile::TempDir) -> WorkspaceRoot {
@@ -119,6 +131,7 @@ fn config(
     policy.origin = ShellOrigin::Agent;
     policy.sandbox_mode = SandboxMode::WorkspaceWrite;
     ShellToolConfig {
+        sessions: None,
         policy,
         cwd: root.path.clone(),
         executor,
@@ -307,6 +320,8 @@ fn an_escalation_is_refused_on_host() {
     policy.capabilities = SandboxCapabilities::host();
     policy.execution = ExecutionBackend::Host;
     let request = ShellRequest {
+        yield_ms: None,
+        pty: None,
         argv: Some(vec!["python3".into(), "-c".into(), "print(1)".into()]),
         command: None,
         cwd: None,
@@ -433,6 +448,8 @@ fn a_safe_posix_shell_payload_executes_on_host_without_approval() {
         .expect("the in-workspace file is writable");
 
     let argv_request = ShellRequest {
+        yield_ms: None,
+        pty: None,
         argv: Some(vec!["sh".into(), "-c".into(), "wc notes.txt".into()]),
         command: None,
         cwd: Some(root.path.to_string_lossy().into_owned()),
@@ -448,6 +465,8 @@ fn a_safe_posix_shell_payload_executes_on_host_without_approval() {
     );
 
     let command_request = ShellRequest {
+        yield_ms: None,
+        pty: None,
         argv: None,
         command: Some("sh -lc 'cat notes.txt'".into()),
         cwd: Some(root.path.to_string_lossy().into_owned()),
@@ -609,6 +628,8 @@ fn d01_a_host_operator_command_runs_through_bash() {
         Arc::clone(&audit) as Arc<dyn ShellAuditSink>,
     );
     let request = ShellRequest {
+        yield_ms: None,
+        pty: None,
         argv: None,
         command: Some("echo a | tr a b".into()),
         cwd: Some(root.path.to_string_lossy().into_owned()),

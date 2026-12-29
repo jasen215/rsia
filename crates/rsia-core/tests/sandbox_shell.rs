@@ -1,4 +1,5 @@
 #![allow(dead_code, unused_imports)]
+mod support;
 use rsia_core::sandbox::backend::HandleProtected;
 use rsia_core::sandbox::writable::EffectiveWritableRoots;
 use rsia_core::sandbox::{
@@ -1532,4 +1533,76 @@ impl Sandbox for CapturingRequestSandbox {
     fn enforcement(&self) -> SandboxEnforcement {
         SandboxEnforcement::Full
     }
+}
+
+#[tokio::test]
+async fn sandbox_handle_spawn_runs_under_the_launcher() {
+    support::sandbox::require_launcher();
+    let fixture = support::sandbox::fixture(support::sandbox::platform());
+    let session = support::sandbox::session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let sandbox = session.sandbox.as_ref().expect("a selected backend");
+    let limits = Limits::new(10_000, 4096);
+    let cancel = CancelToken::new();
+    let ctx = CallCtx::new(None, None, &limits, &cancel);
+    let request = SandboxRequest::new(
+        vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "printf ok; printf marker > marker.txt".to_owned(),
+        ],
+        fixture.workspace.display().to_string(),
+    );
+    let mut process = sandbox
+        .spawn(request, &ctx)
+        .await
+        .expect("the sandbox starts a process");
+    let mut stdout = process.take_stdout().expect("a stdout stream");
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut stdout, &mut out).expect("readable stdout");
+    assert_eq!(out, b"ok");
+    assert_eq!(process.wait().expect("wait observes the exit"), 0);
+    let marker = std::fs::read_to_string(fixture.workspace.join("marker.txt"))
+        .expect("the workspace is writable under the launcher");
+    assert_eq!(marker, "marker");
+}
+
+#[tokio::test]
+async fn sandbox_spawn_drops_the_exec_dir_when_the_process_is_gone() {
+    support::sandbox::require_launcher();
+    let fixture = support::sandbox::fixture(support::sandbox::platform());
+    let session = support::sandbox::session(&fixture, SandboxMode::WorkspaceWrite).await;
+    let sandbox = session.sandbox.as_ref().expect("a selected backend");
+    let limits = Limits::new(10_000, 4096);
+    let cancel = CancelToken::new();
+    let call_id = ToolCallId::new();
+    let ctx = CallCtx::new(None, Some(call_id), &limits, &cancel);
+    let request = SandboxRequest::new(
+        vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "printf ok".to_owned(),
+        ],
+        fixture.workspace.display().to_string(),
+    );
+    let mut process = sandbox
+        .spawn(request, &ctx)
+        .await
+        .expect("the sandbox starts a process");
+    let exec_dir = fixture
+        .data
+        .join("tmp")
+        .join("exec")
+        .join(call_id.to_string());
+    assert!(
+        exec_dir.exists(),
+        "the private exec dir exists while the process runs: {}",
+        exec_dir.display()
+    );
+    let _ = process.wait();
+    drop(process);
+    assert!(
+        !exec_dir.exists(),
+        "the private exec dir must be removed when the process object drops: {}",
+        exec_dir.display()
+    );
 }

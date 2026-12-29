@@ -106,7 +106,19 @@ fn the_continuation_codes_are_appended_in_order() {
         ErrorClass::Provider
     );
     assert!(ErrorCode::ProviderQuotaExceeded.retryable());
-    assert_eq!(ErrorCode::ALL.len(), 58);
+    assert_eq!(ErrorCode::SessionLimit.number(), 1053);
+    assert_eq!(ErrorCode::SessionLimit.as_str(), "session_limit");
+    assert_eq!(ErrorCode::SessionLimit.class(), ErrorClass::Conflict);
+    assert!(ErrorCode::SessionLimit.retryable());
+    assert_eq!(ErrorCode::PtyUnavailable.number(), 1054);
+    assert_eq!(ErrorCode::PtyUnavailable.as_str(), "pty_unavailable");
+    assert_eq!(ErrorCode::PtyUnavailable.class(), ErrorClass::Sandbox);
+    assert!(!ErrorCode::PtyUnavailable.retryable());
+    assert_eq!(ErrorCode::KillUnconfirmed.number(), 1055);
+    assert_eq!(ErrorCode::KillUnconfirmed.as_str(), "kill_unconfirmed");
+    assert_eq!(ErrorCode::KillUnconfirmed.class(), ErrorClass::Conflict);
+    assert!(ErrorCode::KillUnconfirmed.retryable());
+    assert_eq!(ErrorCode::ALL.len(), 61);
 }
 
 #[test]
@@ -143,6 +155,8 @@ fn ac3_retryable_codes_are_an_exact_list() {
             "provider_output_cap",
             "provider_context_overflow",
             "provider_quota_exceeded",
+            "session_limit",
+            "kill_unconfirmed",
         ]
     );
 }
@@ -177,10 +191,11 @@ fn appended_codes_keep_the_catalog_tail_in_order() {
     // `provider_output_incomplete` and `provider_empty_completion` at 50 and
     // 51, and p32.3 appended the four stream-failure codes at indices 52..55.
     // p170 appended `provider_context_overflow` at index 56 (code 1051), and
-    // p171 appended `provider_quota_exceeded` at index 57 (code 1052), for 58
-    // in total. The indices are checked here so the frozen table cannot drift
-    // silently.
-    assert_eq!(ErrorCode::ALL.len(), 58);
+    // p171 appended `provider_quota_exceeded` at index 57 (code 1052), and
+    // 52.1 appended `session_limit`, `pty_unavailable`, and `kill_unconfirmed`
+    // at indices 58..60 (codes 1053 to 1055), for 61 in total. The indices are
+    // checked here so the frozen table cannot drift silently.
+    assert_eq!(ErrorCode::ALL.len(), 61);
     let expected = [
         (
             ErrorCode::ContextBudgetTooSmall,
@@ -231,4 +246,7 @@ fn appended_codes_keep_the_catalog_tail_in_order() {
     assert_eq!(ErrorCode::ALL[55], ErrorCode::ProviderOutputCap);
     assert_eq!(ErrorCode::ALL[56], ErrorCode::ProviderContextOverflow);
     assert_eq!(ErrorCode::ALL[57], ErrorCode::ProviderQuotaExceeded);
+    assert_eq!(ErrorCode::ALL[58], ErrorCode::SessionLimit);
+    assert_eq!(ErrorCode::ALL[59], ErrorCode::PtyUnavailable);
+    assert_eq!(ErrorCode::ALL[60], ErrorCode::KillUnconfirmed);
 }

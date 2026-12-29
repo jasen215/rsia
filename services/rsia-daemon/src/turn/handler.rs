@@ -1525,10 +1525,6 @@ impl TurnStartHandler {
                 };
                 run_turn(input, &ports).await
             };
-            // The turn's spill directory is owned by the tooling guard:
-            // dropping it here removes the turn's spill files before any
-            // follow-up decision starts another turn.
-            drop(tooling);
             match &outcome {
                 Ok(_) => {}
                 Err(rsia_runtime::TurnError::Precondition(reason)) => runtime.log.line_scrubbed(
@@ -1557,6 +1553,22 @@ impl TurnStartHandler {
                     &format!("turn.abort turn={turn_id} cause={cause:?}"),
                 );
             }
+            // The turn is the hard boundary for process sessions (spec 52.1
+            // §3 rules 4 and 13): every session this turn started is
+            // terminated, whether the turn finished, was cancelled, or was
+            // stopped.
+            if let Some(tooling) = tooling.as_ref() {
+                let reason = if cell.cause().is_some() {
+                    rsia_core::tools::shell::TerminationReason::Cancelled
+                } else {
+                    rsia_core::tools::shell::TerminationReason::Killed
+                };
+                tooling.shutdown_sessions(reason).await;
+            }
+            // The turn's spill directory is owned by the tooling guard:
+            // dropping it here removes the turn's spill files before any
+            // follow-up decision starts another turn.
+            drop(tooling);
             // Every child of this turn must finish and archive before the
             // parent reveals the delegation root to another session.
             runtime.subagent().wait_idle(session).await;

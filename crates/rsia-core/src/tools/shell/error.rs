@@ -135,7 +135,7 @@ impl ShellError {
     }
 
     /// The human-readable message.
-    fn message(&self) -> String {
+    pub(crate) fn message(&self) -> String {
         match self {
             Self::InvalidParams { field, message } => {
                 format!("invalid params `{field}`: {message}")

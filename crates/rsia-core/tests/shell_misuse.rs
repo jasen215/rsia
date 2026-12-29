@@ -26,6 +26,7 @@ fn config(
 ) -> (ShellToolConfig, tempfile::TempDir) {
     let fixture = fixture();
     let config = ShellToolConfig {
+        sessions: None,
         policy: fixture.policy.clone(),
         cwd: fixture.rw.clone(),
         executor,
@@ -292,6 +293,7 @@ fn a_pre_execution_refusal_carries_no_guidance() {
     let fixture = fixture();
     let executor = Arc::new(RecordingExecutor::new(b"", b""));
     let config = ShellToolConfig {
+        sessions: None,
         policy: fixture.policy.clone(),
         cwd: fixture.rw.clone(),
         executor: executor.clone(),

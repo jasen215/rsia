@@ -9,6 +9,7 @@ use rsia_extension::{
 pub fn builtin_tool_specs() -> Vec<ToolSpec> {
     let mut specs = crate::tools::fs::fs_tool_specs();
     specs.push(crate::tools::shell::shell_exec_spec());
+    specs.push(crate::tools::shell::session::shell_session_spec());
     specs.push(crate::tools::ssh::ssh_exec_spec());
     specs.push(crate::context::skill_manage_spec());
     specs.push(crate::memory::memory_write_spec());
@@ -57,7 +58,7 @@ mod tests {
     use super::builtin_tool_specs;
 
     #[test]
-    fn the_static_tool_catalog_is_exactly_twenty_one_builtins() {
+    fn the_static_tool_catalog_is_exactly_twenty_two_builtins() {
         let specs = builtin_tool_specs();
         let ids: Vec<&str> = specs.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
@@ -68,6 +69,7 @@ mod tests {
                 "fs.write",
                 "fs.edit",
                 "shell.exec",
+                "shell.session",
                 "ssh.exec",
                 "skill.manage",
                 "memory.write",

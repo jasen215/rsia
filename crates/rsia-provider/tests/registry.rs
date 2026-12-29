@@ -38,6 +38,7 @@ fn config(id: &str) -> ProviderConfig {
 
 fn deployment(providers: Vec<ProviderConfig>) -> DeploymentConfig {
     DeploymentConfig {
+        shell: None,
         schema: "rsia.deployment/v1".into(),
         context_budget: None,
         model: None,

@@ -433,6 +433,20 @@ fn a_tool_allow_rule_may_not_name_git_push() {
 }
 
 #[test]
+fn a_tool_allow_rule_may_not_name_shell_session() {
+    let error =
+        validate_tool("shell.session").expect_err("shell.session must be approved on every call");
+    assert!(
+        matches!(&error, RuleValidationError::Forbidden { field, .. } if field == "tool_id"),
+        "{error:?}"
+    );
+    assert!(
+        suggest_tool(&ToolId::new("shell.session").expect("a non-empty tool id")).is_none(),
+        "no blanket allow suggestion may be offered for shell.session"
+    );
+}
+
+#[test]
 fn a_tool_allow_rule_may_not_name_git_fetch() {
     let error = validate_tool("git.fetch").expect_err("git.fetch must stay sensitive");
     assert!(

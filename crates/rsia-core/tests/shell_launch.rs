@@ -11,6 +11,8 @@ use support::shell::fixture;
 
 fn command_request(command: &str) -> ShellRequest {
     ShellRequest {
+        yield_ms: None,
+        pty: None,
         argv: None,
         command: Some(command.to_owned()),
         cwd: None,
@@ -21,6 +23,8 @@ fn command_request(command: &str) -> ShellRequest {
 
 fn argv_request(argv: &[&str]) -> ShellRequest {
     ShellRequest {
+        yield_ms: None,
+        pty: None,
         argv: Some(argv.iter().map(|arg| (*arg).to_owned()).collect()),
         command: None,
         cwd: None,

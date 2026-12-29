@@ -134,6 +134,7 @@ pub(crate) async fn session_shell_config(
         ),
     );
     let config = ShellToolConfig {
+        sessions: None,
         policy: command_policy(
             &generation.roots,
             mode,

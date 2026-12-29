@@ -46,6 +46,7 @@ use support::shell::{RecordingAudit, RecordingExecutor, fixture, redaction};
 fn config() -> (ShellToolConfig, tempfile::TempDir) {
     let fixture = fixture();
     let config = ShellToolConfig {
+        sessions: None,
         policy: fixture.policy,
         cwd: fixture.rw,
         executor: Arc::new(RecordingExecutor::new(b"", b"")),
@@ -76,6 +77,7 @@ fn deny_is_returned_before_approval() {
     let audit = Arc::new(RecordingAudit::default());
     let fixture = fixture();
     let config = ShellToolConfig {
+        sessions: None,
         policy: fixture.policy,
         cwd: fixture.rw,
         executor: Arc::new(RecordingExecutor::new(b"", b"")),
@@ -298,6 +300,8 @@ fn low_is_approved_only_under_write_approval_all() {
 fn the_approval_summary_carries_level_ruleset_and_rule_ids() {
     let (config, _temp) = config();
     let request = ShellRequest {
+        yield_ms: None,
+        pty: None,
         argv: Some(vec!["rm".into(), "-rf".into(), "build".into()]),
         command: None,
         cwd: None,
@@ -373,6 +377,7 @@ fn run_gate_with_policy(
 ) -> (ToolGateOutcome, usize) {
     let fixture = fixture();
     let config = ShellToolConfig {
+        sessions: None,
         policy: fixture.policy,
         cwd: fixture.rw,
         executor: Arc::new(RecordingExecutor::new(b"", b"")),
@@ -462,6 +467,7 @@ fn run_gate_with_rule_layer(
 ) -> (ToolGateOutcome, usize) {
     let fixture = fixture();
     let config = ShellToolConfig {
+        sessions: None,
         policy: fixture.policy,
         cwd: fixture.rw,
         executor: Arc::new(RecordingExecutor::new(b"", b"")),
@@ -603,6 +609,8 @@ fn a_workspace_read_has_no_outside_finding() {
     let fixture = fixture();
     let plan = rsia_core::tools::shell::evaluate(
         &ShellRequest {
+            yield_ms: None,
+            pty: None,
             argv: Some(vec!["ls".into(), "src".into()]),
             command: None,
             cwd: None,
@@ -626,6 +634,8 @@ fn a_workspace_read_has_no_outside_finding() {
 fn a_deny_still_never_prompts() {
     let (config, _temp) = config();
     let request = ShellRequest {
+        yield_ms: None,
+        pty: None,
         argv: None,
         command: Some("echo x > /dev/sda".into()),
         cwd: None,
@@ -745,6 +755,7 @@ fn run_gate_with_rule(
         policy.capabilities = SandboxCapabilities::host();
     }
     let config = ShellToolConfig {
+        sessions: None,
         policy,
         cwd: fixture.rw.clone(),
         executor: Arc::new(RecordingExecutor::new(b"", b"")),
@@ -1000,6 +1011,7 @@ fn run_escalation_gate(
         RunnerMode::Host => true,
     };
     let mut config = ShellToolConfig {
+        sessions: None,
         policy: fixture.policy,
         cwd: workspace.clone(),
         executor: Arc::new(RecordingExecutor::new(b"", b"")),
@@ -1337,6 +1349,8 @@ fn posix_shell_external_read_requires_one_shot_path_approval() {
     apply_backend(&mut host_policy, RunnerMode::Host);
     let plan = rsia_core::tools::shell::evaluate(
         &ShellRequest {
+            yield_ms: None,
+            pty: None,
             argv: Some(vec![
                 "sh".into(),
                 "-c".into(),
@@ -1490,6 +1504,8 @@ fn a_bounded_call_records_the_posture_audit_fields() {
         &config,
         ToolCallId::new(),
         ShellRequest {
+            yield_ms: None,
+            pty: None,
             argv: Some(vec!["rm".into(), "-rf".into(), "build".into()]),
             command: None,
             cwd: None,
@@ -1527,6 +1543,8 @@ fn a_bounded_call_records_the_posture_audit_fields() {
         &config,
         ToolCallId::new(),
         ShellRequest {
+            yield_ms: None,
+            pty: None,
             argv: Some(vec!["python3".into(), "-c".into(), "print(1)".into()]),
             command: None,
             cwd: None,
@@ -1581,6 +1599,8 @@ fn the_audit_roots_fingerprint_matches_the_policy_snapshot() {
         &config,
         ToolCallId::new(),
         ShellRequest {
+            yield_ms: None,
+            pty: None,
             argv: Some(vec!["ls".into()]),
             command: None,
             cwd: None,
@@ -1636,6 +1656,8 @@ fn the_audit_roots_fingerprint_matches_the_policy_snapshot() {
         &config,
         ToolCallId::new(),
         ShellRequest {
+            yield_ms: None,
+            pty: None,
             argv: Some(vec!["ls".into()]),
             command: None,
             cwd: None,
@@ -1679,6 +1701,8 @@ fn a_host_call_never_reports_the_bounded_isolation() {
         &config,
         ToolCallId::new(),
         ShellRequest {
+            yield_ms: None,
+            pty: None,
             argv: Some(vec!["ls".into()]),
             command: None,
             cwd: None,
@@ -1740,6 +1764,7 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
 
     let executor = Arc::new(RecordingExecutor::new(b"", b""));
     let mut config = ShellToolConfig {
+        sessions: None,
         policy: fixture.policy.clone(),
         cwd: fixture.rw.clone(),
         executor: Arc::clone(&executor) as Arc<dyn rsia_core::tools::shell::CommandExecutor>,
@@ -1766,6 +1791,8 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
         &config,
         call_id,
         ShellRequest {
+            yield_ms: None,
+            pty: None,
             argv: Some(vec!["rm".into(), ".git/HEAD".into()]),
             command: None,
             cwd: None,
@@ -1805,6 +1832,8 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
         &no_posture,
         ToolCallId::new(),
         ShellRequest {
+            yield_ms: None,
+            pty: None,
             argv: Some(vec!["rm".into(), ".git/HEAD".into()]),
             command: None,
             cwd: None,
@@ -1831,6 +1860,8 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
         &host_cfg,
         ToolCallId::new(),
         ShellRequest {
+            yield_ms: None,
+            pty: None,
             argv: Some(vec!["rm".into(), ".git/HEAD".into()]),
             command: None,
             cwd: None,
@@ -1885,6 +1916,7 @@ async fn a_freeze_failure_refuses_before_execution() {
     let executor = Arc::new(RecordingExecutor::new(b"", b""));
     let audit = Arc::new(RecordingAudit::default());
     let mut config = ShellToolConfig {
+        sessions: None,
         policy: fixture.policy.clone(),
         cwd: fixture.rw.clone(),
         executor: Arc::clone(&executor) as Arc<dyn rsia_core::tools::shell::CommandExecutor>,
@@ -1910,6 +1942,8 @@ async fn a_freeze_failure_refuses_before_execution() {
         &config,
         ToolCallId::new(),
         ShellRequest {
+            yield_ms: None,
+            pty: None,
             argv: Some(vec!["ls".into()]),
             command: None,
             cwd: None,

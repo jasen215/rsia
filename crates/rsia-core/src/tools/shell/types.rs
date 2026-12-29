@@ -210,6 +210,14 @@ pub struct ShellRequest {
     pub cwd: Option<String>,
     /// Deadline in milliseconds, tightened by the call deadline.
     pub timeout_ms: Option<u64>,
+    /// Wait window in milliseconds before a running command is handed off as
+    /// a process session (spec 52.1 §3 rule 6). `0` hands off immediately.
+    #[serde(default)]
+    pub yield_ms: Option<u64>,
+    /// Whether the process session runs behind a pseudo-terminal
+    /// (spec 52.1 §3 rule 12).
+    #[serde(default)]
+    pub pty: Option<bool>,
     /// A declared wider root this retry asks the approver to mount.
     pub escalate: Option<ShellEscalation>,
 }

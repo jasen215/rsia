@@ -9,6 +9,7 @@ use rsia_core::tools::shell::{
 
 fn outcome(output: &str, exit_code: i32) -> ShellOutcome {
     ShellOutcome {
+        session: None,
         exit_code,
         timed_out: false,
         duration_ms: 0,

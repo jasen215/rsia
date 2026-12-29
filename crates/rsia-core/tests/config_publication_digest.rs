@@ -31,6 +31,7 @@ fn agent(name: &str) -> AgentConfig {
 
 fn deployment() -> DeploymentConfig {
     DeploymentConfig {
+        shell: None,
         schema: DEPLOYMENT_SCHEMA.into(),
         model: None,
         context_budget: None,
@@ -61,6 +62,7 @@ fn digest_is_prefixed_and_stable_for_the_same_snapshot() {
     agents.insert(id(), agent("Scout"));
     let snapshot = PublicationSnapshot {
         deployment: DeploymentConfig {
+            shell: None,
             agents,
             ..deployment()
         },
@@ -99,6 +101,7 @@ fn overridden_paths_do_not_change_the_digest() {
 fn a_semantic_agent_value_changes_the_digest() {
     let first = PublicationSnapshot {
         deployment: DeploymentConfig {
+            shell: None,
             agents: [(id(), agent("Scout"))].into(),
             ..deployment()
         },
@@ -108,6 +111,7 @@ fn a_semantic_agent_value_changes_the_digest() {
     .unwrap();
     let second = PublicationSnapshot {
         deployment: DeploymentConfig {
+            shell: None,
             agents: [(id(), agent("Renamed"))].into(),
             ..deployment()
         },
@@ -123,6 +127,7 @@ fn a_default_agent_changes_the_digest() {
     let agents = BTreeMap::from([(id(), agent("Scout"))]);
     let first = PublicationSnapshot {
         deployment: DeploymentConfig {
+            shell: None,
             agents: agents.clone(),
             ..deployment()
         },
@@ -132,6 +137,7 @@ fn a_default_agent_changes_the_digest() {
     .unwrap();
     let second = PublicationSnapshot {
         deployment: DeploymentConfig {
+            shell: None,
             agent: Some(AgentDefaults {
                 default_agent: Some(id()),
             }),
@@ -155,6 +161,7 @@ fn an_empty_agent_table_hashes_like_absence() {
     .unwrap();
     let empty = PublicationSnapshot {
         deployment: DeploymentConfig {
+            shell: None,
             agent: Some(AgentDefaults::default()),
             ..deployment()
         },
@@ -171,6 +178,7 @@ fn the_tool_round_limit_changes_the_digest() {
     limited.max_tool_rounds = Some(3);
     let first = PublicationSnapshot {
         deployment: DeploymentConfig {
+            shell: None,
             agents: [(id(), agent("Scout"))].into(),
             ..deployment()
         },
@@ -180,6 +188,7 @@ fn the_tool_round_limit_changes_the_digest() {
     .unwrap();
     let second = PublicationSnapshot {
         deployment: DeploymentConfig {
+            shell: None,
             agents: [(id(), limited)].into(),
             ..deployment()
         },
@@ -205,6 +214,7 @@ fn byte_digest_is_the_raw_file_hash() {
 fn a_non_finite_jitter_ratio_is_config_invalid() {
     for jitter_ratio in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let deployment = DeploymentConfig {
+            shell: None,
             providers: vec![ProviderConfig {
                 provider_id: "provider".into(),
                 kind: "openai_compatible".into(),
@@ -249,6 +259,7 @@ fn cold_paths_name_only_changed_sandbox_fields() {
 #[test]
 fn the_digest_accepts_a_deployment_with_an_agent() {
     let source = DeploymentConfig {
+        shell: None,
         schema: "rsia.deployment/v1".to_owned(),
         model: Some(rsia_core::config::ModelDefault {
             default_provider: "provider".to_owned(),
@@ -298,6 +309,7 @@ fn a_tui_keybinding_change_changes_the_digest() {
     let with_bindings = |text: &str| {
         PublicationSnapshot {
             deployment: DeploymentConfig {
+                shell: None,
                 tui: Some(TuiConfig {
                     keybindings: TuiKeybindings(
                         [("view.clear".to_owned(), vec![text.to_owned()])].into(),
@@ -360,6 +372,7 @@ command = ["/bin/sh"]
     .expect("mcp config");
     let snapshot = |mcp| PublicationSnapshot {
         deployment: DeploymentConfig {
+            shell: None,
             mcp,
             ..deployment()
         },
@@ -394,6 +407,7 @@ fn a_telegram_only_channel_configuration_advances_the_digest() {
     .unwrap();
     let present = PublicationSnapshot {
         deployment: DeploymentConfig {
+            shell: None,
             channels: Some(channels),
             ..deployment()
         },

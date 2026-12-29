@@ -86,6 +86,7 @@ fn load_deployment_rejects_a_url_that_disagrees_with_the_profile() {
 #[test]
 fn a_remote_change_advances_the_publication_digest() {
     let deployment = |url: &str| DeploymentConfig {
+        shell: None,
         schema: DEPLOYMENT_SCHEMA.into(),
         model: None,
         context_budget: None,

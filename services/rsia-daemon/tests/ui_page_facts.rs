@@ -328,6 +328,7 @@ fn an_update_after_the_rewind_applies_to_the_new_branch() {
 fn snapshot(model: Option<ModelDefault>, providers: Vec<ProviderConfig>) -> PublicationSnapshot {
     PublicationSnapshot {
         deployment: DeploymentConfig {
+            shell: None,
             schema: "rsia.deployment/v1".into(),
             model,
             context_budget: None,

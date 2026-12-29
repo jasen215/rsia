@@ -952,6 +952,7 @@ fn safe_defaults_snapshot() -> PublicationSnapshot {
 /// `SafeDefaults` deployment (spec 28 rule 7).
 fn safe_defaults() -> DeploymentConfig {
     DeploymentConfig {
+        shell: None,
         schema: DEPLOYMENT_SCHEMA.to_owned(),
         model: None,
         context_budget: None,

@@ -26,7 +26,10 @@ use rsia_core::tools::policy::{
     DEFAULT_APPROVAL_TIMEOUT_MS, GateDeps, PathDenySet, PreApproval, RootsGuard, ToolGate,
     ToolGateOutcome, ToolInvocation, ToolPolicy, WorkspaceRoots,
 };
-use rsia_core::tools::shell::{ExecutionBackend, PolicyPathSet, WorkspaceBoundExecution};
+use rsia_core::tools::shell::session::SessionManager;
+use rsia_core::tools::shell::{
+    ExecutionBackend, PolicyPathSet, TerminationReason, WorkspaceBoundExecution,
+};
 use rsia_core::tools::task::TASK_DELEGATE_ID;
 use rsia_core::tools::{
     BuiltinToolProvider, META_DESCRIBE_ID, META_DESCRIBE_NAME, META_SEARCH_ID, META_SEARCH_NAME,
@@ -268,6 +271,8 @@ pub struct TurnTooling {
     budget_limits: rsia_protocol::Budget,
     session_budget: Option<(rsia_protocol::Budget, Arc<dyn SessionMeter>)>,
     dispatch: Arc<BuiltinDispatch>,
+    /// The turn's process session manager (spec 52.1 §3 rule 13).
+    sessions: Arc<SessionManager>,
     observer: Arc<DaemonPolicyObserver>,
     log: Arc<DaemonLog>,
     /// Notified when a tool call is denied because no approver is routed.
@@ -295,6 +300,13 @@ impl TurnTooling {
     #[must_use]
     pub fn gate(&self) -> &ToolGate {
         &self.gate
+    }
+
+    /// Terminates every process session this turn started (spec 52.1 §3
+    /// rule 4). Called once when the turn ends, whether it finished, was
+    /// cancelled, or was stopped.
+    pub async fn shutdown_sessions(&self, reason: TerminationReason) {
+        self.sessions.shutdown_all(reason).await;
     }
 
     /// The workspace-bounded execution posture this turn was built with, if any.
@@ -784,12 +796,14 @@ pub async fn build_turn_tooling(
     let hook = Arc::new(DaemonPolicyHook::new(
         fs.hook,
         shell.hook,
+        shell.session_hook,
         ssh.hook,
         git.hook,
         git_fetch.hook,
     ));
     let preconditions = Arc::new(DaemonPreExecution {
         shell: shell.precondition,
+        shell_session: shell.session_precondition,
         ssh: ssh.precondition,
         git_fetch: git_fetch.pre,
     });
@@ -797,6 +811,7 @@ pub async fn build_turn_tooling(
     let dispatch = Arc::new(BuiltinDispatch::new(
         Arc::clone(&fs.provider),
         Arc::clone(&shell.provider),
+        Arc::clone(&shell.session_provider),
         ssh.provider,
         Arc::clone(&git.tool),
         Arc::clone(&git_fetch.tool),
@@ -848,6 +863,7 @@ pub async fn build_turn_tooling(
         budget_limits: context.budget_limits(),
         session_budget: None,
         dispatch,
+        sessions: Arc::clone(&shell.sessions),
         observer,
         log: Arc::clone(deps.log),
         approval_denied: deps.approval_denied,

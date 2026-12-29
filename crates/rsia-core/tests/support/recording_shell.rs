@@ -93,6 +93,18 @@ impl CommandExecutor for RecordingExecutor {
             })
         })
     }
+
+    fn spawn_session(
+        &self,
+        _request: ExecRequest,
+        _cancel: CancelToken,
+    ) -> SeamFuture<'_, Result<Box<dyn rsia_extension::SandboxProcess>, ShellError>> {
+        Box::pin(async {
+            Err(ShellError::Internal {
+                detail: "test executor cannot spawn sessions".to_owned(),
+            })
+        })
+    }
 }
 
 fn captured(bytes: &[u8], total: u64, truncated: bool) -> CapturedStream {

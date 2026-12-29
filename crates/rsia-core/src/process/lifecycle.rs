@@ -57,6 +57,16 @@ impl TerminationReport {
         }
     }
 
+    /// A report for a process whose group could not be observed.
+    #[must_use]
+    pub const fn unobserved() -> Self {
+        Self {
+            group_kill: GroupKill::Unobserved,
+            signal_delivered: false,
+            confirmed_exit: false,
+        }
+    }
+
     /// A report for a child whose group was never registered.
     #[must_use]
     pub const fn degraded() -> Self {

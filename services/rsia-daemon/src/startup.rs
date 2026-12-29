@@ -1118,6 +1118,8 @@ async fn probe_host(cwd: &std::path::Path) -> String {
     policy.origin = ShellOrigin::Agent;
     policy.env_model = EnvModel::Inherit;
     let request = ShellRequest {
+        yield_ms: None,
+        pty: None,
         argv: Some(vec![
             "/bin/sh".to_owned(),
             "-c".to_owned(),
@@ -1181,6 +1183,7 @@ mod tests {
     #[test]
     fn a_missing_or_empty_context_table_defaults_the_total() {
         let mut deployment = rsia_core::config::DeploymentConfig {
+            shell: None,
             schema: String::new(),
             model: None,
             context_budget: None,

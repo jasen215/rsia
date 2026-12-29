@@ -56,3 +56,6 @@
 {"code":1050,"message":"provider output exceeded the stream ceiling","data":{"class":"provider","code":"provider_output_cap","message":"provider output exceeded the stream ceiling","retryable":true}}
 {"code":1051,"message":"provider context overflow","data":{"class":"provider","code":"provider_context_overflow","message":"provider context overflow","retryable":true}}
 {"code":1052,"message":"provider quota exceeded","data":{"class":"provider","code":"provider_quota_exceeded","message":"provider quota exceeded","retryable":true}}
+{"code":1053,"message":"process session limit reached","data":{"class":"conflict","code":"session_limit","message":"process session limit reached","retryable":true}}
+{"code":1054,"message":"pty is unavailable","data":{"class":"sandbox","code":"pty_unavailable","message":"pty is unavailable","retryable":false}}
+{"code":1055,"message":"process group termination was not confirmed","data":{"class":"conflict","code":"kill_unconfirmed","message":"process group termination was not confirmed","retryable":true}}

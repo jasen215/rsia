@@ -7,14 +7,13 @@
 use std::process::Stdio;
 use std::sync::Arc;
 
-use rsia_extension::{CancelToken, SeamFuture};
-use tokio::process::Command;
+use rsia_extension::{CancelToken, SandboxProcess, SeamFuture};
 
 use super::error::ShellError;
 use super::exec::{
     CommandCapture, CommandExecutor, ExecRequest, SIGTERM_GRACE_MS, map_process_error,
 };
-use super::types::{ExecutionBackend, Launch};
+use super::types::ExecutionBackend;
 use crate::process::exec::ProcessRunOptions;
 use crate::process::identity::IdentityRegistry;
 
@@ -44,6 +43,19 @@ impl CommandExecutor for HostExecutor {
     ) -> SeamFuture<'_, Result<CommandCapture, ShellError>> {
         Box::pin(async move { self.run(request, cancel).await })
     }
+
+    fn spawn_session(
+        &self,
+        request: ExecRequest,
+        _cancel: CancelToken,
+    ) -> SeamFuture<'_, Result<Box<dyn SandboxProcess>, ShellError>> {
+        let registry = request
+            .identity_registry
+            .or_else(|| self.identity_registry.clone());
+        Box::pin(async move {
+            super::session::spawn::spawn_host(&request.plan, request.git_author.as_ref(), registry)
+        })
+    }
 }
 
 impl HostExecutor {
@@ -62,34 +74,7 @@ impl HostExecutor {
             call_id: _,
             protected_write: _,
         } = request;
-        let mut command = match &plan.launch {
-            Launch::Argv(argv) if argv.is_empty() => {
-                return Err(ShellError::Spawn {
-                    detail: "argv is empty".to_owned(),
-                });
-            }
-            Launch::Argv(argv) => {
-                let mut command = Command::new(&argv[0]);
-                command.args(&argv[1..]);
-                command
-            }
-            Launch::Shell {
-                shell,
-                command: line,
-            } => {
-                if !super::shell_path::is_supported_shell(shell) {
-                    return Err(ShellError::Internal {
-                        detail: format!(
-                            "the host executor does not accept {} as a shell",
-                            shell.display()
-                        ),
-                    });
-                }
-                let mut command = Command::new(shell);
-                command.args(super::shell_path::shell_args(shell, line));
-                command
-            }
-        };
+        let mut command = tokio::process::Command::from(super::command::launch_command(&plan)?);
         command
             .current_dir(&plan.cwd)
             .env_clear()

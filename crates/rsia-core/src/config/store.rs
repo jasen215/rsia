@@ -148,6 +148,9 @@ pub fn resolve_layers(
     if let Some(goal) = &deployment.goal {
         goal.resolve()?;
     }
+    if let Some(shell) = &deployment.shell {
+        shell.resolve()?;
+    }
 
     let agent = deployment.agents.get(agent_id).cloned().ok_or_else(|| {
         ConfigError::invalid(

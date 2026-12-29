@@ -95,6 +95,8 @@ pub async fn execute_user_shell(
     cancel: rsia_extension::CancelToken,
 ) -> UserShellOutcome {
     let request = ShellRequest {
+        yield_ms: None,
+        pty: None,
         argv: None,
         command: Some(command.to_owned()),
         cwd: None,

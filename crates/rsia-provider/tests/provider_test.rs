@@ -49,6 +49,7 @@ fn named_config(id: &str, models: Vec<ModelSpec>) -> ProviderConfig {
 
 fn make_deployment(models: Vec<ModelSpec>, default: Option<ModelDefault>) -> DeploymentConfig {
     DeploymentConfig {
+        shell: None,
         schema: "rsia.deployment/v1".into(),
         context_budget: None,
         model: default,
