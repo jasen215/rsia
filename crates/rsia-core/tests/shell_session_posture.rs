@@ -33,7 +33,8 @@ what is allowed, or stop and tell the user what you need and why.";
 /// The unverified path hint prefix (spec 288).
 const HINT_PREFIX: &str = "Suspected denied path from stderr (unverified): ";
 
-/// Real directories so the canonical comparisons match the lexical root.
+/// Real directories, canonicalized because the writable snapshot resolves
+/// its roots; on macOS `/var` is a symlink to `/private/var`.
 struct Roots {
     _temp: tempfile::TempDir,
     ws: PathBuf,
@@ -44,10 +45,13 @@ struct Roots {
 
 fn roots() -> Roots {
     let temp = tempfile::tempdir().expect("tempdir");
-    let ws = temp.path().join("ws");
+    // `tempfile` hands back the lexical temp path (`/var/...` on macOS), while
+    // the writable snapshot stores the canonical root (`/private/var/...`).
+    let temp_path = temp.path().canonicalize().expect("canonical temp");
+    let ws = temp_path.join("ws");
     let cache = ws.join("cache");
-    let extra = temp.path().join("extra");
-    let data = temp.path().join("data");
+    let extra = temp_path.join("extra");
+    let data = temp_path.join("data");
     for dir in [&ws, &cache, &extra, &data] {
         std::fs::create_dir_all(dir).expect("dir");
     }
