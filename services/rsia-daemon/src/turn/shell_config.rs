@@ -674,6 +674,7 @@ mod tests {
             cwd: None,
             timeout_ms: None,
             escalate: None,
+            wait_for_previous: false,
         };
         let call_fp = audit::fingerprint(
             &request,

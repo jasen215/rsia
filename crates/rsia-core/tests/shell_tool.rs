@@ -183,6 +183,7 @@ fn a_denied_request_never_reaches_the_executor() {
             cwd: None,
             timeout_ms: None,
             escalate: None,
+            wait_for_previous: false,
         },
     )
     .unwrap();

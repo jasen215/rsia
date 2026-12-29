@@ -23,12 +23,12 @@ use rsia_core::tools::policy::ApprovalDenyReason;
 use rsia_core::tools::policy::ApprovalRequirement;
 use rsia_core::tools::policy::GroupToolScope;
 use rsia_core::tools::policy::{
-    DEFAULT_APPROVAL_TIMEOUT_MS, GateDeps, PathDenySet, PreApproval, RootsGuard, ToolGate,
-    ToolGateOutcome, ToolInvocation, ToolPolicy, WorkspaceRoots,
+    DEFAULT_APPROVAL_TIMEOUT_MS, GateDeps, OverlapAdmission, PathDenySet, PreApproval, RootsGuard,
+    ToolGate, ToolGateOutcome, ToolInvocation, ToolPolicy, WorkspaceRoots,
 };
 use rsia_core::tools::shell::session::{SHELL_SESSION_ID, SessionManager};
 use rsia_core::tools::shell::{
-    ExecutionBackend, PolicyPathSet, TerminationReason, WorkspaceBoundExecution,
+    ExecutionBackend, PolicyPathSet, SHELL_EXEC_ID, TerminationReason, WorkspaceBoundExecution,
 };
 use rsia_core::tools::task::TASK_DELEGATE_ID;
 use rsia_core::tools::{
@@ -85,8 +85,10 @@ pub(crate) const APPROVAL_TIMEOUT_MS: u64 = DEFAULT_APPROVAL_TIMEOUT_MS;
 /// `skill.manage` has only `read` and `list` today; a v2 write action must be
 /// admitted per action instead of by tool id. External and MCP tools stay
 /// exclusive barriers, as do `tool.search`, `tool.describe` and
-/// `session.search`.
-const CONCURRENT_TOOL_IDS: [&str; 7] = [
+/// `session.search`. `shell.exec` enters admission only: `admit` reads the
+/// hook's overlap fact, and a call whose criteria do not hold (or whose fact
+/// is missing) is a `Serial` barrier (spec 52.8 §3 rule 1).
+const CONCURRENT_TOOL_IDS: [&str; 8] = [
     FS_READ_ID,
     FS_LIST_ID,
     SKILL_MANAGE_ID,
@@ -94,6 +96,7 @@ const CONCURRENT_TOOL_IDS: [&str; 7] = [
     "cron.list",
     "cron.get",
     TASK_DELEGATE_ID,
+    SHELL_EXEC_ID,
 ];
 
 /// Whether one tool id may share a concurrent segment.
@@ -442,27 +445,46 @@ impl TurnTooling {
         })
     }
 
-    /// Admits one call in model order (spec 44.4 §4.1).
+    /// Admits one call in model order (spec 44.4 §4.1, spec 52.8 §3 rule 1).
     ///
     /// Only a whitelisted builtin whose pre-approval says `NotRequired` takes
     /// a pool slot. Every other call is a barrier: one outside the whitelist
     /// is refused before any evaluation, and a whitelisted call that needs
-    /// approval or a refusal is handed to the serial path, which evaluates
-    /// it once more. Admission builds the same `GateDeps` execution does, so
-    /// the frozen decision describes the same facts.
+    /// approval is handed to the serial path, which evaluates it once more.
+    /// `shell.exec` is the one member whose pool slot also depends on the
+    /// hook's overlap fact: when the criteria do not hold (or the fact is
+    /// missing) an allowed call becomes `Serial`, which stops filling the
+    /// segment and keeps the frozen pre-approval for the serial path; a
+    /// refused call becomes `Refused`, which stops the segment and keeps the
+    /// refusal, so the pre-approval that ran the shell precondition once is
+    /// not run a second time (its `Blocked` audit line would be written
+    /// twice). No other member reads `overlap`, so the `HookFacts` default
+    /// cannot turn a 44.4 whitelist member into a barrier. Admission builds
+    /// the same `GateDeps` execution does, so the frozen decision describes
+    /// the same facts.
     pub fn admit(&self, invocation: &ToolInvocation<'_>, abort: &AbortCell) -> ToolAdmission {
-        if !is_concurrent_safe(invocation.spec.id.as_str()) {
+        let tool_id = invocation.spec.id.as_str();
+        if !is_concurrent_safe(tool_id) {
             return ToolAdmission::Barrier;
         }
         let budget = self.dispatch_budget();
         let clock = self.policy_clock();
         let deps = self.gate_deps(&budget, &clock);
-        match self.gate.pre_approval(invocation, &deps, abort) {
-            Ok(pre) if matches!(pre.requirement, ApprovalRequirement::NotRequired { .. }) => {
-                ToolAdmission::Concurrent(pre)
-            }
-            Ok(_) | Err(_) => ToolAdmission::Barrier,
+        let pre = match self.gate.pre_approval(invocation, &deps, abort) {
+            Ok(pre) => pre,
+            Err(failure) if tool_id == SHELL_EXEC_ID => return ToolAdmission::Refused(failure),
+            Err(_) => return ToolAdmission::Barrier,
+        };
+        if !matches!(pre.requirement, ApprovalRequirement::NotRequired { .. }) {
+            return ToolAdmission::Barrier;
         }
+        if tool_id == SHELL_EXEC_ID {
+            return match pre.overlap {
+                OverlapAdmission::Allow => ToolAdmission::Concurrent(pre),
+                OverlapAdmission::Barrier(_) => ToolAdmission::Serial(pre),
+            };
+        }
+        ToolAdmission::Concurrent(pre)
     }
 
     /// Runs one admitted call through the gate with its frozen pre-approval.

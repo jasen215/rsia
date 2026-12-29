@@ -102,6 +102,7 @@ pub async fn execute_user_shell(
         cwd: None,
         timeout_ms: None,
         escalate: None,
+        wait_for_previous: false,
     };
     let policy = config.policy.for_call(None);
     let writable = policy.writable_fingerprint();

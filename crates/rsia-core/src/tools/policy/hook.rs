@@ -24,6 +24,73 @@ pub struct PathCheck {
     pub escalated: bool,
 }
 
+/// Whether one call may join a bounded concurrent segment (spec 52.8 §3 rule 1).
+///
+/// The shell hook publishes the fact from the same `Plan` evaluation that
+/// produced the approval context; a hook that does not implement it leaves the
+/// [`HookFacts`] default, which fails closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlapAdmission {
+    /// The criteria hold; the call may enter the concurrent segment.
+    Allow,
+    /// The criteria do not hold (or the hook gave no fact); `reason` is written
+    /// to the scheduling log.
+    Barrier(OverlapReason),
+}
+
+impl Default for OverlapAdmission {
+    /// The fail-closed fact: a hook that publishes nothing stays a barrier.
+    fn default() -> Self {
+        Self::Barrier(OverlapReason::FactsMissing)
+    }
+}
+
+impl OverlapAdmission {
+    /// The fact's fixed scheduling log name (spec 52.8 §3 rule 1).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Barrier(reason) => reason.as_str(),
+        }
+    }
+}
+
+/// The closed set of reasons a call stays an exclusive barrier (spec 52.8 §3 rule 1).
+///
+/// C1 to C4 come from `shell::admission::may_overlap`; `FactsMissing` is the
+/// [`HookFacts`] default and not a criterion. A call that needs approval is not
+/// in this enum: 44.4 §4.1 keeps it a barrier through its own rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlapReason {
+    /// C1: the call sets `wait_for_previous: true`.
+    Dependency,
+    /// C2: the call carries an explicit `escalate` (and, once spec 52.1 lands,
+    /// `yield_ms` or `pty`).
+    Session,
+    /// C3: the risk level is not `Safe`.
+    NotSafe,
+    /// C4: a finding carries `RiskKind::Network`.
+    Network,
+    /// The hook gave no admission fact (`facts_for` returned `None`, or the
+    /// hook does not implement it).
+    FactsMissing,
+}
+
+impl OverlapReason {
+    /// The reason's fixed log name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dependency => "dependency",
+            Self::Session => "session",
+            Self::NotSafe => "not_safe",
+            Self::Network => "network",
+            Self::FactsMissing => "facts_missing",
+        }
+    }
+}
+
 /// One call's facts, computed from one root view (spec 142 §3.1).
 pub struct HookFacts {
     pub context: ApprovalContext,
@@ -33,6 +100,8 @@ pub struct HookFacts {
     pub containment: Option<Containment>,
     /// The shell verdict's finding ids, for the approval audit line.
     pub rule_ids: Vec<String>,
+    /// Whether the call may share a concurrent segment (spec 52.8 §3 rule 1).
+    pub overlap: OverlapAdmission,
 }
 
 impl Default for HookFacts {
@@ -47,6 +116,7 @@ impl Default for HookFacts {
             paths: Vec::new(),
             containment: None,
             rule_ids: Vec::new(),
+            overlap: OverlapAdmission::default(),
         }
     }
 }
@@ -123,6 +193,7 @@ pub trait ToolPolicyHook: Send + Sync {
             paths: self.path_checks(call, ctx),
             containment: None,
             rule_ids: Vec::new(),
+            overlap: OverlapAdmission::default(),
         }
     }
 

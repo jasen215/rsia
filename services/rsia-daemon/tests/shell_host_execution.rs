@@ -331,6 +331,7 @@ fn an_escalation_is_refused_on_host() {
             root: outside.path().to_string_lossy().into_owned(),
             access: rsia_core::tools::shell::Access::Read,
         }),
+        wait_for_previous: false,
     };
     let error = evaluate(&request, &policy, &root.path, None)
         .expect_err("the host backend has no roots to escalate");
@@ -553,6 +554,7 @@ fn a_safe_posix_shell_payload_executes_on_host_without_approval() {
         cwd: Some(root.path.to_string_lossy().into_owned()),
         timeout_ms: None,
         escalate: None,
+        wait_for_previous: false,
     };
     let argv_plan = evaluate(&argv_request, &cfg.policy, &root.path, None)
         .expect("the argv shell read evaluates");
@@ -570,6 +572,7 @@ fn a_safe_posix_shell_payload_executes_on_host_without_approval() {
         cwd: Some(root.path.to_string_lossy().into_owned()),
         timeout_ms: None,
         escalate: None,
+        wait_for_previous: false,
     };
     let command_plan = evaluate(&command_request, &cfg.policy, &root.path, None)
         .expect("the command-form shell read evaluates");
@@ -733,6 +736,7 @@ fn d01_a_host_operator_command_runs_through_bash() {
         cwd: Some(root.path.to_string_lossy().into_owned()),
         timeout_ms: None,
         escalate: None,
+        wait_for_previous: false,
     };
     let plan = evaluate(&request, &cfg.policy, &root.path, None).expect("the operator evaluates");
     assert_eq!(plan.verdict.level, RiskLevel::Confirm);

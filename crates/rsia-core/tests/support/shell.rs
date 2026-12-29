@@ -30,6 +30,7 @@ pub fn request(argv: &[&str]) -> ShellRequest {
         cwd: None,
         timeout_ms: None,
         escalate: None,
+        wait_for_previous: false,
     }
 }
 
@@ -44,6 +45,7 @@ pub fn command_request(command: &str) -> ShellRequest {
         cwd: None,
         timeout_ms: None,
         escalate: None,
+        wait_for_previous: false,
     }
 }
 

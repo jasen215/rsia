@@ -26,6 +26,7 @@ fn a_profile_basename_without_its_install_path_is_diagnosed() {
             cwd: None,
             timeout_ms: None,
             escalate: None,
+            wait_for_previous: false,
         },
         &fixture.policy,
         &fixture.rw,

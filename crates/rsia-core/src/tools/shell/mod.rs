@@ -2,6 +2,7 @@
 //! classification, path and environment policy, bounded capture, and p45
 //! approval seams.
 
+pub mod admission;
 pub(crate) mod args;
 pub mod audit;
 pub mod capture;
@@ -37,6 +38,7 @@ pub mod types;
 pub mod unwrap;
 pub mod user;
 
+pub use admission::may_overlap;
 pub use audit::{
     ApprovalDisclosure, NoopAudit, ShellAuditEvent, ShellAuditKind, ShellAuditSink, SpillAudit,
     SpillFailure, fingerprint,

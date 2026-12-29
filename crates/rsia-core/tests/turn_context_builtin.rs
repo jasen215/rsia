@@ -397,3 +397,13 @@ fn soul_body_renders_after_base_and_before_the_project_chain() {
     // ordering contract.
     assert!(base < soul && soul < home && home < chain);
 }
+
+#[test]
+fn s07_the_base_prompt_states_the_shell_dependency_rule() {
+    for needle in ["wait_for_previous", "run in parallel", "never infers"] {
+        assert!(
+            BASE_PROMPT.contains(needle),
+            "missing {needle} in the base prompt"
+        );
+    }
+}

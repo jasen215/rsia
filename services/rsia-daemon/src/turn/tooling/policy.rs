@@ -10,8 +10,8 @@ use rsia_core::permissions::EffectiveRoots;
 use rsia_core::tools::fs::{FS_EDIT_ID, FS_WRITE_ID, write::FsWritePolicyHook};
 use rsia_core::tools::git::{GIT_FETCH_ID, GIT_PUSH_ID, GitFetchPolicyHook};
 use rsia_core::tools::policy::{
-    ApprovalContext, ApprovalNeed, ApprovalRequestMeta, ApprovalRoute, HookFacts, PathCheck,
-    ToolPolicy, ToolPolicyHook,
+    ApprovalContext, ApprovalNeed, ApprovalRequestMeta, ApprovalRoute, HookFacts, OverlapAdmission,
+    PathCheck, ToolPolicy, ToolPolicyHook,
 };
 use rsia_core::tools::shell::session::{SHELL_SESSION_ID, ShellSessionPolicyHook};
 use rsia_core::tools::shell::{SHELL_EXEC_ID, ShellPolicyHook};
@@ -150,18 +150,21 @@ impl ToolPolicyHook for DaemonPolicyHook {
                 paths: self.path_checks(call, ctx),
                 containment: None,
                 rule_ids: Vec::new(),
+                overlap: OverlapAdmission::default(),
             },
             GIT_FETCH_ID => HookFacts {
                 context: self.git_fetch.approval_context_with_roots(call, ctx, roots),
                 paths: self.git_fetch.path_checks(call, ctx),
                 containment: None,
                 rule_ids: Vec::new(),
+                overlap: OverlapAdmission::default(),
             },
             _ => HookFacts {
                 context: self.approval_context(call, ctx),
                 paths: self.path_checks(call, ctx),
                 containment: None,
                 rule_ids: Vec::new(),
+                overlap: OverlapAdmission::default(),
             },
         }
     }

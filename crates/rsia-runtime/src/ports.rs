@@ -14,7 +14,9 @@ use rsia_core::StorageError;
 use rsia_core::context::compaction::{CompactionError, CompactionResult, Trigger, TriggerPoint};
 use rsia_core::context::goal::GoalAnchor;
 use rsia_core::context::turn_context::TurnBuild;
-use rsia_core::tools::policy::{PreApproval, ToolGateOutcome, ToolInvocation, ToolPolicy};
+use rsia_core::tools::policy::{
+    PreApproval, ToolFailure, ToolGateOutcome, ToolInvocation, ToolPolicy,
+};
 use rsia_core::turn::{AbortCell, SessionBudgetDimension};
 use rsia_extension::{Limits, SeamFuture, ToolCall, ToolError, ToolId, ToolSpec};
 use rsia_protocol::{
@@ -78,6 +80,16 @@ pub enum ToolAdmission {
     /// The call may take a pool slot. The frozen pre-approval is reused at
     /// execution, so the gate evaluates the call exactly once.
     Concurrent(PreApproval),
+    /// The call is an exclusive barrier whose admission already ran and
+    /// allowed it. The segment converges, then the serial path runs it through
+    /// [`TurnToolExecutor::invoke_admitted`], so the gate is not evaluated a
+    /// second time (spec 52.8 §3 rule 7).
+    Serial(PreApproval),
+    /// The call is an exclusive barrier whose admission already ran and
+    /// refused it. The serial path pairs this failure without evaluating
+    /// again, so a pre-approval check with an audit side effect (the shell
+    /// precondition) runs once per call (spec 52.8 §3 rule 7).
+    Refused(ToolFailure),
     /// The call is an exclusive barrier: the segment converges, then the call
     /// runs through the serial [`TurnToolExecutor::invoke`] path.
     Barrier,
@@ -130,10 +142,13 @@ pub trait TurnToolExecutor: Send + Sync {
     /// The runtime calls this once per call, in model order, after the call
     /// passed [`TurnToolExecutor::validate`]. `Concurrent` lets the call take
     /// a bounded pool slot and carries the frozen pre-approval
-    /// [`TurnToolExecutor::invoke_admitted`] reuses; `Barrier` — the default —
-    /// stops filling the segment and runs the call through the serial
-    /// [`TurnToolExecutor::invoke`] path, which keeps every existing tool
-    /// serial.
+    /// [`TurnToolExecutor::invoke_admitted`] reuses; `Serial` stops filling
+    /// the segment and keeps the frozen pre-approval for the serial path,
+    /// which still runs the call exclusively through `invoke_admitted`;
+    /// `Refused` stops filling the segment and pairs the refusal the serial
+    /// path is handed; `Barrier` — the default — stops filling the segment and
+    /// runs the call through the serial [`TurnToolExecutor::invoke`] path,
+    /// which keeps every existing tool serial.
     fn admit(&self, _invocation: &ToolInvocation<'_>, _abort: &AbortCell) -> ToolAdmission {
         ToolAdmission::Barrier
     }
@@ -143,7 +158,7 @@ pub trait TurnToolExecutor: Send + Sync {
     /// The pre-approval is evaluated once at admission, so this entry must not
     /// run it again: a second evaluation could read a different rule snapshot
     /// and would write a second `allowed` line for an allow rule or a session
-    /// grant (spec 142 §3.8).
+    /// grant (spec 142 §3.8). A `Serial` admission runs here too.
     fn invoke_admitted<'a>(
         &'a self,
         invocation: &'a ToolInvocation<'a>,
