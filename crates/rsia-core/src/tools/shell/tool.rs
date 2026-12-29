@@ -15,6 +15,7 @@ use serde::Serialize;
 use crate::domain::WorkspaceRoot;
 use crate::sandbox::classify::denied_path_hint;
 use crate::tools::output::{effective_max_bytes, process, process_with_window};
+use crate::tools::remediation::CANNOT_WIDEN_REMEDIATION;
 
 use super::audit::{
     ApprovalDisclosure, ShellAuditEvent, ShellAuditKind, ShellAuditSink, SpillAudit, SpillFailure,
@@ -70,15 +71,15 @@ pub struct ShellToolConfig {
     pub sessions: Option<Arc<SessionManager>>,
 }
 
-/// The fixed model-facing copy for a sandbox denial (spec 53 §4.5 item 24).
+/// The fixed model-facing copy for a sandbox denial (spec 53 §4.5 item 24,
+/// narrowed to the cause and the one constraint by spec 52.12 §2.1).
 ///
 /// A denied command and a failing command look alike in `exit_code` and the raw
-/// stderr, so the model is told explicitly what happened and what it may do
-/// next. The text must not suggest `danger-full-access` or any other bypass.
-pub const SANDBOX_DENIAL_NOTICE: &str = "The sandbox denied this operation. This is a sandbox policy \
-denial, not a command failure: the command reached the sandbox and the policy \
-refused it. Choose a different command that stays inside the allowed paths, or \
-tell the user what you need and why. Do not try to bypass the sandbox.";
+/// stderr, so the model is told explicitly what happened; the next step comes
+/// from one `next` sentence. The text must not suggest `danger-full-access` or
+/// any other bypass.
+pub const SANDBOX_DENIAL_NOTICE: &str =
+    "The sandbox denied this operation. Do not try to bypass the sandbox.";
 
 /// The fixed model-facing copy for a proxy allowlist denial.
 pub const PROXY_DENIAL_NOTICE: &str = "The connection was blocked by the network policy (host not \
@@ -86,10 +87,12 @@ in the allowlist). This is a policy denial, not a command error. Do not attempt 
 to bypass the sandbox.";
 
 /// The fixed retry hint appended to a sandbox denial when the sandbox bounds
-/// both axes (spec 45.9 §4.1; spec 45.7 §3.1). It names the parameter shape,
-/// never a target.
+/// both axes (spec 45.9 §4.1; spec 45.7 §3.1; spec 52.12 §2.1 sentence A). It
+/// names the parameter shape, never a target, and says the retry asks the
+/// user for approval.
 pub const ESCALATE_GUIDANCE: &str = "To retry with the narrowest wider access, resend this exact \
-command with escalate {\"root\": \"<abs path>\", \"access\": \"read|write\"}; otherwise stop and explain.";
+command with escalate {\"root\": \"<abs path>\", \"access\": \"read|write\"}; the retry asks the user \
+for approval. Otherwise stop and explain.";
 
 /// The stderr-derived path is a diagnostic hint, not verified authorization.
 pub(crate) const DENIED_PATH_HINT_PREFIX: &str = "Suspected denied path from stderr (unverified): ";
@@ -188,25 +191,35 @@ fn assemble_outcome(
     risk: RiskSummary,
     output_spill: Option<OutputSpill>,
 ) -> ShellOutcome {
+    let widenable = bounded(capabilities);
+    let proxy_denied = capture.denial_reason == Some(DenialReason::ProxyDenied);
     let denial = capture.denied.then(|| {
-        let base = if capture.denial_reason == Some(DenialReason::ProxyDenied) {
-            PROXY_DENIAL_NOTICE.to_owned()
+        let base = if proxy_denied {
+            PROXY_DENIAL_NOTICE
         } else {
-            SANDBOX_DENIAL_NOTICE.to_owned()
+            SANDBOX_DENIAL_NOTICE
         };
         // The hint is only actionable when `escalate` would be accepted, which
         // is the same predicate (spec 45.9 §3.7).
-        if bounded(capabilities) && capture.denial_reason != Some(DenialReason::ProxyDenied) {
-            let hint = path_hint.map(|path| format!("{DENIED_PATH_HINT_PREFIX}{path}"));
-            let mut parts = vec![base.as_str()];
-            if let Some(hint) = hint.as_deref() {
-                parts.push(hint);
-            }
-            parts.push(ESCALATE_GUIDANCE);
-            parts.join(" ")
+        let hint = if widenable && !proxy_denied {
+            path_hint.map(|path| format!("{DENIED_PATH_HINT_PREFIX}{path}"))
         } else {
-            base
+            None
+        };
+        // One next step per denial (spec 52.12 §2.1): a bounded sandbox denial
+        // teaches the escalate shape; a proxy denial or an unbounded sandbox
+        // cannot be widened for this call.
+        let next = if !widenable || proxy_denied {
+            CANNOT_WIDEN_REMEDIATION
+        } else {
+            ESCALATE_GUIDANCE
+        };
+        let mut parts = vec![base];
+        if let Some(hint) = hint.as_deref() {
+            parts.push(hint);
         }
+        parts.push(next);
+        parts.join(" ")
     });
     ShellOutcome {
         exit_code: capture.status,
@@ -714,7 +727,8 @@ mod tests {
             risk(),
             None,
         );
-        assert_eq!(outcome.denial.as_deref(), Some(PROXY_DENIAL_NOTICE));
+        let expected = format!("{PROXY_DENIAL_NOTICE} {CANNOT_WIDEN_REMEDIATION}");
+        assert_eq!(outcome.denial.as_deref(), Some(expected.as_str()));
         assert_eq!(outcome.denial_reason.as_deref(), Some("proxy_denied"));
         let denial = outcome.denial.as_deref().expect("a denial copy");
         assert!(!denial.contains(ESCALATE_GUIDANCE), "{denial}");
@@ -738,7 +752,8 @@ mod tests {
                 risk(),
                 None,
             );
-            assert_eq!(outcome.denial.as_deref(), Some(SANDBOX_DENIAL_NOTICE));
+            let expected = format!("{SANDBOX_DENIAL_NOTICE} {CANNOT_WIDEN_REMEDIATION}");
+            assert_eq!(outcome.denial.as_deref(), Some(expected.as_str()));
         }
     }
 

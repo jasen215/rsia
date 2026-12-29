@@ -191,9 +191,47 @@ fn the_error_envelope_matches_the_golden() {
     }
 }
 
-const HARDLINE: &str =
-    "This path is never authorizable. Do not retry, and do not ask the user for access.";
-const NEEDS_RULE: &str = "Ask the user to add a path rule: rsia permissions add --allow-path <dir> (add --write for writes).";
+const HARDLINE: &str = "This is never authorizable: no approval can unlock it, and the user must handle it outside the agent. Do not retry, and do not reach the same result with a different command.";
+const NEEDS_RULE: &str = "Ask the user to authorize this path, then retry this exact call once.";
+
+#[test]
+fn hardline_blocked_verdict_gets_the_hardline_sentence() {
+    let hardline = envelope(
+        &ShellError::Blocked {
+            verdict: RiskVerdict::new(RiskLevel::Deny).with(
+                RiskLevel::Deny,
+                "shell.hardline.system_write",
+                "write to /etc",
+            ),
+        }
+        .into_tool_result(ToolCallId::new()),
+    );
+    assert_eq!(hardline["error"]["code"], "command_blocked");
+    assert_eq!(
+        hardline["error"]["message"],
+        "command blocked: write to /etc"
+    );
+    assert_eq!(
+        hardline["error"]["details"]["rule_ids"],
+        json!(["shell.hardline.system_write"])
+    );
+    assert_eq!(hardline["error"]["remediation"], HARDLINE);
+
+    let other = envelope(
+        &ShellError::Blocked {
+            verdict: RiskVerdict::new(RiskLevel::Deny).with(
+                RiskLevel::Deny,
+                "shell.risk.not_allowed",
+                "not allowed",
+            ),
+        }
+        .into_tool_result(ToolCallId::new()),
+    );
+    assert_eq!(
+        other["error"]["remediation"],
+        "Use an allowed command, or ask the user to change the shell policy."
+    );
+}
 
 #[test]
 fn a_tool_failure_without_override_uses_the_code_default() {

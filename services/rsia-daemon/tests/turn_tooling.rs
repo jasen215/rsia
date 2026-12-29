@@ -1316,9 +1316,7 @@ async fn a_full_disk_external_read_under_deny_returns_the_needs_rule_remediation
             assert_eq!(failure.details, json!({"capability": "fs_read"}));
             assert_eq!(
                 failure.remediation,
-                Some(
-                    "Ask the user to add a path rule: rsia permissions add --allow-path <dir> (add --write for writes)."
-                )
+                Some("Ask the user to authorize this path, then retry this exact call once.")
             );
         }
         other => panic!("expected Failed, got {other:?}"),

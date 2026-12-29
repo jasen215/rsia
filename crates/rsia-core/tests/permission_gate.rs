@@ -32,12 +32,11 @@ use support::shell::{
     Fixture as ShellFixture, RecordingAudit, RecordingExecutor, fixture as shell_fixture, redaction,
 };
 
-const HARDLINE_REMEDIATION: &str =
-    "This path is never authorizable. Do not retry, and do not ask the user for access.";
+const HARDLINE_REMEDIATION: &str = "This is never authorizable: no approval can unlock it, and the user must handle it outside the agent. Do not retry, and do not reach the same result with a different command.";
 const READ_ONLY_ROOT_REMEDIATION: &str = "This workspace root is read-only, and no path rule can \
 widen it. Ask the user to make the root writable, or write inside a writable root.";
-const NEEDS_RULE_REMEDIATION: &str = "Ask the user to add a path rule: rsia permissions add \
---allow-path <dir> (add --write for writes).";
+const NEEDS_RULE_REMEDIATION: &str =
+    "Ask the user to authorize this path, then retry this exact call once.";
 const GENERIC_FORBIDDEN_REMEDIATION: &str =
     "Ask the user to grant the missing capability or adjust the permission preset.";
 
@@ -171,6 +170,19 @@ fn rule(effect: PermissionEffect, matcher: PermissionMatcher) -> PermissionRule 
         created_by: RuleAuthor::User,
         source_session: None,
         expires_at: None,
+    }
+}
+
+/// The needs_rule sentence teaches exactly one retry and names no other lever.
+fn assert_needs_rule_anchors(text: &str) {
+    assert_eq!(text.matches("retry this exact call").count(), 1);
+    for anchor in [
+        "rsia permissions add",
+        "--allow-path",
+        "approval settings",
+        "shell policy",
+    ] {
+        assert!(!text.contains(anchor), "{anchor}");
     }
 }
 
@@ -488,6 +500,11 @@ fn a_read_inside_an_ro_root_does_not_ask_but_a_write_is_forbidden_without_approv
         .unwrap_err();
     assert_eq!(write.code, ErrorCode::Forbidden);
     assert_eq!(write.remediation, Some(READ_ONLY_ROOT_REMEDIATION));
+    assert!(
+        write
+            .remediation
+            .is_some_and(|text| text.contains("no path rule can widen it"))
+    );
     assert_eq!(write.details, json!({ "capability": "fs_write" }));
     assert_eq!(deps.broker.pending_count(session()), 0);
 }
@@ -664,6 +681,7 @@ fn external_deny_returns_forbidden_without_an_approval() {
     assert_eq!(failure.message, "forbidden");
     assert_eq!(failure.details, json!({ "capability": "fs_read" }));
     assert_eq!(failure.remediation, Some(NEEDS_RULE_REMEDIATION));
+    assert_needs_rule_anchors(failure.remediation.expect("the needs_rule sentence"));
     assert_eq!(deps.broker.pending_count(session()), 0);
 }
 
@@ -682,6 +700,7 @@ fn a_read_only_external_root_write_carries_the_needs_rule_remediation() {
     assert_eq!(failure.code, ErrorCode::Forbidden);
     assert_eq!(failure.details, json!({ "capability": "fs_write" }));
     assert_eq!(failure.remediation, Some(NEEDS_RULE_REMEDIATION));
+    assert_needs_rule_anchors(failure.remediation.expect("the needs_rule sentence"));
     assert_eq!(deps.broker.pending_count(session()), 0);
 }
 
@@ -1296,6 +1315,23 @@ fn a_sensitive_file_outside_the_workspace_is_forbidden_without_an_approval() {
     assert_eq!(failure.details["matched"], ".env");
     assert_eq!(failure.details["kind"], "file");
     assert_eq!(failure.remediation, Some(HARDLINE_REMEDIATION));
+    for anchor in [
+        "no approval can unlock",
+        "outside the agent",
+        "different command",
+    ] {
+        assert!(
+            failure
+                .remediation
+                .is_some_and(|text| text.contains(anchor)),
+            "{anchor}"
+        );
+    }
+    assert!(
+        failure
+            .remediation
+            .is_some_and(|text| !text.contains("escalate") && !text.contains("permission.request"))
+    );
     assert_eq!(deps.broker.pending_count(session()), 0);
     assert!(deps.observer.requested_facts().is_empty());
 }

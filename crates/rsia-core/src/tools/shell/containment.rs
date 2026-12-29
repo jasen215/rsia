@@ -43,11 +43,17 @@ pub(super) const KIND_PRIORITY: [RiskKind; 8] = [
 /// `policy.rs` for `not_allowed` and `wrapper_unverified`, and the
 /// `shell.hardline` family across both.
 fn blocking_rule(rule_id: &str) -> bool {
-    rule_id.starts_with("shell.hardline")
+    is_hardline(rule_id)
         || rule_id == "shell.risk.wrapper_unverified"
         || rule_id == "shell.risk.permission"
         || rule_id == "shell.risk.not_allowed"
         || rule_id.starts_with("shell.path.")
+}
+
+/// Whether a rule id belongs to the hardline family (spec 52.12 §3 rule 1).
+#[must_use]
+pub(crate) fn is_hardline(rule_id: &str) -> bool {
+    rule_id.starts_with("shell.hardline")
 }
 
 /// Whether egress reaches only bounded endpoints: fully isolated, or restricted
@@ -122,4 +128,18 @@ pub fn leading_kind(verdict: &RiskVerdict) -> RiskKind {
         .copied()
         .find(|kind| verdict.findings.iter().any(|finding| finding.kind == *kind))
         .unwrap_or(RiskKind::Other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_hardline;
+
+    #[test]
+    fn is_hardline_matches_only_the_hardline_prefix() {
+        assert!(is_hardline("shell.hardline.system_write"));
+        assert!(is_hardline("shell.hardline"));
+        assert!(!is_hardline("shell.risk.not_allowed"));
+        assert!(!is_hardline("shell.path.read_only_root"));
+        assert!(!is_hardline(""));
+    }
 }

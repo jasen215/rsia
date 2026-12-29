@@ -27,7 +27,7 @@ use super::approval::{ApprovalBroker, ApprovalHistoryFacts, ApprovalOutcome, App
 use super::cache::{ApprovalCache, ApprovalKey, approval_key};
 use super::clock::{PolicyClock, add_millis_saturating};
 use super::decision::{
-    ApprovalRequirement, DENIAL_MESSAGE, DenialBreaker, EXPIRED_MESSAGE, approval_requirement,
+    ApprovalRequirement, DenialBreaker, EXPIRED_MESSAGE, UNDECIDED_MESSAGE, approval_requirement,
     denial_message, is_mcp_source,
 };
 use super::dispatch::{
@@ -809,13 +809,21 @@ impl ToolGate {
                         ApprovalOutcome::Estop => {
                             ToolGateOutcome::Failed(PolicyError::EstopActive.into_failure())
                         }
-                        ApprovalOutcome::Conflict => ToolGateOutcome::Failed(
-                            PolicyError::ApprovalDenied {
-                                reason: ApprovalDenyReason::TooManyPending,
-                                message: "too many pending approvals".to_string(),
-                            }
-                            .into_failure(),
-                        ),
+                        ApprovalOutcome::Conflict => {
+                            let message = record_refusal(
+                                &self.breaker,
+                                inv.ctx.session_id(),
+                                ApprovalDenyReason::TooManyPending,
+                                None,
+                            );
+                            ToolGateOutcome::Failed(
+                                PolicyError::ApprovalDenied {
+                                    reason: ApprovalDenyReason::TooManyPending,
+                                    message,
+                                }
+                                .into_failure(),
+                            )
+                        }
                     }
                 }
             }
@@ -836,7 +844,7 @@ fn record_refusal(
             denial_message(breaker.record_denied(session).streak, user_reason)
         }
         ApprovalDenyReason::Timeout => EXPIRED_MESSAGE.to_string(),
-        _ => DENIAL_MESSAGE.to_string(),
+        _ => UNDECIDED_MESSAGE.to_string(),
     }
 }
 

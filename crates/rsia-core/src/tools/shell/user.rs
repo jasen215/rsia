@@ -130,7 +130,7 @@ pub async fn execute_user_shell(
             spill: None,
         });
     }
-    let plan = match evaluate(&request, &policy, &config.cwd, None) {
+    let plan = match evaluate(&request, &policy, &config.cwd, None).map_err(unwrap_escalation) {
         Ok(plan) => plan,
         Err(ShellError::Blocked { verdict }) => {
             config.audit.record(ShellAuditEvent {
@@ -277,6 +277,7 @@ pub async fn execute_user_shell(
 /// Maps an executor failure onto the frozen user-shell error spelling.
 fn map_exec_error(error: &ShellError) -> &'static str {
     match error {
+        ShellError::EscalationUnavailable(inner) => map_exec_error(inner),
         ShellError::ToolTimeout { .. } => "timeout",
         ShellError::SandboxUnavailable { .. }
         | ShellError::ExecutionBackendUnavailable { .. }
@@ -293,6 +294,15 @@ fn map_exec_error(error: &ShellError) -> &'static str {
     }
 }
 
+/// Unwraps an escalation refusal to the refusal itself: the user shell never
+/// carries the agent-facing `next` sentence (spec 52.12 §5).
+fn unwrap_escalation(error: ShellError) -> ShellError {
+    match error {
+        ShellError::EscalationUnavailable(inner) => *inner,
+        other => other,
+    }
+}
+
 /// Removes the fixed stdout/stderr merge frames and the blank edges they leave.
 fn strip_merge_headers(text: &str) -> String {
     text.replacen(STDOUT_HEADER, "", 1)
@@ -303,4 +313,30 @@ fn strip_merge_headers(text: &str) -> String {
 
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{map_exec_error, unwrap_escalation};
+    use crate::tools::shell::error::ShellError;
+    use crate::tools::shell::types::{RiskLevel, RiskVerdict};
+
+    #[test]
+    fn an_escalation_refusal_maps_to_its_inner_user_error() {
+        let forbidden = ShellError::Forbidden {
+            message: "x".to_owned(),
+        };
+        let wrapped = ShellError::EscalationUnavailable(Box::new(forbidden.clone()));
+        assert_eq!(map_exec_error(&wrapped), "forbidden");
+        let invalid = ShellError::EscalationUnavailable(Box::new(ShellError::InvalidParams {
+            field: "escalate".to_owned(),
+            message: "x".to_owned(),
+        }));
+        assert_eq!(map_exec_error(&invalid), "internal_error");
+        assert_eq!(unwrap_escalation(wrapped), forbidden);
+        let blocked = ShellError::Blocked {
+            verdict: RiskVerdict::new(RiskLevel::Deny),
+        };
+        assert_eq!(unwrap_escalation(blocked.clone()), blocked);
+    }
 }

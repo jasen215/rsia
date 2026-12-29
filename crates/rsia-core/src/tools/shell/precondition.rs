@@ -13,9 +13,11 @@ use crate::context::turn_context::TurnContext;
 use crate::permissions::EffectiveRoots;
 use crate::tools::policy::PreExecutionPolicy;
 use crate::tools::policy::error::PolicyError;
+use crate::tools::remediation::HARDLINE_REMEDIATION;
 use rsia_protocol::ErrorCode;
 
 use super::audit::{ShellAuditEvent, ShellAuditKind, ShellAuditSink, fingerprint, posture_fields};
+use super::containment::is_hardline;
 use super::error::ShellError;
 use super::policy::evaluate;
 use super::provider::SHELL_EXEC_ID;
@@ -90,15 +92,26 @@ impl ShellPreExecution {
                     || "command blocked".to_owned(),
                     |finding| format!("command blocked: {}", finding.reason),
                 );
-                Err(PolicyError::pre_execution(
-                    ErrorCode::CommandBlocked,
-                    message,
-                    json!({
-                        "ruleset": verdict.ruleset,
-                        "level": verdict.level.as_str(),
-                        "rule_ids": verdict.rule_ids(),
-                    }),
-                ))
+                let rule_ids = verdict.rule_ids();
+                // The gate refuses before dispatch, so a hardline verdict has
+                // to carry its own next step here too (spec 52.12 §2.1).
+                let hardline = rule_ids.iter().any(|id| is_hardline(id));
+                let details = json!({
+                    "ruleset": verdict.ruleset,
+                    "level": verdict.level.as_str(),
+                    "rule_ids": rule_ids,
+                });
+                let error = if hardline {
+                    PolicyError::pre_execution_with_remediation(
+                        ErrorCode::CommandBlocked,
+                        message,
+                        details,
+                        HARDLINE_REMEDIATION,
+                    )
+                } else {
+                    PolicyError::pre_execution(ErrorCode::CommandBlocked, message, details)
+                };
+                Err(error)
             }
             _ => Ok(()),
         }

@@ -71,6 +71,9 @@ pub enum PolicyError {
         code: ErrorCode,
         message: String,
         details: serde_json::Value,
+        /// A refusal-specific next step that replaces the code default
+        /// (spec 52.12 §5).
+        remediation: Option<&'static str>,
     },
 }
 
@@ -137,6 +140,24 @@ impl PolicyError {
             code,
             message,
             details,
+            remediation: None,
+        }
+    }
+
+    /// Builds a pre-execution refusal that carries its own next step
+    /// (spec 52.12 §5).
+    #[must_use]
+    pub fn pre_execution_with_remediation(
+        code: ErrorCode,
+        message: String,
+        details: serde_json::Value,
+        remediation: &'static str,
+    ) -> Self {
+        Self::PreExecution {
+            code,
+            message,
+            details,
+            remediation: Some(remediation),
         }
     }
 
@@ -180,16 +201,16 @@ impl PolicyError {
         };
         let details = self.details();
         let failure = ToolFailure::new(code, message, details);
-        if matches!(
-            &self,
+        match &self {
             Self::PathEscaped {
                 cause: PathEscapeCause::Hardline,
                 ..
-            }
-        ) {
-            failure.with_remediation(HARDLINE_REMEDIATION)
-        } else {
-            failure
+            } => failure.with_remediation(HARDLINE_REMEDIATION),
+            Self::PreExecution {
+                remediation: Some(sentence),
+                ..
+            } => failure.with_remediation(sentence),
+            _ => failure,
         }
     }
 }

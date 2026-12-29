@@ -358,3 +358,66 @@ fn s03_the_description_warns_about_injection_keys_and_has_examples() {
     assert!(description.contains("command:"), "{description}");
     assert!(description.contains("argv:"), "{description}");
 }
+
+const HARDLINE_SENTENCE: &str = "This is never authorizable: no approval can unlock it, and the user must handle it outside the agent. Do not retry, and do not reach the same result with a different command.";
+
+fn error_object(error: ShellError) -> serde_json::Value {
+    let result = error.into_tool_result(ToolCallId::new());
+    let envelope: serde_json::Value =
+        serde_json::from_str(&result.output).expect("a tool error envelope");
+    envelope["error"].clone()
+}
+
+#[test]
+fn escalation_unavailable_delegates_code_details_and_message() {
+    for inner in [
+        ShellError::Forbidden {
+            message: "m".into(),
+        },
+        ShellError::InvalidParams {
+            field: "escalate".into(),
+            message: "x".into(),
+        },
+    ] {
+        let mut plain = error_object(inner.clone());
+        let mut wrapped = error_object(ShellError::EscalationUnavailable(Box::new(inner)));
+        let plain_object = plain.as_object_mut().expect("an error object");
+        let plain_remediation = plain_object.remove("remediation");
+        let wrapped_object = wrapped.as_object_mut().expect("an error object");
+        let wrapped_remediation = wrapped_object.remove("remediation");
+        assert_eq!(wrapped, plain);
+        assert_eq!(
+            wrapped_remediation
+                .as_ref()
+                .and_then(serde_json::Value::as_str),
+            Some(
+                "This cannot be widened for this call. Use a narrower command inside what is allowed, or stop and tell the user what you need and why."
+            )
+        );
+        assert_ne!(wrapped_remediation, plain_remediation);
+    }
+}
+
+#[test]
+fn a_hardline_verdict_with_mixed_rule_ids_uses_the_hardline_sentence() {
+    let mixed = RiskVerdict::new(RiskLevel::Deny)
+        .with(
+            RiskLevel::Deny,
+            "shell.hardline.system_write",
+            "write to /etc",
+        )
+        .with(RiskLevel::Deny, "shell.risk.not_allowed", "not allowed");
+    let body = error_object(ShellError::Blocked { verdict: mixed });
+    assert_eq!(body["remediation"], HARDLINE_SENTENCE);
+
+    let other = RiskVerdict::new(RiskLevel::Deny).with(
+        RiskLevel::Deny,
+        "shell.risk.not_allowed",
+        "not allowed",
+    );
+    let body = error_object(ShellError::Blocked { verdict: other });
+    assert_eq!(
+        body["remediation"],
+        "Use an allowed command, or ask the user to change the shell policy."
+    );
+}

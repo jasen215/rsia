@@ -6,11 +6,11 @@ mod support;
 
 use rsia_core::tools::policy::{
     ApprovalDenyReason, BREAKER_MESSAGE, DENIAL_MESSAGE, EXPIRED_MESSAGE, Responder,
-    ToolGateOutcome, ToolInvocation, approval_key, denial_message,
+    ToolGateOutcome, ToolInvocation, UNDECIDED_MESSAGE, approval_key, denial_message,
 };
 use rsia_core::turn::AbortCell;
 use rsia_extension::{Capability, ToolSource};
-use rsia_protocol::{ApprovalDecision, ApprovalPolicy, ErrorCode};
+use rsia_protocol::{ApprovalDecision, ApprovalPolicy, ErrorCode, ToolCallId};
 use serde_json::json;
 use support::gate_fixtures::{FakeDeps, fake_deps, invocation_with_caps, invocation_with_spec};
 use support::policy::{register_followup, spec};
@@ -282,8 +282,9 @@ fn followup_denial_events_and_non_denied_reasons_keep_their_shape() {
     let ToolGateOutcome::Failed(failure) = deps.invoke(inv.clone(), &abort) else {
         panic!("the route failure must fail");
     };
-    assert_eq!(failure.message, DENIAL_MESSAGE);
+    assert_eq!(failure.message, UNDECIDED_MESSAGE);
     assert_eq!(failure.details["reason"], "route_failed");
+    assert!(!failure.message.contains("The user did not approve"));
 
     record_followup(&deps, &inv, FollowupAnswer::Deny(Some("still one")));
     let ToolGateOutcome::Failed(failure) = deps.invoke(inv, &abort) else {
@@ -299,4 +300,102 @@ fn the_main_path_user_denial_still_emits_no_denied_event() {
     let outcome = deps.invoke(force_write(), &AbortCell::new());
     assert!(matches!(outcome, ToolGateOutcome::Failed(_)));
     assert!(deps.observer.denied_facts().is_empty());
+}
+
+fn error_object(failure: rsia_core::tools::policy::ToolFailure) -> serde_json::Value {
+    let rendered = failure.into_tool_result(ToolCallId::new());
+    let envelope: serde_json::Value =
+        serde_json::from_str(&rendered.output).expect("a tool error envelope");
+    envelope["error"].clone()
+}
+
+#[test]
+fn the_no_decision_reasons_use_the_undecided_message() {
+    for reason in [
+        ApprovalDenyReason::Cancelled,
+        ApprovalDenyReason::NoApprover,
+        ApprovalDenyReason::RouteFailed,
+    ] {
+        let deps = fake_deps();
+        let abort = AbortCell::new();
+        let inv = cacheable_write();
+        record_followup(&deps, &inv, FollowupAnswer::Denied(reason));
+        let ToolGateOutcome::Failed(failure) = deps.invoke(inv, &abort) else {
+            panic!("{reason:?}: the no-decision refusal must fail the call");
+        };
+        assert_eq!(failure.code, ErrorCode::ApprovalDenied);
+        assert_eq!(failure.details["reason"], reason.as_str());
+        assert_eq!(failure.message, UNDECIDED_MESSAGE);
+        assert_eq!(failure.remediation, None);
+        for forbidden in ["The user did not approve", "cannot be widened", "escalate"] {
+            assert!(!failure.message.contains(forbidden), "{forbidden}");
+        }
+        let body = error_object(failure);
+        assert!(body.get("remediation").is_none(), "{body}");
+        assert_eq!(body["details"]["reason"], reason.as_str());
+    }
+}
+
+#[test]
+fn a_user_denial_has_no_default_remediation() {
+    let deps = fake_deps();
+    deps.sender.answer_next_deny_with_reason("do not delete");
+    let ToolGateOutcome::Failed(failure) = deps.invoke(force_write(), &AbortCell::new()) else {
+        panic!("the user denial must fail the call");
+    };
+    assert_eq!(failure.code, ErrorCode::ApprovalDenied);
+    assert_eq!(failure.details["reason"], "denied");
+    assert_eq!(failure.message, denial_message(1, Some("do not delete")));
+    assert_eq!(failure.remediation, None);
+    for forbidden in ["cannot be widened", "escalate", "Ask the user to approve"] {
+        assert!(!failure.message.contains(forbidden), "{forbidden}");
+    }
+    let body = error_object(failure);
+    assert!(body.get("remediation").is_none(), "{body}");
+}
+
+#[test]
+fn an_expired_approval_has_no_default_remediation() {
+    let deps = fake_deps();
+    let abort = AbortCell::new();
+    let inv = cacheable_write();
+    record_followup(
+        &deps,
+        &inv,
+        FollowupAnswer::Denied(ApprovalDenyReason::Timeout),
+    );
+    let ToolGateOutcome::Failed(failure) = deps.invoke(inv, &abort) else {
+        panic!("the expired approval must fail the call");
+    };
+    assert_eq!(failure.details["reason"], "timeout");
+    assert_eq!(failure.message, EXPIRED_MESSAGE);
+    assert_eq!(failure.remediation, None);
+    assert!(!failure.message.contains("cannot be widened"));
+    let body = error_object(failure);
+    assert!(body.get("remediation").is_none(), "{body}");
+}
+
+#[test]
+fn the_two_approval_states_use_different_messages() {
+    assert_ne!(DENIAL_MESSAGE, UNDECIDED_MESSAGE);
+    assert_ne!(EXPIRED_MESSAGE, UNDECIDED_MESSAGE);
+    assert_ne!(DENIAL_MESSAGE, EXPIRED_MESSAGE);
+    for text in [DENIAL_MESSAGE, EXPIRED_MESSAGE, UNDECIDED_MESSAGE] {
+        for forbidden in [
+            "cannot be widened",
+            "escalate",
+            "permission.request",
+            "resend this exact command",
+            "retry this exact call",
+        ] {
+            assert!(!text.contains(forbidden), "{forbidden} in {text}");
+        }
+    }
+    for text in [EXPIRED_MESSAGE, UNDECIDED_MESSAGE] {
+        assert!(
+            !text.contains("The user did not approve"),
+            "only a real denial says the user did not approve: {text}"
+        );
+    }
+    assert!(DENIAL_MESSAGE.contains("Do not retry with a different command or tool"));
 }

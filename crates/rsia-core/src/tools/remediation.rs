@@ -1,19 +1,28 @@
-//! The static next step attached to a tool failure (spec 211, 301).
+//! The static next step attached to a tool failure (spec 211, 301, 52.12).
 
 use rsia_protocol::ErrorCode;
 
-/// A path refused for a hardline reason: no rule, session grant, or operator
-/// decision can authorize it (spec 301 §3.1).
-pub(crate) const HARDLINE_REMEDIATION: &str =
-    "This path is never authorizable. Do not retry, and do not ask the user for access.";
+/// A path or command refused for a hardline reason: no rule, session grant,
+/// or operator decision can authorize it (spec 301 §3.1, spec 52.12 §2.1
+/// sentence F).
+pub(crate) const HARDLINE_REMEDIATION: &str = "This is never authorizable: no approval can \
+unlock it, and the user must handle it outside the agent. Do not retry, and do not reach the \
+same result with a different command.";
 
 /// A write into a read-only workspace root (spec 301 §3.1).
 pub(crate) const READ_ONLY_ROOT_REMEDIATION: &str = "This workspace root is read-only, and no path \
 rule can widen it. Ask the user to make the root writable, or write inside a writable root.";
 
-/// A boundary refusal that a path rule can resolve (spec 301 §3.1).
-pub(crate) const NEEDS_RULE_REMEDIATION: &str = "Ask the user to add a path rule: rsia permissions \
-add --allow-path <dir> (add --write for writes).";
+/// A boundary refusal that a path rule can resolve (spec 301 §3.1, spec 52.12
+/// §2.1 sentence B).
+pub(crate) const NEEDS_RULE_REMEDIATION: &str =
+    "Ask the user to authorize this path, then retry this exact call once.";
+
+/// A refusal that cannot be widened for this call: the sandbox is unbounded,
+/// the network allowlist refused the host, or the escalate request was refused
+/// (spec 52.12 §2.1 sentence C).
+pub(crate) const CANNOT_WIDEN_REMEDIATION: &str = "This cannot be widened for this call. Use a \
+narrower command inside what is allowed, or stop and tell the user what you need and why.";
 
 /// A path that could not be resolved inside the roots the tool can use; also
 /// the default sentence for `ErrorCode::PathEscaped` (spec 301 §3.1).
@@ -28,9 +37,6 @@ pub(crate) fn remediation_for(code: ErrorCode) -> Option<&'static str> {
     match code {
         ErrorCode::Forbidden => {
             Some("Ask the user to grant the missing capability or adjust the permission preset.")
-        }
-        ErrorCode::ApprovalDenied => {
-            Some("Ask the user to approve this call, or change the approval settings.")
         }
         ErrorCode::SandboxUnavailable => Some(
             "Do not retry this tool. Tell the user the sandbox is unavailable and to run `rsia doctor`.",
@@ -74,8 +80,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        HARDLINE_REMEDIATION, NEEDS_RULE_REMEDIATION, READ_ONLY_ROOT_REMEDIATION,
-        UNRESOLVABLE_REMEDIATION, remediation_for,
+        CANNOT_WIDEN_REMEDIATION, HARDLINE_REMEDIATION, NEEDS_RULE_REMEDIATION,
+        READ_ONLY_ROOT_REMEDIATION, UNRESOLVABLE_REMEDIATION, remediation_for,
     };
     use rsia_protocol::ErrorCode;
 
@@ -85,7 +91,6 @@ mod tests {
         ErrorCode::Conflict_,
         ErrorCode::BudgetExceeded,
         ErrorCode::EstopActive,
-        ErrorCode::ApprovalDenied,
         ErrorCode::SandboxUnavailable,
         ErrorCode::SandboxViolation,
         ErrorCode::CommandBlocked,
@@ -144,16 +149,17 @@ mod tests {
             HARDLINE_REMEDIATION,
             READ_ONLY_ROOT_REMEDIATION,
             NEEDS_RULE_REMEDIATION,
+            CANNOT_WIDEN_REMEDIATION,
         ];
         for text in sentences {
             assert!(!text.is_empty());
             assert!(text.is_ascii(), "{text}");
         }
         let unique: BTreeSet<&str> = sentences.into_iter().collect();
-        assert_eq!(unique.len(), 4);
+        assert_eq!(unique.len(), 5);
         assert_eq!(
             HARDLINE_REMEDIATION,
-            "This path is never authorizable. Do not retry, and do not ask the user for access."
+            "This is never authorizable: no approval can unlock it, and the user must handle it outside the agent. Do not retry, and do not reach the same result with a different command."
         );
         assert_eq!(
             READ_ONLY_ROOT_REMEDIATION,
@@ -161,23 +167,128 @@ mod tests {
         );
         assert_eq!(
             NEEDS_RULE_REMEDIATION,
-            "Ask the user to add a path rule: rsia permissions add --allow-path <dir> (add --write for writes)."
+            "Ask the user to authorize this path, then retry this exact call once."
+        );
+        assert_eq!(
+            CANNOT_WIDEN_REMEDIATION,
+            "This cannot be widened for this call. Use a narrower command inside what is allowed, or stop and tell the user what you need and why."
+        );
+        assert_eq!(
+            UNRESOLVABLE_REMEDIATION,
+            "The path could not be resolved inside the roots this tool can use. If the path looks correct, report it to the user instead of retrying."
         );
     }
 
     #[test]
-    fn needs_rule_names_only_the_allow_path_cli_shape() {
-        assert!(NEEDS_RULE_REMEDIATION.contains("rsia permissions add --allow-path <dir>"));
-        assert!(NEEDS_RULE_REMEDIATION.contains("--write"));
-        assert!(!NEEDS_RULE_REMEDIATION.contains("--read"));
+    fn no_override_sentence_names_a_setting_lever() {
+        const SETTING_LEVERS: [&str; 4] = [
+            "rsia permissions add",
+            "approval settings",
+            "shell policy",
+            "permission.request",
+        ];
         for text in [
             UNRESOLVABLE_REMEDIATION,
             HARDLINE_REMEDIATION,
             READ_ONLY_ROOT_REMEDIATION,
             NEEDS_RULE_REMEDIATION,
+            CANNOT_WIDEN_REMEDIATION,
         ] {
             assert!(!text.contains("shell"), "{text}");
+            for lever in SETTING_LEVERS {
+                assert!(!text.contains(lever), "{lever} leaked into {text}");
+            }
         }
+    }
+
+    #[test]
+    fn no_override_sentence_teaches_a_retry_or_a_widening_route() {
+        for text in [
+            UNRESOLVABLE_REMEDIATION,
+            READ_ONLY_ROOT_REMEDIATION,
+            HARDLINE_REMEDIATION,
+            CANNOT_WIDEN_REMEDIATION,
+        ] {
+            for forbidden in [
+                "escalate",
+                "permission.request",
+                "resend this exact command",
+                "retry this exact call",
+            ] {
+                assert!(!text.contains(forbidden), "{forbidden} leaked into {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn hardline_remediation_is_the_neutral_never_authorizable_sentence() {
+        for anchor in [
+            "no approval can unlock",
+            "outside the agent",
+            "different command",
+        ] {
+            assert!(HARDLINE_REMEDIATION.contains(anchor), "{anchor}");
+        }
+        for forbidden in [
+            "escalate",
+            "permission.request",
+            "resend this exact command",
+            "retry this exact call",
+        ] {
+            assert!(!HARDLINE_REMEDIATION.contains(forbidden), "{forbidden}");
+        }
+    }
+
+    #[test]
+    fn needs_rule_remediation_asks_for_path_authorization_without_cli_shape() {
+        assert_eq!(
+            NEEDS_RULE_REMEDIATION
+                .matches("retry this exact call")
+                .count(),
+            1
+        );
+        for forbidden in [
+            "rsia permissions add",
+            "--allow-path",
+            "escalate",
+            "permission.request",
+            "resend this exact command",
+        ] {
+            assert!(!NEEDS_RULE_REMEDIATION.contains(forbidden), "{forbidden}");
+        }
+    }
+
+    #[test]
+    fn cannot_widen_remediation_is_the_narrower_command_sentence() {
+        for anchor in ["cannot be widened", "narrower command"] {
+            assert!(CANNOT_WIDEN_REMEDIATION.contains(anchor), "{anchor}");
+        }
+        for forbidden in [
+            "escalate",
+            "permission.request",
+            "resend this exact command",
+            "retry this exact call",
+        ] {
+            assert!(!CANNOT_WIDEN_REMEDIATION.contains(forbidden), "{forbidden}");
+        }
+        assert!(CANNOT_WIDEN_REMEDIATION.split_whitespace().count() <= 40);
+    }
+
+    #[test]
+    fn approval_denied_has_no_default_remediation() {
+        assert_eq!(remediation_for(ErrorCode::ApprovalDenied), None);
+        assert_eq!(
+            remediation_for(ErrorCode::Forbidden),
+            Some("Ask the user to grant the missing capability or adjust the permission preset.")
+        );
+        assert_eq!(
+            remediation_for(ErrorCode::CommandBlocked),
+            Some("Use an allowed command, or ask the user to change the shell policy.")
+        );
+        assert_eq!(
+            remediation_for(ErrorCode::InvalidParams),
+            Some("Fix the arguments to match the tool schema, then retry.")
+        );
     }
 
     #[test]
