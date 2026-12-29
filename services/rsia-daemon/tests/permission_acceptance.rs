@@ -1521,15 +1521,14 @@ async fn ac7_a_proxy_bounded_escalate_asks_once_and_runs_once() {
     // evidence is its post-spawn denial, not stdout. A tool message carrying
     // the sandbox's own `Permission denied` proves the approved call reached
     // the sandbox after the decision, which `Executed` alone does not.
-    let body = tool_body(&tools[0]);
-    assert_eq!(body["denied"], json!(true), "the sandbox denied it: {body}");
-    assert_eq!(body["denial_reason"], "sandbox", "{body}");
+    let text = tool_text(&tools[0]);
     assert!(
-        body["output"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("Permission denied"),
-        "the sandbox spoke: {body}"
+        text.contains(rsia_core::tools::shell::SANDBOX_DENIAL_NOTICE),
+        "the sandbox denied it: {text}"
+    );
+    assert!(
+        text.contains("Permission denied"),
+        "the sandbox spoke: {text}"
     );
 }
 

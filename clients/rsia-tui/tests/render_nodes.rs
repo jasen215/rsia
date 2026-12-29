@@ -231,7 +231,7 @@ fn a_truncated_result_still_renders_the_body_without_a_marker_row() {
 }
 
 #[test]
-fn a_bash_card_shows_the_tail_exit_code_and_output_path() {
+fn a_bash_card_shows_the_tail_and_output_path() {
     let node = assistant(UiNodeKind::BashExecution {
         command: "cargo test".to_string(),
         output_tail: "one\ntwo\nthree\nfour".to_string(),
@@ -241,8 +241,9 @@ fn a_bash_card_shows_the_tail_exit_code_and_output_path() {
         full_output_path: Some("/tmp/out.log".to_string()),
     });
     let text = text_of(&node_lines(&node, DetailLevel::Details, 80, false, None));
+    assert!(text.starts_with("✗ bash"), "{text}");
     assert!(text.contains("cargo test"));
-    assert!(text.contains("exit 2"));
+    assert!(!text.contains("exit 2"), "{text}");
     assert!(text.contains("/tmp/out.log"));
     assert!(text.contains("four"));
     assert!(!text.contains("one"));
@@ -580,7 +581,7 @@ fn a_bash_tail_is_the_last_n_lines() {
 fn bash_auxiliary_lines_show_at_full_width() {
     let node = bash_card(Some(2), false, None, "tail", true, Some("/tmp/out.log"));
     let text = rendered_bash(&node, DetailLevel::Details, 80, false, None);
-    assert!(text.contains("exit 2"));
+    assert!(!text.contains("exit 2"));
     assert!(!text.contains("truncated"));
     assert!(text.contains("/tmp/out.log"));
     let cancelled = bash_card(None, true, None, "tail", false, None);
@@ -593,9 +594,16 @@ fn bash_auxiliary_lines_are_suppressed_below_forty_columns() {
     let node = bash_card(Some(2), false, None, "tail", true, Some("/tmp/out.log"));
     let text = rendered_bash(&node, DetailLevel::Details, 39, false, None);
     assert!(text.contains("tail"));
-    assert!(!text.contains("exit 2"));
     assert!(!text.contains("truncated"));
     assert!(!text.contains("/tmp/out.log"));
+}
+
+#[test]
+fn a_bash_card_keeps_the_plain_text_tail_with_its_status_line() {
+    let node = bash_card(Some(1), false, None, "boom\nExit code: 3", false, None);
+    let text = rendered_bash(&node, DetailLevel::Details, 80, false, None);
+    assert!(text.contains("Exit code: 3"), "{text}");
+    assert!(!text.contains("exit 1"), "{text}");
 }
 
 #[test]

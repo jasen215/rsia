@@ -115,7 +115,9 @@ pub fn tool_lines(
 /// Renders one bash card. A non-bash node produces no lines.
 ///
 /// The status is derived from the fields and the active turn; the renderer
-/// never writes the node (spec 61 §3 rule 6).
+/// never writes the node (spec 61 §3 rule 6). The real exit code is already
+/// in the body's `Exit code: N` status line, so the card adds no structured
+/// exit line (spec 46.2 §5).
 #[must_use]
 pub fn bash_lines(
     node: &UiNode,
@@ -154,9 +156,6 @@ pub fn bash_lines(
     }
 
     if width >= MIN_CARD_WIDTH {
-        if let Some(code) = exit_code {
-            lines.push(card_line(format!("  exit {code}"), width));
-        }
         if *cancelled {
             lines.push(card_line("  cancelled".to_string(), width));
         }

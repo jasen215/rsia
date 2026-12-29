@@ -532,9 +532,6 @@ fn a_host_call_runs_with_cwd_inside_an_external_root() {
         1,
         "the invocation policy must include the external root"
     );
-    let outcome: serde_json::Value = serde_json::from_str(&result.output).expect("a JSON outcome");
-    assert_eq!(outcome["backend"], "host");
-    assert_eq!(outcome["isolation"], "none");
 }
 
 #[test]

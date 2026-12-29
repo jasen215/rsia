@@ -1,0 +1,68 @@
+//! The model-visible text of one executed shell call (spec 46.2 §4).
+
+use super::capture::{STDERR_HEADER, STDOUT_HEADER};
+use super::tool::ShellOutcome;
+
+/// The placeholder shown when the command produced no output (spec 46.2 §4).
+pub const NO_OUTPUT_PLACEHOLDER: &str = "(no output)";
+/// The fixed status line for a command stopped by its deadline (spec 46.2 §4).
+pub const TIMED_OUT_STATUS_LINE: &str = "Command timed out and was terminated.";
+/// The fixed prefix of the non-zero exit status line (spec 46.2 §4).
+pub const EXIT_CODE_PREFIX: &str = "Exit code: ";
+/// The fixed prefix of the proxy denial host list line (spec 46.2 §4).
+pub const DENIED_HOSTS_PREFIX: &str = "Denied hosts: ";
+
+/// Renders the model-visible text of one executed call (spec 46.2 §4).
+///
+/// The text is the processed output, then the `(no output)` placeholder when
+/// the command produced nothing, then the fixed status lines in one order:
+/// denied block, timeout, non-zero exit, spill (52.3 slot), session (52.1
+/// slot). The 52.11 guidance slot sits between the output and the status
+/// lines. Structured fields never appear; callers do not parse this string.
+#[must_use]
+pub fn render_model_visible(outcome: &ShellOutcome) -> String {
+    // 52.11 appends its misuse guidance here, between the output and the
+    // status lines (spec 46.2 §4).
+    let mut blocks: Vec<String> = Vec::new();
+    if let Some(denial) = &outcome.denial {
+        blocks.push(denial.clone());
+    }
+    if !outcome.denied_hosts.is_empty() {
+        let mut line = String::from(DENIED_HOSTS_PREFIX);
+        line.push_str(&outcome.denied_hosts.join(", "));
+        blocks.push(line);
+    }
+    if outcome.timed_out {
+        blocks.push(TIMED_OUT_STATUS_LINE.to_owned());
+    }
+    if outcome.exit_code != 0 {
+        let mut line = String::from(EXIT_CODE_PREFIX);
+        line.push_str(&outcome.exit_code.to_string());
+        blocks.push(line);
+    }
+    // The 52.3 spill line and then the 52.1 session handoff line join here,
+    // after the exit code line, in that order (spec 46.2 §4).
+
+    let has_output = !has_no_command_output(&outcome.output);
+    let mut text = String::new();
+    if has_output {
+        text.push_str(&outcome.output);
+    } else {
+        text.push_str(NO_OUTPUT_PLACEHOLDER);
+    }
+    if !blocks.is_empty() {
+        if !has_output || !outcome.output.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&blocks.join("\n"));
+    }
+    text
+}
+
+/// Whether the processed text carries no command bytes (spec 46.2 §4).
+///
+/// The merged capture always frames the two streams with their headers, so an
+/// empty command yields the framing alone; the model still sees no output.
+fn has_no_command_output(text: &str) -> bool {
+    text.is_empty() || text == format!("{STDOUT_HEADER}{STDERR_HEADER}")
+}

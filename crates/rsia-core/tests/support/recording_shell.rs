@@ -16,6 +16,10 @@ pub struct RecordingExecutor {
     pub denied: bool,
     /// The denial channel the capture reports, if any.
     pub denial_reason: Option<DenialReason>,
+    /// Whether the capture reports a deadline stop.
+    pub timed_out: bool,
+    /// The hosts the proxy refused.
+    pub denied_hosts: Vec<String>,
 }
 
 impl RecordingExecutor {
@@ -29,6 +33,8 @@ impl RecordingExecutor {
             stderr: stderr.to_vec(),
             denied: false,
             denial_reason: None,
+            timed_out: false,
+            denied_hosts: Vec::new(),
         }
     }
 
@@ -54,13 +60,13 @@ impl CommandExecutor for RecordingExecutor {
         Box::pin(async move {
             Ok(CommandCapture {
                 status,
-                timed_out: false,
+                timed_out: self.timed_out,
                 duration_ms: 1,
                 stdout,
                 stderr,
                 denied,
                 denial_reason,
-                denied_hosts: Vec::new(),
+                denied_hosts: self.denied_hosts.clone(),
                 backend: ExecutionBackend::Process,
                 started: true,
                 group_kill: GroupKill::Ok,

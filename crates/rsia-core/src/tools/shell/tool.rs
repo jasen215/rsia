@@ -22,13 +22,14 @@ use super::audit::{
 use super::capture::merge_captures;
 use super::containment::bounded;
 use super::error::ShellError;
-use super::exec::{CommandExecutor, ExecRequest, SandboxRebinder};
+use super::exec::{CommandExecutor, DenialReason, ExecRequest, SandboxRebinder};
 use super::policy::evaluate;
 use super::policy_paths::{PolicyIntegrity, PolicyIntegrityState};
 use super::provider::SHELL_MAX_OUTPUT_BYTES;
+use super::render;
 use super::types::{
     CommandPolicy, ExecutionBackend, MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES,
-    RULESET_V3, RiskLevel, ShellOrigin, ShellRequest,
+    RULESET_V3, RiskLevel, SandboxCapabilities, ShellOrigin, ShellRequest,
 };
 
 /// Everything one `shell.exec` call needs.
@@ -84,7 +85,10 @@ command with escalate {\"root\": \"<abs path>\", \"access\": \"read|write\"}; ot
 /// The stderr-derived path is a diagnostic hint, not verified authorization.
 pub(crate) const DENIED_PATH_HINT_PREFIX: &str = "Suspected denied path from stderr (unverified): ";
 
-/// The successful outcome rendered to the model.
+/// The structured outcome of one executed call (spec 46.2 §3).
+///
+/// `render_model_visible` derives the model-visible text from it; the
+/// structured fields stay process-internal for audit and approval.
 #[derive(Debug, Clone, Serialize)]
 pub struct ShellOutcome {
     /// Exit code, or `128 + signal` on Unix.
@@ -114,7 +118,7 @@ pub struct ShellOutcome {
     pub risk: RiskSummary,
 }
 
-/// The model-visible risk summary.
+/// The verdict summary kept in the outcome (spec 46.2 §3 rule 5).
 #[derive(Debug, Clone, Serialize)]
 pub struct RiskSummary {
     /// The level name.
@@ -139,6 +143,68 @@ pub fn changed_policy_paths(integrity: Option<&dyn PolicyIntegrity>) -> Option<V
                 .collect(),
         ),
         PolicyIntegrityState::Unavailable(_) => Some(Vec::new()),
+    }
+}
+
+/// The non-stream capture fields the outcome carries (spec 46.2 §4).
+///
+/// The merged output consumes the two streams, so the outcome keeps the
+/// remaining capture facts in one value.
+struct OutcomeInput {
+    status: i32,
+    timed_out: bool,
+    duration_ms: u64,
+    denied: bool,
+    denial_reason: Option<DenialReason>,
+    denied_hosts: Vec<String>,
+    backend: ExecutionBackend,
+}
+
+/// Builds the structured outcome for one executed call (spec 46.2 §4).
+///
+/// `render_model_visible` is the only model-visible reader; audit and approval
+/// keep reading these fields.
+fn assemble_outcome(
+    capture: OutcomeInput,
+    output: String,
+    path_hint: Option<&str>,
+    capabilities: &SandboxCapabilities,
+    risk: RiskSummary,
+) -> ShellOutcome {
+    let denial = capture.denied.then(|| {
+        let base = if capture.denial_reason == Some(DenialReason::ProxyDenied) {
+            PROXY_DENIAL_NOTICE.to_owned()
+        } else {
+            SANDBOX_DENIAL_NOTICE.to_owned()
+        };
+        // The hint is only actionable when `escalate` would be accepted, which
+        // is the same predicate (spec 45.9 §3.7).
+        if bounded(capabilities) && capture.denial_reason != Some(DenialReason::ProxyDenied) {
+            let hint = path_hint.map(|path| format!("{DENIED_PATH_HINT_PREFIX}{path}"));
+            let mut parts = vec![base.as_str()];
+            if let Some(hint) = hint.as_deref() {
+                parts.push(hint);
+            }
+            parts.push(ESCALATE_GUIDANCE);
+            parts.join(" ")
+        } else {
+            base
+        }
+    });
+    ShellOutcome {
+        exit_code: capture.status,
+        timed_out: capture.timed_out,
+        duration_ms: capture.duration_ms,
+        backend: capture.backend.as_str(),
+        isolation: capture.backend.isolation(),
+        denied: capture.denied,
+        denial,
+        denial_reason: capture
+            .denial_reason
+            .map(|reason| reason.as_str().to_owned()),
+        denied_hosts: capture.denied_hosts,
+        output,
+        risk,
     }
 }
 
@@ -323,11 +389,20 @@ pub fn execute_shell<'a>(
 
         let path_hint = if capture.denied
             && bounded(&policy.capabilities)
-            && capture.denial_reason != Some(super::exec::DenialReason::ProxyDenied)
+            && capture.denial_reason != Some(DenialReason::ProxyDenied)
         {
             denied_path_hint(&capture.stderr.tail)
         } else {
             None
+        };
+        let outcome_input = OutcomeInput {
+            status: capture.status,
+            timed_out: capture.timed_out,
+            duration_ms: capture.duration_ms,
+            denied: capture.denied,
+            denial_reason: capture.denial_reason,
+            denied_hosts: capture.denied_hosts,
+            backend: capture.backend,
         };
         let merged = merge_captures(capture.stdout, capture.stderr);
         let limits = OutputLimits {
@@ -342,47 +417,157 @@ pub fn execute_shell<'a>(
         let processed = process(&merged.raw, &merged.facts, &limits, &redaction)
             .map_err(|_| ToolError::InternalError)?;
 
-        let outcome = ShellOutcome {
-            exit_code: capture.status,
-            timed_out: capture.timed_out,
-            duration_ms: capture.duration_ms,
-            backend: capture.backend.as_str(),
-            isolation: capture.backend.isolation(),
-            denied: capture.denied,
-            denial: capture.denied.then(|| {
-                let base = if capture.denial_reason == Some(super::exec::DenialReason::ProxyDenied)
-                {
-                    PROXY_DENIAL_NOTICE.to_owned()
-                } else {
-                    SANDBOX_DENIAL_NOTICE.to_owned()
-                };
-                // The hint is only actionable when `escalate` would be
-                // accepted, which is the same predicate (spec 45.9 §3.7).
-                if bounded(&policy.capabilities)
-                    && capture.denial_reason != Some(super::exec::DenialReason::ProxyDenied)
-                {
-                    let hint = path_hint
-                        .as_ref()
-                        .map(|path| format!("{DENIED_PATH_HINT_PREFIX}{path}"));
-                    let mut parts = vec![base.as_str()];
-                    if let Some(hint) = hint.as_deref() {
-                        parts.push(hint);
-                    }
-                    parts.push(ESCALATE_GUIDANCE);
-                    parts.join(" ")
-                } else {
-                    base
-                }
-            }),
-            denial_reason: capture
-                .denial_reason
-                .map(|reason| reason.as_str().to_owned()),
-            denied_hosts: capture.denied_hosts,
-            output: processed.text,
+        let outcome = assemble_outcome(
+            outcome_input,
+            processed.text,
+            path_hint.as_deref(),
+            &policy.capabilities,
             risk,
-        };
+        );
         let is_error = outcome.exit_code != 0 || outcome.timed_out;
-        let output = serde_json::to_string(&outcome).map_err(|_| ToolError::InternalError)?;
+        let output = render::render_model_visible(&outcome);
         Ok(ToolResult::new(call_id, output, is_error).with_output_meta(processed.meta))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn capture(denied: bool, reason: Option<DenialReason>) -> OutcomeInput {
+        OutcomeInput {
+            status: 1,
+            timed_out: false,
+            duration_ms: 42,
+            denied,
+            denial_reason: reason,
+            denied_hosts: Vec::new(),
+            backend: ExecutionBackend::Process,
+        }
+    }
+
+    fn risk() -> RiskSummary {
+        RiskSummary {
+            level: "risky-token".to_owned(),
+            ruleset: "ruleset-token".to_owned(),
+            rule_ids: vec!["rule-token".to_owned()],
+        }
+    }
+
+    #[test]
+    fn a_sandbox_denial_is_assembled_with_the_fixed_copy_and_hint() {
+        let mut capture = capture(true, Some(DenialReason::Sandbox));
+        capture.denied_hosts = vec!["a.example".to_owned(), "b.example".to_owned()];
+        let outcome = assemble_outcome(
+            capture,
+            "body".to_owned(),
+            Some("/secret"),
+            &SandboxCapabilities::files_only_proxy(),
+            risk(),
+        );
+        assert!(outcome.denied);
+        assert_eq!(outcome.denial_reason.as_deref(), Some("sandbox"));
+        let denial = outcome.denial.as_deref().expect("a denial copy");
+        assert!(denial.starts_with(SANDBOX_DENIAL_NOTICE), "{denial}");
+        assert!(denial.contains(DENIED_PATH_HINT_PREFIX), "{denial}");
+        assert!(denial.contains("/secret"), "{denial}");
+        assert!(denial.ends_with(ESCALATE_GUIDANCE), "{denial}");
+        assert_eq!(outcome.denied_hosts, vec!["a.example", "b.example"]);
+        assert_eq!(outcome.output, "body");
+    }
+
+    #[test]
+    fn a_proxy_denial_uses_the_proxy_copy_without_escalate() {
+        let outcome = assemble_outcome(
+            capture(true, Some(DenialReason::ProxyDenied)),
+            "body".to_owned(),
+            Some("/secret"),
+            &SandboxCapabilities::files_only_proxy(),
+            risk(),
+        );
+        assert_eq!(outcome.denial.as_deref(), Some(PROXY_DENIAL_NOTICE));
+        assert_eq!(outcome.denial_reason.as_deref(), Some("proxy_denied"));
+        let denial = outcome.denial.as_deref().expect("a denial copy");
+        assert!(!denial.contains(ESCALATE_GUIDANCE), "{denial}");
+        assert!(!denial.contains("(unverified)"), "{denial}");
+    }
+
+    #[test]
+    fn unbounded_and_files_allow_denials_drop_the_hint() {
+        for capabilities in [
+            SandboxCapabilities::files_only_allow(),
+            SandboxCapabilities {
+                files: false,
+                ..SandboxCapabilities::files_only_proxy()
+            },
+        ] {
+            let outcome = assemble_outcome(
+                capture(true, Some(DenialReason::Sandbox)),
+                "body".to_owned(),
+                Some("/secret"),
+                &capabilities,
+                risk(),
+            );
+            assert_eq!(outcome.denial.as_deref(), Some(SANDBOX_DENIAL_NOTICE));
+        }
+    }
+
+    #[test]
+    fn capture_fields_and_the_risk_summary_are_copied_verbatim() {
+        let mut capture = capture(false, None);
+        capture.status = 9;
+        capture.timed_out = true;
+        capture.duration_ms = 1234;
+        capture.backend = ExecutionBackend::Host;
+        capture.denied_hosts = vec!["a.example".to_owned(), "b.example".to_owned()];
+        let outcome = assemble_outcome(
+            capture,
+            "body".to_owned(),
+            None,
+            &SandboxCapabilities::files_only_proxy(),
+            risk(),
+        );
+        assert_eq!(outcome.exit_code, 9);
+        assert!(outcome.timed_out);
+        assert_eq!(outcome.duration_ms, 1234);
+        assert_eq!(outcome.backend, "host");
+        assert_eq!(outcome.isolation, ExecutionBackend::Host.isolation());
+        assert!(!outcome.denied);
+        assert_eq!(outcome.denied_hosts, vec!["a.example", "b.example"]);
+        assert_eq!(outcome.risk.level, "risky-token");
+        assert_eq!(outcome.risk.ruleset, "ruleset-token");
+        assert_eq!(outcome.risk.rule_ids, vec!["rule-token"]);
+        assert_eq!(outcome.output, "body");
+    }
+
+    #[test]
+    fn an_ordinary_capture_has_no_denial_fields() {
+        let outcome = assemble_outcome(
+            capture(false, None),
+            "body".to_owned(),
+            None,
+            &SandboxCapabilities::files_only_proxy(),
+            risk(),
+        );
+        assert!(outcome.denial.is_none());
+        assert!(outcome.denial_reason.is_none());
+        assert!(!outcome.denied);
+    }
+
+    #[test]
+    fn an_assembled_outcome_renders_without_its_structured_fields() {
+        let outcome = assemble_outcome(
+            capture(true, Some(DenialReason::Sandbox)),
+            "body".to_owned(),
+            Some("/secret"),
+            &SandboxCapabilities::files_only_proxy(),
+            risk(),
+        );
+        let rendered = super::super::render::render_model_visible(&outcome);
+        assert!(rendered.contains(SANDBOX_DENIAL_NOTICE), "{rendered}");
+        assert!(rendered.contains("Exit code: 1"), "{rendered}");
+        for token in ["host", "process", "ruleset-token", "rule-token", "42"] {
+            assert!(!rendered.contains(token), "{token} in {rendered:?}");
+        }
+    }
 }

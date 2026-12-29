@@ -367,6 +367,12 @@ fn message_created_grades_by_role() {
     assert_eq!(payload["tool_call_id"], json!(tool_call));
     assert_eq!(payload["is_error"], true);
     assert_eq!(payload["result"]["summary"], "output");
+    assert_eq!(payload["result"]["bash"]["output_tail"], "output");
+    assert_eq!(
+        payload["result"]["bash"]["exit_code"],
+        serde_json::Value::Null
+    );
+    assert_eq!(payload["result"]["bash"]["cancelled"], false);
 }
 
 #[test]

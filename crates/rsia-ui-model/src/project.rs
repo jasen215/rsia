@@ -34,7 +34,10 @@ pub struct NodeStamp {
     pub created_at: Timestamp,
 }
 
-/// The bash-specific part of a tool result view.
+/// The bash-specific part of a tool result view, derived from the text.
+///
+/// The notification leaves `exit_code` absent; the projector fills the
+/// terminal state from `is_error` (spec 46.2 §5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BashResultView {
     pub output_tail: String,
@@ -45,7 +48,8 @@ pub struct BashResultView {
 /// The precomputed tool result carried by `message.created` (role `tool`).
 ///
 /// A message that carries megabytes of output is reduced to this bounded view
-/// before it enters a notification.
+/// before it enters a notification. `bash` is derived from the text and is
+/// present for every tool message (spec 46.2 §5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolResultView {
     pub summary: String,
@@ -244,7 +248,7 @@ pub fn project_tool_result(
             } => {
                 if let Some(bash) = &result.bash {
                     *output_tail = bash.output_tail.clone();
-                    *exit_code = bash.exit_code;
+                    *exit_code = bash.exit_code.or(Some(i32::from(is_error)));
                     *cancelled = bash.cancelled;
                 }
                 *truncated = result.truncated;
@@ -526,31 +530,23 @@ pub fn attachments(content: &[ContentBlock]) -> Vec<UiAttachment> {
 }
 
 /// The precomputed result view for one tool message's content.
+///
+/// The view never parses the text as JSON: a command may print JSON itself.
+/// The bash tail and terminal state are derived from plain text and
+/// `is_error` (spec 46.2 §5).
 #[must_use]
 pub fn tool_result_view(content: &[ContentBlock]) -> ToolResultView {
     let text = first_text(content).unwrap_or("");
     let (summary, truncated) = truncate_bytes(text, RESULT_SUMMARY_MAX_BYTES);
-    // Only an object-shaped result carries the bash fields. A plain or
-    // non-object JSON body keeps the summary alone.
-    let bash = serde_json::from_str::<Value>(text)
-        .ok()
-        .filter(Value::is_object)
-        .map(|value| {
-            let output = value.get("output").and_then(Value::as_str).unwrap_or(text);
-            let (output_tail, _) = truncate_tail_bytes(output, RESULT_SUMMARY_MAX_BYTES);
-            BashResultView {
-                output_tail,
-                exit_code: value
-                    .get("exit_code")
-                    .and_then(Value::as_i64)
-                    .and_then(|code| i32::try_from(code).ok()),
-                cancelled: false,
-            }
-        });
+    let (output_tail, _) = truncate_tail_bytes(text, RESULT_SUMMARY_MAX_BYTES);
     ToolResultView {
         summary,
         truncated,
-        bash,
+        bash: Some(BashResultView {
+            output_tail,
+            exit_code: None,
+            cancelled: false,
+        }),
     }
 }
 

@@ -23,6 +23,7 @@ pub mod policy_paths;
 pub mod posture;
 pub mod precondition;
 pub mod provider;
+pub mod render;
 pub mod rules;
 pub mod safe_set;
 pub mod shell_path;
@@ -67,6 +68,10 @@ pub use posture::WorkspaceBoundExecution;
 pub use precondition::ShellPreExecution;
 pub use provider::{
     SHELL_EXEC_ID, SHELL_EXEC_NAME, SHELL_MAX_OUTPUT_BYTES, ShellToolProvider, shell_exec_spec,
+};
+pub use render::{
+    DENIED_HOSTS_PREFIX, EXIT_CODE_PREFIX, NO_OUTPUT_PLACEHOLDER, TIMED_OUT_STATUS_LINE,
+    render_model_visible,
 };
 pub use rules::{
     CommandClass, OPAQUE_SCRIPT_RULE_ID, PathArg, class_of, classify_program, classify_program_at,
