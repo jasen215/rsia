@@ -132,6 +132,7 @@ fn config(
     policy.sandbox_mode = SandboxMode::WorkspaceWrite;
     ShellToolConfig {
         sessions: None,
+        foreground_budget_ms: None,
         policy,
         cwd: root.path.clone(),
         executor,

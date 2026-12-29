@@ -16,7 +16,7 @@ use rsia_extension::{
     CallCtx, CancelToken, ClientEnv, GitAuthor, Limits, ProtectedWritePlan, Sandbox, SandboxError,
     SandboxProcess, SandboxRequest, SeamFuture,
 };
-use rsia_protocol::{SandboxMode, SessionId, ToolCallId, TurnId};
+use rsia_protocol::{SandboxMode, SessionId, Timestamp, ToolCallId, TurnId};
 use tokio::io::AsyncRead;
 use tokio::process::Command;
 
@@ -112,6 +112,22 @@ impl DenialReason {
     }
 }
 
+/// The sandbox's denial facts for one finished session process (spec 52.4
+/// D27).
+///
+/// The one-shot path derives these from its own `CommandCapture`; a session
+/// derives them at exit through the same classification so the default-budget
+/// projection can report the denial it would have reported one-shot.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionDenialFacts {
+    /// Whether the sandbox or the proxy refused an operation.
+    pub denied: bool,
+    /// Why the process was denied, when it was.
+    pub denial_reason: Option<DenialReason>,
+    /// The deduplicated hosts the proxy refused, capped at eight.
+    pub denied_hosts: Vec<String>,
+}
+
 /// Starts one command and returns its bounded capture.
 pub trait CommandExecutor: Send + Sync {
     /// Runs `request`, honouring `cancel`.
@@ -132,6 +148,34 @@ pub trait CommandExecutor: Send + Sync {
         request: ExecRequest,
         cancel: CancelToken,
     ) -> SeamFuture<'_, Result<Box<dyn SandboxProcess>, ShellError>>;
+
+    /// The denial facts of a session process that has exited (spec 52.4 D27).
+    ///
+    /// `since` is the instant the process started, `status` its exit code, and
+    /// `stderr_tail` its bounded stderr window. An executor without a sandbox
+    /// or proxy denies nothing, so the default reports no denial.
+    fn session_denial_facts(
+        &self,
+        _since: Timestamp,
+        _status: i32,
+        _stderr_tail: &[u8],
+    ) -> SessionDenialFacts {
+        SessionDenialFacts::default()
+    }
+
+    /// Whether an explicit `timeout_ms` expiry is reported as
+    /// [`ToolError::ToolTimeout`] rather than as a captured exit (spec 52.4
+    /// §3 rule 9).
+    ///
+    /// The default budget projects a session that was terminated inside its
+    /// window back to the one-shot result, so the projection asks the executor
+    /// which shape that result takes. A host process returns a `124` capture;
+    /// the sandbox seam reports a timeout as an error.
+    ///
+    /// [`ToolError::ToolTimeout`]: rsia_extension::ToolError::ToolTimeout
+    fn timeout_is_error(&self) -> bool {
+        false
+    }
 }
 
 /// The seam that rebuilds the turn's sandbox when external roots are mounted.
@@ -519,20 +563,10 @@ impl SandboxExecutor {
         if let Classified::Spawn { detail } = classified {
             return Err(ShellError::Spawn { detail });
         }
-        let (denied, denial_reason, denied_hosts) = if denials.is_empty() {
-            let denied = matches!(classified, Classified::Denied);
-            (denied, denied.then_some(DenialReason::Sandbox), Vec::new())
-        } else {
-            let hosts = unique_hosts(&denials, 8);
-            emit_proxy_denied_audit(
-                &denials,
-                self.audit.as_ref(),
-                &self.context,
-                self.requested,
-                self.backend,
-            );
-            (true, Some(DenialReason::ProxyDenied), hosts)
-        };
+        let facts = self.denial_facts(&denials, output.status, &output.stderr);
+        let denied = facts.denied;
+        let denial_reason = facts.denial_reason;
+        let denied_hosts = facts.denied_hosts;
         let (stdout, stderr) = match output.capture {
             Some(totals) => (
                 exact_stream("stdout", output.stdout, totals.stdout_bytes)?,
@@ -592,6 +626,9 @@ fn emit_network_egress_audit(
     });
 }
 
+/// The most proxy-refused hosts reported in one audit line or denial result.
+const MAX_DENIED_HOSTS: usize = 8;
+
 /// The first `limit` distinct hosts, in denial order.
 fn unique_hosts(denials: &[ProxyDenial], limit: usize) -> Vec<String> {
     let mut hosts: Vec<String> = Vec::new();
@@ -618,7 +655,7 @@ fn emit_proxy_denied_audit(
         return;
     }
     let mut reasons = vec![format!("count={}", denials.len())];
-    reasons.extend(unique_hosts(denials, 8));
+    reasons.extend(unique_hosts(denials, MAX_DENIED_HOSTS));
     audit.record(SandboxAuditEvent {
         kind: SandboxAuditKind::NetworkProxyDenied,
         requested,
@@ -645,6 +682,66 @@ impl CommandExecutor for SandboxExecutor {
         cancel: CancelToken,
     ) -> SeamFuture<'_, Result<Box<dyn SandboxProcess>, ShellError>> {
         Box::pin(async move { self.spawn_session_inner(request, cancel).await })
+    }
+
+    fn session_denial_facts(
+        &self,
+        since: Timestamp,
+        status: i32,
+        stderr_tail: &[u8],
+    ) -> SessionDenialFacts {
+        if let Some(fallback) = &self.fallback {
+            return fallback.session_denial_facts(since, status, stderr_tail);
+        }
+        let denials = self
+            .proxy
+            .as_ref()
+            .map(|proxy| proxy.denials_since(since))
+            .unwrap_or_default();
+        self.denial_facts(&denials, status, stderr_tail)
+    }
+
+    fn timeout_is_error(&self) -> bool {
+        self.fallback.is_none()
+    }
+}
+
+impl SandboxExecutor {
+    /// The denial facts of one finished command: the proxy refusals since the
+    /// window opened, or the backend's own denial dialect (spec 52.4 D27).
+    ///
+    /// The one-shot path and an exited session share this decision so the
+    /// default-budget projection reports the denial the one-shot path would
+    /// have reported.
+    fn denial_facts(
+        &self,
+        denials: &[ProxyDenial],
+        status: i32,
+        stderr_tail: &[u8],
+    ) -> SessionDenialFacts {
+        if !denials.is_empty() {
+            emit_proxy_denied_audit(
+                denials,
+                self.audit.as_ref(),
+                &self.context,
+                self.requested,
+                self.backend,
+            );
+            return SessionDenialFacts {
+                denied: true,
+                denial_reason: Some(DenialReason::ProxyDenied),
+                denied_hosts: unique_hosts(denials, MAX_DENIED_HOSTS),
+            };
+        }
+        let denied = matches!(
+            classify(self.backend, status, stderr_tail),
+            Classified::Denied
+        );
+        SessionDenialFacts {
+            denied,
+            denial_reason: denied.then_some(DenialReason::Sandbox),
+            denied_hosts: Vec::new(),
+        }
     }
 }
 

@@ -47,6 +47,9 @@ pub(super) struct ShellSetup<'a> {
     pub(super) workspace_bound: Option<WorkspaceBoundExecution>,
     pub(super) policy_paths: PolicyPathSet,
     pub(super) spill_dir: Option<PathBuf>,
+    /// Whether `shell.session` is in this turn's visible tool set
+    /// (spec 52.4 §3 rule 7).
+    pub(super) session_visible: bool,
 }
 
 /// The shell pieces one turn keeps alive.
@@ -79,6 +82,7 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
         workspace_bound,
         policy_paths,
         spill_dir,
+        session_visible,
     } = setup;
     let audit = Arc::new(DaemonSandboxAudit {
         log: Arc::clone(deps.log),
@@ -250,8 +254,18 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
             && promise != SandboxPromise::Unavailable
             && writable.private_temp.is_some()
     });
+    // The default foreground budget only applies to a local operator turn
+    // whose `shell.session` the model can see and whose operator left it on
+    // (spec 52.4 §3 rules 6 and 7). This builder always gives the turn a
+    // session manager, so the manager condition holds here.
+    let foreground_budget_ms = if context.local_operator() && session_visible {
+        deps.deployment.foreground_budget()
+    } else {
+        None
+    };
     let config = ShellToolConfig {
         sessions: Some(Arc::clone(&sessions)),
+        foreground_budget_ms,
         policy: command_policy(
             roots,
             mode,
@@ -364,7 +378,7 @@ mod tests {
         }
     }
 
-    fn context(cwd: &str) -> Arc<TurnContext> {
+    fn context_with(cwd: &str, local_operator: bool) -> Arc<TurnContext> {
         let digest =
             BlobRef::parse("0000000000000000000000000000000000000000000000000000000000000000")
                 .expect("digest");
@@ -396,7 +410,7 @@ mod tests {
             wire_format: ReasoningFormat::OpenRouter,
             sandbox_mode: SandboxMode::WorkspaceWrite,
             workspace_trust: WorkspaceTrust::Untrusted,
-            local_operator: false,
+            local_operator,
             sandbox_facts: None,
             approval_policy: ApprovalPolicy::Ask,
             permission_preset: "workspace_write".into(),
@@ -448,6 +462,18 @@ mod tests {
 
     /// Builds one turn's shell pieces over a temporary workspace.
     async fn harness_with(temp: &tempfile::TempDir, execution: ExecutionBackend) -> Harness {
+        harness_options(temp, execution, "schema = \"1\"", true, false).await
+    }
+
+    /// Builds one turn's shell pieces with the given deployment document,
+    /// `shell.session` visibility, and turn source (spec 52.4 §3 rule 7).
+    async fn harness_options(
+        temp: &tempfile::TempDir,
+        execution: ExecutionBackend,
+        deployment_toml: &str,
+        session_visible: bool,
+        local_operator: bool,
+    ) -> Harness {
         let ws = temp.path().join("ws");
         std::fs::create_dir_all(&ws).expect("ws");
         let data_root = temp.path().join("data");
@@ -471,7 +497,7 @@ mod tests {
             mode: RootMode::Rw,
             primary: true,
         }];
-        let ctx = context(ws.to_str().expect("utf8"));
+        let ctx = context_with(ws.to_str().expect("utf8"), local_operator);
         let log = Arc::new(DaemonLog::open(&temp.path().join("logs")).expect("log"));
         let index = Arc::new(rsia_storage::SqliteIndex::open_in_memory().expect("index"));
         let events = Arc::new(rsia_storage::JsonlEventStore::open(
@@ -494,7 +520,7 @@ mod tests {
         ));
         let memory = Arc::new(MemoryStore::new(temp.path().join("workspaces")));
         let proxy = Arc::new(SandboxProxyRegistry::new(Arc::new(NoopAudit)));
-        let deployment: DeploymentConfig = toml::from_str("schema = \"1\"").expect("deployment");
+        let deployment: DeploymentConfig = toml::from_str(deployment_toml).expect("deployment");
         let leases = Arc::new(crate::workspace_lease::WorkspaceLeases::new(
             Arc::clone(&index),
             Arc::new(TestClock),
@@ -565,6 +591,7 @@ mod tests {
             workspace_bound: None,
             policy_paths,
             spill_dir: None,
+            session_visible,
         })
         .await;
         Harness {
@@ -713,5 +740,45 @@ mod tests {
             .shutdown_all(rsia_core::tools::shell::TerminationReason::Killed)
             .await;
         assert_eq!(shell.sessions.list().1, 0, "the turn end leaves nothing");
+    }
+
+    #[tokio::test]
+    async fn the_foreground_budget_needs_a_local_turn_and_a_visible_session_tool() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let local =
+            harness_options(&temp, ExecutionBackend::Host, "schema = \"1\"", true, true).await;
+        assert_eq!(local.shell.provider.foreground_budget_ms(), Some(15_000));
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let custom = harness_options(
+            &temp,
+            ExecutionBackend::Host,
+            "schema = \"1\"\n[shell]\nforeground_budget_ms = 2500",
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(custom.shell.provider.foreground_budget_ms(), Some(2_500));
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let off = harness_options(
+            &temp,
+            ExecutionBackend::Host,
+            "schema = \"1\"\n[shell]\nforeground_budget_ms = 0",
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(off.shell.provider.foreground_budget_ms(), None);
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let hidden =
+            harness_options(&temp, ExecutionBackend::Host, "schema = \"1\"", false, true).await;
+        assert_eq!(hidden.shell.provider.foreground_budget_ms(), None);
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let remote =
+            harness_options(&temp, ExecutionBackend::Host, "schema = \"1\"", true, false).await;
+        assert_eq!(remote.shell.provider.foreground_budget_ms(), None);
     }
 }

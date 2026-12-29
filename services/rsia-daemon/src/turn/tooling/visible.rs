@@ -8,16 +8,22 @@ use rsia_extension::ToolSpec;
 use super::ToolingError;
 
 /// Selects the builtin visible set through a throwaway registry.
-pub(super) fn fresh_visible(view: &ToolView) -> Result<Vec<ToolSpec>, ToolingError> {
+#[cfg(test)]
+pub(super) fn fresh_visible(
+    view: &ToolView,
+    foreground_budget_ms: Option<u64>,
+) -> Result<Vec<ToolSpec>, ToolingError> {
+    let builtins = rsia_core::tools::builtin_tool_specs_with_default_handoff(foreground_budget_ms);
+    select_visible(view, builtins)
+}
+
+/// Selects `builtins` through a throwaway registry, as the turn's context
+/// service does.
+fn select_visible(view: &ToolView, builtins: Vec<ToolSpec>) -> Result<Vec<ToolSpec>, ToolingError> {
     let host = Arc::new(rsia_extension::RegistrationHost::new(0));
     let registry = ToolRegistry::new(host);
     let _registration = registry
-        .register_provider(
-            "builtin",
-            Arc::new(BuiltinToolProvider::new(
-                rsia_core::tools::builtin_tool_specs(),
-            )),
-        )
+        .register_provider("builtin", Arc::new(BuiltinToolProvider::new(builtins)))
         .map_err(|error| ToolingError::Registration(error.to_string()))?;
     Ok(registry.visible(view).specs)
 }
@@ -35,11 +41,15 @@ pub(super) fn fresh_visible(view: &ToolView) -> Result<Vec<ToolSpec>, ToolingErr
 pub(super) fn validate_frozen(
     frozen: &[ToolSpec],
     view: &ToolView,
+    foreground_budget_ms: Option<u64>,
 ) -> Result<Vec<ToolSpec>, ToolingError> {
-    let expected = fresh_visible(view)?;
-    let builtin_specs = rsia_core::tools::builtin_tool_specs();
-    let builtin_ids: std::collections::BTreeSet<&str> =
-        builtin_specs.iter().map(|spec| spec.id.as_str()).collect();
+    let builtin_specs =
+        rsia_core::tools::builtin_tool_specs_with_default_handoff(foreground_budget_ms);
+    let builtin_ids: std::collections::BTreeSet<String> = builtin_specs
+        .iter()
+        .map(|spec| spec.id.as_str().to_owned())
+        .collect();
+    let expected = select_visible(view, builtin_specs)?;
     let mut frozen_builtins: Vec<ToolSpec> = Vec::new();
     for spec in frozen {
         if builtin_ids.contains(spec.id.as_str()) {
@@ -90,7 +100,7 @@ mod tests {
             excluded_tool_ids: std::collections::BTreeSet::new(),
             excluded_tool_prefixes: Vec::new(),
         };
-        let mut frozen = fresh_visible(&view).expect("fresh selection");
+        let mut frozen = fresh_visible(&view, None).expect("fresh selection");
         let mut legacy = ToolSpec::new(
             ToolId::new("mcp.legacy.echo").expect("id"),
             "mcp__legacy__echo",
@@ -102,6 +112,6 @@ mod tests {
         );
         legacy.capabilities = vec![Capability::McpConnect];
         frozen.push(legacy);
-        validate_frozen(&frozen, &view).expect("a legacy MCP spec validates");
+        validate_frozen(&frozen, &view, None).expect("a legacy MCP spec validates");
     }
 }

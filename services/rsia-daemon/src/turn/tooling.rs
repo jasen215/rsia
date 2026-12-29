@@ -26,7 +26,7 @@ use rsia_core::tools::policy::{
     DEFAULT_APPROVAL_TIMEOUT_MS, GateDeps, PathDenySet, PreApproval, RootsGuard, ToolGate,
     ToolGateOutcome, ToolInvocation, ToolPolicy, WorkspaceRoots,
 };
-use rsia_core::tools::shell::session::SessionManager;
+use rsia_core::tools::shell::session::{SHELL_SESSION_ID, SessionManager};
 use rsia_core::tools::shell::{
     ExecutionBackend, PolicyPathSet, TerminationReason, WorkspaceBoundExecution,
 };
@@ -660,7 +660,11 @@ pub async fn build_turn_tooling(
     view.excluded_tool_ids
         .extend(crate::goal::hidden_tool_ids(build.goal.enabled));
 
-    let frozen_builtins = validate_frozen(&build.frozen.tools, &view)?;
+    let frozen_builtins = validate_frozen(
+        &build.frozen.tools,
+        &view,
+        deps.deployment.foreground_budget(),
+    )?;
 
     // The per-turn registry holds the frozen specs; the turn keeps its
     // registrations alive so the host cannot drop a tool mid-turn. Meta tools
@@ -690,6 +694,13 @@ pub async fn build_turn_tooling(
         )
     };
     let turn_set = Arc::new(registry.open_turn(view));
+    // The default foreground budget only hands off when `shell.session` is
+    // visible in this turn's tool set (spec 52.4 §3 rule 7): a session the
+    // model cannot read or close would outlive the turn unhandled.
+    let session_visible = turn_set
+        .specs()
+        .iter()
+        .any(|spec| spec.id.as_str() == SHELL_SESSION_ID);
     if turn_set.specs() != build.frozen.tools.as_slice() {
         return Err(ToolingError::SpecMismatch);
     }
@@ -763,6 +774,7 @@ pub async fn build_turn_tooling(
         workspace_bound,
         policy_paths,
         spill_dir: shell_spill_dir.clone(),
+        session_visible,
     })
     .await;
 

@@ -12,7 +12,9 @@ use rsia_extension::{CallCtx, GitAuthor, SeamFuture, ToolError, ToolResult};
 use rsia_protocol::ToolCallId;
 use serde::Serialize;
 
+use crate::config::{FOREGROUND_BUDGET_MAX_MS, FOREGROUND_BUDGET_MIN_MS};
 use crate::domain::WorkspaceRoot;
+use crate::process::lifecycle::GroupKill;
 use crate::sandbox::classify::denied_path_hint;
 use crate::tools::output::{effective_max_bytes, process, process_with_window};
 use crate::tools::remediation::CANNOT_WIDEN_REMEDIATION;
@@ -21,7 +23,7 @@ use super::audit::{
     ApprovalDisclosure, ShellAuditEvent, ShellAuditKind, ShellAuditSink, SpillAudit, SpillFailure,
     fingerprint, posture_fields,
 };
-use super::capture::merge_captures;
+use super::capture::{CapturedStream, merge_captures};
 use super::containment::bounded;
 use super::error::ShellError;
 use super::exec::{CommandExecutor, DenialReason, ExecRequest, SIGTERM_GRACE_MS, SandboxRebinder};
@@ -69,6 +71,11 @@ pub struct ShellToolConfig {
     /// The turn's process session manager; `None` means sessions are
     /// unavailable to this call (spec 52.1 D2).
     pub sessions: Option<Arc<SessionManager>>,
+    /// The effective default foreground budget in milliseconds for an
+    /// unparameterized call, or `None` when the default handoff is off
+    /// (spec 52.4 §2.1 item 1). The daemon resolves it once per turn from the
+    /// operator config and the three enable conditions.
+    pub foreground_budget_ms: Option<u64>,
 }
 
 /// The fixed model-facing copy for a sandbox denial (spec 53 §4.5 item 24,
@@ -273,9 +280,20 @@ pub fn execute_shell<'a>(
             });
             return Ok(ShellError::PolicyChanged.into_tool_result(call_id));
         }
-        let window = session_window(args.yield_ms, args.pty);
+        // An explicit `yield_ms` or `pty: true` picks the window; otherwise the
+        // default foreground budget applies when the turn enabled it (spec 52.4
+        // §3 rule 1, §4 rule 2). `pty: false` is the same as no `pty`.
+        let explicit = session_window(args.yield_ms, args.pty);
+        let window = explicit.or_else(|| {
+            config
+                .foreground_budget_ms
+                .filter(|_| config.sessions.is_some())
+        });
+        let default_handoff = explicit.is_none() && window.is_some();
         // Session mode only honours an explicit timeout_ms (spec 52.1 §3
         // rule 8): the manager owns the deadline, so the evaluator sees none.
+        // A default-budget call starts without the 120_000 default deadline for
+        // the same reason (spec 52.4 §4 rule 1).
         let deadline = (window.is_none() && ctx.limits.timeout_ms != u64::MAX)
             .then_some(ctx.limits.timeout_ms);
         let plan = match evaluate(&args, &policy, &config.cwd, deadline) {
@@ -406,9 +424,11 @@ pub fn execute_shell<'a>(
         config.audit.record(executed.clone());
 
         if let Some(window_ms) = window {
+            let guide_in_place_edit = super::misuse::detects_in_place_file_edit(&args);
             return run_session(
                 config,
                 call_id,
+                &policy,
                 SessionRun {
                     plan,
                     pty: args.pty == Some(true),
@@ -416,6 +436,9 @@ pub fn execute_shell<'a>(
                     timeout_ms: args.timeout_ms,
                     protected_write,
                     risk,
+                    default_handoff,
+                    guide_in_place_edit,
+                    executed,
                 },
                 ctx,
             )
@@ -436,88 +459,138 @@ pub fn execute_shell<'a>(
             Err(error) => return Ok(error.into_tool_result(call_id)),
         };
 
-        let path_hint = if capture.denied
-            && bounded(&policy.capabilities)
-            && capture.denial_reason != Some(DenialReason::ProxyDenied)
-        {
-            denied_path_hint(&capture.stderr.tail)
-        } else {
-            None
-        };
-        let outcome_input = OutcomeInput {
-            status: capture.status,
-            timed_out: capture.timed_out,
-            duration_ms: capture.duration_ms,
-            denied: capture.denied,
-            denial_reason: capture.denial_reason,
-            denied_hosts: capture.denied_hosts,
-            backend: capture.backend,
-        };
-        let merged = merge_captures(capture.stdout, capture.stderr);
-        let limits = OutputLimits {
-            max_bytes: effective_max_bytes(SHELL_MAX_OUTPUT_BYTES, ctx.limits.max_output_bytes),
-            max_capture_bytes: MAX_MERGED_CAPTURE_BYTES,
-            max_lines: Some(DEFAULT_MAX_LINES),
-            retention: Retention::Tail,
-            lines: None,
-        };
-        let mut redaction = config.redaction.clone();
-        redaction.source = SourceKind::Terminal;
-        let group_kill = capture.group_kill;
-        let can_spill = config.spill_dir.is_some() && ctx.turn_id.is_some();
-        let (processed, window) = if can_spill {
-            process_with_window(&merged.raw, &merged.facts, &limits, &redaction)
-                .map_err(|_| ToolError::InternalError)?
-        } else {
-            (
-                process(&merged.raw, &merged.facts, &limits, &redaction)
-                    .map_err(|_| ToolError::InternalError)?,
-                None,
-            )
-        };
-        // 52.1: a call that enters a session returns here without a spill (spec 52.3 §3.2 item 10).
-        let (output_spill, spill_audit) = if let Some(text) = window {
-            match super::spill::write_capture(config.spill_dir.as_deref(), &text) {
-                Ok(saved) => (Some(saved.clone()), Some(SpillAudit::Saved(saved))),
-                Err(kind) => (None, Some(SpillAudit::Failed { kind })),
-            }
-        } else if processed.meta.truncated && !processed.meta.capture_truncated {
-            (
-                None,
-                Some(SpillAudit::Failed {
-                    kind: SpillFailure::NoTurn,
-                }),
-            )
-        } else {
-            (None, None)
-        };
-        if let Some(spill) = spill_audit {
-            config.audit.record(ShellAuditEvent {
-                kind: ShellAuditKind::OutputSpill,
-                group_kill,
-                spill: Some(spill),
-                ..executed
-            });
-        }
-
-        let outcome = assemble_outcome(
-            outcome_input,
-            processed.text,
-            path_hint.as_deref(),
-            &policy.capabilities,
+        finish_outcome(
+            config,
+            call_id,
+            ctx,
+            &policy,
+            FinishedCommand {
+                capture: OutcomeInput {
+                    status: capture.status,
+                    timed_out: capture.timed_out,
+                    duration_ms: capture.duration_ms,
+                    denied: capture.denied,
+                    denial_reason: capture.denial_reason,
+                    denied_hosts: capture.denied_hosts,
+                    backend: capture.backend,
+                },
+                group_kill: capture.group_kill,
+                stdout: capture.stdout,
+                stderr: capture.stderr,
+                executed: &executed,
+            },
             risk,
-            output_spill,
-        );
-        let is_error = outcome.exit_code != 0 || outcome.timed_out;
-        // 52.1 background handles and handed-off sessions must pass `None`
-        // here; only one-shot Agent calls receive the misuse guidance.
-        let guidance = (config.origin == ShellOrigin::Agent
-            && !capture.denied
-            && super::misuse::detects_in_place_file_edit(&args))
-        .then_some(super::misuse::IN_PLACE_EDIT_GUIDANCE);
-        let output = render::render_model_visible(&outcome, guidance);
-        Ok(ToolResult::new(call_id, output, is_error).with_output_meta(processed.meta))
+            super::misuse::detects_in_place_file_edit(&args),
+        )
     })
+}
+
+/// One finished command, ready to be rendered as its one-shot result
+/// (spec 52.4 §3 rule 9).
+struct FinishedCommand<'a> {
+    /// The non-stream capture facts.
+    capture: OutcomeInput,
+    /// The bounded stdout window.
+    stdout: CapturedStream,
+    /// The bounded stderr window.
+    stderr: CapturedStream,
+    /// What the termination attempt observed; the default (no attempt) is the
+    /// right value for a session that exited on its own inside its window.
+    group_kill: GroupKill,
+    /// The `Executed` audit event this call already recorded; a spill event
+    /// copies its facts (spec 52.3).
+    executed: &'a ShellAuditEvent,
+}
+
+/// Builds the one-shot result of one finished command (spec 52.4 §3 rule 9,
+/// D27).
+///
+/// The one-shot path and the default-budget window exit both come here, so a
+/// short command's text, denial copy, path hint, misuse guidance, spill, and
+/// output meta are assembled in one place and cannot drift apart.
+fn finish_outcome(
+    config: &ShellToolConfig,
+    call_id: ToolCallId,
+    ctx: &CallCtx<'_>,
+    policy: &CommandPolicy,
+    finished: FinishedCommand<'_>,
+    risk: RiskSummary,
+    guide_in_place_edit: bool,
+) -> Result<ToolResult, ToolError> {
+    let FinishedCommand {
+        capture,
+        stdout,
+        stderr,
+        group_kill,
+        executed,
+    } = finished;
+    let path_hint = if capture.denied
+        && bounded(&policy.capabilities)
+        && capture.denial_reason != Some(DenialReason::ProxyDenied)
+    {
+        denied_path_hint(&stderr.tail)
+    } else {
+        None
+    };
+    let merged = merge_captures(stdout, stderr);
+    let limits = OutputLimits {
+        max_bytes: effective_max_bytes(SHELL_MAX_OUTPUT_BYTES, ctx.limits.max_output_bytes),
+        max_capture_bytes: MAX_MERGED_CAPTURE_BYTES,
+        max_lines: Some(DEFAULT_MAX_LINES),
+        retention: Retention::Tail,
+        lines: None,
+    };
+    let mut redaction = config.redaction.clone();
+    redaction.source = SourceKind::Terminal;
+    let can_spill = config.spill_dir.is_some() && ctx.turn_id.is_some();
+    let (processed, window) = if can_spill {
+        process_with_window(&merged.raw, &merged.facts, &limits, &redaction)
+            .map_err(|_| ToolError::InternalError)?
+    } else {
+        (
+            process(&merged.raw, &merged.facts, &limits, &redaction)
+                .map_err(|_| ToolError::InternalError)?,
+            None,
+        )
+    };
+    let (output_spill, spill_audit) = if let Some(text) = window {
+        match super::spill::write_capture(config.spill_dir.as_deref(), &text) {
+            Ok(saved) => (Some(saved.clone()), Some(SpillAudit::Saved(saved))),
+            Err(kind) => (None, Some(SpillAudit::Failed { kind })),
+        }
+    } else if processed.meta.truncated && !processed.meta.capture_truncated {
+        (
+            None,
+            Some(SpillAudit::Failed {
+                kind: SpillFailure::NoTurn,
+            }),
+        )
+    } else {
+        (None, None)
+    };
+    if let Some(spill) = spill_audit {
+        config.audit.record(ShellAuditEvent {
+            kind: ShellAuditKind::OutputSpill,
+            group_kill,
+            spill: Some(spill),
+            ..executed.clone()
+        });
+    }
+    let outcome = assemble_outcome(
+        capture,
+        processed.text,
+        path_hint.as_deref(),
+        &policy.capabilities,
+        risk,
+        output_spill,
+    );
+    let is_error = outcome.exit_code != 0 || outcome.timed_out;
+    // 52.1 background handles and handed-off sessions must pass `None` here;
+    // only one-shot Agent calls receive the misuse guidance.
+    let guidance = (config.origin == ShellOrigin::Agent && !outcome.denied && guide_in_place_edit)
+        .then_some(super::misuse::IN_PLACE_EDIT_GUIDANCE);
+    let output = render::render_model_visible(&outcome, guidance);
+    Ok(ToolResult::new(call_id, output, is_error).with_output_meta(processed.meta))
 }
 
 /// The wait window in milliseconds when a call enters session mode
@@ -530,9 +603,23 @@ pub fn execute_shell<'a>(
 pub fn session_window(yield_ms: Option<u64>, pty: Option<bool>) -> Option<u64> {
     match (yield_ms, pty) {
         (Some(0), _) => Some(0),
-        (Some(milliseconds), _) => Some(milliseconds.clamp(250, 30_000)),
+        (Some(milliseconds), _) => {
+            Some(milliseconds.clamp(FOREGROUND_BUDGET_MIN_MS, FOREGROUND_BUDGET_MAX_MS))
+        }
         (None, Some(true)) => Some(10_000),
         (None, _) => None,
+    }
+}
+
+/// The one-shot `(timed_out, exit_code)` shape of a final session status
+/// (spec 52.1 §3 rule 14).
+fn status_outcome(status: &SessionStatus) -> (bool, i32) {
+    match status {
+        SessionStatus::Exited { exit_code } => (false, *exit_code),
+        SessionStatus::Terminated {
+            reason: TerminationReason::Timeout,
+        } => (true, 124),
+        SessionStatus::Terminated { .. } | SessionStatus::Running => (false, -1),
     }
 }
 
@@ -544,6 +631,16 @@ struct SessionRun {
     timeout_ms: Option<u64>,
     protected_write: Option<rsia_extension::ProtectedWritePlan>,
     risk: RiskSummary,
+    /// Whether this call was started on the default foreground budget rather
+    /// than an explicit `yield_ms`/`pty` (spec 52.4 §3 rule 1). A default
+    /// budget call that exits inside the window is projected back to the
+    /// one-shot result; an explicit session call always returns a handle.
+    default_handoff: bool,
+    /// Whether the command is the in-place file edit 52.11 guides about.
+    guide_in_place_edit: bool,
+    /// The `Executed` audit event this call already recorded; a window exit
+    /// projects to the one-shot result and copies it for a spill event.
+    executed: ShellAuditEvent,
 }
 
 /// The execution request one call sends to its executor, shared by the
@@ -570,6 +667,7 @@ fn exec_request(
 async fn run_session(
     config: &ShellToolConfig,
     call_id: ToolCallId,
+    policy: &CommandPolicy,
     run: SessionRun,
     ctx: &CallCtx<'_>,
 ) -> Result<ToolResult, ToolError> {
@@ -588,6 +686,9 @@ async fn run_session(
         timeout_ms,
         protected_write,
         risk,
+        default_handoff,
+        guide_in_place_edit,
+        executed,
     } = run;
     // A session has no hard deadline unless the model set one (rule 8).
     plan.timeout_ms = timeout_ms.unwrap_or(u64::MAX);
@@ -625,6 +726,59 @@ async fn run_session(
         Err(error) => return error.into_result(call_id),
     };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    // A default-budget call that exited inside its window is the one-shot call
+    // it would have been without the budget (spec 52.4 §3 rule 9): build the
+    // one-shot result and release the record the model never saw.
+    if default_handoff && !matches!(handle.status, SessionStatus::Running) {
+        let view = match manager.one_shot_view(&handle.id).await {
+            Ok(view) => view,
+            Err(error) => return error.into_result(call_id),
+        };
+        let (timed_out, exit_code) = status_outcome(&view.status);
+        // A timeout-terminated call reports the same shape the one-shot path
+        // reports for this executor (spec 52.4 §3 rule 9): the sandbox seam
+        // raises a timeout error where a host process returns its 124 capture.
+        let timed_out_error = timed_out && config.executor.timeout_is_error();
+        let result = if timed_out_error {
+            None
+        } else {
+            Some(finish_outcome(
+                config,
+                call_id,
+                ctx,
+                policy,
+                FinishedCommand {
+                    capture: OutcomeInput {
+                        status: exit_code,
+                        timed_out,
+                        duration_ms: view.duration_ms,
+                        denied: view.denials.denied,
+                        denial_reason: view.denials.denial_reason,
+                        denied_hosts: view.denials.denied_hosts,
+                        backend: config.execution,
+                    },
+                    stdout: view.stdout,
+                    stderr: view.stderr,
+                    group_kill: GroupKill::default(),
+                    executed: &executed,
+                },
+                risk,
+                guide_in_place_edit,
+            ))
+        };
+        if let Err(error) = manager.close(&handle.id).await {
+            tracing::warn!(
+                stage = "session",
+                session_id = %handle.id,
+                error = ?error,
+                "releasing a session record after a window exit failed; the turn will reap it"
+            );
+        }
+        return match result {
+            Some(result) => result,
+            None => Err(ToolError::ToolTimeout),
+        };
+    }
     // The handoff output is the processed buffer at the handoff watermark; the
     // read also moves the default cursor past it, so a later `shell.session
     // read` or `wait` without `offset` returns only new output (spec 52.1 §3
@@ -633,18 +787,7 @@ async fn run_session(
         Ok((_, slice)) => slice.output,
         Err(error) => return error.into_result(call_id),
     };
-    let timed_out = matches!(
-        &handle.status,
-        SessionStatus::Terminated {
-            reason: TerminationReason::Timeout
-        }
-    );
-    let exit_code = match &handle.status {
-        SessionStatus::Exited { exit_code } => *exit_code,
-        SessionStatus::Running => -1,
-        SessionStatus::Terminated { .. } if timed_out => 124,
-        SessionStatus::Terminated { .. } => -1,
-    };
+    let (timed_out, exit_code) = status_outcome(&handle.status);
     let mut outcome = assemble_outcome(
         OutcomeInput {
             status: exit_code,

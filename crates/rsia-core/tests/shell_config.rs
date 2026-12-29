@@ -61,3 +61,44 @@ fn an_unknown_shell_key_is_rejected() {
     let error = load("[shell]\nunknown_key = 1\n").expect_err("an unknown key is rejected");
     assert!(error.to_string().contains("unknown"), "{error}");
 }
+
+#[test]
+fn foreground_budget_defaults_to_fifteen_seconds_and_zero_disables_it() {
+    let absent = load("").expect("an absent table loads");
+    assert_eq!(absent.foreground_budget_ms(), 15_000);
+    assert_eq!(
+        absent.foreground_budget_ms(),
+        rsia_core::config::DEFAULT_FOREGROUND_BUDGET_MS
+    );
+    let empty = load("[shell]\n").expect("an empty table loads");
+    assert_eq!(empty.foreground_budget_ms(), 15_000);
+
+    let off = load("[shell]\nforeground_budget_ms = 0\n").expect("zero loads");
+    assert_eq!(off.foreground_budget_ms(), 0);
+
+    let explicit = load("[shell]\nforeground_budget_ms = 7500\n").expect("a value loads");
+    assert_eq!(explicit.foreground_budget_ms(), 7_500);
+    assert_eq!(
+        explicit.shell_config(),
+        absent.shell_config(),
+        "the budget is not a session limit"
+    );
+}
+
+#[test]
+fn foreground_budget_bounds_are_inclusive_and_out_of_range_values_are_refused() {
+    for value in [
+        rsia_core::config::FOREGROUND_BUDGET_MIN_MS,
+        rsia_core::config::FOREGROUND_BUDGET_MAX_MS,
+    ] {
+        let config = load(&format!("[shell]\nforeground_budget_ms = {value}\n"))
+            .unwrap_or_else(|error| panic!("{value} loads: {error}"));
+        assert_eq!(config.foreground_budget_ms(), value);
+    }
+    for value in ["1", "249", "30001", "4294967296"] {
+        let text = format!("[shell]\nforeground_budget_ms = {value}\n");
+        let error = load(&text).expect_err("an out-of-range budget is refused");
+        assert_eq!(error.code, ErrorCode::ConfigInvalid, "{text}");
+        assert_eq!(error.field(), Some("shell.foreground_budget_ms"), "{text}");
+    }
+}

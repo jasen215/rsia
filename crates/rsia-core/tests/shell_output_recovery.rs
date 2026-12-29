@@ -44,6 +44,7 @@ fn spill_config(
         policy_integrity: None,
         spill_dir,
         sessions: None,
+        foreground_budget_ms: None,
     };
     (config, fixture.temp)
 }

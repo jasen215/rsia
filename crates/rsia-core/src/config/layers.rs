@@ -98,7 +98,14 @@ pub const DEPLOYMENT_TABLES: &[(&str, &[&str])] = &[
         ],
     ),
     ("power", &["prevent_sleep_while_active"]),
-    ("shell", &["session_max_active", "session_buffer_bytes"]),
+    (
+        "shell",
+        &[
+            "session_max_active",
+            "session_buffer_bytes",
+            "foreground_budget_ms",
+        ],
+    ),
     ("tui", &["keybindings", "theme", "notifications"]),
 ];
 

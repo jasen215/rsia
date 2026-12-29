@@ -430,6 +430,7 @@ mod tests {
         };
         let shell_config = ShellToolConfig {
             sessions: None,
+            foreground_budget_ms: None,
             policy: CommandPolicy::new(Vec::new(), Vec::new(), Vec::new()),
             cwd: world.root.clone(),
             executor: Arc::new(TokioExecutor::new()),
@@ -771,6 +772,7 @@ mod tests {
         // the field the provider would name.
         let shell_config = ShellToolConfig {
             sessions: None,
+            foreground_budget_ms: None,
             policy: CommandPolicy::new(Vec::new(), Vec::new(), Vec::new()),
             cwd: world.root.clone(),
             executor: Arc::new(TokioExecutor::new()),

@@ -36,6 +36,7 @@ fn config(root: &TempDir, executor: Arc<dyn CommandExecutor>) -> ShellToolConfig
     policy.capabilities = SandboxCapabilities::enforced();
     ShellToolConfig {
         sessions: None,
+        foreground_budget_ms: None,
         policy,
         cwd: path,
         executor,
@@ -423,6 +424,7 @@ async fn a_user_shell_policy_write_is_audited_but_not_blocked() {
     let audit = Arc::new(RecordingAudit::default());
     let config = ShellToolConfig {
         sessions: None,
+        foreground_budget_ms: None,
         policy,
         cwd: root,
         executor: Arc::new(HostExecutor::new(SIGTERM_GRACE_MS, None)),
@@ -468,6 +470,7 @@ async fn a_user_shell_audit_never_carries_the_posture_fields() {
     let audit = Arc::new(RecordingAudit::default());
     let config = ShellToolConfig {
         sessions: None,
+        foreground_budget_ms: None,
         policy,
         cwd: root,
         executor: Arc::new(Fake::new("ok")),

@@ -7,6 +7,7 @@ use rsia_extension::{
     ToolResult, ToolSource, ToolSpec,
 };
 
+use crate::config::DEFAULT_FOREGROUND_BUDGET_MS;
 use crate::permissions::EffectiveRoots;
 
 use super::tool::{ShellToolConfig, execute_shell};
@@ -19,7 +20,17 @@ pub const SHELL_EXEC_NAME: &str = "shell_exec";
 /// Output body budget for the processed shell text.
 pub const SHELL_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
-const SHELL_EXEC_DESCRIPTION: &str = "Run a command in the workspace. Pass command to run a shell line through bash -c, or argv to execute literally without a shell; the fields are mutually exclusive. In command, pipes, redirects, &&, ;, globs, variable expansion, and keyword scripts work directly. In argv, ;, *, and $VAR are literal and never interpreted.\n\ncwd defaults to the session cwd; cd and export do not persist across calls. timeout_ms is milliseconds, default 120000: on expiry the process group gets SIGTERM, then SIGKILL after 2 seconds. Each stream captures 256 KiB; you see at most 64 KiB, with a truncation marker beyond it. Do not use head or tail to shorten output.\n\nNever assign startup or injection keys (BASH_ENV, LD_PRELOAD, IFS, GIT_SSH_COMMAND, GIT_CONFIG_*); such assignments are always rejected. PAGER=cat, GIT_PAGER=cat, and TERM=dumb are already fixed.\n\nIf the sandbox denies an operation, retry the exact command with escalate naming the narrowest wider root. escalate needs a bounded sandbox (files and network); files-only does not offer it. Prefer fs.* for reading, searching, and editing files.\n\nPass yield_ms or pty: true to start the command as a process session instead of waiting for it: when the window ends with the process still running, the call returns a session handle and one status line, and shell.session wait or read collects the result afterwards. Do not poll a running session with sleep or repeated read: call wait to get the result, and use read only to look at output mid-way. shell.session describes the wait recipe. In session mode only an explicit timeout_ms applies; without it there is no hard deadline.\n\nExamples: command: \"ls -la src | wc -l > count.txt\" or \"if test -f Cargo.toml; then cargo test; fi\"; argv: [\"grep\", \"a; rm -rf /\", \"$HOME\"] stays literal.";
+/// The base `shell.exec` description ahead of its examples paragraph.
+const SHELL_EXEC_DESCRIPTION_BASE: &str = "Run a command in the workspace. Pass command to run a shell line through bash -c, or argv to execute literally without a shell; the fields are mutually exclusive. In command, pipes, redirects, &&, ;, globs, variable expansion, and keyword scripts work directly. In argv, ;, *, and $VAR are literal and never interpreted.\n\ncwd defaults to the session cwd; cd and export do not persist across calls. timeout_ms is milliseconds, default 120000: on expiry the process group gets SIGTERM, then SIGKILL after 2 seconds. Each stream captures 256 KiB; you see at most 64 KiB, with a truncation marker beyond it. Do not use head or tail to shorten output.\n\nNever assign startup or injection keys (BASH_ENV, LD_PRELOAD, IFS, GIT_SSH_COMMAND, GIT_CONFIG_*); such assignments are always rejected. PAGER=cat, GIT_PAGER=cat, and TERM=dumb are already fixed.\n\nIf the sandbox denies an operation, retry the exact command with escalate naming the narrowest wider root. escalate needs a bounded sandbox (files and network); files-only does not offer it. Prefer fs.* for reading, searching, and editing files.\n\nPass yield_ms or pty: true to start the command as a process session instead of waiting for it: when the window ends with the process still running, the call returns a session handle and one status line, and shell.session wait or read collects the result afterwards. Do not poll a running session with sleep or repeated read: call wait to get the result, and use read only to look at output mid-way. shell.session describes the wait recipe. In session mode only an explicit timeout_ms applies; without it there is no hard deadline.";
+
+/// The closing examples paragraph of the `shell.exec` description.
+const SHELL_EXEC_DESCRIPTION_EXAMPLES: &str = "Examples: command: \"ls -la src | wc -l > count.txt\" or \"if test -f Cargo.toml; then cargo test; fi\"; argv: [\"grep\", \"a; rm -rf /\", \"$HOME\"] stays literal.";
+
+/// The default-handoff sentence of the `shell.exec` description, split around
+/// the configured budget in milliseconds (spec 52.4 §2.1 item 5).
+const SHELL_DEFAULT_HANDOFF_HEAD: &str =
+    "Without yield_ms, the command runs in the foreground for up to ";
+const SHELL_DEFAULT_HANDOFF_TAIL: &str = " ms. If it is still running then, the call does not kill it: the process is handed off as a process session and the call returns a session handle with one status line. yield_ms overrides this default window, and pty: true keeps its own 10000 ms window. An explicit timeout_ms is a hard deadline: it kills the process group on expiry and never hands off. There is no completion notification yet, so collect the result in this turn with shell.session wait (block until the process exits or is terminated, and repeat wait when it stops early); do not sleep or poll with repeated read. Follow the shell.session wait recipe: to wait for a condition, write one command that loops until it holds and exits non-zero on failure, and keep one command per result.";
 
 const SHELL_COMMAND_DESCRIPTION: &str = "A shell command line run with bash -c. Mutually exclusive with argv; pipes, redirects, &&, ;, globs, variable expansion, and keyword scripts are allowed. Inline assignments to startup or injection keys (BASH_ENV, LD_PRELOAD, IFS, GIT_SSH_COMMAND, GIT_CONFIG_*) are rejected.";
 
@@ -34,16 +45,24 @@ const SHELL_YIELD_DESCRIPTION: &str = "Wait window in milliseconds before a runn
 
 const SHELL_PTY_DESCRIPTION: &str = "Run the process session behind a pseudo-terminal (local host turns only). pty: true enters session mode; pty: false without yield_ms stays a one-shot call.";
 
-/// Builds the `shell.exec` spec.
-#[must_use]
-pub fn shell_exec_spec() -> ToolSpec {
-    static SPEC: OnceLock<ToolSpec> = OnceLock::new();
-    SPEC.get_or_init(|| {
-        let mut spec = ToolSpec::new(
-            ToolId::new(SHELL_EXEC_ID).expect("static shell.exec id"),
-            SHELL_EXEC_NAME,
-            SHELL_EXEC_DESCRIPTION,
-            serde_json::json!({
+/// The `shell.exec` description for the operator's default foreground budget
+/// (spec 52.4 §2.1 item 5).
+fn shell_exec_description(foreground_budget_ms: Option<u64>) -> String {
+    let handoff = foreground_budget_ms
+        .map(|budget| {
+            format!("\n\n{SHELL_DEFAULT_HANDOFF_HEAD}{budget}{SHELL_DEFAULT_HANDOFF_TAIL}")
+        })
+        .unwrap_or_default();
+    format!("{SHELL_EXEC_DESCRIPTION_BASE}{handoff}\n\n{SHELL_EXEC_DESCRIPTION_EXAMPLES}")
+}
+
+fn build_shell_exec_spec(foreground_budget_ms: Option<u64>) -> ToolSpec {
+    let description = shell_exec_description(foreground_budget_ms);
+    let mut spec = ToolSpec::new(
+        ToolId::new(SHELL_EXEC_ID).expect("static shell.exec id"),
+        SHELL_EXEC_NAME,
+        description,
+        serde_json::json!({
             "type": "object",
             "properties": {
                 "argv": {
@@ -88,16 +107,40 @@ pub fn shell_exec_spec() -> ToolSpec {
                     "additionalProperties": false
                 }
             },
-            "additionalProperties": false
-            }),
-            ToolSource::Builtin,
-        );
-        spec.capabilities = vec![Capability::CodeExecute];
-        spec.timeout_ms = DEFAULT_TIMEOUT_MS;
-        spec.max_output_bytes = SHELL_MAX_OUTPUT_BYTES;
-        spec
-    })
-    .clone()
+        "additionalProperties": false
+        }),
+        ToolSource::Builtin,
+    );
+    spec.capabilities = vec![Capability::CodeExecute];
+    spec.timeout_ms = DEFAULT_TIMEOUT_MS;
+    spec.max_output_bytes = SHELL_MAX_OUTPUT_BYTES;
+    spec
+}
+
+/// Builds the `shell.exec` spec under the default foreground budget
+/// (spec 52.4 §2.1 item 5).
+#[must_use]
+pub fn shell_exec_spec() -> ToolSpec {
+    shell_exec_spec_with_default_handoff(Some(DEFAULT_FOREGROUND_BUDGET_MS))
+}
+
+/// Builds the `shell.exec` spec with the default-handoff paragraph for
+/// `foreground_budget_ms`, or without it when the budget is off (spec 52.4
+/// §2.1 item 5).
+///
+/// The disabled and default-budget specs are cached; any other operator value
+/// is built per call, which is rare (a turn snapshot and tests).
+#[must_use]
+pub fn shell_exec_spec_with_default_handoff(foreground_budget_ms: Option<u64>) -> ToolSpec {
+    static DISABLED: OnceLock<ToolSpec> = OnceLock::new();
+    static DEFAULT: OnceLock<ToolSpec> = OnceLock::new();
+    match foreground_budget_ms {
+        None => DISABLED.get_or_init(|| build_shell_exec_spec(None)).clone(),
+        Some(budget) if budget == DEFAULT_FOREGROUND_BUDGET_MS => DEFAULT
+            .get_or_init(|| build_shell_exec_spec(Some(DEFAULT_FOREGROUND_BUDGET_MS)))
+            .clone(),
+        Some(budget) => build_shell_exec_spec(Some(budget)),
+    }
 }
 
 /// Owns the `shell.exec` configuration for one turn.
@@ -110,6 +153,13 @@ impl ShellToolProvider {
     #[must_use]
     pub fn new(config: ShellToolConfig) -> Self {
         Self { config }
+    }
+
+    /// The effective default foreground budget this provider's calls run
+    /// under (spec 52.4 §3 rule 7), or `None` when the default handoff is off.
+    #[must_use]
+    pub fn foreground_budget_ms(&self) -> Option<u64> {
+        self.config.foreground_budget_ms
     }
 
     /// Runs `call` with the roots the gate computed for this invocation.
@@ -335,6 +385,7 @@ mod tests {
         }];
         ShellToolProvider::new(ShellToolConfig {
             sessions: None,
+            foreground_budget_ms: None,
             policy: CommandPolicy::new(vec![ws.to_path_buf()], vec![ws.to_path_buf()], Vec::new()),
             cwd: ws.to_path_buf(),
             executor: recording_executor(),

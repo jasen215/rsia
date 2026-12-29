@@ -238,6 +238,7 @@ fn the_session_client_env_reaches_the_executor() {
     let executor = Arc::new(RecordingExecutor::new(b"ok", b""));
     let config = ShellToolConfig {
         sessions: None,
+        foreground_budget_ms: None,
         policy: fixture.policy,
         cwd: fixture.rw,
         executor: Arc::clone(&executor) as Arc<dyn CommandExecutor>,

@@ -9,21 +9,25 @@
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use rsia_extension::tool::output::{
     CaptureEdge, CaptureFacts, DEFAULT_MAX_LINES, DigestScope, OutputLimits, RedactionPolicy,
     Retention,
 };
 use rsia_extension::{CallCtx, CancelToken};
+use rsia_protocol::Timestamp;
 use tokio::sync::watch;
 
 use crate::process::identity::IdentityRegistry;
 use crate::process::lifecycle::{self, GroupKill};
+use crate::sandbox::clock::{Clock, SystemClock};
 use crate::tools::output::{effective_max_bytes, process, trim_partial_utf8_prefix};
-use crate::tools::shell::capture::sha256_hex;
+use crate::tools::shell::capture::{CapturedStream, StreamCapture, sha256_hex};
 use crate::tools::shell::error::ShellError;
-use crate::tools::shell::exec::{CommandExecutor, ExecRequest, SIGTERM_GRACE_MS};
+use crate::tools::shell::exec::{
+    CommandExecutor, ExecRequest, SIGTERM_GRACE_MS, SessionDenialFacts,
+};
 use crate::tools::shell::provider::SHELL_MAX_OUTPUT_BYTES;
 
 use super::buffer::{BufferedWindow, HeadTailBuffer};
@@ -49,6 +53,42 @@ const READ_BLOCK_BYTES: usize = 64 * 1024;
 
 /// How long a termination waits for the group to disappear after SIGKILL.
 const KILL_CONFIRM: Duration = Duration::from_secs(5);
+
+/// How long the one-shot view waits for the readers to reach end of file
+/// (spec 52.4 D27).
+///
+/// A grandchild that inherited the pipes keeps them open after the command
+/// exits; the projection still returns what was captured so far.
+const READER_DRAIN_MS: u64 = 500;
+
+/// Which stream a session reader appends to (spec 52.4 D27).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamKind {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+}
+
+/// The one-shot shape of an exited session (spec 52.4 D27).
+///
+/// The default-budget projection builds the one-shot result from these facts
+/// exactly as the one-shot path builds it from a [`CommandCapture`].
+///
+/// [`CommandCapture`]: crate::tools::shell::CommandCapture
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionOneShot {
+    /// The final session status.
+    pub status: SessionStatus,
+    /// How long the process ran.
+    pub duration_ms: u64,
+    /// The bounded stdout capture: its tail, exact byte count, and digest.
+    pub stdout: CapturedStream,
+    /// The bounded stderr capture: its tail, exact byte count, and digest.
+    pub stderr: CapturedStream,
+    /// The denial facts the executor reports for this exit.
+    pub denials: SessionDenialFacts,
+}
 
 /// The configured limits of one manager (spec 52.1 §3 rules 3 and 13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +146,14 @@ struct SessionSlot {
     cwd: PathBuf,
     started_at_ms: u64,
     pid: Option<u32>,
+    /// The monotonic instant the process started (spec 52.4 D27).
+    started: Instant,
+    /// The wall-clock instant the process started, for the denial probe.
+    started_wall: Timestamp,
+    /// The executor that started the process; asked for denial facts at exit.
+    executor: Arc<dyn CommandExecutor>,
+    /// The reader thread handles, joined before an exit projection.
+    readers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Held open for the session lifetime; the write action sends through it.
     #[expect(dead_code, reason = "kept open so the process never sees stdin EOF")]
     stdin: Mutex<Option<Box<dyn Write + Send>>>,
@@ -122,6 +170,27 @@ struct SlotState {
     last_returned_watermark: u64,
     /// The reason a termination is in flight, so the exit wake reports it.
     terminating: Option<TerminationReason>,
+    /// The bounded stdout capture (spec 52.4 D27).
+    ///
+    /// The session buffer merges both streams for `shell.session`; a capture
+    /// also keeps one stream's exact count and full-stream digest so the
+    /// one-shot projection builds the same [`CapturedStream`] a one-shot call
+    /// builds.
+    stdout: StreamCapture,
+    /// The bounded stderr capture (spec 52.4 D27).
+    stderr: StreamCapture,
+    /// When the process was observed to exit.
+    ended_at: Option<Instant>,
+}
+
+impl SlotState {
+    /// The stream capture a reader appends to.
+    fn stream_mut(&mut self, kind: StreamKind) -> &mut StreamCapture {
+        match kind {
+            StreamKind::Stdout => &mut self.stdout,
+            StreamKind::Stderr => &mut self.stderr,
+        }
+    }
 }
 
 impl SessionSlot {
@@ -206,7 +275,11 @@ impl SessionManager {
         request.identity_registry = self.identity_registry.clone();
         let command_summary = truncate_summary(&request.plan.launch.display_command());
         let cwd = request.plan.cwd.clone();
-        let started_at_ms = now_ms();
+        let capture_max = request.capture_max_bytes;
+        let started = Instant::now();
+        let started_wall = SystemClock.now();
+        let started_at_ms = u64::try_from(started_wall.as_millis()).unwrap_or(0);
+        let executor = Arc::clone(&spawn.executor);
         let mut process = spawn
             .executor
             .spawn_session(request, ctx.cancel.clone())
@@ -223,6 +296,10 @@ impl SessionManager {
             cwd,
             started_at_ms,
             pid,
+            started,
+            started_wall,
+            executor,
+            readers: Mutex::new(Vec::new()),
             stdin: Mutex::new(stdin),
             state: Mutex::new(SlotState {
                 buffer: HeadTailBuffer::new(self.limits.buffer_bytes),
@@ -230,6 +307,9 @@ impl SessionManager {
                 last_output_at: Instant::now(),
                 last_returned_watermark: 0,
                 terminating: None,
+                stdout: StreamCapture::new(capture_max),
+                stderr: StreamCapture::new(capture_max),
+                ended_at: None,
             }),
             version,
         });
@@ -252,10 +332,12 @@ impl SessionManager {
             });
         }
         if let Some(reader) = stdout {
-            spawn_reader(Arc::clone(&slot), reader);
+            let handle = spawn_reader(Arc::clone(&slot), reader, StreamKind::Stdout);
+            lock(&slot.readers).push(handle);
         }
         if let Some(reader) = stderr {
-            spawn_reader(Arc::clone(&slot), reader);
+            let handle = spawn_reader(Arc::clone(&slot), reader, StreamKind::Stderr);
+            lock(&slot.readers).push(handle);
         }
         let exit_slot = Arc::clone(&slot);
         tokio::task::spawn_blocking(move || {
@@ -270,6 +352,7 @@ impl SessionManager {
                     },
                 };
             }
+            state.ended_at = Some(Instant::now());
             drop(state);
             exit_slot.bump();
         });
@@ -509,6 +592,58 @@ impl SessionManager {
         Ok((slot.id.clone(), group_kill))
     }
 
+    /// The one-shot shape of an exited session (spec 52.4 §3 rule 9, D27).
+    ///
+    /// Waits at most [`READER_DRAIN_MS`] for the readers to reach end of file,
+    /// then returns both streams, the final status, the run duration, and the
+    /// executor's denial facts. The reader handles are consumed, so the drain
+    /// runs once per record. The record, its buffer, and the default read
+    /// cursor are left untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::NotFound`] for an unknown or closed id.
+    pub async fn one_shot_view(&self, id: &str) -> Result<SessionOneShot, SessionError> {
+        let slot = self.slot(id)?;
+        let readers: Vec<tokio::task::JoinHandle<()>> = {
+            let mut guard = lock(&slot.readers);
+            guard.drain(..).collect()
+        };
+        let drain = async {
+            for handle in readers {
+                let _ = handle.await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(READER_DRAIN_MS), drain).await;
+        let (status, duration_ms, stdout, stderr) = {
+            let state = lock(&slot.state);
+            let ended = state.ended_at.unwrap_or_else(Instant::now);
+            let duration_ms =
+                u64::try_from(ended.saturating_duration_since(slot.started).as_millis())
+                    .unwrap_or(u64::MAX);
+            (
+                state.status.clone(),
+                duration_ms,
+                state.stdout.clone().finish(),
+                state.stderr.clone().finish(),
+            )
+        };
+        let status_code = match &status {
+            SessionStatus::Exited { exit_code } => *exit_code,
+            SessionStatus::Running | SessionStatus::Terminated { .. } => -1,
+        };
+        let denials =
+            slot.executor
+                .session_denial_facts(slot.started_wall, status_code, &stderr.tail);
+        Ok(SessionOneShot {
+            status,
+            duration_ms,
+            stdout,
+            stderr,
+            denials,
+        })
+    }
+
     /// Lists this manager's sessions, the active count, and the active limit.
     #[must_use]
     pub fn list(&self) -> (Vec<SessionSummary>, usize, usize) {
@@ -698,8 +833,13 @@ async fn terminate_pid(pid: Option<u32>, grace_ms: u64) -> lifecycle::Terminatio
     }
 }
 
-/// Starts one blocking reader that appends to the session buffer.
-fn spawn_reader(slot: Arc<SessionSlot>, mut reader: Box<dyn Read + Send>) {
+/// Starts one blocking reader that appends to the session buffer and to the
+/// stream's bounded tail.
+fn spawn_reader(
+    slot: Arc<SessionSlot>,
+    mut reader: Box<dyn Read + Send>,
+    kind: StreamKind,
+) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn_blocking(move || {
         let mut block = [0_u8; READ_BLOCK_BYTES];
         loop {
@@ -708,6 +848,7 @@ fn spawn_reader(slot: Arc<SessionSlot>, mut reader: Box<dyn Read + Send>) {
                 Ok(read) => {
                     let mut state = lock(&slot.state);
                     state.buffer.append(&block[..read]);
+                    state.stream_mut(kind).push(&block[..read]);
                     state.last_output_at = Instant::now();
                     drop(state);
                     slot.bump();
@@ -716,7 +857,7 @@ fn spawn_reader(slot: Arc<SessionSlot>, mut reader: Box<dyn Read + Send>) {
                 Err(_) => break,
             }
         }
-    });
+    })
 }
 
 /// Claims the new output for the default cursor and renders it.
@@ -844,16 +985,6 @@ fn truncate_summary(command: &str) -> String {
         end -= 1;
     }
     command[..end].to_owned()
-}
-
-/// Wall-clock milliseconds since the Unix epoch.
-fn now_ms() -> u64 {
-    u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_millis()),
-    )
-    .unwrap_or(0)
 }
 
 /// Maps a spawn refusal onto the session failure a caller sees.

@@ -28,6 +28,7 @@ fn config(
     let fixture = fixture();
     let config = ShellToolConfig {
         sessions: None,
+        foreground_budget_ms: None,
         policy: fixture.policy.clone(),
         cwd: fixture.rw.clone(),
         executor,

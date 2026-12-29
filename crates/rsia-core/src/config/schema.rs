@@ -376,8 +376,17 @@ pub const DEFAULT_SESSION_BUFFER_BYTES: u64 = 1_048_576;
 pub const SESSION_BUFFER_MIN_BYTES: u64 = 65_536;
 /// The largest accepted per-session output buffer.
 pub const SESSION_BUFFER_MAX_BYTES: u64 = 16_777_216;
+/// The default foreground budget of a one-shot `shell.exec` call, in
+/// milliseconds (spec 52.4 D23).
+pub const DEFAULT_FOREGROUND_BUDGET_MS: u64 = 15_000;
+/// The smallest accepted non-zero foreground budget (spec 52.4 D23).
+pub const FOREGROUND_BUDGET_MIN_MS: u64 = 250;
+/// The largest accepted foreground budget, matching the `yield_ms` ceiling
+/// (spec 52.4 D23).
+pub const FOREGROUND_BUDGET_MAX_MS: u64 = 30_000;
 
-/// The `[shell]` table: process session limits (spec 52.1 §3, D2).
+/// The `[shell]` table: process session limits and the default foreground
+/// budget (spec 52.1 §3, D2; spec 52.4 §2.1 item 1).
 ///
 /// Every field is optional; an absent field keeps its default. An absent
 /// table and an empty one mean the same thing.
@@ -390,6 +399,10 @@ pub struct ShellTable {
     /// The per-session output buffer in bytes.
     #[serde(default)]
     pub session_buffer_bytes: Option<u64>,
+    /// The default foreground budget of an unparameterized `shell.exec` call in
+    /// milliseconds; `0` disables the default handoff (spec 52.4 §2.1 item 1).
+    #[serde(default)]
+    pub foreground_budget_ms: Option<u64>,
 }
 
 impl ShellTable {
@@ -397,8 +410,8 @@ impl ShellTable {
     ///
     /// # Errors
     ///
-    /// Returns `ConfigInvalid` naming `shell.session_max_active` or
-    /// `shell.session_buffer_bytes`.
+    /// Returns `ConfigInvalid` naming `shell.session_max_active`,
+    /// `shell.session_buffer_bytes`, or `shell.foreground_budget_ms`.
     pub fn resolve(&self) -> Result<(), ConfigError> {
         if let Some(max_active) = self.session_max_active
             && !(SESSION_MAX_ACTIVE_MIN..=SESSION_MAX_ACTIVE_MAX).contains(&max_active)
@@ -422,7 +435,28 @@ impl ShellTable {
                 ),
             ));
         }
+        if let Some(budget) = self.foreground_budget_ms
+            && budget != 0
+            && !(FOREGROUND_BUDGET_MIN_MS..=FOREGROUND_BUDGET_MAX_MS).contains(&budget)
+        {
+            return Err(ConfigError::invalid(
+                "shell.foreground_budget_ms",
+                format!(
+                    "foreground_budget_ms must be 0 or between {FOREGROUND_BUDGET_MIN_MS} and \
+                     {FOREGROUND_BUDGET_MAX_MS}, got {budget}"
+                ),
+            ));
+        }
         Ok(())
+    }
+
+    /// The effective default foreground budget in milliseconds (spec 52.4
+    /// §2.1 item 1). `None` keeps the default; `0` disables the default
+    /// handoff.
+    #[must_use]
+    pub fn foreground_budget_ms(&self) -> u64 {
+        self.foreground_budget_ms
+            .unwrap_or(DEFAULT_FOREGROUND_BUDGET_MS)
     }
 
     /// Resolves the table into the limits a turn's manager is built with.
@@ -668,6 +702,25 @@ impl DeploymentConfig {
             .as_ref()
             .map_or_else(ShellTable::default, Clone::clone)
             .shell_config()
+    }
+
+    /// The effective default foreground budget in milliseconds (spec 52.4
+    /// §2.1 item 1); an absent table or field keeps the default and `0`
+    /// disables the default handoff.
+    #[must_use]
+    pub fn foreground_budget_ms(&self) -> u64 {
+        self.shell.as_ref().map_or(
+            DEFAULT_FOREGROUND_BUDGET_MS,
+            ShellTable::foreground_budget_ms,
+        )
+    }
+
+    /// The default foreground budget the daemon hands off on, or `None` when
+    /// `0` turns the default handoff off (spec 52.4 §3 rule 7).
+    #[must_use]
+    pub fn foreground_budget(&self) -> Option<u64> {
+        let budget = self.foreground_budget_ms();
+        (budget != 0).then_some(budget)
     }
 }
 

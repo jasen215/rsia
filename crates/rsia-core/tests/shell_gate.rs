@@ -47,6 +47,7 @@ fn config() -> (ShellToolConfig, tempfile::TempDir) {
     let fixture = fixture();
     let config = ShellToolConfig {
         sessions: None,
+        foreground_budget_ms: None,
         policy: fixture.policy,
         cwd: fixture.rw,
         executor: Arc::new(RecordingExecutor::new(b"", b"")),
@@ -78,6 +79,7 @@ fn deny_is_returned_before_approval() {
     let fixture = fixture();
     let config = ShellToolConfig {
         sessions: None,
+        foreground_budget_ms: None,
         policy: fixture.policy,
         cwd: fixture.rw,
         executor: Arc::new(RecordingExecutor::new(b"", b"")),
@@ -378,6 +380,7 @@ fn run_gate_with_policy(
     let fixture = fixture();
     let config = ShellToolConfig {
         sessions: None,
+        foreground_budget_ms: None,
         policy: fixture.policy,
         cwd: fixture.rw,
         executor: Arc::new(RecordingExecutor::new(b"", b"")),
@@ -468,6 +471,7 @@ fn run_gate_with_rule_layer(
     let fixture = fixture();
     let config = ShellToolConfig {
         sessions: None,
+        foreground_budget_ms: None,
         policy: fixture.policy,
         cwd: fixture.rw,
         executor: Arc::new(RecordingExecutor::new(b"", b"")),
@@ -779,6 +783,7 @@ fn run_gate_with_rule(
     }
     let config = ShellToolConfig {
         sessions: None,
+        foreground_budget_ms: None,
         policy,
         cwd: fixture.rw.clone(),
         executor: Arc::new(RecordingExecutor::new(b"", b"")),
@@ -1035,6 +1040,7 @@ fn run_escalation_gate(
     };
     let mut config = ShellToolConfig {
         sessions: None,
+        foreground_budget_ms: None,
         policy: fixture.policy,
         cwd: workspace.clone(),
         executor: Arc::new(RecordingExecutor::new(b"", b"")),
@@ -1788,6 +1794,7 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
     let executor = Arc::new(RecordingExecutor::new(b"", b""));
     let mut config = ShellToolConfig {
         sessions: None,
+        foreground_budget_ms: None,
         policy: fixture.policy.clone(),
         cwd: fixture.rw.clone(),
         executor: Arc::clone(&executor) as Arc<dyn rsia_core::tools::shell::CommandExecutor>,
@@ -1940,6 +1947,7 @@ async fn a_freeze_failure_refuses_before_execution() {
     let audit = Arc::new(RecordingAudit::default());
     let mut config = ShellToolConfig {
         sessions: None,
+        foreground_budget_ms: None,
         policy: fixture.policy.clone(),
         cwd: fixture.rw.clone(),
         executor: Arc::clone(&executor) as Arc<dyn rsia_core::tools::shell::CommandExecutor>,

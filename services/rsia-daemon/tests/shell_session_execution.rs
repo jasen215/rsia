@@ -81,7 +81,13 @@ impl ApprovalSender for ApprovingSender {
 }
 
 fn parent_builtin_specs() -> Vec<ToolSpec> {
-    let mut tools = builtin_tool_specs();
+    parent_builtin_specs_with(Some(rsia_core::config::DEFAULT_FOREGROUND_BUDGET_MS))
+}
+
+/// The parent builtin table whose `shell.exec` description matches
+/// `foreground_budget_ms` (spec 52.4 §2.1 item 5).
+fn parent_builtin_specs_with(foreground_budget_ms: Option<u64>) -> Vec<ToolSpec> {
+    let mut tools = rsia_core::tools::builtin_tool_specs_with_default_handoff(foreground_budget_ms);
     tools.retain(|spec| spec.id.as_str() != TASK_COMPLETE_ID);
     tools.retain(|spec| !rsia_core::tools::goal::GOAL_TOOL_IDS.contains(&spec.id.as_str()));
     tools.sort_by(|left, right| left.id.cmp(&right.id));
@@ -109,6 +115,7 @@ struct Harness {
     memory: Arc<MemoryStore>,
     mcp: Arc<McpHost>,
     deployment: DeploymentConfig,
+    excluded_tool_ids: Vec<ToolId>,
     /// Keeps the turn's working directory alive for the harness's lifetime.
     _workspace: tempfile::TempDir,
 }
@@ -120,11 +127,23 @@ impl Harness {
     }
 
     fn new(deployment: DeploymentConfig) -> Self {
+        Self::with_options(deployment, parent_builtin_specs(), true, Vec::new())
+    }
+
+    /// Builds a harness with the given frozen tools, turn source, and excluded
+    /// tool ids (spec 52.4 §3 rule 7).
+    fn with_options(
+        deployment: DeploymentConfig,
+        tools: Vec<ToolSpec>,
+        local_operator: bool,
+        excluded_tool_ids: Vec<ToolId>,
+    ) -> Self {
         let workspace_temp = tempfile::tempdir().expect("temp workspace");
         let workspace = workspace_temp.path().join("workspace");
         std::fs::create_dir_all(&workspace).expect("the workspace root is creatable");
         let mut input = default_input();
-        input.tools = parent_builtin_specs();
+        input.tools = tools;
+        input.local_operator = local_operator;
         input.approval_policy = ApprovalPolicy::Never;
         input.prompt_role = PromptRole::Parent;
         input.cwd = workspace.to_string_lossy().into_owned();
@@ -211,6 +230,7 @@ impl Harness {
             memory,
             mcp,
             deployment,
+            excluded_tool_ids,
             _workspace: workspace_temp,
         }
     }
@@ -268,7 +288,7 @@ impl Harness {
                 approval_key: None,
                 client_env: None,
                 cron_origin: false,
-                excluded_tool_ids: &[],
+                excluded_tool_ids: &self.excluded_tool_ids,
                 excluded_tool_prefixes: &[],
             },
         )
@@ -730,6 +750,210 @@ async fn session_mode_calls_never_spill() {
     assert!(
         !harness.fixture.temp.root().join("tmp/spill").exists(),
         "no spill directory is created"
+    );
+    tooling.shutdown_sessions(TerminationReason::Killed).await;
+}
+
+fn budget_deployment(budget_ms: u64) -> DeploymentConfig {
+    deployment_from(&format!("[shell]\nforeground_budget_ms = {budget_ms}\n"))
+}
+
+#[tokio::test]
+async fn the_default_foreground_budget_hands_off_and_waits_through_shell_session() {
+    let harness = Harness::with_options(
+        budget_deployment(250),
+        parent_builtin_specs_with(Some(250)),
+        true,
+        Vec::new(),
+    );
+    let tooling = harness.build().await;
+    let ctx = harness.fixture.build.context.as_ref();
+    let handoff = call_tool(&tooling, ctx, "shell_exec", json!({"command": "sleep 2"})).await;
+    assert!(!handoff.is_error, "{}", handoff.output);
+    assert!(
+        handoff.output.ends_with(
+            " is running. Do not poll it, and do not start another command for the same result."
+        ),
+        "{}",
+        handoff.output
+    );
+    let id = running_id(&handoff.output);
+    let waited = call_tool(
+        &tooling,
+        ctx,
+        "shell_session",
+        json!({"action": "wait", "session_id": id, "timeout_ms": 5_000}),
+    )
+    .await;
+    assert!(!waited.is_error, "{}", waited.output);
+    assert!(
+        waited.output.contains("Wait returned: exited after "),
+        "{}",
+        waited.output
+    );
+
+    // The default deployment states the default window in the description.
+    let spec = tooling
+        .specs
+        .iter()
+        .find(|spec| spec.id.as_str() == "shell.exec")
+        .expect("shell.exec is visible");
+    assert!(
+        spec.description.contains("default window"),
+        "{}",
+        spec.description
+    );
+}
+
+#[tokio::test]
+async fn a_zero_budget_keeps_the_one_shot_result_and_omits_the_paragraph() {
+    let harness = Harness::with_options(
+        budget_deployment(0),
+        parent_builtin_specs_with(None),
+        true,
+        Vec::new(),
+    );
+    let tooling = harness.build().await;
+    let ctx = harness.fixture.build.context.as_ref();
+    let result = call_tool(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({"command": "printf done"}),
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.output);
+    assert!(
+        result.output.contains("=== stdout ==="),
+        "{}",
+        result.output
+    );
+    assert!(result.output.contains("done"), "{}", result.output);
+    assert!(!result.output.contains("Session ps-"), "{}", result.output);
+    let spec = tooling
+        .specs
+        .iter()
+        .find(|spec| spec.id.as_str() == "shell.exec")
+        .expect("shell.exec is visible");
+    assert!(
+        !spec.description.contains("default window"),
+        "{}",
+        spec.description
+    );
+}
+
+#[tokio::test]
+async fn a_window_exit_under_the_budget_releases_the_record_from_the_listing() {
+    let harness = Harness::with_options(
+        budget_deployment(250),
+        parent_builtin_specs_with(Some(250)),
+        true,
+        Vec::new(),
+    );
+    let tooling = harness.build().await;
+    let ctx = harness.fixture.build.context.as_ref();
+    let result = call_tool(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({"command": "printf short"}),
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.output);
+    assert!(
+        result.output.contains("=== stdout ==="),
+        "{}",
+        result.output
+    );
+    assert!(!result.output.contains("Session ps-"), "{}", result.output);
+    let list = call_tool(&tooling, ctx, "shell_session", json!({"action": "list"})).await;
+    assert!(
+        list.output.contains("Sessions: 0/8 active"),
+        "{}",
+        list.output
+    );
+}
+
+#[tokio::test]
+async fn a_non_local_turn_ignores_the_budget() {
+    let harness = Harness::with_options(
+        budget_deployment(250),
+        parent_builtin_specs_with(Some(250)),
+        false,
+        Vec::new(),
+    );
+    let tooling = harness.build().await;
+    let ctx = harness.fixture.build.context.as_ref();
+    let result = call_tool(&tooling, ctx, "shell_exec", json!({"command": "sleep 1"})).await;
+    // A non-local turn runs on the process backend, which the test
+    // environment refuses; the point is that nothing was handed off.
+    assert!(!result.output.contains("Session ps-"), "{}", result.output);
+    let list = call_tool(&tooling, ctx, "shell_session", json!({"action": "list"})).await;
+    assert!(
+        list.output.contains("Sessions: 0/8 active"),
+        "{}",
+        list.output
+    );
+}
+
+#[tokio::test]
+async fn a_turn_without_visible_shell_session_ignores_the_budget() {
+    let mut tools = parent_builtin_specs_with(Some(250));
+    tools.retain(|spec| spec.id.as_str() != "shell.session");
+    let excluded = vec![ToolId::new("shell.session").expect("id")];
+    let harness = Harness::with_options(budget_deployment(250), tools, true, excluded);
+    let tooling = harness.build().await;
+    let ctx = harness.fixture.build.context.as_ref();
+    // The command outlives the budget: a budget handoff would return at once
+    // with a `Running` handle, so a completed one-shot result proves the
+    // budget was ignored.
+    let started = std::time::Instant::now();
+    let result = call_tool(&tooling, ctx, "shell_exec", json!({"command": "sleep 1"})).await;
+    assert!(!result.is_error, "{}", result.output);
+    assert!(!result.output.contains("Session ps-"), "{}", result.output);
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(800),
+        "the command ran to completion instead of handing off"
+    );
+    tooling.shutdown_sessions(TerminationReason::Killed).await;
+}
+
+#[tokio::test]
+async fn a_custom_budget_hands_off_after_its_own_window() {
+    let harness = Harness::with_options(
+        budget_deployment(400),
+        parent_builtin_specs_with(Some(400)),
+        true,
+        Vec::new(),
+    );
+    let tooling = harness.build().await;
+    let ctx = harness.fixture.build.context.as_ref();
+    let spec = tooling
+        .specs
+        .iter()
+        .find(|spec| spec.id.as_str() == "shell.exec")
+        .expect("shell.exec is visible");
+    assert!(spec.description.contains("400 ms"), "{}", spec.description);
+    assert!(
+        !spec.description.contains("15000 ms"),
+        "{}",
+        spec.description
+    );
+    let handoff = call_tool(&tooling, ctx, "shell_exec", json!({"command": "sleep 2"})).await;
+    assert!(!handoff.is_error, "{}", handoff.output);
+    let id = running_id(&handoff.output);
+    let waited = call_tool(
+        &tooling,
+        ctx,
+        "shell_session",
+        json!({"action": "wait", "session_id": id, "timeout_ms": 5_000}),
+    )
+    .await;
+    assert!(!waited.is_error, "{}", waited.output);
+    assert!(
+        waited.output.contains("Wait returned: exited after "),
+        "{}",
+        waited.output
     );
     tooling.shutdown_sessions(TerminationReason::Killed).await;
 }
