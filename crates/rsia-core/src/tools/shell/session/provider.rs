@@ -20,10 +20,10 @@ use crate::tools::shell::types::{
 
 use super::error::SessionError;
 use super::hook::display_text;
-use super::manager::SessionManager;
 use super::render::render_session_outcome;
+use super::scope::SessionManager;
 use super::spec::{SHELL_SESSION_ID, ShellSessionArgs, ValidatedAction, shell_session_spec};
-use super::types::{SessionHandle, SessionOutcome, SessionStatus};
+use super::types::{SessionHandle, SessionOutcome, SessionStatus, WaitStop};
 
 /// Owns the `shell.session` manager of one turn.
 pub struct ShellSessionProvider {
@@ -126,7 +126,14 @@ impl ShellSessionProvider {
             ValidatedAction::Read { session_id, offset } => self
                 .guard(&session_id)
                 .and_then(|()| self.manager.read(&session_id, offset, max_output_bytes))
-                .map(|(handle, slice)| SessionOutcome::Read { handle, slice }),
+                .map(|(handle, slice)| {
+                    if !matches!(handle.status, SessionStatus::Running) {
+                        // Observing the terminal state suppresses the notice
+                        // only once every reader drained (spec 52.7 §3 rule 6).
+                        let _ = self.manager.mark_observed_if_drained(&session_id);
+                    }
+                    SessionOutcome::Read { handle, slice }
+                }),
             ValidatedAction::Write {
                 session_id,
                 text,
@@ -157,11 +164,18 @@ impl ShellSessionProvider {
                         ctx.cancel.clone(),
                     )
                     .await
-                    .map(|outcome| SessionOutcome::Wait {
-                        handle: outcome.handle,
-                        slice: outcome.slice,
-                        waited_ms: outcome.waited_ms,
-                        stop: outcome.stop,
+                    .map(|outcome| {
+                        if matches!(outcome.stop, WaitStop::Exited | WaitStop::Terminated) {
+                            // A terminal wait observed the end even before the
+                            // readers drain (spec 52.7 §3 rule 6).
+                            let _ = self.manager.mark_observed(&session_id);
+                        }
+                        SessionOutcome::Wait {
+                            handle: outcome.handle,
+                            slice: outcome.slice,
+                            waited_ms: outcome.waited_ms,
+                            stop: outcome.stop,
+                        }
                     }),
                 Err(error) => Err(error),
             },
@@ -187,6 +201,13 @@ impl ShellSessionProvider {
                     limit,
                 })
             }
+            ValidatedAction::Reside { session_id, ttl_ms } => self
+                .guard(&session_id)
+                .and_then(|()| self.manager.reside(&session_id, ttl_ms))
+                .map(|outcome| SessionOutcome::Reside {
+                    handle: outcome.handle,
+                    expires_at_ms: outcome.expires_at_ms,
+                }),
         };
         match outcome {
             Ok(outcome) => {
@@ -306,6 +327,7 @@ impl ShellSessionProvider {
             fingerprint,
             spill: None,
             session_write: Some(write),
+            session_lifecycle: None,
         });
     }
 }

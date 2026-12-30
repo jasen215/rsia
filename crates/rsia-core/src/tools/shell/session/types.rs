@@ -87,6 +87,87 @@ impl TerminationReason {
     }
 }
 
+/// What ended a process session (spec 52.7 §3 rule 5).
+///
+/// Distinct from [`TerminationReason`]: `Timeout` covers both an explicit
+/// `timeout_ms` deadline and a residency TTL. The source lives in the record
+/// and the audit only, never in `SessionSummary`, and decides whether a
+/// resident session sends a completion notice (spec 52.7 §3 rule 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminationSource {
+    /// The process exited on its own.
+    Natural,
+    /// The residency TTL sweep terminated it.
+    TtlSweep,
+    /// The explicit `timeout_ms` expired.
+    ExplicitTimeout,
+    /// An explicit `shell.session kill` terminated it.
+    Kill,
+    /// An explicit `close` or a turn boundary terminated it.
+    Close,
+    /// A emergency stop terminated it.
+    Estop,
+    /// The daemon's ordered shutdown terminated it.
+    DaemonExit,
+}
+
+impl TerminationSource {
+    /// The frozen audit spelling (spec 52.7 §3 rule 5).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Natural => "natural",
+            Self::TtlSweep => "ttl_sweep",
+            Self::ExplicitTimeout => "explicit_timeout",
+            Self::Kill => "kill",
+            Self::Close => "close",
+            Self::Estop => "estop",
+            Self::DaemonExit => "daemon_exit",
+        }
+    }
+}
+
+/// Which system-wide path terminates resident sessions (spec 52.7 §3 rule
+/// 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResidentShutdown {
+    /// An emergency stop.
+    Estop,
+    /// The daemon's ordered shutdown.
+    DaemonExit,
+}
+
+impl ResidentShutdown {
+    /// The termination source recorded for this path.
+    #[must_use]
+    pub const fn source(self) -> TerminationSource {
+        match self {
+            Self::Estop => TerminationSource::Estop,
+            Self::DaemonExit => TerminationSource::DaemonExit,
+        }
+    }
+
+    /// The termination reason recorded for this path.
+    #[must_use]
+    pub const fn reason(self) -> TerminationReason {
+        match self {
+            Self::Estop => TerminationReason::Cancelled,
+            Self::DaemonExit => TerminationReason::Killed,
+        }
+    }
+
+    /// The log line tag this path writes.
+    #[must_use]
+    pub const fn log_tag(self) -> &'static str {
+        match self {
+            Self::Estop => "estop",
+            Self::DaemonExit => "daemon_exit",
+        }
+    }
+}
+
 /// One row of `shell.session list` (spec 52.1 §3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionSummary {
@@ -102,6 +183,16 @@ pub struct SessionSummary {
     pub started_at_ms: u64,
     /// Bytes appended to the session buffer so far.
     pub watermark: u64,
+    /// Whether this session was declared resident across turns (spec 52.7 §3
+    /// rule 9). Only resident sessions carry `expires_at_ms`.
+    pub resident: bool,
+    /// The residency or retention deadline in milliseconds since the Unix
+    /// epoch (spec 52.7 §3 rule 1): `started_at_ms + ttl_ms` while running,
+    /// `ended_at_ms + ttl_ms` once terminated.
+    pub expires_at_ms: Option<u64>,
+    /// Whether the session was declared `persist` (spec 52.10 §3 rule 1).
+    /// This change has no persist sessions, so the value is always `false`.
+    pub persist: bool,
 }
 
 /// Why `shell.session wait` returned (spec 52.1 §3, rule 9).
@@ -182,6 +273,14 @@ pub enum SessionOutcome {
         session_id: ProcessSessionId,
         /// What the termination attempt observed; `None` when nothing was signalled.
         group_kill: Option<GroupKill>,
+    },
+    /// `reside`: the session is now resident across turns (spec 52.7 §3 rule
+    /// 1).
+    Reside {
+        /// The updated session handle.
+        handle: SessionHandle,
+        /// When the residency ends if the session is still running.
+        expires_at_ms: u64,
     },
     /// `list`: this session's process sessions and the active limit.
     List {

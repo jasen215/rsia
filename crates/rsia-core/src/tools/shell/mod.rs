@@ -40,8 +40,9 @@ pub mod user;
 
 pub use admission::may_overlap;
 pub use audit::{
-    ApprovalDisclosure, NoopAudit, ShellAuditEvent, ShellAuditKind, ShellAuditSink, SpillAudit,
-    SpillFailure, fingerprint,
+    ApprovalDisclosure, NoopAudit, SessionEvictionCause, SessionLifecycleAction,
+    SessionLifecycleAudit, ShellAuditEvent, ShellAuditKind, ShellAuditSink, SpillAudit,
+    SpillFailure, fingerprint, session_lifecycle_fingerprint,
 };
 pub use capture::{
     CapturedStream, MergedCapture, STDERR_HEADER, STDOUT_HEADER, StreamCapture, merge_captures,

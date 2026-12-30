@@ -977,6 +977,7 @@ impl Fixture {
             )),
             sandbox: Arc::clone(&sandbox),
             host_processes,
+            shell_sessions: Arc::new(rsia_daemon::turn::DaemonShellSessions::detached()),
             sandbox_proxy: Arc::clone(&sandbox_proxy),
             leases: Arc::clone(&leases),
             write_locks: Arc::new(rsia_core::tools::fs::WriteLocks::new()),

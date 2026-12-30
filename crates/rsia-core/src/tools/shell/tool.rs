@@ -330,6 +330,7 @@ pub fn execute_shell<'a>(
                 fingerprint: fingerprint(&args, &config.cwd, RULESET_V3, &writable),
                 spill: None,
                 session_write: None,
+                session_lifecycle: None,
             });
             return Ok(ShellError::PolicyChanged.into_tool_result(call_id));
         }
@@ -371,6 +372,7 @@ pub fn execute_shell<'a>(
                     fingerprint: fingerprint(&args, &config.cwd, RULESET_V3, &writable),
                     spill: None,
                     session_write: None,
+                    session_lifecycle: None,
                 });
                 return Ok(ShellError::Blocked { verdict }.into_tool_result(call_id));
             }
@@ -431,6 +433,7 @@ pub fn execute_shell<'a>(
                         fingerprint: fingerprint(&args, &config.cwd, RULESET_V3, &writable),
                         spill: None,
                         session_write: None,
+                        session_lifecycle: None,
                     });
                     return Ok(ShellError::SandboxUnavailable {
                         diagnosis: crate::sandbox::SandboxUnavailableDiagnosis {
@@ -476,6 +479,7 @@ pub fn execute_shell<'a>(
             fingerprint: fingerprint(&args, &config.cwd, RULESET_V3, &writable),
             spill: None,
             session_write: None,
+            session_lifecycle: None,
         };
         config.audit.record(executed.clone());
 

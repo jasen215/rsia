@@ -91,6 +91,12 @@ impl Call {
     }
 }
 
+impl Default for Call {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A `shell.session` call with `args`.
 pub fn write_call(id: ToolCallId, args: serde_json::Value) -> ToolCall {
     ToolCall::new(id, ToolId::new("shell.session").expect("valid id"), args)

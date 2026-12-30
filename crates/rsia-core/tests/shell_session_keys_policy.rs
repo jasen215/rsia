@@ -413,6 +413,7 @@ fn existing_audit_events_omit_the_session_write_fields() {
         fingerprint: "fp".into(),
         spill: None,
         session_write: None,
+        session_lifecycle: None,
     };
     let json = serde_json::to_value(&event).expect("json");
     assert!(

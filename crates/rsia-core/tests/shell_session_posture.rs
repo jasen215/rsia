@@ -392,6 +392,37 @@ async fn a_narrowed_session_refuses_read_wait_and_write_with_the_coded_envelope(
 }
 
 #[tokio::test]
+async fn a_narrowed_session_refuses_reside_with_the_coded_envelope() {
+    let manager = manager();
+    let call = Call::new();
+    let ctx = call.ctx();
+    let session = manager
+        .open(spawn("sleep 5", false), &ctx)
+        .await
+        .expect("opens");
+    let provider =
+        ShellSessionProvider::new(Arc::clone(&manager)).with_policy(Arc::new(tight_policy()));
+    let result = provider
+        .run(
+            session_call(json!({"action": "reside", "session_id": session.id})),
+            &ctx,
+        )
+        .await
+        .expect("refusal is a result");
+    assert!(result.is_error, "{}", result.output);
+    let value = envelope(&result);
+    assert_eq!(value["error"]["code"], json!("session_posture_narrowed"));
+    assert_eq!(value["error"]["details"]["session_id"], json!(session.id));
+    assert!(
+        !manager.list().0.iter().any(|summary| summary.resident),
+        "a refused reside does not declare residency"
+    );
+    manager
+        .shutdown_all(rsia_core::tools::shell::session::TerminationReason::Killed)
+        .await;
+}
+
+#[tokio::test]
 async fn list_kill_close_are_not_guarded() {
     let manager = manager();
     let call = Call::new();

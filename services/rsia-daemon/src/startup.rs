@@ -699,26 +699,57 @@ pub async fn prepare_with_secrets(
             let blob_reader = Arc::new(crate::attachment::AttachmentBlobReader::new(Arc::clone(
                 &attachments,
             )));
+            let context = Arc::new(
+                TurnContextService::new(
+                    config.paths.clone(),
+                    Arc::clone(&index),
+                    Arc::clone(registry),
+                    store_port,
+                )
+                .with_config_service(Arc::clone(&config_service))
+                .with_session_models(Arc::clone(&session_models))
+                .with_session_efforts(Arc::clone(&session_efforts))
+                .with_skill_cache(Arc::clone(&skills))
+                .with_log(Arc::clone(&log))
+                .with_model_limits(Arc::clone(&model_limits))
+                .with_secrets(Arc::clone(&secrets))
+                .with_oauth(Some(Arc::clone(&oauth)))
+                .with_mcp(Arc::clone(&mcp))
+                .with_sandbox(Arc::clone(&sandbox)),
+            );
+            let ids: Arc<dyn rsia_core::turn::IdSource> = Arc::new(UlidIdSource);
+            let shell_limits = published.deployment.shell_config();
+            let shell_ttl_ms = published.deployment.session_ttl_ms();
+            let shell_registry = Arc::new(
+                rsia_core::tools::shell::session::SessionRegistry::new(
+                    shell_limits,
+                    crate::turn::session_redaction_policy(),
+                    Some(Arc::clone(&host_processes)),
+                )
+                .with_residency_ttl(shell_ttl_ms)
+                .with_audit(Arc::new(
+                    crate::turn::DaemonSessionLifecycleAudit::new(Arc::clone(&log)),
+                )),
+            );
+            let shell_notices = Arc::new(crate::turn::DaemonSessionNotices::new(
+                Arc::clone(&shell_registry),
+                Arc::clone(&writer),
+                Arc::clone(&ids),
+                Arc::clone(&clock),
+                context.gate(),
+                Arc::clone(&log),
+            ));
+            let shell_sessions = Arc::new(crate::turn::DaemonShellSessions::from_registry(
+                shell_registry,
+                Some(shell_notices),
+            ));
+            log.line(&format!(
+                "shell.sessions ttl_ms={} max_active={} buffer_bytes={}",
+                shell_ttl_ms, shell_limits.max_active, shell_limits.buffer_bytes
+            ));
             Some({
                 let runtime = Arc::new(TurnRuntime {
-                    context: Arc::new(
-                        TurnContextService::new(
-                            config.paths.clone(),
-                            Arc::clone(&index),
-                            Arc::clone(registry),
-                            store_port,
-                        )
-                        .with_config_service(Arc::clone(&config_service))
-                        .with_session_models(Arc::clone(&session_models))
-                        .with_session_efforts(Arc::clone(&session_efforts))
-                        .with_skill_cache(Arc::clone(&skills))
-                        .with_log(Arc::clone(&log))
-                        .with_model_limits(Arc::clone(&model_limits))
-                        .with_secrets(Arc::clone(&secrets))
-                        .with_oauth(Some(Arc::clone(&oauth)))
-                        .with_mcp(Arc::clone(&mcp))
-                        .with_sandbox(Arc::clone(&sandbox)),
-                    ),
+                    context,
                     events,
                     event_log: Arc::clone(&store),
                     session_models,
@@ -735,7 +766,7 @@ pub async fn prepare_with_secrets(
                     idempotency: Arc::new(SqliteIdempotencyStore::new(Arc::clone(&index))),
                     config: Arc::clone(&config_service),
                     clock: Arc::clone(&clock),
-                    ids: Arc::new(UlidIdSource),
+                    ids,
                     log: Arc::clone(&log),
                     secrets: Arc::clone(&secrets),
                     oauth: Arc::clone(&oauth),
@@ -751,6 +782,7 @@ pub async fn prepare_with_secrets(
                     )),
                     sandbox: Arc::clone(&sandbox),
                     host_processes: Arc::clone(&host_processes),
+                    shell_sessions,
                     sandbox_proxy: Arc::clone(&sandbox_proxy),
                     leases: Arc::clone(&workspace_leases),
                     write_locks: Arc::new(rsia_core::tools::fs::WriteLocks::new()),

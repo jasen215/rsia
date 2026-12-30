@@ -38,6 +38,7 @@ use rsia_core::tools::policy::{
 };
 use rsia_core::tools::{BuiltinToolProvider, ToolRegistry, ToolView, builtin_tool_specs};
 use rsia_daemon::sandbox_proxy::SandboxProxyRegistry;
+use rsia_daemon::turn::DaemonShellSessions;
 use rsia_daemon::{
     ApprovalHub, ConnectionContext, GoalStore, Handler, McpHost, MemoryStore, PermissionService,
     RequestMeta, TodoWriteStore, ToolingDeps, TurnTooling, WorkspaceLeases, build_turn_tooling,
@@ -863,11 +864,13 @@ impl BoundaryHarness {
     }
 
     async fn build_tooling(&self, cron_origin: bool) -> TurnTooling {
+        let shell_sessions = Arc::new(DaemonShellSessions::detached());
         let deps = ToolingDeps {
             index: &self.fixture.index,
             writer: &self.fixture.writer,
             todo_store: &self.todo,
             goal_store: &self.goal,
+            shell_sessions: &shell_sessions,
             goal_turn: rsia_core::tools::goal::GoalToolFacts::default(),
             memory: &self.memory,
             sandbox: &self.sandbox,

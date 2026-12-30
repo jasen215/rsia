@@ -130,6 +130,7 @@ pub async fn execute_user_shell(
             fingerprint: fingerprint(&request, &config.cwd, RULESET_V3, &writable),
             spill: None,
             session_write: None,
+            session_lifecycle: None,
         });
     }
     let plan = match evaluate(&request, &policy, &config.cwd, None).map_err(unwrap_escalation) {
@@ -154,6 +155,7 @@ pub async fn execute_user_shell(
                 fingerprint: fingerprint(&request, &config.cwd, RULESET_V3, &writable),
                 spill: None,
                 session_write: None,
+                session_lifecycle: None,
             });
             let denial = verdict.findings.first().map_or_else(
                 || "command blocked".to_owned(),
@@ -196,6 +198,7 @@ pub async fn execute_user_shell(
         fingerprint: fingerprint(&request, &config.cwd, RULESET_V3, &writable),
         spill: None,
         session_write: None,
+        session_lifecycle: None,
     });
 
     let started = Instant::now();

@@ -125,6 +125,9 @@ pub struct ToolingDeps<'a> {
     pub approval_root: SessionId,
     /// The recorded host processes this turn's executor registers children in.
     pub host_processes: Option<&'a Arc<rsia_core::process::identity::IdentityRegistry>>,
+    /// The daemon-held process session registry this turn takes a view of
+    /// (spec 52.7 §3 rule 10).
+    pub shell_sessions: &'a Arc<super::shell_sessions::DaemonShellSessions>,
     /// A subagent-specific approval anchor, or `None` on the root path.
     pub approval_anchor: Option<u64>,
     /// The root's frozen tool policy hash approvals are keyed by.

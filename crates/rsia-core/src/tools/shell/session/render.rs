@@ -23,6 +23,9 @@ pub const WAIT_RETURNED_PREFIX: &str = "Wait returned: ";
 pub const WAIT_AFTER_INFIX: &str = " after ";
 /// The fixed prefix of the process group line.
 pub const PROCESS_GROUP_PREFIX: &str = "Process group: ";
+/// The fixed residency text shared by the resident status line and a `list`
+/// row (spec 52.7 §3 rules 1 and 9).
+pub const RESIDENT_UNTIL_SUFFIX: &str = " resident until ";
 /// The fixed prefix of the list header line.
 pub const SESSIONS_HEADER_PREFIX: &str = "Sessions: ";
 /// The fixed suffix of the list header line.
@@ -72,6 +75,13 @@ pub fn render_session_outcome(outcome: &SessionOutcome, denial: Option<&str>) ->
             blocks.push(format!("Session {session_id} closed."));
             push_group_kill(&mut blocks, *group_kill);
         }
+        SessionOutcome::Reside {
+            handle,
+            expires_at_ms,
+        } => {
+            blocks.push(resident_line(&handle.id, *expires_at_ms));
+            push_handle_status(&mut blocks, handle);
+        }
         SessionOutcome::List {
             sessions,
             active,
@@ -92,6 +102,12 @@ pub fn render_session_outcome(outcome: &SessionOutcome, denial: Option<&str>) ->
         return NO_OUTPUT_PLACEHOLDER.to_owned();
     }
     blocks.join("\n")
+}
+
+/// The fixed resident status line for `id` (spec 52.7 §3 rule 1).
+#[must_use]
+pub fn resident_line(id: &str, expires_at_ms: u64) -> String {
+    format!("{SESSION_RUNNING_LINE_PREFIX}{id} is{RESIDENT_UNTIL_SUFFIX}{expires_at_ms}.")
 }
 
 /// The fixed running status line for `id` (spec 52.1 §3 rule 7).
@@ -138,16 +154,23 @@ fn push_group_kill(blocks: &mut Vec<String>, group_kill: Option<GroupKill>) {
 
 /// One row of the `list` output.
 fn list_row(summary: &SessionSummary) -> String {
-    format!(
+    let base = format!(
         "{} {} {}",
         summary.id,
         status_token(&summary.status),
         summary.command_summary
-    )
+    );
+    match (summary.resident, summary.expires_at_ms) {
+        (true, Some(expires_at_ms)) => {
+            format!("{base}{RESIDENT_UNTIL_SUFFIX}{expires_at_ms}")
+        }
+        _ => base,
+    }
 }
 
-/// The status token a `list` row shows.
-fn status_token(status: &SessionStatus) -> String {
+/// The status token a `list` row shows (shared with the completion notice,
+/// spec 52.7 §3 rule 3).
+pub(crate) fn status_token(status: &SessionStatus) -> String {
     match status {
         SessionStatus::Running => "running".to_owned(),
         SessionStatus::Exited { exit_code } => format!("exited:{exit_code}"),

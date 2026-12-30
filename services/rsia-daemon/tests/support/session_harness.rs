@@ -16,17 +16,23 @@ use rsia_core::domain::{ResolvedWorkspace, SessionBinding, WorkspaceRoot};
 use rsia_core::sandbox::{Platform, PlatformInfo, SandboxConfig, SandboxPaths, SandboxService};
 use rsia_core::tools::TASK_COMPLETE_ID;
 use rsia_core::tools::fs::WriteLocks;
+use rsia_core::tools::output::default_policy;
 use rsia_core::tools::policy::{
     ApprovalNotice, ApprovalRoute, ApprovalRouter, ApprovalSender, Responder, RouteError,
     ToolGateOutcome, ToolInvocation,
 };
 use rsia_core::tools::shell::TerminationReason;
+use rsia_core::tools::shell::session::{DEFAULT_SESSION_TTL_MS, SessionLimits, SessionRegistry};
 use rsia_core::turn::{AbortCell, Meter};
 use rsia_daemon::approval::ApprovalHub;
-use rsia_daemon::turn::{ToolingDeps, TurnTooling, build_turn_tooling};
+use rsia_daemon::turn::{
+    DaemonSessionNotices, DaemonShellSessions, ToolingDeps, TurnTooling, build_turn_tooling,
+};
+use rsia_daemon::turn_context::TurnGate;
 use rsia_daemon::{
     DaemonLog, McpHost, MemoryStore, PermissionService, TodoWriteStore, WorkspaceLeases,
 };
+use rsia_extension::tool::output::{RedactionMode, SourceKind};
 use rsia_extension::{Capability, ToolCall, ToolId, ToolSpec};
 use rsia_protocol::{
     ApprovalDecidedPayload, ApprovalDecision, ApprovalPolicy, ApprovalRequestedPayload, PromptRole,
@@ -140,6 +146,11 @@ pub struct Harness {
     pub _workspace: tempfile::TempDir,
     /// Every approval card the harness's sender saw, in order.
     pub seen_requests: Arc<Mutex<Vec<SeenRequest>>>,
+    /// The daemon-held process session registry shared by every turn this
+    /// harness builds (spec 52.7 §3 rule 10).
+    pub shell_sessions: Arc<DaemonShellSessions>,
+    /// The turn gate the notice path shares with a turn (spec 52.7 §3 rule 6).
+    pub gate: Arc<TurnGate>,
 }
 
 impl Harness {
@@ -259,6 +270,26 @@ impl Harness {
         let log = Arc::new(
             DaemonLog::open(&fixture.temp.root().join("logs")).expect("the daemon log opens"),
         );
+        let gate = Arc::new(TurnGate::new());
+        let shell_registry = Arc::new(
+            SessionRegistry::new(
+                deployment.shell_config(),
+                rsia_daemon::turn::session_redaction_policy(),
+                None,
+            )
+            .with_residency_ttl(deployment.session_ttl_ms())
+            .with_audit(Arc::new(
+                rsia_daemon::turn::DaemonSessionLifecycleAudit::new(Arc::clone(&log)),
+            )),
+        );
+        let shell_notices = Arc::new(DaemonSessionNotices::new(
+            Arc::clone(&shell_registry),
+            Arc::clone(&fixture.writer),
+            Arc::clone(&fixture.ids) as Arc<dyn rsia_core::turn::IdSource>,
+            Arc::clone(&fixture.clock),
+            Arc::clone(&gate),
+            Arc::clone(&log),
+        ));
         let mcp = McpHost::inactive(Arc::clone(&log));
         Self {
             fixture,
@@ -284,6 +315,11 @@ impl Harness {
             excluded_tool_ids,
             _workspace: workspace_temp,
             seen_requests: Arc::clone(&seen_requests),
+            shell_sessions: Arc::new(DaemonShellSessions::from_registry(
+                shell_registry,
+                Some(shell_notices),
+            )),
+            gate,
         }
     }
 
@@ -317,6 +353,7 @@ impl Harness {
                 lease_holder: fixture.build.context.session_id(),
                 approval_root: fixture.build.context.session_id(),
                 host_processes: None,
+                shell_sessions: &self.shell_sessions,
                 approval_anchor: None,
                 parent_tool_policy_hash: fixture.build.context.tool_policy_hash().clone(),
                 write_locks: &self.write_locks,

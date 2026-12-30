@@ -5,13 +5,14 @@
 //! the scope default, the actor, audit records, the `security.state_changed`
 //! broadcast, and the cancellation of work the new state covers.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use rsia_core::tools::policy::CancelCause;
 use rsia_core::turn::{Clock as _, SystemClock};
 use rsia_protocol::{
     Ack, ErrorCode, ErrorObject, EstopScope, EventId, LogSource, NotificationEnvelope,
-    SecurityEstopParams, SecurityResumeParams, Timestamp,
+    SecurityEstopParams, SecurityResumeParams, SessionId, Timestamp,
 };
 use rsia_storage::LogRecord;
 use serde_json::Value;
@@ -24,6 +25,31 @@ pub const ENGAGED_CATEGORY: &str = "security.estop_engaged";
 
 /// The category the resume audit record carries.
 pub const RESUMED_CATEGORY: &str = "security.estop_resumed";
+
+/// The owners whose resident sessions an estop terminates (spec 52.7 §3 rule
+/// 5): `None` covers every owner for a global stop or an agent scope the index
+/// cannot resolve (fail closed).
+fn resident_owner_filter(
+    index: &rsia_storage::SqliteIndex,
+    scope: &EstopScope,
+) -> Option<HashSet<SessionId>> {
+    match scope {
+        EstopScope::Global => None,
+        EstopScope::Session(session) => Some(std::iter::once(*session).collect()),
+        EstopScope::Agent(agent) => {
+            let sessions = index.session_ids().ok()?;
+            let mut owners = HashSet::new();
+            for session in sessions {
+                if let Ok(Some(binding)) = index.session_binding(session)
+                    && binding.agent_id.as_ref() == Some(agent)
+                {
+                    owners.insert(session);
+                }
+            }
+            Some(owners)
+        }
+    }
+}
 
 /// `security.estop`: persist the stop, then cancel what it covers.
 pub struct SecurityEstopHandler {
@@ -123,6 +149,25 @@ impl Handler for SecurityEstopHandler {
                 );
                 announce(&self.shared, true, &scope, &params.reason);
                 self.cancel_covered(&scope);
+                // Resident process sessions end with the stop too (spec 52.7
+                // §3 rule 5); run it off the response path like the host reap,
+                // including the owner lookup.
+                if let Some(turn) = self.shared.turn.as_ref() {
+                    let sessions = Arc::clone(&turn.shell_sessions);
+                    let log = Arc::clone(&self.shared.log);
+                    let index = Arc::clone(&self.shared.index);
+                    let scope = scope.clone();
+                    tokio::spawn(async move {
+                        let owners = resident_owner_filter(&index, &scope);
+                        sessions
+                            .shutdown_resident(
+                                rsia_core::tools::shell::session::ResidentShutdown::Estop,
+                                owners.as_ref(),
+                                &log,
+                            )
+                            .await;
+                    });
+                }
                 // The host reap waits for TERM and KILL grace per orphan. Do
                 // it after the covered work is cancelled and without holding
                 // the response.
