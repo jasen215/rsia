@@ -18,8 +18,8 @@ use rsia_core::tools::shell::session::{
 };
 use rsia_protocol::{SessionId, ToolCallId};
 use support::session::{
-    Call, RecordingAudit, call_session, open_sleeping, registry, registry_with_audit, spawn,
-    wait_until_terminal,
+    Call, RecordingAudit, call_session, gated, open_sleeping, registry, registry_with_audit,
+    release, spawn, wait_until_terminal,
 };
 
 /// A fixed parent lookup: every caller registered here maps to its parent.
@@ -231,10 +231,7 @@ async fn h06_the_handoff_note_reaches_only_the_parents_notice() {
     let call = Call::new();
 
     let id = child_scope
-        .open(
-            spawn("printf 'ready'; sleep 0.3; exit 1", false),
-            &call.ctx(),
-        )
+        .open(spawn(&gated("printf 'ready'; exit 1"), false), &call.ctx())
         .await
         .expect("opens")
         .id;
@@ -242,6 +239,7 @@ async fn h06_the_handoff_note_reaches_only_the_parents_notice() {
     child_scope
         .handoff(&parent, &id, "  run the dev server  ")
         .expect("handoff");
+    release(&parent_scope, &id);
     wait_until_terminal(&parent_scope, &id).await;
 
     assert!(
@@ -440,7 +438,7 @@ async fn u03_the_handoff_note_is_redacted_into_the_audit_and_the_notice() {
 
     let call = Call::new();
     let id = child_scope
-        .open(spawn("sleep 0.3; exit 1", false), &call.ctx())
+        .open(spawn(&gated("exit 1"), false), &call.ctx())
         .await
         .expect("opens")
         .id;
@@ -448,6 +446,7 @@ async fn u03_the_handoff_note_is_redacted_into_the_audit_and_the_notice() {
     child_scope
         .handoff(&parent, &id, "run with token sk-abcdefghijklmnopqrstuvwxyz")
         .expect("handoff");
+    release(&parent_scope, &id);
     let events = audit.handoffs();
     assert_eq!(events.len(), 1, "{events:?}");
     let note = events[0].note.clone().expect("note");

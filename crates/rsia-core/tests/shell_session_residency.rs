@@ -23,8 +23,8 @@ use rsia_extension::tool::output::{RedactionMode, SourceKind};
 use rsia_extension::{CancelToken, ToolCall, ToolError, ToolId};
 use rsia_protocol::{SessionId, ToolCallId};
 use support::session::{
-    Call, RecordingAudit, call_session, open_sleeping, registry, registry_with_audit,
-    registry_with_max_active, spawn, wait_until_terminal, write_call,
+    Call, RecordingAudit, call_session, gated, open_sleeping, registry, registry_with_audit,
+    registry_with_max_active, release, spawn, wait_until_terminal, write_call,
 };
 
 #[tokio::test]
@@ -311,11 +311,12 @@ async fn a_natural_exit_records_its_source_and_recomputes_the_retention_window()
     let scope = registry.scope(SessionId::new());
     let call = Call::new();
     let handle = scope
-        .open(spawn("sleep 0.5; exit 1", false), &call.ctx())
+        .open(spawn(&gated("exit 1"), false), &call.ctx())
         .await
         .expect("opens");
     let ttl_ms = 60_000;
     scope.reside(&handle.id, Some(ttl_ms)).expect("reside");
+    release(&scope, &handle.id);
 
     let status = wait_until_terminal(&scope, &handle.id).await;
     assert!(
@@ -590,10 +591,11 @@ async fn a_terminated_resident_record_is_evicted_after_its_retention_window() {
     let scope = registry.scope(SessionId::new());
     let call = Call::new();
     let handle = scope
-        .open(spawn("sleep 0.5; exit 1", false), &call.ctx())
+        .open(spawn(&gated("exit 1"), false), &call.ctx())
         .await
         .expect("opens");
     scope.reside(&handle.id, None).expect("reside");
+    release(&scope, &handle.id);
     wait_until_terminal(&scope, &handle.id).await;
 
     // Before the retention deadline the record is kept and readable.
@@ -759,10 +761,11 @@ async fn a_resident_natural_exit_claims_one_notice_with_its_status_and_tail() {
     let scope = registry.scope(owner);
     let call = Call::new();
     let handle = scope
-        .open(spawn("printf boom; exit 2", false), &call.ctx())
+        .open(spawn(&gated("printf boom; exit 2"), false), &call.ctx())
         .await
         .expect("opens");
     scope.reside(&handle.id, Some(60_000)).expect("reside");
+    release(&scope, &handle.id);
     wait_until_terminal(&scope, &handle.id).await;
 
     let due = claim_due(&registry, &owner).await;
@@ -793,13 +796,16 @@ async fn the_notice_tail_is_redacted_and_cut_to_the_limit() {
     let owner = SessionId::new();
     let scope = registry.scope(owner);
     let secret = "sk-abcdefghijklmnopqrstuvwxyz";
-    let command = format!("printf '%0600d'; printf ' token {secret}'; exit 1");
+    let command = gated(&format!(
+        "printf '%0600d'; printf ' token {secret}'; exit 1"
+    ));
     let call = Call::new();
     let handle = scope
         .open(spawn(&command, false), &call.ctx())
         .await
         .expect("opens");
     scope.reside(&handle.id, Some(60_000)).expect("reside");
+    release(&scope, &handle.id);
     wait_until_terminal(&scope, &handle.id).await;
 
     let due = claim_due(&registry, &owner).await;
@@ -840,10 +846,11 @@ async fn a_kill_and_an_empty_successful_exit_suppress_the_notice() {
     // A resident session that exits 0 without output never notifies (rule 7).
     let call = Call::new();
     let quiet = scope
-        .open(spawn("sleep 0.4; exit 0", false), &call.ctx())
+        .open(spawn(&gated("exit 0"), false), &call.ctx())
         .await
         .expect("opens");
     scope.reside(&quiet.id, Some(60_000)).expect("reside");
+    release(&scope, &quiet.id);
     let status = wait_until_terminal(&scope, &quiet.id).await;
     assert_eq!(status, SessionStatus::Exited { exit_code: 0 });
     assert!(settle_notice(&registry, &owner).await.is_empty());
@@ -860,10 +867,11 @@ async fn an_observed_terminal_state_and_a_ttl_sweep_decide_the_notice() {
     // An observed terminal state suppresses the notice (rule 6).
     let call = Call::new();
     let observed = scope
-        .open(spawn("printf seen; exit 1", false), &call.ctx())
+        .open(spawn(&gated("printf seen; exit 1"), false), &call.ctx())
         .await
         .expect("opens");
     scope.reside(&observed.id, Some(60_000)).expect("reside");
+    release(&scope, &observed.id);
     wait_until_terminal(&scope, &observed.id).await;
     scope.mark_observed(&observed.id).expect("observes");
     assert!(settle_notice(&registry, &owner).await.is_empty());
@@ -898,10 +906,14 @@ async fn a_wait_idle_does_not_observe_and_a_non_resident_session_never_notifies(
 
     // Wait-idle leaves the session unnotified; its later exit still notifies.
     let handle = scope
-        .open(spawn("sleep 0.3; printf done; exit 0", false), &call.ctx())
+        .open(
+            spawn(&gated("sleep 0.3; printf done; exit 0"), false),
+            &call.ctx(),
+        )
         .await
         .expect("opens");
     scope.reside(&handle.id, Some(60_000)).expect("reside");
+    release(&scope, &handle.id);
     let outcome = scope
         .wait(&handle.id, 50, 30, 65_536, CancelToken::new())
         .await
@@ -932,10 +944,11 @@ async fn ending_a_resident_session_wakes_the_notice_subscriber() {
     wakeups.borrow_and_update();
     let call = Call::new();
     let handle = scope
-        .open(spawn("sleep 0.3; printf done; exit 1", false), &call.ctx())
+        .open(spawn(&gated("printf done; exit 1"), false), &call.ctx())
         .await
         .expect("opens");
     scope.reside(&handle.id, Some(60_000)).expect("reside");
+    release(&scope, &handle.id);
     tokio::time::timeout(Duration::from_secs(5), wakeups.changed())
         .await
         .expect("the exit wakes the subscriber")
@@ -1027,10 +1040,11 @@ async fn natural_exit_and_explicit_timeout_audit_terminated_with_their_source() 
 
     let call = Call::new();
     let natural = scope
-        .open(spawn("sleep 0.2; printf hi; exit 3", false), &call.ctx())
+        .open(spawn(&gated("printf hi; exit 3"), false), &call.ctx())
         .await
         .expect("opens");
     scope.reside(&natural.id, Some(60_000)).expect("reside");
+    release(&scope, &natural.id);
     wait_until_terminal(&scope, &natural.id).await;
     let events = wait_lifecycle(&audit, 2).await;
     let terminated = &events[1];

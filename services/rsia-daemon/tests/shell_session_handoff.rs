@@ -12,8 +12,8 @@ use rsia_core::tools::shell::session::SessionStatus;
 use rsia_protocol::{ContextForm, MessageRole, SessionId};
 use serde_json::json;
 use support::session_harness::{
-    Harness, audit_lines, call_tool, host_deployment, message_text, notice_messages, running_id,
-    wait_until_terminal,
+    Harness, audit_lines, call_tool, gated_command, host_deployment, message_text, notice_messages,
+    open_gate, running_id, wait_until_terminal,
 };
 
 /// Marks the harness's session as a registered subagent of `parent` and
@@ -47,7 +47,7 @@ async fn e01_e03_the_child_hands_off_and_the_parent_receives_the_notice_and_audi
         &tooling,
         ctx,
         "shell_exec",
-        json!({"command": "printf ready; sleep 0.4; exit 1", "yield_ms": 0}),
+        json!({"command": gated_command("handoff", "printf ready; exit 1"), "yield_ms": 0}),
     )
     .await;
     assert!(!started.is_error, "{}", started.output);
@@ -81,6 +81,7 @@ async fn e01_e03_the_child_hands_off_and_the_parent_receives_the_notice_and_audi
         "{}",
         handed.output
     );
+    open_gate(&harness.workspace(), "handoff");
 
     // The child no longer sees the session; the parent's scope does.
     let listed = call_tool(&tooling, ctx, "shell_session", json!({"action": "list"})).await;

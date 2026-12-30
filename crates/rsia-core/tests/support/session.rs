@@ -156,6 +156,19 @@ pub async fn open_sleeping(scope: &Arc<SessionManager>, command: &str) -> String
         .id
 }
 
+/// A shell command that blocks on one stdin line before running `script`.
+///
+/// Tests that must act on a still-running session before its command exits use
+/// this instead of a sleep, so a loaded machine cannot race the exit.
+pub fn gated(script: &str) -> String {
+    format!("read _; {script}")
+}
+
+/// Releases a session opened with [`gated`], letting its script run.
+pub fn release(scope: &Arc<SessionManager>, id: &str) {
+    scope.write(id, "go", true).expect("releases the gate");
+}
+
 /// Polls `read` until the session status is no longer `Running`.
 pub async fn wait_until_terminal(scope: &Arc<SessionManager>, id: &str) -> SessionStatus {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);

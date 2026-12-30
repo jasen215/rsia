@@ -456,6 +456,17 @@ pub fn sleeper(name: &str, secs: u32) -> String {
     format!("echo $$ > {name}.pid; exec sleep {secs}")
 }
 
+/// Builds a command that waits for `<name>.gate` in the harness workspace
+/// before running `script`, so a test can act on the still-running session.
+pub fn gated_command(name: &str, script: &str) -> String {
+    format!("while [ ! -e {name}.gate ]; do sleep 0.01; done; {script}")
+}
+
+/// Creates the gate file that releases a [`gated_command`].
+pub fn open_gate(workspace: &Path, name: &str) {
+    std::fs::write(workspace.join(format!("{name}.gate")), b"go").expect("the gate file writes");
+}
+
 /// Whether the process recorded for `name` in the harness workspace is alive.
 ///
 /// `kill(pid, 0)` checks existence without signalling. `ps` is not usable
