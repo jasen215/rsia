@@ -408,7 +408,7 @@ fn existing_audit_events_omit_the_session_write_fields() {
         roots_fingerprint: None,
         generation: None,
         level: RiskLevel::Low,
-        ruleset: "rsia.shell.risk.v3".into(),
+        ruleset: "rsia.shell.risk.v4".into(),
         rule_ids: Vec::new(),
         fingerprint: "fp".into(),
         spill: None,

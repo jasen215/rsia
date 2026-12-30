@@ -227,8 +227,10 @@ fn normalize_absolute_lexical(path: &Path) -> Option<PathBuf> {
     Some(normalized)
 }
 
-/// Whether `word` is a `NAME=value` assignment.
-fn is_assignment(word: &str) -> bool {
+/// Whether `word` is a `NAME=value` assignment. The prefix rule is shared with
+/// the shell classifier (spec 52.13 §3.3 R3).
+#[must_use]
+pub fn is_assignment(word: &str) -> bool {
     let Some((name, _value)) = word.split_once('=') else {
         return false;
     };

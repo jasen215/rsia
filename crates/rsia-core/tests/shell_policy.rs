@@ -1131,18 +1131,17 @@ fn posix_shell_fallbacks_are_identical_before_payload_evaluation() {
 }
 
 #[test]
-fn opaque_scripts_are_quarantined_without_unknown_findings() {
+fn opaque_structures_are_quarantined_without_unknown_findings() {
     let fixture = fixture();
     let mut policy = fixture.policy.clone();
     policy.capabilities = SandboxCapabilities::host();
     for line in [
-        "if true; then ls; fi",
-        "for f in a b; do echo $f; done",
         "case $x in a) ls;; esac",
-        "cat <<EOF\nhi\nEOF",
-        "( ls )",
-        "echo $(date)",
-        "echo `date`",
+        "case $x in a) ls; esac",
+        "$CMD arg",
+        "echo ( b )",
+        "bash <<'EOF'\nls\nEOF",
+        "cat <<< x",
     ] {
         let plan = evaluate(&command_request(line), &policy, &fixture.rw, None)
             .unwrap_or_else(|error| panic!("{line} must be graded: {error:?}"));
@@ -1159,6 +1158,48 @@ fn opaque_scripts_are_quarantined_without_unknown_findings() {
         );
         assert_eq!(plan.expanded_argv, None, "{line}");
         assert!(plan.unwrapped.is_none(), "{line}");
+    }
+}
+
+#[test]
+fn keyword_led_scripts_and_substitutions_are_classified() {
+    let fixture = fixture();
+    let mut policy = fixture.policy.clone();
+    policy.capabilities = SandboxCapabilities::host();
+    std::fs::write(fixture.rw.join("x"), "line\n").expect("in-workspace file");
+    for (line, level, expected) in [
+        (
+            "if true; then ls; fi",
+            RiskLevel::Confirm,
+            vec!["shell.risk.read_only", "shell.risk.shell_operator"],
+        ),
+        (
+            "for f in a b; do echo $f; done",
+            RiskLevel::Confirm,
+            vec!["shell.risk.read_only", "shell.risk.shell_operator"],
+        ),
+        (
+            "cat <<EOF\nhi\nEOF",
+            RiskLevel::Safe,
+            vec!["shell.risk.read_only"],
+        ),
+        ("( ls )", RiskLevel::Safe, vec!["shell.risk.read_only"]),
+        (
+            "echo $(date)",
+            RiskLevel::Confirm,
+            vec!["shell.risk.read_only", "shell.risk.unknown"],
+        ),
+        (
+            "echo `date`",
+            RiskLevel::Confirm,
+            vec!["shell.risk.read_only", "shell.risk.unknown"],
+        ),
+    ] {
+        let plan = evaluate(&command_request(line), &policy, &fixture.rw, None)
+            .unwrap_or_else(|error| panic!("{line} must be graded: {error:?}"));
+        assert_eq!(plan.verdict.level, level, "{line}");
+        assert_eq!(plan.verdict.rule_ids(), expected, "{line}");
+        assert!(plan.unwrapped.is_some(), "{line}");
     }
 }
 
@@ -2249,7 +2290,7 @@ fn network_and_nested_interpreters_are_not_transparent() {
 }
 
 #[test]
-fn transparent_shell_verdict_keeps_v3_golden_shape() {
+fn transparent_shell_verdict_keeps_v4_golden_shape() {
     let (_temp, cwd, _ro, mut policy) = setup();
     policy.capabilities = SandboxCapabilities::host();
     std::fs::write(cwd.join("file"), "line1\n").expect("in-workspace file");
@@ -2265,7 +2306,7 @@ fn transparent_shell_verdict_keeps_v3_golden_shape() {
             "reason": "read-only command",
             "kind": "other"
         }],
-        "ruleset": "rsia.shell.risk.v3"
+        "ruleset": "rsia.shell.risk.v4"
     });
     assert_eq!(actual, expected);
 }

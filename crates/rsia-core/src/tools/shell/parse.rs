@@ -551,3 +551,197 @@ fn extract_backtick(bytes: &[u8], index: &mut usize) -> Result<String, ParseErro
     }
     Err(ParseError::UnclosedQuote)
 }
+
+/// A `command` text whose heredoc body was lifted out for classification
+/// (spec 52.13 §3.2 R2).
+///
+/// `parse_command` itself is unchanged: the parse-independent hardline scan
+/// still reads the raw text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeredocSplit {
+    /// The text with the heredoc operator and delimiter replaced by a space,
+    /// the command line's newline kept, and the body and delimiter lines
+    /// removed.
+    pub stripped: String,
+    /// The text before the heredoc operator, used to locate the owning
+    /// segment.
+    pub owner_prefix: String,
+    /// The body when its delimiter was unquoted: the shell expands `$(...)` and
+    /// backticks in it.
+    pub unquoted_body: Option<String>,
+}
+
+/// Why a heredoc could not be lifted out for classification (spec 52.13 §3.2
+/// R2). Every failure falls back to the opaque script finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeredocFailure {
+    /// A form this classifier does not recognize: herestring `<<<`, an escaped
+    /// or mixed-quoted delimiter, `$` or a backtick in a delimiter, more than
+    /// one heredoc, or an unparsable owner prefix.
+    Unsupported,
+    /// The delimiter line was not found.
+    Unclosed,
+    /// The text exceeds the command byte ceiling.
+    TooLong,
+}
+
+/// Whether the raw text contains `<<` outside single and double quotes
+/// (spec 52.2 §3.3 R15, shared by spec 52.13 §3.2 R2).
+pub(crate) fn has_unquoted_heredoc(text: &str) -> bool {
+    find_unquoted_heredoc(text).is_some()
+}
+
+/// Lifts the one heredoc body out of a `command` text for classification
+/// (spec 52.13 §3.2 R2).
+///
+/// Returns `Ok(None)` when the text has no heredoc. Only `<<` and `<<-` with a
+/// bare, single-quoted, or double-quoted delimiter are recognized; every other
+/// form fails with [`HeredocFailure`].
+///
+/// # Errors
+///
+/// - [`HeredocFailure::Unsupported`] for a herestring, an escaped or
+///   mixed-quoted delimiter, `$` or a backtick in a delimiter, or a second
+///   heredoc in the same text;
+/// - [`HeredocFailure::Unclosed`] when the delimiter line is missing;
+/// - [`HeredocFailure::TooLong`] when the text exceeds `max_bytes`.
+pub(crate) fn split_heredocs(
+    text: &str,
+    max_bytes: usize,
+) -> Result<Option<HeredocSplit>, HeredocFailure> {
+    if text.len() > max_bytes {
+        return Err(HeredocFailure::TooLong);
+    }
+    let Some(start) = find_unquoted_heredoc(text) else {
+        return Ok(None);
+    };
+    let bytes = text.as_bytes();
+    let mut pos = start + 2;
+    if bytes.get(pos) == Some(&b'<') {
+        return Err(HeredocFailure::Unsupported);
+    }
+    let strip_tabs = bytes.get(pos) == Some(&b'-');
+    if strip_tabs {
+        pos += 1;
+    }
+    while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
+        pos += 1;
+    }
+    let delimiter_start = pos;
+    while let Some(byte) = bytes.get(pos) {
+        if byte.is_ascii_whitespace()
+            || matches!(byte, b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')')
+        {
+            break;
+        }
+        pos += 1;
+    }
+    let (delimiter, quoted) = parse_heredoc_delimiter(&text[delimiter_start..pos])?;
+    // The body starts on the line after the command line.
+    let Some(offset) = text[pos..].find('\n') else {
+        return Err(HeredocFailure::Unclosed);
+    };
+    let command_line_end = pos + offset;
+    let body_start = command_line_end + 1;
+    let mut cursor = body_start;
+    let mut body_end = None;
+    let mut after_delimiter = None;
+    while cursor <= text.len() {
+        let line_end = text[cursor..]
+            .find('\n')
+            .map_or(text.len(), |offset| cursor + offset);
+        let line = &text[cursor..line_end];
+        let candidate = if strip_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line
+        };
+        if candidate == delimiter {
+            body_end = Some(cursor);
+            after_delimiter = Some(if line_end < text.len() {
+                line_end + 1
+            } else {
+                line_end
+            });
+            break;
+        }
+        if line_end >= text.len() {
+            break;
+        }
+        cursor = line_end + 1;
+    }
+    let (Some(body_end), Some(after_delimiter)) = (body_end, after_delimiter) else {
+        return Err(HeredocFailure::Unclosed);
+    };
+    let mut stripped = String::with_capacity(text.len());
+    stripped.push_str(&text[..start]);
+    stripped.push(' ');
+    stripped.push_str(&text[pos..command_line_end]);
+    stripped.push('\n');
+    stripped.push_str(&text[after_delimiter..]);
+    if find_unquoted_heredoc(&stripped).is_some() {
+        return Err(HeredocFailure::Unsupported);
+    }
+    Ok(Some(HeredocSplit {
+        stripped,
+        owner_prefix: text[..start].to_owned(),
+        unquoted_body: (!quoted).then(|| text[body_start..body_end].to_owned()),
+    }))
+}
+
+/// Parses one heredoc delimiter token: a bare word, `'word'`, or `"word"`
+/// (spec 52.13 §2.2 clause 6). Returns the delimiter and whether it was
+/// quoted.
+fn parse_heredoc_delimiter(token: &str) -> Result<(&str, bool), HeredocFailure> {
+    if token.is_empty() {
+        return Err(HeredocFailure::Unsupported);
+    }
+    let bytes = token.as_bytes();
+    let first = bytes[0];
+    if first == b'\'' || first == b'"' {
+        if token.len() < 2 || bytes[token.len() - 1] != first {
+            return Err(HeredocFailure::Unsupported);
+        }
+        let inner = &token[1..token.len() - 1];
+        if inner.is_empty() || inner.bytes().any(is_forbidden_delimiter_byte) {
+            return Err(HeredocFailure::Unsupported);
+        }
+        return Ok((inner, true));
+    }
+    if token.bytes().any(is_forbidden_delimiter_byte) {
+        return Err(HeredocFailure::Unsupported);
+    }
+    Ok((token, false))
+}
+
+/// The bytes a delimiter cannot contain in the recognized forms: quote,
+/// escape, expansion, or backtick (spec 52.13 §2.2 clause 6).
+fn is_forbidden_delimiter_byte(byte: u8) -> bool {
+    matches!(byte, b'\'' | b'"' | b'\\' | b'$' | b'`')
+}
+
+/// Destructuring helper for the first `<<` outside quotes.
+fn find_unquoted_heredoc(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' if !in_single => index += 2,
+            b'\'' if !in_double => {
+                in_single = !in_single;
+                index += 1;
+            }
+            b'"' if !in_single => {
+                in_double = !in_double;
+                index += 1;
+            }
+            b'<' if !in_single && !in_double && bytes.get(index + 1) == Some(&b'<') => {
+                return Some(index);
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}

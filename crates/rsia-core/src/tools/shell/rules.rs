@@ -102,6 +102,71 @@ pub(crate) fn hardline_anchor(program: &str, class: CommandClass) -> Option<Hard
 /// finding is never rememberable and never rule-resolvable.
 pub const OPAQUE_SCRIPT_RULE_ID: &str = "shell.risk.opaque_script";
 
+/// How a leading shell keyword word is treated by classification (spec 52.13
+/// §3.1 R1, D3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeywordDisposition {
+    /// A prefix or closing keyword: strip it from the segment head and
+    /// classify the remaining words.
+    Strip,
+    /// A loop header, conditional expression, or builtin word: the segment is
+    /// not a program and carries no segment-level program finding.
+    NoClassify,
+    /// A structure this classifier does not recognize: the whole command
+    /// falls back to the opaque script finding.
+    Opaque,
+}
+
+/// The frozen shell keyword table and each word's disposition (spec 52.13
+/// §3.1 R1, D3).
+///
+/// Every word has exactly one disposition: 13 strip words, 12 no-classify
+/// words (the loop and conditional heads plus the builtins that carry no
+/// program), and 4 opaque words. The table is frozen by a golden test and only
+/// grows by review; a word outside the table keeps the existing
+/// `shell.risk.unknown` path.
+pub const SHELL_KEYWORDS: &[(&str, KeywordDisposition)] = &[
+    ("then", KeywordDisposition::Strip),
+    ("do", KeywordDisposition::Strip),
+    ("else", KeywordDisposition::Strip),
+    ("elif", KeywordDisposition::Strip),
+    ("if", KeywordDisposition::Strip),
+    ("while", KeywordDisposition::Strip),
+    ("until", KeywordDisposition::Strip),
+    ("{", KeywordDisposition::Strip),
+    ("!", KeywordDisposition::Strip),
+    ("fi", KeywordDisposition::Strip),
+    ("done", KeywordDisposition::Strip),
+    ("}", KeywordDisposition::Strip),
+    ("]]", KeywordDisposition::Strip),
+    ("for", KeywordDisposition::NoClassify),
+    ("select", KeywordDisposition::NoClassify),
+    ("[[", KeywordDisposition::NoClassify),
+    ("[", KeywordDisposition::NoClassify),
+    ("test", KeywordDisposition::NoClassify),
+    ("true", KeywordDisposition::NoClassify),
+    ("false", KeywordDisposition::NoClassify),
+    (":", KeywordDisposition::NoClassify),
+    ("exit", KeywordDisposition::NoClassify),
+    ("return", KeywordDisposition::NoClassify),
+    ("break", KeywordDisposition::NoClassify),
+    ("continue", KeywordDisposition::NoClassify),
+    ("case", KeywordDisposition::Opaque),
+    ("esac", KeywordDisposition::Opaque),
+    ("in", KeywordDisposition::Opaque),
+    ("function", KeywordDisposition::Opaque),
+];
+
+/// The disposition of a segment's leading shell keyword word (spec 52.13 §3.1
+/// R1).
+#[must_use]
+pub fn keyword_disposition(word: &str) -> Option<KeywordDisposition> {
+    SHELL_KEYWORDS
+        .iter()
+        .find(|(keyword, _)| *keyword == word)
+        .map(|(_, disposition)| *disposition)
+}
+
 /// The coarse family a program belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandClass {

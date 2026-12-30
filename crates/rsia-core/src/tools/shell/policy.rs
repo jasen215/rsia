@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use rsia_protocol::SandboxMode;
 
+use crate::command_profile::{is_assignment, strip_assignment_prefix};
 use crate::permissions::RiskKind;
 
 use super::containment::{
@@ -12,13 +13,16 @@ use super::containment::{
 };
 use super::env::build_env;
 use super::error::ShellError;
-use super::parse::{ParseError, ParsedScript, Segment, literal_argv, parse_command};
+use super::parse::{
+    ParseError, ParsedScript, Segment, has_unquoted_heredoc, literal_argv, parse_command,
+    split_heredocs, split_pipeline_ranges,
+};
 use super::paths::{PathChecker, canonical_roots, resolve_candidate, under_any_root};
 use super::policy_paths::PolicyPathKind;
 use super::rules::{
-    OPAQUE_RULE_ID, OPAQUE_SCRIPT_RULE_ID, POSIX_SHELLS, PathArg, classify_program_at,
-    classify_redirect, hardline_script_with, is_recursive_destructive, is_shell_c_flag, path_args,
-    pipeline_findings_with,
+    KeywordDisposition, OPAQUE_RULE_ID, OPAQUE_SCRIPT_RULE_ID, POSIX_SHELLS, PathArg,
+    classify_program_at, classify_redirect, hardline_script_with, is_recursive_destructive,
+    is_shell_c_flag, keyword_disposition, path_args, pipeline_findings_with,
 };
 use super::safe_set;
 use super::types::{
@@ -104,7 +108,7 @@ pub fn evaluate(
                 finding.reason,
             ),
         })?;
-    let (script, command_text, parse_failure) = match (&request.argv, &request.command) {
+    let (mut script, command_text, mut parse_failure) = match (&request.argv, &request.command) {
         (Some(argv), None) => (
             Some(
                 literal_argv(argv, policy.max_command_bytes)
@@ -122,6 +126,24 @@ pub fn evaluate(
     };
     let process_env = ProcessUnwrapEnv::for_policy(&cwd, policy, command_text.is_some());
     let unwrap_env = process_env.borrow();
+    // A heredoc body is data for classification unless an executor owns it
+    // (spec 52.13 §3.2 R2); the hardline scan below still reads the raw text.
+    let mut classification_text = command_text.as_deref();
+    let mut lifted = None;
+    let mut body_substitutions: Vec<String> = Vec::new();
+    match classification_text.map(|text| lift_heredoc(text, policy, &unwrap_env)) {
+        None | Some(HeredocLift::None) => {}
+        Some(HeredocLift::Opaque) => lifted = Some(PreparedScript::Opaque),
+        Some(HeredocLift::Lifted(view)) => {
+            script = Some(view.script);
+            lifted = Some(PreparedScript::Segments(view.prepared));
+            body_substitutions = view.body_substitutions;
+            classification_text = None;
+            // The stripped text parses; the raw body's own parse failure no
+            // longer applies (spec 52.13 §3.2 R2).
+            parse_failure = None;
+        }
+    }
 
     let mut verdict = RiskVerdict::new(RiskLevel::Safe);
     let mut paths = Vec::new();
@@ -138,30 +160,49 @@ pub fn evaluate(
             format!("command could not be parsed: {error:?}"),
         );
     } else if let Some(script) = &script {
-        if opaque_script(script, command_text.as_deref()) {
-            opaque = true;
-            add_opaque_script_findings(&mut verdict, script, policy, &unwrap_env);
-        } else {
-            unwrapped = classify_script(
-                script,
-                ClassifyContext {
+        let prepared = match lifted {
+            Some(prepared) => prepared,
+            None => prepare_script(script, classification_text),
+        };
+        match prepared {
+            PreparedScript::Opaque => {
+                opaque = true;
+                add_opaque_script_findings(&mut verdict, script, policy, &unwrap_env);
+            }
+            PreparedScript::Segments(prepared) => {
+                let context = ClassifyContext {
                     policy,
                     checker: &checker,
                     cwd: &cwd,
                     env: &unwrap_env,
-                },
-                &mut verdict,
-                &mut paths,
-                &mut destructive,
-                0,
-            );
-            if has_risk_operator(script) {
-                verdict.add_kind(
-                    RiskLevel::Confirm,
-                    RiskKind::Operator,
-                    "shell.risk.shell_operator",
-                    "shell syntax was used",
+                };
+                unwrapped = classify_script(
+                    script,
+                    &prepared,
+                    context,
+                    &mut verdict,
+                    &mut paths,
+                    &mut destructive,
+                    0,
                 );
+                for payload in &body_substitutions {
+                    classify_payload(
+                        std::slice::from_ref(payload),
+                        context,
+                        &mut verdict,
+                        &mut paths,
+                        &mut destructive,
+                        0,
+                    );
+                }
+                if has_risk_operator(script) {
+                    verdict.add_kind(
+                        RiskLevel::Confirm,
+                        RiskKind::Operator,
+                        "shell.risk.shell_operator",
+                        "shell syntax was used",
+                    );
+                }
             }
         }
     }
@@ -476,8 +517,8 @@ pub fn evaluate(
 
 /// The grant projection for a `command` launched through the shell
 /// (spec 52.2 §3.4 R18). Reuses the unwrapped first-segment grant; an opaque
-/// script, a multi-segment command, a keyword or subshell head, and a
-/// dynamically expanded head publish no projection.
+/// script, a multi-segment command, a keyword, subshell, or dynamically
+/// expanded head publishes no projection (spec 52.13 §2.2 keeps the criteria).
 fn shell_grant_projection(
     script: Option<&ParsedScript>,
     unwrapped: &[Unwrapped],
@@ -487,10 +528,36 @@ fn shell_grant_projection(
         return None;
     }
     let head = script.segments.first()?.words.first()?;
-    if head.contains('$') || head.contains('`') {
+    if keyword_disposition(head).is_some() || dynamic_head(head, script) || is_isolated_paren(head)
+    {
         return None;
     }
     first_grant(unwrapped)
+}
+
+/// The prefixes that open a command substitution, which the lexer lifts out of
+/// the word list (spec 52.13 §3.3 R3, §2.2).
+const HEAD_SUBSTITUTION_PREFIXES: &[&str] = &["$(", "`", "\"$(", "\"`", "'$(", "'`"];
+
+/// Whether the command text itself starts with a command substitution.
+fn starts_with_head_substitution(text: &str) -> bool {
+    let mut rest = text.trim_start();
+    loop {
+        if HEAD_SUBSTITUTION_PREFIXES
+            .iter()
+            .any(|prefix| rest.starts_with(prefix))
+        {
+            return true;
+        }
+        let Some(end) = rest.find(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '|' | '&'))
+        else {
+            return false;
+        };
+        if !is_assignment(&rest[..end]) {
+            return false;
+        }
+        rest = rest[end..].trim_start();
+    }
 }
 
 fn first_grant(unwrapped: &[Unwrapped]) -> Option<Vec<String>> {
@@ -500,65 +567,220 @@ fn first_grant(unwrapped: &[Unwrapped]) -> Option<Vec<String>> {
         .map(|unwrapped| unwrapped.grant.clone())
 }
 
-/// Shell control keywords that make a script opaque until spec 52.13 strips
-/// them (spec 52.2 §3.3 R15, D5).
-const CONTROL_KEYWORDS: &[&str] = &[
-    "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac",
-    "function", "in", "select", "{", "}", "!", "[[", "]]",
-];
-
-/// Whether `word` is one of the shell control keywords (spec 52.2 D5).
-fn is_control_keyword(word: &str) -> bool {
-    CONTROL_KEYWORDS.contains(&word)
+/// What classification does with one stripped segment (spec 52.13 §3.1 R1,
+/// §3.3 R3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentAction {
+    /// Classify the stripped words.
+    Classify,
+    /// The segment is a loop header, condition, or builtin word: only its
+    /// redirects are checked (spec 52.13 §3.1 R1).
+    NoClassify,
 }
 
-/// Whether the command is an opaque shell script (spec 52.2 §3.3 R15, D5):
-/// a keyword-led script, a heredoc, a subshell, or a command substitution.
-/// The lexer cannot prove such a script read-only, so it is quarantined until
-/// spec 52.13 recognizes the syntax.
-fn opaque_script(script: &ParsedScript, text: Option<&str>) -> bool {
-    if !script.substitutions.is_empty() || text.is_some_and(has_unquoted_heredoc) {
-        return true;
+/// One segment after stripping its leading keywords and subshell parentheses
+/// (spec 52.13 §3.1 R1, §3.3 R3).
+struct StrippedSegment {
+    /// The segment as the classifier reads it: the stripped words with the
+    /// original redirects.
+    effective: Segment,
+    /// What classification does with the segment.
+    action: SegmentAction,
+}
+
+/// The classification view of a parsed script (spec 52.13 §3, §4).
+enum PreparedScript {
+    /// The whole command falls back to the opaque script finding.
+    Opaque,
+    /// One stripped view per segment, in the original order.
+    Segments(Vec<StrippedSegment>),
+}
+
+/// Strips leading keywords and subshell parentheses from every segment and
+/// detects the structures that stay opaque (spec 52.13 §3.1 R1, §3.3 R3).
+///
+/// A heredoc text never reaches this function: the heredoc lift already
+/// decided whether the command is opaque or has a stripped parse.
+fn prepare_script(script: &ParsedScript, text: Option<&str>) -> PreparedScript {
+    if text.is_some_and(starts_with_head_substitution) {
+        return PreparedScript::Opaque;
     }
-    script.segments.iter().any(|segment| {
-        segment
-            .words
-            .first()
-            .is_some_and(|head| is_control_keyword(head) || head.starts_with('('))
+    let mut segments = Vec::with_capacity(script.segments.len());
+    let mut open_parens = 0usize;
+    let mut close_parens = 0usize;
+    for segment in &script.segments {
+        let mut words = segment.words.clone();
+        let mut action = SegmentAction::Classify;
+        loop {
+            let mut changed = false;
+            while let Some(disposition) = words.first().and_then(|head| keyword_disposition(head)) {
+                match disposition {
+                    KeywordDisposition::Strip => {
+                        words.remove(0);
+                        changed = true;
+                    }
+                    KeywordDisposition::Opaque => return PreparedScript::Opaque,
+                    KeywordDisposition::NoClassify => {
+                        action = SegmentAction::NoClassify;
+                        break;
+                    }
+                }
+            }
+            if words.first().map(String::as_str) == Some("(") {
+                words.remove(0);
+                open_parens += 1;
+                changed = true;
+            } else if words.last().map(String::as_str) == Some(")") {
+                words.pop();
+                close_parens += 1;
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+        if has_isolated_paren(&words) {
+            return PreparedScript::Opaque;
+        }
+        if action == SegmentAction::Classify && head_is_dynamic(&words, script) {
+            return PreparedScript::Opaque;
+        }
+        segments.push(StrippedSegment {
+            effective: Segment {
+                words,
+                redirects: segment.redirects.clone(),
+            },
+            action,
+        });
+    }
+    if open_parens != close_parens {
+        return PreparedScript::Opaque;
+    }
+    PreparedScript::Segments(segments)
+}
+
+/// Whether one word is a parenthesis word or opens a subshell (spec 52.13
+/// §3.3 R3): `(ls)` and `((x))` stay attached to the word they lead.
+fn is_isolated_paren(word: &str) -> bool {
+    word == "(" || word == ")" || word.starts_with('(')
+}
+
+/// Whether a stripped segment still carries a parenthesis word that was not
+/// stripped as a whole word (spec 52.13 §3.3 R3).
+fn has_isolated_paren(words: &[String]) -> bool {
+    words.iter().any(|word| is_isolated_paren(word))
+}
+
+/// Whether a leading program word is a dynamic expansion (spec 52.13 §3.3
+/// R3): the lexer keeps `$VAR` in the word list and lifts `$(...)` and
+/// backticks out of the word, so an empty word beside a substitution came
+/// from one of them.
+fn dynamic_head(word: &str, script: &ParsedScript) -> bool {
+    word.contains('$')
+        || word.contains('`')
+        || (word.is_empty() && !script.substitutions.is_empty())
+}
+
+/// Whether the segment's leading program word, after `NAME=value` prefixes, is
+/// a dynamic expansion (spec 52.13 §3.3 R3).
+fn head_is_dynamic(words: &[String], script: &ParsedScript) -> bool {
+    strip_assignment_prefix(words)
+        .first()
+        .is_some_and(|head| dynamic_head(head, script))
+}
+
+/// The classification view of a `command` text after lifting a heredoc body
+/// out (spec 52.13 §3.2 R2).
+struct HeredocView {
+    /// The parse of the stripped text.
+    script: ParsedScript,
+    /// The stripped view of `script`, ready for classification.
+    prepared: Vec<StrippedSegment>,
+    /// Substitution payloads from an unquoted body.
+    body_substitutions: Vec<String>,
+}
+
+/// What the heredoc lift decides for a `command` text (spec 52.13 §3.2 R2).
+enum HeredocLift {
+    /// The text carries no heredoc: the caller parses and prepares it itself.
+    None,
+    /// The body was lifted out; classify the stripped parse instead.
+    Lifted(HeredocView),
+    /// The text carries a heredoc the classifier will not lift: the command
+    /// stays opaque.
+    Opaque,
+}
+
+/// Lifts the heredoc body out of a `command` text for classification
+/// (spec 52.13 §3.2 R2).
+fn lift_heredoc(text: &str, policy: &CommandPolicy, env: &UnwrapEnv<'_>) -> HeredocLift {
+    if !has_unquoted_heredoc(text) {
+        return HeredocLift::None;
+    }
+    match heredoc_view(text, policy, env) {
+        Some(view) => HeredocLift::Lifted(view),
+        None => HeredocLift::Opaque,
+    }
+}
+
+/// The stripped view of a heredoc text, or `None` when the heredoc stays
+/// opaque: an unrecognized or unclosed delimiter, an owner prefix or stripped
+/// text that does not parse, or an executor that owns the body (spec 52.13
+/// §3.2 R2).
+fn heredoc_view(text: &str, policy: &CommandPolicy, env: &UnwrapEnv<'_>) -> Option<HeredocView> {
+    let split = split_heredocs(text, policy.max_command_bytes)
+        .ok()
+        .flatten()?;
+    let script = parse_command(&split.stripped, policy.max_command_bytes).ok()?;
+    let prepared = match prepare_script(&script, None) {
+        PreparedScript::Segments(prepared) => prepared,
+        PreparedScript::Opaque => return None,
+    };
+    // The owner is the last segment of the text before the heredoc operator.
+    let prefix = parse_command(&split.owner_prefix, policy.max_command_bytes).ok()?;
+    let owner = prefix.segments.len().checked_sub(1)?;
+    if owner >= script.segments.len() {
+        return None;
+    }
+    let end = split_pipeline_ranges(&script)
+        .into_iter()
+        .find(|(start, end)| *start <= owner && owner <= *end)
+        .map(|(_, end)| end)?;
+    for stripped in prepared.iter().skip(owner).take(end - owner + 1) {
+        let unwrapped = unwrap_segment_in(&stripped.effective, policy, env);
+        if body_reaches_executor(&unwrapped) {
+            return None;
+        }
+    }
+    let body_substitutions = split
+        .unquoted_body
+        .as_deref()
+        .map(super::hardline_scan::naive_substitutions)
+        .unwrap_or_default();
+    Some(HeredocView {
+        script,
+        prepared,
+        body_substitutions,
     })
 }
 
-/// Whether the raw text contains `<<` outside single and double quotes.
-fn has_unquoted_heredoc(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\\' if !in_single => index += 2,
-            b'\'' if !in_double => {
-                in_single = !in_single;
-                index += 1;
-            }
-            b'"' if !in_single => {
-                in_double = !in_double;
-                index += 1;
-            }
-            b'<' if !in_single && !in_double && bytes.get(index + 1) == Some(&b'<') => {
-                return true;
-            }
-            _ => index += 1,
-        }
-    }
-    false
+/// Whether a segment's effective program executes its input (spec 52.13 §3.2
+/// R2): an interpreter class or an exec vehicle.
+fn body_reaches_executor(unwrapped: &Unwrapped) -> bool {
+    unwrapped.kind == UnwrappedKind::ExecVehicle
+        || matches!(
+            super::rules::class_of(&unwrapped.program),
+            super::rules::CommandClass::Interpreter
+        )
 }
 
-/// Unwraps each segment once, adds hardline and pipeline findings, and
-/// classifies every segment. Returns the unwrapped list for the caller's
-/// grant projection.
+/// Classifies one prepared script: builds the stripped view the script-wide
+/// findings read, classifies every segment, recurses command substitutions, and
+/// returns the unwrapped list for the caller's grant projection (spec 52.13
+/// §3.1 R1, §3.3 R3).
 fn classify_script(
     script: &ParsedScript,
+    prepared: &[StrippedSegment],
     context: ClassifyContext<'_>,
     verdict: &mut RiskVerdict,
     paths: &mut Vec<PathArg>,
@@ -566,16 +788,44 @@ fn classify_script(
     depth: usize,
 ) -> Vec<Unwrapped> {
     let ClassifyContext { policy, env, .. } = context;
-    let unwrapped: Vec<Unwrapped> = script
+    // The script-wide findings read the stripped words: a keyword head must not
+    // hide `eval "$(curl x)"` from the remote-eval check or a fork bomb from
+    // the fork-bomb check (spec 52.13 §3.1 R1).
+    let view = ParsedScript {
+        segments: prepared
+            .iter()
+            .map(|stripped| stripped.effective.clone())
+            .collect(),
+        operators: script.operators.clone(),
+        substitutions: script.substitutions.clone(),
+        had_operator: script.had_operator,
+    };
+    let unwrapped: Vec<Unwrapped> = view
         .segments
         .iter()
         .map(|segment| unwrap_segment_in(segment, policy, env))
         .collect();
-    add_script_findings(verdict, script, &unwrapped, policy, env);
-    for (segment, unwrapped) in script.segments.iter().zip(&unwrapped) {
+    add_script_findings(verdict, &view, &unwrapped, policy, env);
+    for (segment, (stripped, unwrapped_segment)) in
+        view.segments.iter().zip(prepared.iter().zip(&unwrapped))
+    {
+        if stripped.action == SegmentAction::NoClassify || segment.words.is_empty() {
+            check_redirects(segment, context.checker, context.cwd, verdict, paths);
+            continue;
+        }
         classify_unwrapped_with(
-            unwrapped,
+            unwrapped_segment,
             segment,
+            context,
+            verdict,
+            paths,
+            destructive,
+            depth,
+        );
+    }
+    for substitution in &script.substitutions {
+        classify_payload(
+            std::slice::from_ref(substitution),
             context,
             verdict,
             paths,
@@ -681,7 +931,8 @@ fn classify_unwrapped_with(
 
     if verdict.level != RiskLevel::Deny
         && depth < MAX_PAYLOAD_DEPTH
-        && let Some(inner_script) = try_unwrap_posix_shell_payload(unwrapped, policy)
+        && let Some((inner_script, inner_prepared)) =
+            try_unwrap_posix_shell_payload(unwrapped, policy)
     {
         let inner_env = UnwrapEnv {
             strip_assignments: true,
@@ -696,6 +947,7 @@ fn classify_unwrapped_with(
         let mut inner_destructive = Vec::new();
         classify_script(
             &inner_script,
+            &inner_prepared,
             inner_context,
             &mut inner_verdict,
             &mut inner_paths,
@@ -784,6 +1036,11 @@ fn classify_unwrapped_with(
 
     let recursive = is_recursive_destructive(&unwrapped.program, &unwrapped.args);
     for path in path_args(&unwrapped.program, &unwrapped.args) {
+        // A quoted command substitution leaves an empty word (spec 52.13
+        // §3.3 R3); an empty argument names no path.
+        if path.value.is_empty() {
+            continue;
+        }
         if destructive_segment && path.access == Access::Write {
             destructive.push((path.value.clone(), recursive));
         }
@@ -923,10 +1180,33 @@ fn classify_payload(
         super::hardline_scan::scan_words(payload, policy, env, depth)
     };
     verdict.extend_findings(scan_findings);
-    let parsed = if payload.len() == 1 {
-        parse_command(&payload[0], policy.max_command_bytes)
-    } else {
-        literal_argv(payload, policy.max_command_bytes)
+    let payload_text = (payload.len() == 1).then(|| payload[0].as_str());
+    // A single-word payload is the `sh -c` form, so `NAME=value` prefixes are
+    // assignments. The argv form keeps them literal (spec 138 §4.4).
+    let payload_env = UnwrapEnv {
+        strip_assignments: payload.len() == 1,
+        ..*env
+    };
+    // A heredoc body is data for classification unless an executor owns it
+    // (spec 52.13 §3.2 R2); the scan above already read the raw payload.
+    let mut classification_text = payload_text;
+    let mut lifted_script = None;
+    let mut lifted = None;
+    let mut body_substitutions: Vec<String> = Vec::new();
+    match classification_text.map(|text| lift_heredoc(text, policy, &payload_env)) {
+        None | Some(HeredocLift::None) => {}
+        Some(HeredocLift::Opaque) => lifted = Some(PreparedScript::Opaque),
+        Some(HeredocLift::Lifted(view)) => {
+            lifted_script = Some(view.script);
+            lifted = Some(PreparedScript::Segments(view.prepared));
+            body_substitutions = view.body_substitutions;
+            classification_text = None;
+        }
+    }
+    let parsed = match lifted_script {
+        Some(script) => Ok(script),
+        None if payload.len() == 1 => parse_command(&payload[0], policy.max_command_bytes),
+        None => literal_argv(payload, policy.max_command_bytes),
     };
     let Ok(script) = parsed else {
         verdict.add_kind(
@@ -937,22 +1217,37 @@ fn classify_payload(
         );
         return;
     };
-    let payload_text = (payload.len() == 1).then(|| payload[0].as_str());
-    if opaque_script(&script, payload_text) {
+    let prepared = match lifted {
+        Some(prepared) => prepared,
+        None => prepare_script(&script, classification_text),
+    };
+    let PreparedScript::Segments(prepared) = prepared else {
         add_opaque_script_findings(verdict, &script, policy, env);
         return;
-    }
-    // A single-word payload is the `sh -c` form, so `NAME=value` prefixes are
-    // assignments. The argv form keeps them literal (spec 138 §4.4).
-    let payload_env = UnwrapEnv {
-        strip_assignments: payload.len() == 1,
-        ..*env
     };
     let context = ClassifyContext {
         env: &payload_env,
         ..context
     };
-    classify_script(&script, context, verdict, paths, destructive, depth + 1);
+    classify_script(
+        &script,
+        &prepared,
+        context,
+        verdict,
+        paths,
+        destructive,
+        depth + 1,
+    );
+    for payload in &body_substitutions {
+        classify_payload(
+            std::slice::from_ref(payload),
+            context,
+            verdict,
+            paths,
+            destructive,
+            depth,
+        );
+    }
 }
 
 fn assignment_findings_for(request: &ShellRequest) -> Vec<super::types::RiskFinding> {
@@ -1029,7 +1324,7 @@ pub fn classify_request(
 fn try_unwrap_posix_shell_payload(
     unwrapped: &Unwrapped,
     policy: &CommandPolicy,
-) -> Option<ParsedScript> {
+) -> Option<(ParsedScript, Vec<StrippedSegment>)> {
     if unwrapped.kind != UnwrappedKind::Unknown
         || !unwrapped.chain.is_empty()
         || unwrapped.forced.is_some()
@@ -1056,7 +1351,10 @@ fn try_unwrap_posix_shell_payload(
     {
         return None;
     }
-    Some(script)
+    let PreparedScript::Segments(prepared) = prepare_script(&script, None) else {
+        return None;
+    };
+    Some((script, prepared))
 }
 
 /// Returns true when a shell payload contains dynamic expansion or unquoted glob metacharacters.

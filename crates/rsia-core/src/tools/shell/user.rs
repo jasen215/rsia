@@ -17,7 +17,7 @@ use super::policy::evaluate;
 use super::provider::SHELL_MAX_OUTPUT_BYTES;
 use super::tool::ShellToolConfig;
 use super::types::{
-    ExecutionBackend, MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES, RULESET_V3,
+    ExecutionBackend, MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES, RULESET_V4,
     ShellRequest,
 };
 use crate::process::lifecycle::GroupKill;
@@ -126,9 +126,9 @@ pub async fn execute_user_shell(
             roots_fingerprint: None,
             generation: None,
             level: super::types::RiskLevel::Deny,
-            ruleset: RULESET_V3.to_owned(),
+            ruleset: RULESET_V4.to_owned(),
             rule_ids: vec!["shell.policy.changed".to_owned()],
-            fingerprint: fingerprint(&request, &config.cwd, RULESET_V3, &writable),
+            fingerprint: fingerprint(&request, &config.cwd, RULESET_V4, &writable),
             spill: None,
             session_write: None,
             session_lifecycle: None,
@@ -153,7 +153,7 @@ pub async fn execute_user_shell(
                 level: verdict.level,
                 ruleset: verdict.ruleset.clone(),
                 rule_ids: verdict.rule_ids(),
-                fingerprint: fingerprint(&request, &config.cwd, RULESET_V3, &writable),
+                fingerprint: fingerprint(&request, &config.cwd, RULESET_V4, &writable),
                 spill: None,
                 session_write: None,
                 session_lifecycle: None,
@@ -196,7 +196,7 @@ pub async fn execute_user_shell(
         level: plan.verdict.level,
         ruleset: plan.verdict.ruleset.clone(),
         rule_ids: plan.verdict.rule_ids(),
-        fingerprint: fingerprint(&request, &config.cwd, RULESET_V3, &writable),
+        fingerprint: fingerprint(&request, &config.cwd, RULESET_V4, &writable),
         spill: None,
         session_write: None,
         session_lifecycle: None,

@@ -1033,7 +1033,7 @@ mod tests {
             roots_fingerprint: None,
             generation: None,
             level: RiskLevel::Low,
-            ruleset: "rsia.shell.risk.v3".into(),
+            ruleset: "rsia.shell.risk.v4".into(),
             rule_ids: Vec::new(),
             fingerprint: "fp".into(),
             spill,

@@ -16,7 +16,7 @@ use std::time::Duration;
 use rsia_core::permissions::EffectiveRoots;
 use rsia_core::tools::policy::ToolPolicyHook;
 use rsia_core::tools::shell::{
-    Access, CommandExecutor, CommandPolicy, ExecutionBackend, RULESET_V3, STDERR_HEADER,
+    Access, CommandExecutor, CommandPolicy, ExecutionBackend, RULESET_V4, STDERR_HEADER,
     STDOUT_HEADER, ShellAuditKind, ShellEscalation, ShellOrigin, ShellPolicyHook, ShellRequest,
     ShellToolConfig, StickyShells, TerminationReason, TokioExecutor, UnavailableRebinder,
     execute_shell, fingerprint,
@@ -441,7 +441,7 @@ async fn ac8_the_classification_baseline_follows_the_shell_cwd() {
     let expected = fingerprint(
         &request,
         &canonical_sub,
-        RULESET_V3,
+        RULESET_V4,
         &config.policy.writable_fingerprint(),
     );
     let executed = workspace
@@ -462,7 +462,7 @@ async fn ac8_the_classification_baseline_follows_the_shell_cwd() {
     let hook_expected = fingerprint(
         &request,
         &canonical_sub,
-        RULESET_V3,
+        RULESET_V4,
         &hook_policy.writable_fingerprint(),
     );
     let facts = hook.hook_facts(&shell_call(&request), &turn_context(), &no_roots());

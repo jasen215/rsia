@@ -326,7 +326,7 @@ fn the_approval_summary_carries_level_ruleset_and_rule_ids() {
         &config.policy.writable_fingerprint(),
     );
     assert!(summary.contains("level=confirm"));
-    assert!(summary.contains("rsia.shell.risk.v3"));
+    assert!(summary.contains("rsia.shell.risk.v4"));
     assert!(summary.contains("shell.risk.destructive"));
 }
 
@@ -2162,7 +2162,11 @@ fn a_host_git_ssh_remote_names_the_host_key_in_the_approval_summary() {
 #[test]
 fn a_host_operator_and_opaque_script_command_prompts_once() {
     let (host, _temp) = host_shell_config();
-    for command in ["echo a | cat", "if true; then echo x; fi", "echo $(date)"] {
+    for command in [
+        "echo a | cat",
+        "if true; then echo x; fi",
+        "case $x in a) ls; esac",
+    ] {
         let (summary, meta) = summary_of(&host, command);
         assert!(summary.contains("backend=host"), "{command}: {summary}");
         assert_eq!(
