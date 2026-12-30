@@ -26,10 +26,15 @@ use super::types::{Plan, RiskLevel, ShellRequest};
 /// - C4: a finding carries `RiskKind::Network` (`RemoteFetch` records the kind
 ///   without raising the level).
 ///
+/// Sticky shell reuse is an exclusive barrier (spec 52.6 §3 rule 5): with the
+/// operator switch on, a call that did not enter session semantics and names
+/// no `escalate` may reuse the resident shell, whose cwd must not change
+/// between the approval hook and the executor calling `evaluate`.
+///
 /// Approval is not a criterion here: 44.4 §4.1 only admits a call whose
 /// pre-approval returned `NotRequired`.
 #[must_use]
-pub fn may_overlap(plan: &Plan, request: &ShellRequest) -> OverlapAdmission {
+pub fn may_overlap(plan: &Plan, request: &ShellRequest, sticky: bool) -> OverlapAdmission {
     if request.wait_for_previous {
         return OverlapAdmission::Barrier(OverlapReason::Dependency);
     }
@@ -39,6 +44,9 @@ pub fn may_overlap(plan: &Plan, request: &ShellRequest) -> OverlapAdmission {
     if request.escalate.is_some()
         || session_window(request.yield_ms, request.pty, request.persist).is_some()
     {
+        return OverlapAdmission::Barrier(OverlapReason::Session);
+    }
+    if sticky {
         return OverlapAdmission::Barrier(OverlapReason::Session);
     }
     if plan.verdict.level != RiskLevel::Safe {

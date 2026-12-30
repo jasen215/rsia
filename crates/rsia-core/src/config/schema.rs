@@ -409,6 +409,11 @@ pub struct ShellTable {
     /// (spec 52.7 §3 rule 1); absent keeps the 30 minute default.
     #[serde(default)]
     pub session_ttl_ms: Option<u64>,
+    /// Whether `shell.exec` `command` calls of one turn reuse one resident
+    /// pipe shell so `cd`, `export`, and the active environment persist
+    /// (spec 52.6 §2.1, D1). Absent means off.
+    #[serde(default)]
+    pub sticky_shell: Option<bool>,
 }
 
 impl ShellTable {
@@ -755,6 +760,16 @@ impl DeploymentConfig {
     pub fn foreground_budget(&self) -> Option<u64> {
         let budget = self.foreground_budget_ms();
         (budget != 0).then_some(budget)
+    }
+
+    /// Whether the operator enabled sticky shell reuse (spec 52.6 §2.1, D1);
+    /// an absent table or field is off.
+    #[must_use]
+    pub fn sticky_shell(&self) -> bool {
+        self.shell
+            .as_ref()
+            .and_then(|table| table.sticky_shell)
+            .unwrap_or(false)
     }
 }
 
@@ -2085,5 +2100,35 @@ mod append_only_budget_config_tests {
             error.to_string().contains("shell.session_ttl_ms"),
             "{error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod sticky_shell_config_tests {
+    use super::{DeploymentConfig, ShellTable};
+
+    #[test]
+    fn t1_1_the_sticky_switch_deserializes_and_defaults_off() {
+        let table: ShellTable =
+            serde_json::from_str(r#"{"sticky_shell": true}"#).expect("shell table");
+        assert_eq!(table.sticky_shell, Some(true));
+        table
+            .resolve()
+            .expect("sticky_shell has no range to violate");
+
+        let table: ShellTable = serde_json::from_str("{}").expect("empty shell table");
+        assert_eq!(table.sticky_shell, None);
+
+        let off: DeploymentConfig =
+            serde_json::from_str(r#"{"schema": "1"}"#).expect("empty deployment");
+        assert!(!off.sticky_shell());
+        let on: DeploymentConfig =
+            serde_json::from_str(r#"{"schema": "1", "shell": {"sticky_shell": true}}"#)
+                .expect("deployment");
+        assert!(on.sticky_shell());
+        let disabled: DeploymentConfig =
+            serde_json::from_str(r#"{"schema": "1", "shell": {"sticky_shell": false}}"#)
+                .expect("deployment");
+        assert!(!disabled.sticky_shell());
     }
 }

@@ -396,6 +396,7 @@ pub async fn prepare_shell_tool_config(
     });
     let audit = Arc::new(super::shell::RecordingAudit::default());
     let config = ShellToolConfig {
+        sticky: None,
         session_policy: None,
         sessions: None,
         foreground_budget_ms: None,

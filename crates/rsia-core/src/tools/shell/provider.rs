@@ -23,6 +23,16 @@ pub const SHELL_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 /// The base `shell.exec` description ahead of its examples paragraph.
 const SHELL_EXEC_DESCRIPTION_BASE: &str = "Run a command in the workspace. Pass command to run a shell line through bash -c, or argv to execute literally without a shell; the fields are mutually exclusive. In command, pipes, redirects, &&, ;, globs, variable expansion, and keyword scripts work directly. In argv, ;, *, and $VAR are literal and never interpreted.\n\ncwd defaults to the session cwd; cd and export do not persist across calls. timeout_ms is milliseconds, default 120000: on expiry the process group gets SIGTERM, then SIGKILL after 2 seconds. Each stream captures 256 KiB; you see at most 64 KiB, with a truncation marker beyond it. Do not use head or tail to shorten output.\n\nNever assign startup or injection keys (BASH_ENV, LD_PRELOAD, IFS, GIT_SSH_COMMAND, GIT_CONFIG_*); such assignments are always rejected. PAGER=cat, GIT_PAGER=cat, and TERM=dumb are already fixed.\n\nIf the sandbox denies an operation, retry the exact command with escalate naming the narrowest wider root. escalate needs a bounded sandbox (files and network); files-only does not offer it. Prefer fs.* for reading, searching, and editing files.\n\nPass yield_ms or pty: true to start the command as a process session instead of waiting for it: when the window ends with the process still running, the call returns a session handle and one status line, and shell.session wait or read collects the result afterwards. Do not poll a running session with sleep or repeated read: call wait to get the result, and use read only to look at output mid-way. shell.session describes the wait recipe. In session mode only an explicit timeout_ms applies; without it there is no hard deadline.\n\nshell_exec calls in one step run in parallel by default. Set wait_for_previous: true on a call that depends on an earlier call's output or side effects; the runtime never infers dependencies.";
 
+/// The sentence of the base description that states cwd and environment
+/// persistence (spec 52.2 §3.5 R22).
+const SHELL_ONE_SHOT_PERSISTENCE: &str =
+    "cwd defaults to the session cwd; cd and export do not persist across calls.";
+
+/// The sticky replacement of that sentence (spec 52.6 §3 rule 11).
+const SHELL_STICKY_PERSISTENCE: &str = "cwd defaults to the session cwd. Within \
+one turn, cd, export, and an activated environment persist across calls that do \
+not pass yield_ms, pty, or persist; pass one of those for a clean one-shot shell.";
+
 /// The closing examples paragraph of the `shell.exec` description.
 const SHELL_EXEC_DESCRIPTION_EXAMPLES: &str = "Examples: command: \"ls -la src | wc -l > count.txt\" or \"if test -f Cargo.toml; then cargo test; fi\"; argv: [\"grep\", \"a; rm -rf /\", \"$HOME\"] stays literal.";
 
@@ -39,6 +49,13 @@ const SHELL_ARGV_DESCRIPTION: &str = "Program and arguments executed literally w
 const SHELL_CWD_DESCRIPTION: &str =
     "Working directory; defaults to the session cwd. cd and export do not persist across calls.";
 
+/// The `cwd` field description when sticky reuse is on: the persistence
+/// sentence flips and the bypass rules are named (spec 52.6 §3 rule 11).
+const SHELL_STICKY_CWD_DESCRIPTION: &str = "Working directory; defaults to the \
+session cwd. Within one turn, cd, export, and the active environment persist \
+across calls. Pass yield_ms, pty, or persist for a clean one-shot shell; passing \
+cwd reopens the shell, and argv calls always run one-shot.";
+
 const SHELL_TIMEOUT_DESCRIPTION: &str = "Deadline in milliseconds; defaults to 120000. On expiry the process group receives SIGTERM, then SIGKILL after 2 seconds. At most the tool budget. In session mode only an explicit timeout_ms applies: without it a session has no hard deadline.";
 
 const SHELL_YIELD_DESCRIPTION: &str = "Wait window in milliseconds before a running command is handed off as a process session. 0 hands off at once; other values are clamped to 250..=30000. Passing yield_ms enters session mode.";
@@ -54,20 +71,31 @@ const SHELL_PERSIST_SENTENCE: &str = "persist: true enters session mode and keep
 const SHELL_WAIT_FOR_PREVIOUS_DESCRIPTION: &str = "Set true when this command depends on the output or side effects of an earlier call in the same step. Independent shell_exec calls in one step run in parallel by default. Defaults to false.";
 
 /// The `shell.exec` description for the operator's default foreground budget
-/// (spec 52.4 §2.1 item 5).
-fn shell_exec_description(foreground_budget_ms: Option<u64>) -> String {
+/// (spec 52.4 §2.1 item 5) and the sticky switch (spec 52.6 §3 rule 11).
+///
+/// With sticky off the description is byte-identical to the one-shot text
+/// (spec 52.6 AC-2).
+fn shell_exec_description(foreground_budget_ms: Option<u64>, sticky: bool) -> String {
     let handoff = foreground_budget_ms
         .map(|budget| {
             format!("\n\n{SHELL_DEFAULT_HANDOFF_HEAD}{budget}{SHELL_DEFAULT_HANDOFF_TAIL}")
         })
         .unwrap_or_default();
-    format!(
-        "{SHELL_EXEC_DESCRIPTION_BASE}{handoff}\n\n{SHELL_PERSIST_SENTENCE}\n\n{SHELL_EXEC_DESCRIPTION_EXAMPLES}"
-    )
+    let base = if sticky {
+        SHELL_EXEC_DESCRIPTION_BASE.replace(SHELL_ONE_SHOT_PERSISTENCE, SHELL_STICKY_PERSISTENCE)
+    } else {
+        SHELL_EXEC_DESCRIPTION_BASE.to_owned()
+    };
+    format!("{base}{handoff}\n\n{SHELL_PERSIST_SENTENCE}\n\n{SHELL_EXEC_DESCRIPTION_EXAMPLES}")
 }
 
-fn build_shell_exec_spec(foreground_budget_ms: Option<u64>) -> ToolSpec {
-    let description = shell_exec_description(foreground_budget_ms);
+fn build_shell_exec_spec(foreground_budget_ms: Option<u64>, sticky: bool) -> ToolSpec {
+    let description = shell_exec_description(foreground_budget_ms, sticky);
+    let cwd_description = if sticky {
+        SHELL_STICKY_CWD_DESCRIPTION
+    } else {
+        SHELL_CWD_DESCRIPTION
+    };
     let mut spec = ToolSpec::new(
         ToolId::new(SHELL_EXEC_ID).expect("static shell.exec id"),
         SHELL_EXEC_NAME,
@@ -86,7 +114,7 @@ fn build_shell_exec_spec(foreground_budget_ms: Option<u64>) -> ToolSpec {
                 },
                 "cwd": {
                     "type": "string",
-                    "description": SHELL_CWD_DESCRIPTION
+                    "description": cwd_description
                 },
                 "timeout_ms": {
                     "type": "integer",
@@ -139,25 +167,41 @@ fn build_shell_exec_spec(foreground_budget_ms: Option<u64>) -> ToolSpec {
 /// (spec 52.4 §2.1 item 5).
 #[must_use]
 pub fn shell_exec_spec() -> ToolSpec {
-    shell_exec_spec_with_default_handoff(Some(DEFAULT_FOREGROUND_BUDGET_MS))
+    shell_exec_spec_with_default_handoff(Some(DEFAULT_FOREGROUND_BUDGET_MS), false)
 }
 
 /// Builds the `shell.exec` spec with the default-handoff paragraph for
 /// `foreground_budget_ms`, or without it when the budget is off (spec 52.4
-/// §2.1 item 5).
+/// §2.1 item 5); `sticky` selects the sticky description (spec 52.6 §3 rule
+/// 11).
 ///
-/// The disabled and default-budget specs are cached; any other operator value
-/// is built per call, which is rare (a turn snapshot and tests).
+/// The disabled and default-budget specs are cached per sticky switch; any
+/// other operator value is built per call, which is rare (a turn snapshot and
+/// tests).
 #[must_use]
-pub fn shell_exec_spec_with_default_handoff(foreground_budget_ms: Option<u64>) -> ToolSpec {
-    static DISABLED: OnceLock<ToolSpec> = OnceLock::new();
-    static DEFAULT: OnceLock<ToolSpec> = OnceLock::new();
+pub fn shell_exec_spec_with_default_handoff(
+    foreground_budget_ms: Option<u64>,
+    sticky: bool,
+) -> ToolSpec {
+    static DISABLED: OnceLock<[ToolSpec; 2]> = OnceLock::new();
+    static DEFAULT: OnceLock<[ToolSpec; 2]> = OnceLock::new();
+    let index = usize::from(sticky);
     match foreground_budget_ms {
-        None => DISABLED.get_or_init(|| build_shell_exec_spec(None)).clone(),
-        Some(budget) if budget == DEFAULT_FOREGROUND_BUDGET_MS => DEFAULT
-            .get_or_init(|| build_shell_exec_spec(Some(DEFAULT_FOREGROUND_BUDGET_MS)))
+        None => DISABLED.get_or_init(|| {
+            [
+                build_shell_exec_spec(None, false),
+                build_shell_exec_spec(None, true),
+            ]
+        })[index]
             .clone(),
-        Some(budget) => build_shell_exec_spec(Some(budget)),
+        Some(budget) if budget == DEFAULT_FOREGROUND_BUDGET_MS => DEFAULT.get_or_init(|| {
+            [
+                build_shell_exec_spec(Some(DEFAULT_FOREGROUND_BUDGET_MS), false),
+                build_shell_exec_spec(Some(DEFAULT_FOREGROUND_BUDGET_MS), true),
+            ]
+        })[index]
+            .clone(),
+        Some(budget) => build_shell_exec_spec(Some(budget), sticky),
     }
 }
 
@@ -405,6 +449,7 @@ mod tests {
             primary: true,
         }];
         ShellToolProvider::new(ShellToolConfig {
+            sticky: None,
             session_policy: None,
             sessions: None,
             foreground_budget_ms: None,

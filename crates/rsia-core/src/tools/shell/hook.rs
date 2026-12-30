@@ -1,6 +1,7 @@
 //! The `shell.exec` p45 policy hook (spec 52 rule 10, 45.2 §3.6).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rsia_extension::ToolCall;
 
@@ -20,6 +21,7 @@ use super::containment::leading_kind;
 use super::policy::{HOST_GIT_OVER_SSH_RULE, evaluate};
 use super::rules::{OPAQUE_RULE_ID, OPAQUE_SCRIPT_RULE_ID, class_of};
 use super::safe_set;
+use super::sticky::StickyShells;
 use super::tool::ShellToolConfig;
 use super::types::{
     Access as ShellAccess, CommandPolicy, Plan, RULESET_V3, RiskLevel, RiskVerdict, SandboxPromise,
@@ -30,16 +32,34 @@ use super::types::{
 pub struct ShellPolicyHook {
     policy: CommandPolicy,
     cwd: PathBuf,
+    /// The turn's sticky shell state, when the operator enabled it (spec 52.6
+    /// §3 rule 4): the classification baseline follows the resident shell's
+    /// current cwd instead of the session cwd.
+    sticky: Option<Arc<StickyShells>>,
 }
 
 impl ShellPolicyHook {
-    /// Copies the frozen policy and cwd out of a tool configuration.
+    /// Copies the frozen policy, cwd, and sticky shell state out of a tool
+    /// configuration.
     #[must_use]
     pub fn from_config(config: &ShellToolConfig) -> Self {
         Self {
             policy: config.policy.clone(),
             cwd: config.cwd.clone(),
+            sticky: config.sticky.clone(),
         }
+    }
+
+    /// The cwd relative paths of `request` are classified against.
+    ///
+    /// A call that reuses the sticky shell is classified against the resident
+    /// shell's current cwd (spec 52.6 §3 rule 4); every other call keeps the
+    /// session cwd.
+    fn cwd_for(&self, policy: &CommandPolicy, request: &ShellRequest) -> PathBuf {
+        self.sticky
+            .as_ref()
+            .and_then(|sticky| sticky.default_cwd(policy, request))
+            .unwrap_or_else(|| self.cwd.clone())
     }
 
     /// Classifies one call into its hook verdict.
@@ -63,10 +83,11 @@ impl ShellPolicyHook {
             return not_required();
         };
         let policy = self.policy.for_call(Some(&call.id));
-        let Ok(plan) = evaluate(&request, &policy, &self.cwd, None) else {
+        let cwd = self.cwd_for(&policy, &request);
+        let Ok(plan) = evaluate(&request, &policy, &cwd, None) else {
             return not_required();
         };
-        context_for_plan(&plan, &request, &policy, &self.cwd, with_hint)
+        context_for_plan(&plan, &request, &policy, &cwd, with_hint)
     }
 
     /// One evaluation under the invocation's roots, published as hook facts.
@@ -84,7 +105,8 @@ impl ShellPolicyHook {
             .policy
             .for_invocation(roots, self.policy.writable.clone())
             .for_call(Some(&call.id));
-        let plan = evaluate(&request, &policy, &self.cwd, None).ok()?;
+        let cwd = self.cwd_for(&policy, &request);
+        let plan = evaluate(&request, &policy, &cwd, None).ok()?;
         let paths = plan
             .paths
             .iter()
@@ -106,19 +128,14 @@ impl ShellPolicyHook {
             promise: promise.as_str(),
             capabilities: policy.capabilities.label(),
             suppressed,
-            fingerprint: fingerprint(
-                &request,
-                &self.cwd,
-                RULESET_V3,
-                &policy.writable_fingerprint(),
-            ),
+            fingerprint: fingerprint(&request, &cwd, RULESET_V3, &policy.writable_fingerprint()),
         });
         Some(HookFacts {
-            context: context_for_plan(&plan, &request, &policy, &self.cwd, true),
+            context: context_for_plan(&plan, &request, &policy, &cwd, true),
             paths,
             containment,
             rule_ids: plan.verdict.rule_ids(),
-            overlap: super::admission::may_overlap(&plan, &request),
+            overlap: super::admission::may_overlap(&plan, &request, self.sticky.is_some()),
         })
     }
 }

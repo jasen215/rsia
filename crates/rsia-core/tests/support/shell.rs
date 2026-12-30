@@ -208,6 +208,7 @@ pub fn shell_config_with(
 ) -> (ShellToolConfig, TempDir) {
     let fixture = fixture();
     let config = ShellToolConfig {
+        sticky: None,
         session_policy: None,
         policy: fixture.policy.clone(),
         cwd: fixture.rw.clone(),

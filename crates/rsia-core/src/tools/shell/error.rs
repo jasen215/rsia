@@ -79,6 +79,8 @@ pub enum ShellError {
     },
     /// The caller's cancel token fired.
     Cancelled,
+    /// The sticky shell boundary could not be read (spec 52.6 §3 rule 2).
+    StickyShellUncertain,
 }
 
 impl ShellError {
@@ -98,6 +100,7 @@ impl ShellError {
                 ErrorCode::SandboxUnavailable
             }
             Self::ToolTimeout { .. } => ErrorCode::ToolTimeout,
+            Self::StickyShellUncertain => ErrorCode::StickyShellUncertain,
             Self::Spawn { .. } | Self::Io { .. } | Self::Cancelled => ErrorCode::ToolFailed,
             Self::Internal { .. } => ErrorCode::InternalError,
         }
@@ -139,6 +142,7 @@ impl ShellError {
                     .collect::<Vec<_>>(),
             }),
             Self::Cancelled => json!({}),
+            Self::StickyShellUncertain => json!({ "reason": "boundary_incomplete" }),
         }
     }
 
@@ -164,7 +168,8 @@ impl ShellError {
             | Self::SandboxProxyUnavailable
             | Self::SandboxProxyFailure
             | Self::ToolTimeout { .. }
-            | Self::Cancelled => self.code().default_message().to_owned(),
+            | Self::Cancelled
+            | Self::StickyShellUncertain => self.code().default_message().to_owned(),
         }
     }
 

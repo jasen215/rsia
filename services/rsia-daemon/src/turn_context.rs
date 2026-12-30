@@ -1186,11 +1186,15 @@ impl TurnContextService {
         };
         drop(snapshot_guard);
         // The persistent builtin provider carries the `shell.exec` description
-        // for the default foreground budget; any other operator value replaces
-        // that paragraph with the one the operator's budget states
-        // (spec 52.4 §2.1 item 5).
+        // for the default foreground budget and sticky off; any other operator
+        // value replaces that text with the one the operator's budget and
+        // sticky switch state (spec 52.4 §2.1 item 5, spec 52.6 §3 rule 11).
         let mut tools = tools;
-        patch_shell_handoff_description(&mut tools, deployment.foreground_budget());
+        patch_shell_exec_text(
+            &mut tools,
+            deployment.foreground_budget(),
+            deployment.sticky_shell(),
+        );
 
         // The constructors cannot see the preset's visible ids, so the subset
         // proof runs once the view has selected the turn's tools. A failure is
@@ -1989,20 +1993,22 @@ fn channel_timeout_ms(secs: Option<u64>) -> u64 {
     }
 }
 
-/// Rewrites a tool snapshot's `shell.exec` description for the operator's
-/// foreground budget (spec 52.4 §2.1 item 5).
+/// Rewrites a tool snapshot's `shell.exec` text for the operator's foreground
+/// budget (spec 52.4 §2.1 item 5) and sticky switch (spec 52.6 §3 rule 11).
 ///
-/// The persistent builtin provider builds every spec for the default budget;
-/// an operator who sets `0` or a custom budget gets the matching description so
-/// the frozen snapshot agrees with the turn's frozen-table check.
-fn patch_shell_handoff_description(tools: &mut [ToolSpec], budget: Option<u64>) {
-    if budget == Some(rsia_core::config::DEFAULT_FOREGROUND_BUDGET_MS) {
+/// The persistent builtin provider builds every spec for the default budget
+/// and sticky off; an operator who sets `0`, a custom budget, or sticky reuse
+/// gets the matching description and `cwd` field description, so the frozen
+/// snapshot agrees with the turn's frozen-table check.
+fn patch_shell_exec_text(tools: &mut [ToolSpec], budget: Option<u64>, sticky: bool) {
+    if !sticky && budget == Some(rsia_core::config::DEFAULT_FOREGROUND_BUDGET_MS) {
         return;
     }
-    let patched = rsia_core::tools::shell::shell_exec_spec_with_default_handoff(budget);
+    let patched = rsia_core::tools::shell::shell_exec_spec_with_default_handoff(budget, sticky);
     for spec in tools {
         if spec.id.as_str() == rsia_core::tools::shell::SHELL_EXEC_ID {
             spec.description.clone_from(&patched.description);
+            spec.schema.clone_from(&patched.schema);
         }
     }
 }
@@ -2018,14 +2024,14 @@ mod tests {
 
     use super::{
         TurnContextError, TurnGate, budget_from_override, channel_timeout_ms,
-        patch_shell_handoff_description, resolve_max_tool_rounds,
+        patch_shell_exec_text, resolve_max_tool_rounds,
     };
 
     #[test]
     fn the_snapshot_description_states_the_operators_own_budget() {
         let default_spec = rsia_core::tools::shell::shell_exec_spec();
         let mut custom = rsia_core::tools::builtin_tool_specs();
-        patch_shell_handoff_description(&mut custom, Some(400));
+        patch_shell_exec_text(&mut custom, Some(400), false);
         let shell = custom
             .iter()
             .find(|spec| spec.id.as_str() == rsia_core::tools::shell::SHELL_EXEC_ID)
@@ -2037,11 +2043,12 @@ mod tests {
         );
         assert_eq!(
             shell.description,
-            rsia_core::tools::shell::shell_exec_spec_with_default_handoff(Some(400)).description
+            rsia_core::tools::shell::shell_exec_spec_with_default_handoff(Some(400), false)
+                .description
         );
 
         let mut off = rsia_core::tools::builtin_tool_specs();
-        patch_shell_handoff_description(&mut off, None);
+        patch_shell_exec_text(&mut off, None, false);
         let shell = off
             .iter()
             .find(|spec| spec.id.as_str() == rsia_core::tools::shell::SHELL_EXEC_ID)
@@ -2053,19 +2060,48 @@ mod tests {
         );
         assert_eq!(
             shell.description,
-            rsia_core::tools::shell::shell_exec_spec_with_default_handoff(None).description
+            rsia_core::tools::shell::shell_exec_spec_with_default_handoff(None, false).description
         );
 
         let mut untouched = rsia_core::tools::builtin_tool_specs();
-        patch_shell_handoff_description(
+        patch_shell_exec_text(
             &mut untouched,
             Some(rsia_core::config::DEFAULT_FOREGROUND_BUDGET_MS),
+            false,
         );
         let shell = untouched
             .iter()
             .find(|spec| spec.id.as_str() == rsia_core::tools::shell::SHELL_EXEC_ID)
             .expect("shell.exec is a builtin");
         assert_eq!(shell.description, default_spec.description);
+    }
+
+    #[test]
+    fn the_snapshot_text_follows_the_sticky_switch() {
+        let mut sticky = rsia_core::tools::builtin_tool_specs();
+        patch_shell_exec_text(
+            &mut sticky,
+            Some(rsia_core::config::DEFAULT_FOREGROUND_BUDGET_MS),
+            true,
+        );
+        let shell = sticky
+            .iter()
+            .find(|spec| spec.id.as_str() == rsia_core::tools::shell::SHELL_EXEC_ID)
+            .expect("shell.exec is a builtin");
+        let expected = rsia_core::tools::shell::shell_exec_spec_with_default_handoff(
+            Some(rsia_core::config::DEFAULT_FOREGROUND_BUDGET_MS),
+            true,
+        );
+        assert_eq!(shell.description, expected.description);
+        assert_eq!(
+            shell.schema, expected.schema,
+            "the `cwd` field description flips with the switch"
+        );
+        assert!(
+            shell.description.contains("Within one turn"),
+            "{}",
+            shell.description
+        );
     }
 
     #[test]

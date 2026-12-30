@@ -137,6 +137,7 @@ pub(crate) async fn session_shell_config(
         session_policy: None,
         sessions: None,
         foreground_budget_ms: None,
+        sticky: None,
         policy: command_policy(
             &generation.roots,
             mode,

@@ -1,10 +1,10 @@
 #![allow(dead_code, unused_imports)]
 //! The `shell.exec` concurrent admission predicate (spec 52.8 §2.1, §3 rule 1).
 //!
-//! `may_overlap(&plan, &request)` is the single predicate: it reads only the
-//! frozen `plan.verdict` (`level` and each finding's `kind`) and the fields of
-//! the one parsed `ShellRequest`, in the fixed order C1 dependency, C2
-//! session, C3 not safe, C4 network.
+//! `may_overlap` is the single predicate: it reads only the frozen
+//! `plan.verdict` (`level` and each finding's `kind`), the fields of the one
+//! parsed `ShellRequest`, and the sticky switch, in the fixed order C1
+//! dependency, C2 session, C3 not safe, C4 network.
 
 mod support;
 
@@ -44,7 +44,7 @@ fn a01_safe_commands_may_overlap() {
         let plan = evaluate(&request, &fixture.policy, &fixture.rw, None).expect("evaluates");
         assert_eq!(plan.verdict.level, RiskLevel::Safe, "{request:?}");
         assert_eq!(
-            may_overlap(&plan, &request),
+            may_overlap(&plan, &request, false),
             OverlapAdmission::Allow,
             "{request:?}"
         );
@@ -57,7 +57,7 @@ fn a02_wait_for_previous_is_a_dependency_barrier() {
     let mut request = request_argv(&["ls"]);
     request.wait_for_previous = true;
     assert_eq!(
-        may_overlap(&plan, &request),
+        may_overlap(&plan, &request, false),
         OverlapAdmission::Barrier(OverlapReason::Dependency)
     );
 }
@@ -71,7 +71,7 @@ fn a03_an_escalated_request_is_a_session_barrier() {
         access: Access::Read,
     });
     assert_eq!(
-        may_overlap(&plan, &request),
+        may_overlap(&plan, &request, false),
         OverlapAdmission::Barrier(OverlapReason::Session)
     );
 }
@@ -84,7 +84,7 @@ fn a03b_an_explicit_session_window_is_a_session_barrier() {
         request.yield_ms = yield_ms;
         request.pty = pty;
         assert_eq!(
-            may_overlap(&plan, &request),
+            may_overlap(&plan, &request, false),
             OverlapAdmission::Barrier(OverlapReason::Session),
             "yield_ms={yield_ms:?} pty={pty:?}"
         );
@@ -92,9 +92,32 @@ fn a03b_an_explicit_session_window_is_a_session_barrier() {
     let mut one_shot = request_argv(&["ls"]);
     one_shot.pty = Some(false);
     assert_eq!(
-        may_overlap(&plan, &one_shot),
+        may_overlap(&plan, &one_shot, false),
         OverlapAdmission::Allow,
         "pty: false is the same as no pty (52.4 §3 rule 4)"
+    );
+}
+
+#[test]
+fn a03c_a_sticky_reuse_call_is_a_session_barrier() {
+    let (plan, fixture) = safe_plan();
+    let mut sticky_request = command_request("ls");
+    let sticky_plan = evaluate(&sticky_request, &fixture.policy, &fixture.rw, None)
+        .expect("a sticky command evaluates");
+    assert_eq!(
+        may_overlap(&sticky_plan, &sticky_request, true),
+        OverlapAdmission::Barrier(OverlapReason::Session),
+        "sticky reuse must not share a concurrent segment (52.6 §3 rule 5)"
+    );
+    assert_eq!(
+        may_overlap(&sticky_plan, &sticky_request, false),
+        OverlapAdmission::Allow,
+        "without sticky reuse the same command may overlap"
+    );
+    sticky_request.yield_ms = Some(0);
+    assert_eq!(
+        may_overlap(&plan, &sticky_request, false),
+        OverlapAdmission::Barrier(OverlapReason::Session)
     );
 }
 
@@ -105,21 +128,21 @@ fn a04_a_non_safe_level_is_a_barrier() {
     let plan = evaluate(&write, &fixture.policy, &fixture.rw, None).expect("touch evaluates");
     assert_eq!(plan.verdict.level, RiskLevel::Low);
     assert_eq!(
-        may_overlap(&plan, &write),
+        may_overlap(&plan, &write, false),
         OverlapAdmission::Barrier(OverlapReason::NotSafe)
     );
     let destructive = command_request("rm -rf x");
     let plan = evaluate(&destructive, &fixture.policy, &fixture.rw, None).expect("evaluates");
     assert_eq!(plan.verdict.level, RiskLevel::Confirm);
     assert_eq!(
-        may_overlap(&plan, &destructive),
+        may_overlap(&plan, &destructive, false),
         OverlapAdmission::Barrier(OverlapReason::NotSafe)
     );
     let opaque = command_request("echo $(ls)");
     let plan = evaluate(&opaque, &fixture.policy, &fixture.rw, None).expect("evaluates");
     assert_ne!(plan.verdict.level, RiskLevel::Safe);
     assert_eq!(
-        may_overlap(&plan, &opaque),
+        may_overlap(&plan, &opaque, false),
         OverlapAdmission::Barrier(OverlapReason::NotSafe)
     );
     let (mut plan, _fixture) = safe_plan();
@@ -127,7 +150,7 @@ fn a04_a_non_safe_level_is_a_barrier() {
     for level in [RiskLevel::Contained, RiskLevel::Confirm, RiskLevel::Deny] {
         plan.verdict = RiskVerdict::new(level);
         assert_eq!(
-            may_overlap(&plan, &request),
+            may_overlap(&plan, &request, false),
             OverlapAdmission::Barrier(OverlapReason::NotSafe),
             "{level:?}"
         );
@@ -153,7 +176,7 @@ fn a05_a_network_finding_is_a_barrier_even_when_the_level_is_safe() {
         plan.verdict.findings
     );
     assert_eq!(
-        may_overlap(&plan, &request),
+        may_overlap(&plan, &request, false),
         OverlapAdmission::Barrier(OverlapReason::Network)
     );
 }
@@ -166,7 +189,7 @@ fn a06_the_criteria_run_in_order_and_the_first_failure_wins() {
     // C1 beats C3 even when the plan is Confirm.
     plan.verdict = RiskVerdict::new(RiskLevel::Confirm);
     assert_eq!(
-        may_overlap(&plan, &request),
+        may_overlap(&plan, &request, false),
         OverlapAdmission::Barrier(OverlapReason::Dependency)
     );
     request.wait_for_previous = false;
@@ -176,14 +199,14 @@ fn a06_the_criteria_run_in_order_and_the_first_failure_wins() {
     });
     // C2 beats C3.
     assert_eq!(
-        may_overlap(&plan, &request),
+        may_overlap(&plan, &request, false),
         OverlapAdmission::Barrier(OverlapReason::Session)
     );
     request.escalate = None;
     with_network(&mut plan);
     // C3 beats C4.
     assert_eq!(
-        may_overlap(&plan, &request),
+        may_overlap(&plan, &request, false),
         OverlapAdmission::Barrier(OverlapReason::NotSafe)
     );
 }
@@ -197,7 +220,7 @@ fn a07_only_a_network_finding_blocks_a_safe_plan() {
         reason: "other".to_owned(),
         kind: RiskKind::Other,
     });
-    assert_eq!(may_overlap(&plan, &request), OverlapAdmission::Allow);
+    assert_eq!(may_overlap(&plan, &request, false), OverlapAdmission::Allow);
 }
 
 #[test]
@@ -207,10 +230,10 @@ fn a08_the_predicate_reads_only_the_verdict_and_the_request() {
     plan.paths.clear();
     plan.destructive_targets.push("x".to_owned());
     plan.policy_writes.push("src/main.rs".to_owned());
-    assert_eq!(may_overlap(&plan, &request), OverlapAdmission::Allow);
+    assert_eq!(may_overlap(&plan, &request, false), OverlapAdmission::Allow);
     plan.verdict = RiskVerdict::new(RiskLevel::Low);
     assert_eq!(
-        may_overlap(&plan, &request),
+        may_overlap(&plan, &request, false),
         OverlapAdmission::Barrier(OverlapReason::NotSafe)
     );
 }
@@ -268,6 +291,7 @@ use support::shell::{RecordingAudit, RecordingExecutor, redaction};
 fn hook_config() -> (ShellToolConfig, tempfile::TempDir) {
     let fixture = fixture();
     let config = ShellToolConfig {
+        sticky: None,
         session_policy: None,
         policy: fixture.policy,
         cwd: fixture.rw,
@@ -426,7 +450,7 @@ fn h10_the_hook_fact_matches_the_predicate_on_the_same_request() {
         let plan = evaluate(&request, &fixture.policy, &fixture.rw, None).expect("evaluates");
         assert_eq!(
             hook_overlap(&config, args),
-            may_overlap(&plan, &request),
+            may_overlap(&plan, &request, false),
             "{argv:?}"
         );
     }

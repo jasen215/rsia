@@ -136,7 +136,17 @@ fn the_continuation_codes_are_appended_in_order() {
     assert_eq!(ErrorCode::StaleSession.as_str(), "stale_session");
     assert_eq!(ErrorCode::StaleSession.class(), ErrorClass::NotFound);
     assert!(!ErrorCode::StaleSession.retryable());
-    assert_eq!(ErrorCode::ALL.len(), 64);
+    assert_eq!(ErrorCode::StickyShellUncertain.number(), 1059);
+    assert_eq!(
+        ErrorCode::StickyShellUncertain.as_str(),
+        "sticky_shell_uncertain"
+    );
+    assert_eq!(
+        ErrorCode::StickyShellUncertain.class(),
+        ErrorClass::Conflict
+    );
+    assert!(ErrorCode::StickyShellUncertain.retryable());
+    assert_eq!(ErrorCode::ALL.len(), 65);
 }
 
 #[test]
@@ -175,6 +185,7 @@ fn ac3_retryable_codes_are_an_exact_list() {
             "provider_quota_exceeded",
             "session_limit",
             "kill_unconfirmed",
+            "sticky_shell_uncertain",
         ]
     );
 }
@@ -214,9 +225,10 @@ fn appended_codes_keep_the_catalog_tail_in_order() {
     // at indices 58..60 (codes 1053 to 1055), and 52.14 appended
     // `session_posture_narrowed` at index 61 (code 1056), and 52.10 appended
     // `write_unavailable` and `stale_session` at indices 62 and 63 (codes 1057
-    // and 1058), for 64 in total.
+    // and 1058), and 52.6 appended `sticky_shell_uncertain` at index 64 (code
+    // 1059), for 65 in total.
     // The indices are checked here so the frozen table cannot drift silently.
-    assert_eq!(ErrorCode::ALL.len(), 64);
+    assert_eq!(ErrorCode::ALL.len(), 65);
     let expected = [
         (
             ErrorCode::ContextBudgetTooSmall,
@@ -273,4 +285,5 @@ fn appended_codes_keep_the_catalog_tail_in_order() {
     assert_eq!(ErrorCode::ALL[61], ErrorCode::SessionPostureNarrowed);
     assert_eq!(ErrorCode::ALL[62], ErrorCode::WriteUnavailable);
     assert_eq!(ErrorCode::ALL[63], ErrorCode::StaleSession);
+    assert_eq!(ErrorCode::ALL[64], ErrorCode::StickyShellUncertain);
 }

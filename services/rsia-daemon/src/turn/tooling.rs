@@ -253,6 +253,9 @@ pub struct TurnTooling {
     dispatch: Arc<BuiltinDispatch>,
     /// The turn's process session manager (spec 52.1 §3 rule 13).
     sessions: Arc<SessionManager>,
+    /// The turn's sticky shell slot when the operator enabled sticky reuse
+    /// (spec 52.6 §2.1, D1).
+    sticky: Option<Arc<rsia_core::tools::shell::StickyShells>>,
     observer: Arc<DaemonPolicyObserver>,
     log: Arc<DaemonLog>,
     /// Notified when a tool call is denied because no approver is routed.
@@ -282,11 +285,14 @@ impl TurnTooling {
         &self.gate
     }
 
-    /// Terminates every process session this turn started (spec 52.1 §3
-    /// rule 4). Called once when the turn ends, whether it finished, was
-    /// cancelled, or was stopped.
+    /// Terminates every process session and sticky shell this turn started
+    /// (spec 52.1 §3 rule 4, spec 52.6 §3 rule 10). Called once when the turn
+    /// ends, whether it finished, was cancelled, or was stopped.
     pub async fn shutdown_sessions(&self, reason: TerminationReason) {
         self.sessions.shutdown_all(reason).await;
+        if let Some(sticky) = self.sticky.as_ref() {
+            sticky.shutdown_all(reason).await;
+        }
     }
 
     /// The workspace-bounded execution posture this turn was built with, if any.
@@ -637,6 +643,7 @@ pub async fn build_turn_tooling(
         &build.frozen.tools,
         &view,
         deps.deployment.foreground_budget(),
+        deps.deployment.sticky_shell(),
     )?;
 
     // The per-turn registry holds the frozen specs; the turn keeps its
@@ -849,6 +856,7 @@ pub async fn build_turn_tooling(
         session_budget: None,
         dispatch,
         sessions: Arc::clone(&shell.sessions),
+        sticky: shell.sticky.clone(),
         observer,
         log: Arc::clone(deps.log),
         approval_denied: deps.approval_denied,

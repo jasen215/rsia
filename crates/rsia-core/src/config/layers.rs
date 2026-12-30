@@ -104,6 +104,7 @@ pub const DEPLOYMENT_TABLES: &[(&str, &[&str])] = &[
             "session_max_active",
             "session_buffer_bytes",
             "foreground_budget_ms",
+            "sticky_shell",
         ],
     ),
     ("tui", &["keybindings", "theme", "notifications"]),

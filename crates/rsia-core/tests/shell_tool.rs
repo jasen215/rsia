@@ -27,6 +27,7 @@ fn config(
 ) -> (ShellToolConfig, tempfile::TempDir) {
     let fixture = fixture();
     let config = ShellToolConfig {
+        sticky: None,
         session_policy: None,
         sessions: None,
         foreground_budget_ms: None,

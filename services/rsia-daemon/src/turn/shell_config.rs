@@ -22,8 +22,8 @@ use rsia_core::tools::shell::session::{
 use rsia_core::tools::shell::{
     CommandExecutor, ExecutionBackend, ExecutorAudit, HostExecutor, PolicyPathSet,
     SIGTERM_GRACE_MS, SandboxCapabilities, SandboxPromise, SandboxRebinder, ShellOrigin,
-    ShellPolicyHook, ShellPreExecution, ShellToolConfig, ShellToolProvider, UnavailableRebinder,
-    WorkspaceBoundExecution,
+    ShellPolicyHook, ShellPreExecution, ShellToolConfig, ShellToolProvider, StickyShells,
+    UnavailableRebinder, WorkspaceBoundExecution,
 };
 use rsia_protocol::{ApprovalPolicy, SandboxMode};
 
@@ -59,6 +59,9 @@ pub(super) struct BuiltShell {
     pub(super) workspace_bound: Option<Arc<WorkspaceBoundExecution>>,
     /// The turn's process session manager (spec 52.1 §3 rule 13).
     pub(super) sessions: Arc<SessionManager>,
+    /// The turn's sticky shell slot when the operator enabled sticky reuse
+    /// (spec 52.6 §2.1, D1).
+    pub(super) sticky: Option<Arc<StickyShells>>,
     /// The `shell.session` provider over `sessions`.
     pub(super) session_provider: Arc<ShellSessionProvider>,
     /// The `shell.session` policy hook.
@@ -243,6 +246,13 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
     // §3 rule 10): resident sessions outlive this view.
     let redaction = super::shell_sessions::session_redaction_policy();
     let sessions = deps.shell_sessions.scope(context.session_id());
+    // One sticky shell slot per turn when the operator enabled sticky reuse
+    // (spec 52.6 §2.1, D1). The switch is operator-scoped: the local-operator
+    // and `shell.session` visibility conditions do not apply to it.
+    let sticky = deps
+        .deployment
+        .sticky_shell()
+        .then(|| Arc::new(StickyShells::new(deps.host_processes.map(Arc::clone))));
     let workspace_bound = workspace_bound.filter(|_| {
         execution == ExecutionBackend::Process
             && mode == SandboxMode::WorkspaceWrite
@@ -288,6 +298,7 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
         execution,
         policy_integrity,
         spill_dir,
+        sticky: sticky.clone(),
     };
     let session_provider = Arc::new(
         ShellSessionProvider::new(Arc::clone(&sessions))
@@ -306,6 +317,7 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
         session_hook: ShellSessionPolicyHook::with_sessions(Arc::clone(&sessions)),
         session_precondition: ShellSessionPreExecution::with_sessions(Arc::clone(&sessions)),
         sessions,
+        sticky,
         network_approver,
     }
 }
@@ -880,5 +892,66 @@ mod tests {
         assert_eq!(lookup.handoff_parent(archived), None);
         assert_eq!(lookup.handoff_parent(archived_child), None);
         assert_eq!(lookup.handoff_parent(SessionId::new()), None);
+    }
+
+    #[tokio::test]
+    async fn the_sticky_switch_is_operator_scoped_and_defaults_off() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let off =
+            harness_options(&temp, ExecutionBackend::Host, "schema = \"1\"", true, true).await;
+        assert!(off.shell.sticky.is_none(), "an absent field is off");
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let on = harness_options(
+            &temp,
+            ExecutionBackend::Host,
+            "schema = \"1\"\n[shell]\nsticky_shell = true",
+            true,
+            true,
+        )
+        .await;
+        assert!(on.shell.sticky.is_some(), "an explicit true turns it on");
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let disabled = harness_options(
+            &temp,
+            ExecutionBackend::Host,
+            "schema = \"1\"\n[shell]\nsticky_shell = false",
+            true,
+            true,
+        )
+        .await;
+        assert!(
+            disabled.shell.sticky.is_none(),
+            "an explicit false turns it off"
+        );
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let hidden = harness_options(
+            &temp,
+            ExecutionBackend::Host,
+            "schema = \"1\"\n[shell]\nsticky_shell = true",
+            false,
+            true,
+        )
+        .await;
+        assert!(
+            hidden.shell.sticky.is_some(),
+            "the switch does not depend on the shell.session tool being visible"
+        );
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let remote = harness_options(
+            &temp,
+            ExecutionBackend::Host,
+            "schema = \"1\"\n[shell]\nsticky_shell = true",
+            true,
+            false,
+        )
+        .await;
+        assert!(
+            remote.shell.sticky.is_some(),
+            "the switch does not depend on the turn being local"
+        );
     }
 }

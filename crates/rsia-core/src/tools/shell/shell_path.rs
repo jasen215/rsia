@@ -51,6 +51,28 @@ fn shell_name(path: &Path) -> Option<&str> {
     path.file_name().and_then(|name| name.to_str())
 }
 
+/// The startup arguments of a resident sticky shell (spec 52.6 §3 rule 1).
+///
+/// bash receives `--noprofile --norc` without `-c`; every other POSIX shell
+/// receives no arguments, because dash rejects the bash long options
+/// (spec 52.2 R5). The caller supplies the shell path as `argv[0]`.
+#[must_use]
+pub fn resident_shell_args(shell: &Path) -> Vec<String> {
+    #[cfg(unix)]
+    {
+        if shell_name(shell) == Some("bash") {
+            vec!["--noprofile".to_owned(), "--norc".to_owned()]
+        } else {
+            Vec::new()
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = shell;
+        Vec::new()
+    }
+}
+
 /// Fixed startup arguments for one `command` (spec 52.2 §3.2 R5).
 ///
 /// bash receives `--noprofile --norc -c <command>`; the long options must come

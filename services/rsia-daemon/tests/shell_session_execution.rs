@@ -385,7 +385,7 @@ fn budget_deployment(budget_ms: u64) -> DeploymentConfig {
 async fn the_default_foreground_budget_hands_off_and_waits_through_shell_session() {
     let harness = Harness::with_options(
         budget_deployment(250),
-        parent_builtin_specs_with(Some(250)),
+        parent_builtin_specs_with(Some(250), false),
         true,
         Vec::new(),
     );
@@ -432,7 +432,7 @@ async fn the_default_foreground_budget_hands_off_and_waits_through_shell_session
 async fn a_zero_budget_keeps_the_one_shot_result_and_omits_the_paragraph() {
     let harness = Harness::with_options(
         budget_deployment(0),
-        parent_builtin_specs_with(None),
+        parent_builtin_specs_with(None, false),
         true,
         Vec::new(),
     );
@@ -469,7 +469,7 @@ async fn a_zero_budget_keeps_the_one_shot_result_and_omits_the_paragraph() {
 async fn a_window_exit_under_the_budget_releases_the_record_from_the_listing() {
     let harness = Harness::with_options(
         budget_deployment(250),
-        parent_builtin_specs_with(Some(250)),
+        parent_builtin_specs_with(Some(250), false),
         true,
         Vec::new(),
     );
@@ -501,7 +501,7 @@ async fn a_window_exit_under_the_budget_releases_the_record_from_the_listing() {
 async fn a_non_local_turn_ignores_the_budget() {
     let harness = Harness::with_options(
         budget_deployment(250),
-        parent_builtin_specs_with(Some(250)),
+        parent_builtin_specs_with(Some(250), false),
         false,
         Vec::new(),
     );
@@ -521,7 +521,7 @@ async fn a_non_local_turn_ignores_the_budget() {
 
 #[tokio::test]
 async fn a_turn_without_visible_shell_session_ignores_the_budget() {
-    let mut tools = parent_builtin_specs_with(Some(250));
+    let mut tools = parent_builtin_specs_with(Some(250), false);
     tools.retain(|spec| spec.id.as_str() != "shell.session");
     let excluded = vec![ToolId::new("shell.session").expect("id")];
     let harness = Harness::with_options(budget_deployment(250), tools, true, excluded);
@@ -545,7 +545,7 @@ async fn a_turn_without_visible_shell_session_ignores_the_budget() {
 async fn a_custom_budget_hands_off_after_its_own_window() {
     let harness = Harness::with_options(
         budget_deployment(400),
-        parent_builtin_specs_with(Some(400)),
+        parent_builtin_specs_with(Some(400), false),
         true,
         Vec::new(),
     );
@@ -878,4 +878,77 @@ async fn a_notice_waits_for_the_owners_open_turn_and_flushes_at_settlement() {
     notices.flush_after_turn(owner);
     notices.deliver_idle();
     assert_eq!(notice_messages(&harness.fixture).len(), 1);
+}
+
+fn sticky_deployment() -> DeploymentConfig {
+    deployment_from("[shell]\nsticky_shell = true\n")
+}
+
+#[tokio::test]
+async fn sticky_shell_reuse_persists_cd_and_export_without_a_session_record() {
+    let harness = Harness::with_options(
+        sticky_deployment(),
+        parent_builtin_specs_with(Some(rsia_core::config::DEFAULT_FOREGROUND_BUDGET_MS), true),
+        true,
+        Vec::new(),
+    );
+    let tooling = harness.build().await;
+    let ctx = harness.fixture.build.context.as_ref();
+
+    let spec = tooling
+        .specs
+        .iter()
+        .find(|spec| spec.id.as_str() == "shell.exec")
+        .expect("shell.exec is visible");
+    assert!(
+        spec.description
+            .contains("Within one turn, cd, export, and an activated environment"),
+        "{}",
+        spec.description
+    );
+
+    let exported = call_tool(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({"command": "export STICKY_MARK=persisted"}),
+    )
+    .await;
+    assert!(!exported.is_error, "{}", exported.output);
+
+    // The approval hook and the execution path classify this call under the
+    // same cwd, so the reused shell passes the gate.
+    let read = call_tool(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({"command": "echo $STICKY_MARK"}),
+    )
+    .await;
+    assert!(!read.is_error, "{}", read.output);
+    assert!(read.output.contains("persisted"), "{}", read.output);
+
+    // A sticky shell is not a `shell.session` record.
+    let listed = call_tool(&tooling, ctx, "shell_session", json!({"action": "list"})).await;
+    assert!(!listed.is_error, "{}", listed.output);
+    assert!(
+        listed.output.contains("Sessions: 0/8 active"),
+        "{}",
+        listed.output
+    );
+
+    tooling.shutdown_sessions(TerminationReason::Killed).await;
+    let fresh = call_tool(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({"command": "echo $STICKY_MARK"}),
+    )
+    .await;
+    assert!(!fresh.is_error, "{}", fresh.output);
+    assert!(
+        !fresh.output.contains("persisted"),
+        "the turn shutdown dropped the resident shell: {}",
+        fresh.output
+    );
 }
