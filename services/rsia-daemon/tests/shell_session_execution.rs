@@ -24,10 +24,10 @@ use rsia_protocol::{
 };
 use serde_json::{Value, json};
 use support::session_harness::{
-    Harness, audit_lines, call_tool, deployment_from, executed, failed, host_deployment,
-    invocation, open_pty, parent_builtin_specs, parent_builtin_specs_with, process_alive,
-    read_hex_until, running_id, sleeper, wait_for_output, wait_until_alive, wait_until_gone,
-    write_requests,
+    Harness, audit_lines, call_tool, deployment_from, executed, failed, gated_command,
+    host_deployment, invocation, open_gate, open_pty, parent_builtin_specs,
+    parent_builtin_specs_with, process_alive, read_hex_until, running_id, sleeper, wait_for_output,
+    wait_until_alive, wait_until_gone, write_requests,
 };
 use support::turn_fixture::TurnFixture;
 
@@ -724,7 +724,7 @@ async fn a_resident_session_ending_while_idle_hands_one_notice_to_the_next_turn(
         &tooling,
         ctx,
         "shell_exec",
-        json!({"command": "sleep 0.4; printf boom; exit 2", "yield_ms": 0}),
+        json!({"command": gated_command("idle-notice", "printf boom; exit 2"), "yield_ms": 0}),
     )
     .await;
     assert!(!handoff.is_error, "{}", handoff.output);
@@ -737,6 +737,7 @@ async fn a_resident_session_ending_while_idle_hands_one_notice_to_the_next_turn(
     )
     .await;
     assert!(!resided.is_error, "{}", resided.output);
+    open_gate(&harness.workspace(), "idle-notice");
     tooling
         .shutdown_sessions(TerminationReason::Cancelled)
         .await;
@@ -775,7 +776,7 @@ async fn reading_the_terminal_state_in_the_next_turn_suppresses_the_notice() {
         &first,
         ctx,
         "shell_exec",
-        json!({"command": "sleep 0.3; printf boom; exit 2", "yield_ms": 0}),
+        json!({"command": gated_command("observed", "printf boom; exit 2"), "yield_ms": 0}),
     )
     .await;
     assert!(!handoff.is_error, "{}", handoff.output);
@@ -788,6 +789,7 @@ async fn reading_the_terminal_state_in_the_next_turn_suppresses_the_notice() {
     )
     .await;
     assert!(!resided.is_error, "{}", resided.output);
+    open_gate(&harness.workspace(), "observed");
     first.shutdown_sessions(TerminationReason::Cancelled).await;
     drop(first);
 
@@ -827,7 +829,7 @@ async fn a_notice_waits_for_the_owners_open_turn_and_flushes_at_settlement() {
         &tooling,
         ctx,
         "shell_exec",
-        json!({"command": "sleep 0.3; printf late; exit 1", "yield_ms": 0}),
+        json!({"command": gated_command("late", "printf late; exit 1"), "yield_ms": 0}),
     )
     .await;
     assert!(!handoff.is_error, "{}", handoff.output);
@@ -840,6 +842,7 @@ async fn a_notice_waits_for_the_owners_open_turn_and_flushes_at_settlement() {
     )
     .await;
     assert!(!resided.is_error, "{}", resided.output);
+    open_gate(&harness.workspace(), "late");
     tooling
         .shutdown_sessions(TerminationReason::Cancelled)
         .await;

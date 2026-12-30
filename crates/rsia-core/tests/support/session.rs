@@ -5,13 +5,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rsia_core::tools::output::default_policy;
-use rsia_core::tools::shell::session::{SessionLimits, SessionManager, SessionSpawn};
+use rsia_core::tools::shell::session::{
+    SessionLimits, SessionManager, SessionRegistry, SessionSpawn, SessionStatus,
+    ShellSessionProvider,
+};
 use rsia_core::tools::shell::{
     CommandPolicy, ExecRequest, HostExecutor, Launch, MAX_CAPTURE_BYTES_PER_STREAM, Plan,
-    RiskLevel, RiskVerdict, SIGTERM_GRACE_MS, SandboxCapabilities,
+    RiskLevel, RiskVerdict, SIGTERM_GRACE_MS, SandboxCapabilities, SessionLifecycleAction,
+    SessionLifecycleAudit, ShellAuditEvent, ShellAuditKind, ShellAuditSink,
 };
 use rsia_extension::tool::output::{RedactionMode, SourceKind};
-use rsia_extension::{CallCtx, CancelToken, Limits, ToolCall, ToolId};
+use rsia_extension::{CallCtx, CancelToken, Limits, ToolCall, ToolError, ToolId};
 use rsia_protocol::ToolCallId;
 
 /// A session manager with the default test limits (8 active, 1 MiB buffer).
@@ -123,4 +127,125 @@ pub async fn read_until(manager: &SessionManager, id: &str, needle: &str) -> Str
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("output never contained {needle:?}; saw {seen:?}");
+}
+
+/// A registry with the default test limits (8 active, 1 MiB buffer).
+pub fn registry() -> Arc<SessionRegistry> {
+    registry_with_max_active(8)
+}
+
+/// A registry with its own active limit (8 unless a test narrows it).
+pub fn registry_with_max_active(max_active: usize) -> Arc<SessionRegistry> {
+    Arc::new(SessionRegistry::new(
+        SessionLimits {
+            max_active,
+            buffer_bytes: 1_048_576,
+        },
+        default_policy(SourceKind::Terminal, RedactionMode::Mask),
+        None,
+    ))
+}
+
+/// Opens `/bin/sh -c command` under `scope` and returns the session id.
+pub async fn open_sleeping(scope: &Arc<SessionManager>, command: &str) -> String {
+    let call = Call::new();
+    scope
+        .open(spawn(command, false), &call.ctx())
+        .await
+        .expect("opens")
+        .id
+}
+
+/// A shell command that blocks on one stdin line before running `script`.
+///
+/// Tests that must act on a still-running session before its command exits use
+/// this instead of a sleep, so a loaded machine cannot race the exit.
+pub fn gated(script: &str) -> String {
+    format!("read _; {script}")
+}
+
+/// Releases a session opened with [`gated`], letting its script run.
+pub fn release(scope: &Arc<SessionManager>, id: &str) {
+    scope.write(id, "go", true).expect("releases the gate");
+}
+
+/// Polls `read` until the session status is no longer `Running`.
+pub async fn wait_until_terminal(scope: &Arc<SessionManager>, id: &str) -> SessionStatus {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (handle, _) = scope.read(id, None, 65_536).expect("read");
+        if !matches!(handle.status, SessionStatus::Running) {
+            return handle.status;
+        }
+        assert!(std::time::Instant::now() < deadline, "session never ended");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The `shell.session` tool id.
+pub fn spec_id() -> ToolId {
+    ToolId::new("shell.session").expect("the tool id is valid")
+}
+
+/// Runs one `shell.session` call through `provider` with fresh default limits.
+pub async fn call_session(
+    provider: &ShellSessionProvider,
+    args: serde_json::Value,
+) -> Result<rsia_extension::ToolResult, ToolError> {
+    let holder = Call::new();
+    provider
+        .run(
+            ToolCall::new(ToolCallId::new(), spec_id(), args),
+            &holder.ctx(),
+        )
+        .await
+}
+
+/// A sink that keeps every lifecycle audit event for assertions.
+#[derive(Default)]
+pub struct RecordingAudit {
+    events: std::sync::Mutex<Vec<ShellAuditEvent>>,
+}
+
+impl ShellAuditSink for RecordingAudit {
+    fn record(&self, event: ShellAuditEvent) {
+        if event.kind == ShellAuditKind::SessionLifecycle {
+            self.events.lock().expect("audit lock").push(event);
+        }
+    }
+}
+
+impl RecordingAudit {
+    /// Every lifecycle event recorded so far.
+    pub fn lifecycle(&self) -> Vec<SessionLifecycleAudit> {
+        self.events
+            .lock()
+            .expect("audit lock")
+            .iter()
+            .filter_map(|event| event.session_lifecycle.clone())
+            .collect()
+    }
+
+    /// Only the handoff events recorded so far.
+    pub fn handoffs(&self) -> Vec<SessionLifecycleAudit> {
+        self.lifecycle()
+            .into_iter()
+            .filter(|event| event.action == SessionLifecycleAction::HandedOff)
+            .collect()
+    }
+}
+
+/// A registry with the default test limits and `audit` as its lifecycle sink.
+pub fn registry_with_audit(audit: &Arc<RecordingAudit>) -> Arc<SessionRegistry> {
+    Arc::new(
+        SessionRegistry::new(
+            SessionLimits {
+                max_active: 8,
+                buffer_bytes: 1_048_576,
+            },
+            default_policy(SourceKind::Terminal, RedactionMode::Mask),
+            None,
+        )
+        .with_audit(Arc::clone(audit) as Arc<dyn ShellAuditSink>),
+    )
 }

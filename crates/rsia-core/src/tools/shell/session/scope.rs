@@ -359,6 +359,25 @@ impl SessionManager {
         self.registry.start_capabilities(&self.owner, id)
     }
 
+    /// The Session this view acts for (spec 52.9 §3 rule 2).
+    #[must_use]
+    pub fn owner(&self) -> SessionId {
+        self.owner
+    }
+
+    /// Hands one of this view's running sessions to `parent` (spec 52.9 §3
+    /// rules 4 and 5).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::NotFound`] for an unknown, closed, evicted, or
+    /// other owner's id, [`SessionError::InvalidParams`] when the session is
+    /// no longer running, and [`SessionError::ParentSessionLimit`] when the
+    /// parent Session already holds the active limit.
+    pub fn handoff(&self, parent: &SessionId, id: &str, data: &str) -> Result<(), SessionError> {
+        self.registry.handoff(&self.owner, parent, id, data)
+    }
+
     /// Lists this Session's sessions, its active count, and the active limit.
     #[must_use]
     pub fn list(&self) -> (Vec<SessionSummary>, usize, usize) {

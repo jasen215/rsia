@@ -22,6 +22,10 @@ pub const SESSION_NOTICE_FORM: ContextForm = ContextForm::Notice;
 
 /// The most characters the notice's tail summary keeps (spec 52.7 §3 rule 3).
 pub const NOTICE_TAIL_LIMIT_CHARS: usize = 500;
+/// The fixed line prefix a handed-off session's notice carries (spec 52.9 §3
+/// rule 8).
+pub const HANDOFF_NOTICE_LINE_PREFIX: &str =
+    "Handed off to you by a subagent before it finished. Purpose: ";
 
 /// One completion notice before it is wrapped in a `SessionMessage` (spec
 /// 52.7 §3 rule 3).
@@ -37,7 +41,8 @@ pub struct SessionNotice {
     /// [`NOTICE_TAIL_LIMIT_CHARS`] characters with a leading `...`.
     pub tail: String,
     /// The redacted handoff purpose, when a subagent handed the session over
-    /// (spec 52.9). This change never sets it.
+    /// (spec 52.9 §3 rule 8); `claim_due_notices_for` fills it from the
+    /// record's stored note.
     pub handoff_note: Option<String>,
 }
 
@@ -75,7 +80,7 @@ pub fn render_session_notice(notice: &SessionNotice) -> String {
     if let Some(note) = notice.handoff_note.as_deref()
         && !note.is_empty()
     {
-        lines.push(format!("Handoff note: {note}"));
+        lines.push(format!("{HANDOFF_NOTICE_LINE_PREFIX}{note}"));
     }
     lines.join("\n")
 }
@@ -129,7 +134,13 @@ mod tests {
         handed.handoff_note = Some("run the dev server".to_owned());
         assert_eq!(
             render_session_notice(&handed),
-            "Session ps-1 exited:1.\nCommand: make test\nLast output:\nout\nHandoff note: run the dev server"
+            "Session ps-1 exited:1.\nCommand: make test\nLast output:\nout\nHanded off to you by a subagent before it finished. Purpose: run the dev server"
+        );
+        // An empty note renders nothing.
+        handed.handoff_note = Some(String::new());
+        assert_eq!(
+            render_session_notice(&handed),
+            "Session ps-1 exited:1.\nCommand: make test\nLast output:\nout"
         );
     }
 

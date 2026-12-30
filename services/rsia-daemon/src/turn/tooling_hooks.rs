@@ -21,8 +21,8 @@ use rsia_core::tools::policy::{
     PolicyError, PolicyObserver, PreExecutionPolicy,
 };
 use rsia_core::tools::shell::{
-    CommandCapture, CommandExecutor, ExecRequest, SHELL_EXEC_ID, ShellAuditEvent, ShellAuditSink,
-    ShellError, ShellPreExecution, SpillAudit,
+    CommandCapture, CommandExecutor, ExecRequest, SHELL_EXEC_ID, SessionLifecycleAction,
+    ShellAuditEvent, ShellAuditSink, ShellError, ShellPreExecution, SpillAudit,
 };
 use rsia_core::tools::ssh::{SSH_EXEC_ID, SshAuditSink, SshExecPreExecution};
 use rsia_core::turn::{Clock, Meter};
@@ -661,25 +661,39 @@ fn shell_audit_line(event: &ShellAuditEvent, scope: Option<(&str, &str)>) -> Str
     // sink's turn and session fields byte for byte (spec 52.5 §3 rule 7, spec
     // 52.7 §3 rule 5).
     let (turn, session, lifecycle_fields) = match &event.session_lifecycle {
-        Some(lifecycle) => (
-            "turn=-",
-            lifecycle.owner.as_str(),
-            format!(
-                " lifecycle_session={} lifecycle_owner={} lifecycle_action={} lifecycle_source={} lifecycle_reason={} lifecycle_ttl_ms={} lifecycle_expires_at_ms={} lifecycle_cause={}",
-                lifecycle.session,
-                lifecycle.owner,
-                lifecycle.action.as_str(),
-                lifecycle.source.as_deref().unwrap_or("-"),
-                lifecycle.reason.as_deref().unwrap_or("-"),
-                lifecycle
-                    .ttl_ms
-                    .map_or_else(|| "-".to_owned(), |value| value.to_string()),
-                lifecycle
-                    .expires_at_ms
-                    .map_or_else(|| "-".to_owned(), |value| value.to_string()),
-                lifecycle.cause.map_or("-", |cause| cause.as_str()),
-            ),
-        ),
+        Some(lifecycle) => {
+            // Only a `HandedOff` event carries the two owners and the
+            // purpose, so every earlier lifecycle line stays byte for byte
+            // the same (spec 52.9 §3 rule 10).
+            let handoff_fields = match lifecycle.action {
+                SessionLifecycleAction::HandedOff => format!(
+                    " lifecycle_from_owner={} lifecycle_to_owner={} lifecycle_note={}",
+                    lifecycle.from_owner.as_deref().unwrap_or("-"),
+                    lifecycle.to_owner.as_deref().unwrap_or("-"),
+                    lifecycle.note.as_deref().unwrap_or("-"),
+                ),
+                _ => String::new(),
+            };
+            (
+                "turn=-",
+                lifecycle.owner.as_str(),
+                format!(
+                    " lifecycle_session={} lifecycle_owner={} lifecycle_action={} lifecycle_source={} lifecycle_reason={} lifecycle_ttl_ms={} lifecycle_expires_at_ms={} lifecycle_cause={}{handoff_fields}",
+                    lifecycle.session,
+                    lifecycle.owner,
+                    lifecycle.action.as_str(),
+                    lifecycle.source.as_deref().unwrap_or("-"),
+                    lifecycle.reason.as_deref().unwrap_or("-"),
+                    lifecycle
+                        .ttl_ms
+                        .map_or_else(|| "-".to_owned(), |value| value.to_string()),
+                    lifecycle
+                        .expires_at_ms
+                        .map_or_else(|| "-".to_owned(), |value| value.to_string()),
+                    lifecycle.cause.map_or("-", |cause| cause.as_str()),
+                ),
+            )
+        }
         None => {
             let (turn, session) = scope.unwrap_or(("turn=-", "-"));
             (turn, session, String::new())
@@ -1078,6 +1092,9 @@ mod tests {
             ttl_ms: Some(60_000),
             expires_at_ms: Some(120_000),
             cause: None,
+            from_owner: None,
+            to_owner: None,
+            note: None,
         }));
         // A lifecycle event routed through a turn-scoped sink still has no
         // turn and names the owner, not the sink's own session.
@@ -1098,6 +1115,9 @@ mod tests {
             ttl_ms: Some(60_000),
             expires_at_ms: Some(120_000),
             cause: Some(SessionEvictionCause::Expired),
+            from_owner: None,
+            to_owner: None,
+            note: None,
         }));
         log.flush();
         let text = std::fs::read_to_string(log.path()).unwrap();
@@ -1127,6 +1147,48 @@ mod tests {
             )),
             "{}",
             lines[1]
+        );
+    }
+
+    #[test]
+    fn a_handed_off_line_appends_both_owners_and_the_note() {
+        use rsia_core::tools::shell::{
+            SessionLifecycleAction, SessionLifecycleAudit, ShellAuditEvent, ShellAuditSink,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = std::sync::Arc::new(DaemonLog::open(dir.path()).unwrap());
+        let parent = SessionId::new();
+        let child = SessionId::new();
+        let sink = super::DaemonSessionLifecycleAudit::new(std::sync::Arc::clone(&log));
+        sink.record(ShellAuditEvent::session_lifecycle(SessionLifecycleAudit {
+            session: "ps-3".to_owned(),
+            owner: parent.to_string(),
+            action: SessionLifecycleAction::HandedOff,
+            source: None,
+            reason: None,
+            ttl_ms: None,
+            expires_at_ms: None,
+            cause: None,
+            from_owner: Some(child.to_string()),
+            to_owner: Some(parent.to_string()),
+            note: Some("run the dev server".to_owned()),
+        }));
+        log.flush();
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        let line = text
+            .lines()
+            .find(|line| line.contains("shell.audit kind=SessionLifecycle"))
+            .expect("the lifecycle line");
+        assert!(
+            line.contains(&format!("turn=- session={parent} ")),
+            "{line}"
+        );
+        assert!(
+            line.ends_with(&format!(
+                " lifecycle_session=ps-3 lifecycle_owner={parent} lifecycle_action=handed_off lifecycle_source=- lifecycle_reason=- lifecycle_ttl_ms=- lifecycle_expires_at_ms=- lifecycle_cause=- lifecycle_from_owner={child} lifecycle_to_owner={parent} lifecycle_note=run the dev server"
+            )),
+            "{line}"
         );
     }
 }

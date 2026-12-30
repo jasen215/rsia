@@ -16,7 +16,8 @@ use rsia_core::sandbox::writable::EffectiveWritableRoots;
 use rsia_core::sandbox::{HandleProtected, NetworkOnDenied, SandboxAuditSink, diagnose};
 use rsia_core::tools::policy::ApprovalRoute;
 use rsia_core::tools::shell::session::{
-    SessionManager, ShellSessionPolicyHook, ShellSessionPreExecution, ShellSessionProvider,
+    HandoffParents, SessionManager, ShellSessionPolicyHook, ShellSessionPreExecution,
+    ShellSessionProvider,
 };
 use rsia_core::tools::shell::{
     CommandExecutor, ExecutionBackend, ExecutorAudit, HostExecutor, PolicyPathSet,
@@ -291,6 +292,9 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
     let session_provider = Arc::new(
         ShellSessionProvider::new(Arc::clone(&sessions))
             .with_policy(current_policy)
+            .with_parents(Arc::new(DaemonHandoffParents {
+                index: Arc::clone(deps.index),
+            }))
             .with_audit(Arc::clone(&config.audit), config.origin, config.execution),
     );
     BuiltShell {
@@ -303,6 +307,30 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
         session_precondition: ShellSessionPreExecution::with_sessions(Arc::clone(&sessions)),
         sessions,
         network_approver,
+    }
+}
+
+/// The parent Session lookup the daemon's `shell.session handoff` uses (spec
+/// 52.9 §3 rule 2).
+///
+/// It reads the `sessions` row, so a caller counts as a registered subagent
+/// only when the row says `origin = 'subagent'` with a `parent_session_id`
+/// and the parent row is still active.
+struct DaemonHandoffParents {
+    index: Arc<rsia_storage::SqliteIndex>,
+}
+
+impl HandoffParents for DaemonHandoffParents {
+    fn handoff_parent(&self, caller: rsia_protocol::SessionId) -> Option<rsia_protocol::SessionId> {
+        match self.index.handoff_parent(caller) {
+            Ok(parent) => parent,
+            Err(error) => {
+                // A lookup failure refuses the handoff; it never guesses a
+                // parent.
+                tracing::warn!(%error, "session handoff parent lookup failed");
+                None
+            }
+        }
     }
 }
 
@@ -806,5 +834,50 @@ mod tests {
         let remote =
             harness_options(&temp, ExecutionBackend::Host, "schema = \"1\"", true, false).await;
         assert_eq!(remote.shell.provider.foreground_budget_ms(), None);
+    }
+
+    #[test]
+    fn the_parent_lookup_requires_a_subagent_row_and_an_active_parent() {
+        use rsia_core::tools::shell::session::HandoffParents;
+
+        let index = Arc::new(rsia_storage::SqliteIndex::open_in_memory().expect("index"));
+        let parent = SessionId::new();
+        let child = SessionId::new();
+        let archived = SessionId::new();
+        let archived_child = SessionId::new();
+        index.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO sessions (id, status, origin, parent_session_id) \
+                 VALUES (?1, 'active', 'registry', NULL)",
+                rusqlite::params![parent.to_string()],
+            )
+            .expect("parent row");
+            conn.execute(
+                "INSERT INTO sessions (id, status, origin, parent_session_id) \
+                 VALUES (?1, 'archived', 'registry', NULL)",
+                rusqlite::params![archived.to_string()],
+            )
+            .expect("archived row");
+            conn.execute(
+                "INSERT INTO sessions (id, status, origin, parent_session_id) \
+                 VALUES (?1, 'active', 'subagent', ?2)",
+                rusqlite::params![child.to_string(), parent.to_string()],
+            )
+            .expect("child row");
+            conn.execute(
+                "INSERT INTO sessions (id, status, origin, parent_session_id) \
+                 VALUES (?1, 'active', 'subagent', ?2)",
+                rusqlite::params![archived_child.to_string(), archived.to_string()],
+            )
+            .expect("archived child row");
+        });
+        let lookup = super::DaemonHandoffParents {
+            index: Arc::clone(&index),
+        };
+        assert_eq!(lookup.handoff_parent(child), Some(parent));
+        assert_eq!(lookup.handoff_parent(parent), None);
+        assert_eq!(lookup.handoff_parent(archived), None);
+        assert_eq!(lookup.handoff_parent(archived_child), None);
+        assert_eq!(lookup.handoff_parent(SessionId::new()), None);
     }
 }

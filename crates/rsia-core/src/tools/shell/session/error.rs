@@ -29,6 +29,15 @@ pub enum SessionError {
         /// The running sessions that can be closed to make room.
         sessions: Vec<String>,
     },
+    /// The caller may not hand a session off: it is not a registered subagent
+    /// or has no active parent Session (spec 52.9 §3 rule 2).
+    Forbidden,
+    /// The parent Session already holds the active session limit (spec 52.9
+    /// §3 rule 5). The caller is not the owner, so no session ids are listed.
+    ParentSessionLimit {
+        /// The configured limit.
+        limit: usize,
+    },
     /// A pseudo-terminal could not be provided.
     PtyUnavailable {
         /// Why no pseudo-terminal is available.
@@ -74,6 +83,8 @@ impl SessionError {
             Self::InvalidParams { .. } => ErrorCode::InvalidParams,
             Self::NotFound { .. } => ErrorCode::NotFound_,
             Self::SessionLimit { .. } => ErrorCode::SessionLimit,
+            Self::Forbidden => ErrorCode::Forbidden,
+            Self::ParentSessionLimit { .. } => ErrorCode::SessionLimit,
             Self::PtyUnavailable { .. } => ErrorCode::PtyUnavailable,
             Self::KillUnconfirmed { .. } => ErrorCode::KillUnconfirmed,
             Self::PostureNarrowed { .. } => ErrorCode::SessionPostureNarrowed,
@@ -95,6 +106,10 @@ impl SessionError {
             Self::SessionLimit { limit, sessions } => json!({
                 "limit": limit,
                 "sessions": sessions,
+            }),
+            Self::Forbidden => json!({}),
+            Self::ParentSessionLimit { limit } => json!({
+                "limit": limit,
             }),
             Self::PtyUnavailable { reason } => json!({ "reason": reason }),
             Self::KillUnconfirmed {
@@ -142,6 +157,13 @@ impl SessionError {
                     "process session limit reached ({limit}); close one of: {}",
                     sessions.join(", ")
                 )
+            }
+            Self::Forbidden => {
+                "only a registered subagent with an active parent session can hand off a process session"
+                    .to_owned()
+            }
+            Self::ParentSessionLimit { limit } => {
+                format!("parent agent reached its process session limit ({limit})")
             }
             Self::PtyUnavailable { reason } => format!("pty is unavailable: {reason}"),
             Self::KillUnconfirmed { session_id, .. } => {

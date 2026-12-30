@@ -176,6 +176,9 @@ pub enum SessionLifecycleAction {
     Terminated,
     /// The session record and buffer were evicted.
     Evicted,
+    /// A subagent handed the session to its parent Session (spec 52.9 §3
+    /// rule 10).
+    HandedOff,
 }
 
 impl SessionLifecycleAction {
@@ -186,6 +189,7 @@ impl SessionLifecycleAction {
             Self::Resided => "resided",
             Self::Terminated => "terminated",
             Self::Evicted => "evicted",
+            Self::HandedOff => "handed_off",
         }
     }
 }
@@ -212,8 +216,8 @@ impl SessionEvictionCause {
     }
 }
 
-/// The resident session lifecycle fact one `SessionLifecycle` audit event
-/// carries (spec 52.7 §3 rule 5, plan P-9).
+/// The process session lifecycle fact one `SessionLifecycle` audit event
+/// carries (spec 52.7 §3 rule 5, spec 52.9 §3 rule 10, plan P-9).
 ///
 /// `source` and `reason` hold the frozen [`TerminationSource::as_str`] and
 /// [`TerminationReason::as_str`] spellings.
@@ -221,7 +225,8 @@ impl SessionEvictionCause {
 pub struct SessionLifecycleAudit {
     /// The process session id.
     pub session: String,
-    /// The owner Session that declared residency.
+    /// The current owner Session: the one that declared residency or, on a
+    /// `HandedOff` event, the parent Session that received the record.
     pub owner: String,
     /// What happened to the record.
     pub action: SessionLifecycleAction,
@@ -240,6 +245,18 @@ pub struct SessionLifecycleAudit {
     /// Why the record was evicted, on an `Evicted` event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<SessionEvictionCause>,
+    /// The Session that handed the record over, on a `HandedOff` event (spec
+    /// 52.9 §3 rule 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_owner: Option<String>,
+    /// The parent Session that received the record, on a `HandedOff` event
+    /// (spec 52.9 §3 rule 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_owner: Option<String>,
+    /// The redacted handoff purpose, on a `HandedOff` event (spec 52.9 §3
+    /// rule 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 impl ShellAuditEvent {
@@ -276,7 +293,7 @@ impl ShellAuditEvent {
 /// without the raw command or output.
 #[must_use]
 pub fn session_lifecycle_fingerprint(audit: &SessionLifecycleAudit) -> String {
-    let material = serde_json::json!({
+    let mut material = serde_json::json!({
         "session": audit.session,
         "owner": audit.owner,
         "action": audit.action,
@@ -286,6 +303,14 @@ pub fn session_lifecycle_fingerprint(audit: &SessionLifecycleAudit) -> String {
         "expires_at_ms": audit.expires_at_ms,
         "cause": audit.cause,
     });
+    // The handoff fields join the digest only on a `HandedOff` event, so the
+    // fingerprint of every earlier lifecycle event stays byte for byte the
+    // same (spec 52.9 §3 rule 10).
+    if audit.action == SessionLifecycleAction::HandedOff {
+        material["from_owner"] = serde_json::json!(audit.from_owner);
+        material["to_owner"] = serde_json::json!(audit.to_owner);
+        material["note"] = serde_json::json!(audit.note);
+    }
     canonical_digest(&material)
 }
 
@@ -385,6 +410,9 @@ mod tests {
             ttl_ms: Some(60_000),
             expires_at_ms: Some(120_000),
             cause: None,
+            from_owner: None,
+            to_owner: None,
+            note: None,
         };
         let event = ShellAuditEvent::session_lifecycle(audit.clone());
         let json = serde_json::to_value(&event).expect("serializes");
@@ -438,6 +466,9 @@ mod tests {
             ttl_ms: Some(60_000),
             expires_at_ms: Some(120_000),
             cause: None,
+            from_owner: None,
+            to_owner: None,
+            note: None,
         };
         assert_eq!(
             session_lifecycle_fingerprint(&base),
@@ -447,6 +478,47 @@ mod tests {
         other.ttl_ms = Some(120_000);
         assert_ne!(
             session_lifecycle_fingerprint(&base),
+            session_lifecycle_fingerprint(&other)
+        );
+    }
+
+    #[test]
+    fn a_handed_off_event_records_both_owners_and_the_note() {
+        let audit = SessionLifecycleAudit {
+            session: "ps-1".to_owned(),
+            owner: "s-parent".to_owned(),
+            action: SessionLifecycleAction::HandedOff,
+            source: None,
+            reason: None,
+            ttl_ms: None,
+            expires_at_ms: None,
+            cause: None,
+            from_owner: Some("s-child".to_owned()),
+            to_owner: Some("s-parent".to_owned()),
+            note: Some("run the dev server".to_owned()),
+        };
+        assert_eq!(audit.action.as_str(), "handed_off");
+        assert_eq!(
+            serde_json::to_value(SessionLifecycleAction::HandedOff).expect("action"),
+            "handed_off"
+        );
+        let event = ShellAuditEvent::session_lifecycle(audit.clone());
+        let json = serde_json::to_value(&event).expect("serializes");
+        let lifecycle = &json["session_lifecycle"];
+        assert_eq!(lifecycle["session"], "ps-1");
+        assert_eq!(lifecycle["owner"], "s-parent");
+        assert_eq!(lifecycle["action"], "handed_off");
+        assert_eq!(lifecycle["from_owner"], "s-child");
+        assert_eq!(lifecycle["to_owner"], "s-parent");
+        assert_eq!(lifecycle["note"], "run the dev server");
+        for absent in ["source", "reason", "ttl_ms", "expires_at_ms", "cause"] {
+            assert!(lifecycle.get(absent).is_none(), "{absent}: {lifecycle:?}");
+        }
+
+        let mut other = audit.clone();
+        other.note = Some("something else".to_owned());
+        assert_ne!(
+            session_lifecycle_fingerprint(&audit),
             session_lifecycle_fingerprint(&other)
         );
     }

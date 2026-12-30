@@ -7,6 +7,7 @@ use rsia_extension::{Capability, ToolId, ToolSpec};
 use serde::Deserialize;
 
 use super::error::SessionError;
+use super::handoff::HANDOFF_NOTE_LIMIT_CHARS;
 use super::keys::{self, MAX_WRITE_PAYLOAD_BYTES};
 
 /// Internal identifier of `shell.session` (spec 52.1 D8).
@@ -25,14 +26,14 @@ pub fn shell_session_description() -> &'static str {
     DESCRIPTION
         .get_or_init(|| {
             format!(
-                "Manage a process session started by shell.exec with yield_ms or pty. read returns output after offset (default: after the last returned watermark). write sends stdin text to a session and needs approval; submit appends a carriage return in a PTY session and a newline in a pipe session. For PTY sessions only, keys sends a sequence of named keys: {}. keys cannot be combined with paste. paste wraps text in bracketed paste markers (ESC[200~ ... ESC[201~) and requires a session that has enabled bracketed paste. There is no enter key: send Enter with submit: true. wait blocks until the process exits, is terminated, its output has been idle for idle_ms, or timeout_ms expires (defaults 30000 and 3000; idle_ms 0 disables the idle return) and never kills the process. kill sends SIGTERM then SIGKILL to the process group; close terminates and forgets the session; list shows this session's process sessions and the active limit. reside keeps a running session alive across turns until ttl_ms expires (default 30 minutes, clamped to 1 minute to 3 hours); a resident session is terminated when the deadline passes, and when it exits on its own or at the deadline a notice is added to this session's log unless you already read or waited for its end. Do not poll a running session with sleep or repeated read: call wait to get the result, and use read only to look at output mid-way. To wait for a condition or a time, write one command that loops until the condition holds, exits non-zero on failure and prints the result; to wait for a change you made, pin the expected state (for example the exact commit) and exit non-zero when it differs. Keep one command per result; do not start a second one for the same result.",
+                "Manage a process session started by shell.exec with yield_ms or pty. read returns output after offset (default: after the last returned watermark). write sends stdin text to a session and needs approval; submit appends a carriage return in a PTY session and a newline in a pipe session. For PTY sessions only, keys sends a sequence of named keys: {}. keys cannot be combined with paste. paste wraps text in bracketed paste markers (ESC[200~ ... ESC[201~) and requires a session that has enabled bracketed paste. There is no enter key: send Enter with submit: true. wait blocks until the process exits, is terminated, its output has been idle for idle_ms, or timeout_ms expires (defaults 30000 and 3000; idle_ms 0 disables the idle return) and never kills the process. kill sends SIGTERM then SIGKILL to the process group; close terminates and forgets the session; list shows this session's process sessions and the active limit. reside keeps a running session alive across turns until ttl_ms expires (default 30 minutes, clamped to 1 minute to 3 hours); a resident session is terminated when the deadline passes, and when it exits on its own or at the deadline a notice is added to this session's log unless you already read or waited for its end. handoff gives a running session you own to your parent agent with a required one-sentence purpose in data; your parent then owns it and receives its completion notice, and you can no longer use it. Do not poll a running session with sleep or repeated read: call wait to get the result, and use read only to look at output mid-way. To wait for a condition or a time, write one command that loops until the condition holds, exits non-zero on failure and prints the result; to wait for a change you made, pin the expected state (for example the exact commit) and exit non-zero when it differs. Keep one command per result; do not start a second one for the same result.",
                 keys::key_name_list()
             )
         })
         .as_str()
 }
 
-const ACTION_DESCRIPTION: &str = "The session action: read output, write input, wait for a result, terminate, close, list, or keep this session's process sessions alive across turns.";
+const ACTION_DESCRIPTION: &str = "The session action: read output, write input, wait for a result, terminate, close, list, keep this session's process sessions alive across turns, or hand a running session to your parent agent.";
 
 const SESSION_ID_DESCRIPTION: &str =
     "The process session id returned by shell.exec. Required for every action except list.";
@@ -59,6 +60,8 @@ const IDLE_DESCRIPTION: &str = "Return wait when the output has been silent this
 
 const TTL_DESCRIPTION: &str = "The residency TTL in milliseconds for reside; defaults to the operator setting (30 minutes), clamped to 1 minute to 3 hours.";
 
+const DATA_DESCRIPTION: &str = "Purpose of the handoff for your parent agent; required for handoff, whitespace-trimmed, at most 500 characters. It reaches the parent's completion notice and the audit log after redaction.";
+
 /// The action of one `shell.session` call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,6 +81,8 @@ pub enum SessionAction {
     List,
     /// Keep the session alive across turns (spec 52.7 §3 rule 1).
     Reside,
+    /// Hand the session to the parent Session (spec 52.9 §3 rule 1).
+    Handoff,
 }
 
 impl SessionAction {
@@ -93,6 +98,7 @@ impl SessionAction {
             Self::Close => "close",
             Self::List => "list",
             Self::Reside => "reside",
+            Self::Handoff => "handoff",
         }
     }
 }
@@ -131,6 +137,9 @@ pub struct ShellSessionArgs {
     /// The residency TTL for `reside` in milliseconds (spec 52.7 §3 rule 1).
     #[serde(default)]
     pub ttl_ms: Option<u64>,
+    /// The one-sentence purpose for `handoff` (spec 52.9 §3 rule 3).
+    #[serde(default)]
+    pub data: Option<String>,
 }
 
 /// One validated action with its defaults applied (spec 52.1 D8, spec 52.5
@@ -185,6 +194,13 @@ pub enum ValidatedAction {
         /// The explicit TTL, when given; `None` takes the operator setting.
         ttl_ms: Option<u64>,
     },
+    /// Hand the session to the parent Session (spec 52.9 §3 rules 1 and 3).
+    Handoff {
+        /// The session id.
+        session_id: String,
+        /// The whitespace-trimmed purpose.
+        data: String,
+    },
 }
 
 /// The default `wait` deadline in milliseconds (spec 52.1 §3 rule 9).
@@ -226,6 +242,9 @@ impl ShellSessionArgs {
         }
         if self.ttl_ms.is_some() && self.action != SessionAction::Reside {
             return Err(invalid("ttl_ms", "ttl_ms is only valid for reside"));
+        }
+        if self.data.is_some() && self.action != SessionAction::Handoff {
+            return Err(invalid("data", "data is only valid for handoff"));
         }
         let required_id = |session_id: Option<String>| -> Result<String, SessionError> {
             let session_id = session_id
@@ -301,6 +320,23 @@ impl ShellSessionArgs {
                 session_id: required_id(self.session_id)?,
                 ttl_ms: self.ttl_ms,
             }),
+            SessionAction::Handoff => {
+                let session_id = required_id(self.session_id)?;
+                let data = self
+                    .data
+                    .map(|data| data.trim().to_owned())
+                    .ok_or_else(|| invalid("data", "handoff needs a data purpose"))?;
+                if data.is_empty() {
+                    return Err(invalid("data", "data must not be blank"));
+                }
+                if data.chars().count() > HANDOFF_NOTE_LIMIT_CHARS {
+                    return Err(invalid(
+                        "data",
+                        &format!("data exceeds {HANDOFF_NOTE_LIMIT_CHARS} characters"),
+                    ));
+                }
+                Ok(ValidatedAction::Handoff { session_id, data })
+            }
         }
     }
 }
@@ -327,6 +363,7 @@ pub fn shell_session_spec() -> ToolSpec {
                             SessionAction::Close.as_str(),
                             SessionAction::List.as_str(),
                             SessionAction::Reside.as_str(),
+                            SessionAction::Handoff.as_str(),
                         ],
                         "description": ACTION_DESCRIPTION
                     },
@@ -366,6 +403,10 @@ pub fn shell_session_spec() -> ToolSpec {
                     "ttl_ms": {
                         "type": "integer",
                         "description": TTL_DESCRIPTION
+                    },
+                    "data": {
+                        "type": "string",
+                        "description": DATA_DESCRIPTION
                     }
                 },
                 "required": ["action"],

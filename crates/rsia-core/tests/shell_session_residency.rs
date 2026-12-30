@@ -22,41 +22,10 @@ use rsia_core::tools::shell::{
 use rsia_extension::tool::output::{RedactionMode, SourceKind};
 use rsia_extension::{CancelToken, ToolCall, ToolError, ToolId};
 use rsia_protocol::{SessionId, ToolCallId};
-use support::session::{Call, spawn, write_call};
-
-/// A registry with the default test limits (8 active, 1 MiB buffer) and a
-/// 30 minute residency TTL.
-fn registry() -> Arc<SessionRegistry> {
-    Arc::new(SessionRegistry::new(
-        SessionLimits {
-            max_active: 8,
-            buffer_bytes: 1_048_576,
-        },
-        default_policy(SourceKind::Terminal, RedactionMode::Mask),
-        None,
-    ))
-}
-
-/// A registry with one active slot.
-fn registry_with_max_active(max_active: usize) -> Arc<SessionRegistry> {
-    Arc::new(SessionRegistry::new(
-        SessionLimits {
-            max_active,
-            buffer_bytes: 1_048_576,
-        },
-        default_policy(SourceKind::Terminal, RedactionMode::Mask),
-        None,
-    ))
-}
-
-async fn open_sleeping(scope: &Arc<SessionManager>, command: &str) -> String {
-    let call = Call::new();
-    scope
-        .open(spawn(command, false), &call.ctx())
-        .await
-        .expect("opens")
-        .id
-}
+use support::session::{
+    Call, RecordingAudit, call_session, gated, open_sleeping, registry, registry_with_audit,
+    registry_with_max_active, release, spawn, wait_until_terminal, write_call,
+};
 
 #[tokio::test]
 async fn another_owner_cannot_see_or_touch_a_session() {
@@ -159,23 +128,6 @@ async fn shutdown_all_terminates_only_the_owners_running_sessions() {
     assert!(matches!(b_status, SessionStatus::Running), "{b_status:?}");
 
     scope_b.shutdown_all(TerminationReason::Killed).await;
-}
-
-fn spec_id() -> ToolId {
-    ToolId::new("shell.session").expect("the tool id is valid")
-}
-
-async fn call_session(
-    provider: &ShellSessionProvider,
-    args: serde_json::Value,
-) -> Result<rsia_extension::ToolResult, ToolError> {
-    let holder = Call::new();
-    provider
-        .run(
-            ToolCall::new(ToolCallId::new(), spec_id(), args),
-            &holder.ctx(),
-        )
-        .await
 }
 
 #[tokio::test]
@@ -353,29 +305,18 @@ async fn the_provider_renders_reside_and_the_list_row_shows_the_expiry() {
     scope.shutdown_all(TerminationReason::Killed).await;
 }
 
-async fn wait_until_terminal(scope: &Arc<SessionManager>, id: &str) -> SessionStatus {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let (handle, _) = scope.read(id, None, 65_536).expect("read");
-        if !matches!(handle.status, SessionStatus::Running) {
-            return handle.status;
-        }
-        assert!(std::time::Instant::now() < deadline, "session never ended");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
 #[tokio::test]
 async fn a_natural_exit_records_its_source_and_recomputes_the_retention_window() {
     let registry = registry();
     let scope = registry.scope(SessionId::new());
     let call = Call::new();
     let handle = scope
-        .open(spawn("sleep 0.5; exit 1", false), &call.ctx())
+        .open(spawn(&gated("exit 1"), false), &call.ctx())
         .await
         .expect("opens");
     let ttl_ms = 60_000;
     scope.reside(&handle.id, Some(ttl_ms)).expect("reside");
+    release(&scope, &handle.id);
 
     let status = wait_until_terminal(&scope, &handle.id).await;
     assert!(
@@ -650,10 +591,11 @@ async fn a_terminated_resident_record_is_evicted_after_its_retention_window() {
     let scope = registry.scope(SessionId::new());
     let call = Call::new();
     let handle = scope
-        .open(spawn("sleep 0.5; exit 1", false), &call.ctx())
+        .open(spawn(&gated("exit 1"), false), &call.ctx())
         .await
         .expect("opens");
     scope.reside(&handle.id, None).expect("reside");
+    release(&scope, &handle.id);
     wait_until_terminal(&scope, &handle.id).await;
 
     // Before the retention deadline the record is kept and readable.
@@ -819,10 +761,11 @@ async fn a_resident_natural_exit_claims_one_notice_with_its_status_and_tail() {
     let scope = registry.scope(owner);
     let call = Call::new();
     let handle = scope
-        .open(spawn("printf boom; exit 2", false), &call.ctx())
+        .open(spawn(&gated("printf boom; exit 2"), false), &call.ctx())
         .await
         .expect("opens");
     scope.reside(&handle.id, Some(60_000)).expect("reside");
+    release(&scope, &handle.id);
     wait_until_terminal(&scope, &handle.id).await;
 
     let due = claim_due(&registry, &owner).await;
@@ -853,13 +796,16 @@ async fn the_notice_tail_is_redacted_and_cut_to_the_limit() {
     let owner = SessionId::new();
     let scope = registry.scope(owner);
     let secret = "sk-abcdefghijklmnopqrstuvwxyz";
-    let command = format!("printf '%0600d'; printf ' token {secret}'; exit 1");
+    let command = gated(&format!(
+        "printf '%0600d'; printf ' token {secret}'; exit 1"
+    ));
     let call = Call::new();
     let handle = scope
         .open(spawn(&command, false), &call.ctx())
         .await
         .expect("opens");
     scope.reside(&handle.id, Some(60_000)).expect("reside");
+    release(&scope, &handle.id);
     wait_until_terminal(&scope, &handle.id).await;
 
     let due = claim_due(&registry, &owner).await;
@@ -900,10 +846,11 @@ async fn a_kill_and_an_empty_successful_exit_suppress_the_notice() {
     // A resident session that exits 0 without output never notifies (rule 7).
     let call = Call::new();
     let quiet = scope
-        .open(spawn("sleep 0.4; exit 0", false), &call.ctx())
+        .open(spawn(&gated("exit 0"), false), &call.ctx())
         .await
         .expect("opens");
     scope.reside(&quiet.id, Some(60_000)).expect("reside");
+    release(&scope, &quiet.id);
     let status = wait_until_terminal(&scope, &quiet.id).await;
     assert_eq!(status, SessionStatus::Exited { exit_code: 0 });
     assert!(settle_notice(&registry, &owner).await.is_empty());
@@ -920,10 +867,11 @@ async fn an_observed_terminal_state_and_a_ttl_sweep_decide_the_notice() {
     // An observed terminal state suppresses the notice (rule 6).
     let call = Call::new();
     let observed = scope
-        .open(spawn("printf seen; exit 1", false), &call.ctx())
+        .open(spawn(&gated("printf seen; exit 1"), false), &call.ctx())
         .await
         .expect("opens");
     scope.reside(&observed.id, Some(60_000)).expect("reside");
+    release(&scope, &observed.id);
     wait_until_terminal(&scope, &observed.id).await;
     scope.mark_observed(&observed.id).expect("observes");
     assert!(settle_notice(&registry, &owner).await.is_empty());
@@ -958,10 +906,14 @@ async fn a_wait_idle_does_not_observe_and_a_non_resident_session_never_notifies(
 
     // Wait-idle leaves the session unnotified; its later exit still notifies.
     let handle = scope
-        .open(spawn("sleep 0.3; printf done; exit 0", false), &call.ctx())
+        .open(
+            spawn(&gated("sleep 0.3; printf done; exit 0"), false),
+            &call.ctx(),
+        )
         .await
         .expect("opens");
     scope.reside(&handle.id, Some(60_000)).expect("reside");
+    release(&scope, &handle.id);
     let outcome = scope
         .wait(&handle.id, 50, 30, 65_536, CancelToken::new())
         .await
@@ -992,10 +944,11 @@ async fn ending_a_resident_session_wakes_the_notice_subscriber() {
     wakeups.borrow_and_update();
     let call = Call::new();
     let handle = scope
-        .open(spawn("sleep 0.3; printf done; exit 1", false), &call.ctx())
+        .open(spawn(&gated("printf done; exit 1"), false), &call.ctx())
         .await
         .expect("opens");
     scope.reside(&handle.id, Some(60_000)).expect("reside");
+    release(&scope, &handle.id);
     tokio::time::timeout(Duration::from_secs(5), wakeups.changed())
         .await
         .expect("the exit wakes the subscriber")
@@ -1004,45 +957,6 @@ async fn ending_a_resident_session_wakes_the_notice_subscriber() {
     assert_eq!(due.len(), 1, "{due:?}");
 
     scope.shutdown_all(TerminationReason::Killed).await;
-}
-
-/// A sink that keeps every lifecycle audit event for assertions.
-#[derive(Default)]
-struct RecordingAudit {
-    events: std::sync::Mutex<Vec<ShellAuditEvent>>,
-}
-
-impl ShellAuditSink for RecordingAudit {
-    fn record(&self, event: ShellAuditEvent) {
-        if event.kind == ShellAuditKind::SessionLifecycle {
-            self.events.lock().expect("audit lock").push(event);
-        }
-    }
-}
-
-impl RecordingAudit {
-    fn lifecycle(&self) -> Vec<SessionLifecycleAudit> {
-        self.events
-            .lock()
-            .expect("audit lock")
-            .iter()
-            .filter_map(|event| event.session_lifecycle.clone())
-            .collect()
-    }
-}
-
-fn registry_with_audit(audit: &Arc<RecordingAudit>) -> Arc<SessionRegistry> {
-    Arc::new(
-        SessionRegistry::new(
-            SessionLimits {
-                max_active: 8,
-                buffer_bytes: 1_048_576,
-            },
-            default_policy(SourceKind::Terminal, RedactionMode::Mask),
-            None,
-        )
-        .with_audit(Arc::clone(audit) as Arc<dyn ShellAuditSink>),
-    )
 }
 
 async fn wait_lifecycle(audit: &Arc<RecordingAudit>, count: usize) -> Vec<SessionLifecycleAudit> {
@@ -1126,10 +1040,11 @@ async fn natural_exit_and_explicit_timeout_audit_terminated_with_their_source() 
 
     let call = Call::new();
     let natural = scope
-        .open(spawn("sleep 0.2; printf hi; exit 3", false), &call.ctx())
+        .open(spawn(&gated("printf hi; exit 3"), false), &call.ctx())
         .await
         .expect("opens");
     scope.reside(&natural.id, Some(60_000)).expect("reside");
+    release(&scope, &natural.id);
     wait_until_terminal(&scope, &natural.id).await;
     let events = wait_lifecycle(&audit, 2).await;
     let terminated = &events[1];

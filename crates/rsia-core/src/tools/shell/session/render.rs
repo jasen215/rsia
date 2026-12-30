@@ -30,6 +30,10 @@ pub const RESIDENT_UNTIL_SUFFIX: &str = " resident until ";
 pub const SESSIONS_HEADER_PREFIX: &str = "Sessions: ";
 /// The fixed suffix of the list header line.
 pub const SESSIONS_HEADER_SUFFIX: &str = " active";
+/// The fixed prefix of the `handoff` result line (spec 52.9 §3 rule 9).
+pub const SESSION_HANDOFF_LINE_PREFIX: &str = "Handed off session ";
+/// The fixed rest of the `handoff` result line (spec 52.9 §3 rule 9).
+pub const SESSION_HANDOFF_LINE_REST: &str = " to your parent agent. Your parent now owns it and will receive its completion; you can no longer use it. Mention the handoff in your final answer.";
 
 /// Renders the model-visible text of one `shell.session` result (spec 52.1 D6,
 /// spec 52.14 §3 rule 3).
@@ -93,6 +97,11 @@ pub fn render_session_outcome(outcome: &SessionOutcome, denial: Option<&str>) ->
             for summary in sessions {
                 blocks.push(list_row(summary));
             }
+        }
+        SessionOutcome::Handoff { session_id } => {
+            blocks.push(format!(
+                "{SESSION_HANDOFF_LINE_PREFIX}{session_id}{SESSION_HANDOFF_LINE_REST}"
+            ));
         }
     }
     if let Some(denial) = denial {
