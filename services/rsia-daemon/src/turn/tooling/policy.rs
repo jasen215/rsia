@@ -1102,20 +1102,26 @@ mod tests {
             let context = hook.approval_context(&call, &ctx);
             context.meta.suggestions[0].summary.clone()
         };
+        let root = |dir: &Path| {
+            std::fs::canonicalize(dir)
+                .expect("canonical directory")
+                .display()
+                .to_string()
+        };
         assert_eq!(
             case(&read_file, "read"),
-            format!("read {}", read_dir.display())
+            format!("read {}", root(&read_dir))
         );
         assert_eq!(
             case(&write_file, "write"),
-            format!("write {}", write_dir.display())
+            format!("write {}", root(&write_dir))
         );
         assert_eq!(
             case(&plain_dir, "read"),
-            format!("read {}", plain_dir.display())
+            format!("read {}", root(&plain_dir))
         );
         assert!(
-            case(&read_file, "read").contains(&read_dir.display().to_string()),
+            case(&read_file, "read").contains(&root(&read_dir)),
             "the summary names the stored parent root"
         );
     }
