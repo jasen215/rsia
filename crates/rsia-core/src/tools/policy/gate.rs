@@ -38,7 +38,7 @@ use super::display::build_display;
 use super::error::{PolicyError, ToolFailure, ToolGateOutcome};
 use super::hook::{Access, Containment, OverlapAdmission, ToolPolicyHook, check_capabilities};
 use super::paths::PathGuard;
-use super::summary::{sanitize_summary, with_model_note};
+use super::summary::{sanitize_summary, with_model_note, with_shell_escalation_detail};
 use super::types::{
     ApprovalContext, ApprovalDenyReason, ApprovalNeed, ApprovalReason, ApprovalRequestMeta,
     ApprovalSuggestion, EffectiveLimits, ToolInvocation, effective_limits,
@@ -736,6 +736,17 @@ impl ToolGate {
                     );
                     let now = deps.clock.now();
                     let turn_deadline = turn_deadline_for(inv.turn_limits.timeout_ms, now);
+                    let noted =
+                        with_model_note(inv.spec.id.as_str(), &reason.summary, &inv.call.args);
+                    let detailed = with_shell_escalation_detail(
+                        inv.spec.id.as_str(),
+                        &noted,
+                        &inv.call.args,
+                        inv.ctx.cwd(),
+                        &pre.audit.targets,
+                        pre.display.as_ref(),
+                    );
+                    let summary = sanitize_summary(&detailed, &inv.call.args);
                     let request = ApprovalRequest {
                         approval_id,
                         history: ApprovalHistoryFacts {
@@ -752,10 +763,7 @@ impl ToolGate {
                         kind: rsia_protocol::ApprovalKind::Tool,
                         tool_id: Some(inv.spec.id.clone()),
                         tool_call_id: Some(inv.call.id),
-                        summary: sanitize_summary(
-                            &with_model_note(inv.spec.id.as_str(), &reason.summary, &inv.call.args),
-                            &inv.call.args,
-                        ),
+                        summary,
                         approval_timeout_ms: inv.policy.approval_timeout_ms,
                         turn_deadline,
                         notice: inv.notice,

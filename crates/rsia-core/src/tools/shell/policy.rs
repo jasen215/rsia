@@ -423,19 +423,11 @@ pub fn evaluate(
     // as an external path.
     paths.retain(|arg| !SAFE_SINKS.iter().any(|sink| arg.value == *sink));
     if let Some(escalation) = &request.escalate {
-        // Escalation widens the sandbox's path roots. The host backend has no
-        // roots to widen: its filesystem access is the daemon user's own, so
-        // the field would silently mean nothing while looking like a grant.
-        if policy.execution == ExecutionBackend::Host {
-            return Err(ShellError::EscalationUnavailable(Box::new(
-                ShellError::Forbidden {
-                    message:
-                        "the host backend runs without a sandbox, so escalate has nothing to widen"
-                            .to_owned(),
-                },
-            )));
-        }
-        if !bounded(&policy.capabilities) {
+        // `bounded()` is false for host capabilities (`danger_full_access()`),
+        // so the host backend is exempt: its declared root still enters the
+        // path checks and the approval path, where an approval grants path
+        // policy only and adds no isolation (spec 305.2 §3.1, §3.3).
+        if policy.execution != ExecutionBackend::Host && !bounded(&policy.capabilities) {
             return Err(ShellError::EscalationUnavailable(Box::new(
                 ShellError::InvalidParams {
                     field: "escalate".to_owned(),

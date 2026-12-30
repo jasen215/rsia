@@ -216,4 +216,25 @@ mod tests {
         };
         assert!(!render_channel_notice(&notice, false).contains("/always"));
     }
+
+    #[test]
+    fn channel_approval_renderer_keeps_a_key_block_summary_off_the_direct_notice() {
+        let notice = ChannelApprovalNotice {
+            action: Some("run_command".to_string()),
+            target: Some("rm -rf src".to_string()),
+            summary: Some(
+                "cwd=/work root=/ext access=read shell command level=confirm".to_string(),
+            ),
+            ..fixture()
+        };
+        let dm = render_channel_notice(&notice, false);
+        assert!(dm.contains("run_command rm -rf src"), "{dm}");
+        assert!(!dm.contains("cwd="), "{dm}");
+        assert!(!dm.contains("root="), "{dm}");
+        assert!(!dm.contains("access="), "{dm}");
+        let group = render_channel_notice(&notice, true);
+        assert!(group.contains("run_command"), "{group}");
+        assert!(!group.contains("rm -rf src"), "{group}");
+        assert!(!group.contains("cwd="), "{group}");
+    }
 }

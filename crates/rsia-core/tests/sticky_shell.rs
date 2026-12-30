@@ -357,13 +357,23 @@ async fn ac6_bypass_calls_neither_read_nor_build_the_sticky_shell() {
         argv_result.output
     );
 
-    let mut escalated = command_request("echo escalated");
+    let mut escalated = command_request("echo escalated:$STICKY_MARK");
     escalated.escalate = Some(ShellEscalation {
         root: workspace.rw.to_string_lossy().into_owned(),
         access: Access::Read,
     });
     let escalate_result = call(&config, escalated).await;
-    assert!(escalate_result.is_error, "{}", escalate_result.output);
+    assert!(!escalate_result.is_error, "{}", escalate_result.output);
+    assert!(
+        escalate_result.output.contains("escalated:"),
+        "{}",
+        escalate_result.output
+    );
+    assert!(
+        !escalate_result.output.contains("escalated:kept"),
+        "an escalated call does not see the sticky environment: {}",
+        escalate_result.output
+    );
 
     let mut handed = command_request("echo handed");
     handed.yield_ms = Some(0);

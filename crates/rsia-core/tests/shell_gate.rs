@@ -31,8 +31,8 @@ use rsia_extension::{
     CallCtx, Limits, SeamFuture, ToolCall, ToolError, ToolId, ToolResult, ToolSpec,
 };
 use rsia_protocol::{
-    ApprovalAction, ApprovalPolicy, ErrorCode, PermissionRuleId, RootMode, SandboxMode, Timestamp,
-    ToolCallId, WorkspaceId,
+    ApprovalAction, ApprovalDisplayView, ApprovalPolicy, ErrorCode, PermissionMatcherView,
+    PermissionRuleId, RootMode, SandboxMode, Timestamp, ToolCallId, WorkspaceId,
 };
 use serde_json::json;
 use support::fs::FixedClock;
@@ -1227,6 +1227,15 @@ fn escalated_args(root: &str, access: &str) -> serde_json::Value {
     })
 }
 
+fn approval_grant(one_shot: Vec<rsia_core::permissions::OneShotRoot>) -> ApprovalGrant {
+    ApprovalGrant {
+        remember: false,
+        session: false,
+        one_shot,
+        scope: rsia_protocol::ApprovalGrantScope::Once,
+    }
+}
+
 #[test]
 fn ac2_an_escalated_read_asks_and_the_one_shot_mount_reaches_the_dispatch() {
     use rsia_core::permissions::OneShotRoot;
@@ -1237,15 +1246,10 @@ fn ac2_an_escalated_read_asks_and_the_one_shot_mount_reaches_the_dispatch() {
         std::fs::canonicalize(outside_temp.path()).expect("a canonical external directory");
     let run = run_gate_with_escalation(
         |_| escalated_args(&outside.display().to_string(), "read"),
-        Some(ApprovalGrant {
-            remember: false,
-            session: false,
-            one_shot: vec![OneShotRoot {
-                path: outside.clone(),
-                mode: RootMode::Ro,
-            }],
-            scope: rsia_protocol::ApprovalGrantScope::Once,
-        }),
+        Some(approval_grant(vec![OneShotRoot {
+            path: outside.clone(),
+            mode: RootMode::Ro,
+        }])),
         None,
     );
 
@@ -1331,6 +1335,351 @@ fn an_escalation_that_hits_the_deny_set_is_refused_before_the_prompt() {
     assert_eq!(failure.code, ErrorCode::PathEscaped);
     assert!(run.sender.requests.lock().unwrap().is_empty());
     assert_eq!(run.dispatch.calls(), 0);
+}
+
+#[test]
+fn g01_a_confirm_card_with_escalate_prefixes_its_keys_and_omits_cmd() {
+    let outside_temp = tempfile::tempdir().expect("an external directory");
+    let outside =
+        std::fs::canonicalize(outside_temp.path()).expect("a canonical external directory");
+    let run = run_gate_with_escalation(
+        |_| {
+            json!({
+                "argv": ["rm", "-rf", "src"],
+                "escalate": {"root": outside.display().to_string(), "access": "read"}
+            })
+        },
+        Some(approval_grant(Vec::new())),
+        None,
+    );
+
+    let requests = run.sender.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1, "exactly one prompt");
+    let payload = &requests[0].1;
+    let prefix = format!("cwd=/work root={} access=read ", outside.display());
+    assert!(payload.summary.starts_with(&prefix), "{}", payload.summary);
+    assert!(
+        payload.summary.contains("shell command level=confirm"),
+        "{}",
+        payload.summary
+    );
+    assert!(!payload.summary.contains("cmd="), "{}", payload.summary);
+    assert_eq!(
+        payload.display,
+        Some(ApprovalDisplayView {
+            action: ApprovalAction::RunCommand,
+            target: "rm -rf src".to_owned(),
+        })
+    );
+    assert_eq!(payload.can_remember, Some(false));
+    assert_eq!(payload.can_remember_session, None);
+    assert!(payload.suggestions.is_empty());
+    drop(requests);
+    assert!(
+        matches!(run.outcome, ToolGateOutcome::Executed(_)),
+        "{:?}",
+        run.outcome
+    );
+    assert_eq!(run.dispatch.calls(), 1);
+}
+
+#[test]
+fn g02_an_external_path_card_with_escalate_adds_the_command() {
+    let outside_temp = tempfile::tempdir().expect("an external directory");
+    let outside =
+        std::fs::canonicalize(outside_temp.path()).expect("a canonical external directory");
+    let run = run_gate_with_escalation(
+        |_| escalated_args(&outside.display().to_string(), "read"),
+        Some(approval_grant(vec![rsia_core::permissions::OneShotRoot {
+            path: outside.clone(),
+            mode: RootMode::Ro,
+        }])),
+        None,
+    );
+
+    let requests = run.sender.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1, "exactly one prompt");
+    let payload = &requests[0].1;
+    assert_eq!(
+        payload.summary,
+        format!(
+            "cwd=/work root={} access=read cmd=python3 -c 'print(1)' read access outside the workspace",
+            outside.display()
+        )
+    );
+    assert_eq!(
+        payload.display,
+        Some(ApprovalDisplayView {
+            action: ApprovalAction::ReadFile,
+            target: outside.display().to_string(),
+        })
+    );
+    drop(requests);
+    assert!(
+        matches!(run.outcome, ToolGateOutcome::Executed(_)),
+        "{:?}",
+        run.outcome
+    );
+    assert_eq!(run.dispatch.calls(), 1);
+}
+
+#[test]
+fn g03_an_explicit_args_cwd_is_resolved_into_the_prefix() {
+    let outside_temp = tempfile::tempdir().expect("an external directory");
+    let outside =
+        std::fs::canonicalize(outside_temp.path()).expect("a canonical external directory");
+    let run = run_gate_with_escalation(
+        |rw| {
+            std::fs::create_dir_all(rw.join("sub")).expect("a subdirectory");
+            json!({
+                "command": "rm -rf src",
+                "cwd": "sub",
+                "escalate": {"root": outside.display().to_string(), "access": "read"}
+            })
+        },
+        Some(approval_grant(Vec::new())),
+        None,
+    );
+
+    let requests = run.sender.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1, "exactly one prompt");
+    let payload = &requests[0].1;
+    let prefix = format!("cwd=/work/sub root={} access=read ", outside.display());
+    assert!(payload.summary.starts_with(&prefix), "{}", payload.summary);
+    assert!(!payload.summary.contains("cmd="), "{}", payload.summary);
+}
+
+#[test]
+fn g04_an_escalate_root_inside_the_workspace_still_shows_as_root() {
+    let seen = Arc::new(std::sync::Mutex::new(PathBuf::new()));
+    let captured = Arc::clone(&seen);
+    let run = run_gate_with_escalation(
+        move |rw| {
+            *captured.lock().unwrap() = rw.to_path_buf();
+            json!({
+                "argv": ["rm", "-rf", "src"],
+                "escalate": {"root": rw.display().to_string(), "access": "read"}
+            })
+        },
+        Some(approval_grant(Vec::new())),
+        None,
+    );
+    let workspace = seen.lock().unwrap().clone();
+
+    let requests = run.sender.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1, "exactly one prompt");
+    let payload = &requests[0].1;
+    let prefix = format!("cwd=/work root={} access=read ", workspace.display());
+    assert!(payload.summary.starts_with(&prefix), "{}", payload.summary);
+    assert!(!payload.summary.contains("cmd="), "{}", payload.summary);
+    assert_eq!(
+        payload.display,
+        Some(ApprovalDisplayView {
+            action: ApprovalAction::RunCommand,
+            target: "rm -rf src".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn g05_escalate_does_not_change_the_display_or_the_options() {
+    let outside_temp = tempfile::tempdir().expect("an external directory");
+    let outside =
+        std::fs::canonicalize(outside_temp.path()).expect("a canonical external directory");
+    let with_escalate = run_gate_with_escalation(
+        |_| {
+            json!({
+                "argv": ["rm", "-rf", "src"],
+                "escalate": {"root": outside.display().to_string(), "access": "read"}
+            })
+        },
+        Some(approval_grant(Vec::new())),
+        None,
+    );
+    let without_escalate = run_gate_with_escalation(
+        |_| json!({"argv": ["rm", "-rf", "src"]}),
+        Some(approval_grant(Vec::new())),
+        None,
+    );
+    let escalated_requests = with_escalate.sender.requests.lock().unwrap();
+    assert_eq!(escalated_requests.len(), 1, "exactly one prompt");
+    let escalated = escalated_requests[0].1.clone();
+    drop(escalated_requests);
+    let plain_requests = without_escalate.sender.requests.lock().unwrap();
+    assert_eq!(plain_requests.len(), 1, "exactly one prompt");
+    let plain = plain_requests[0].1.clone();
+    drop(plain_requests);
+    assert_eq!(escalated.display, plain.display);
+    assert_eq!(escalated.can_remember, plain.can_remember);
+    assert_eq!(escalated.can_remember_session, plain.can_remember_session);
+    assert_eq!(escalated.suggestions, plain.suggestions);
+    assert!(
+        plain.summary.starts_with("shell command level=confirm"),
+        "{}",
+        plain.summary
+    );
+    assert!(!plain.summary.contains("cwd="), "{}", plain.summary);
+    assert!(!plain.summary.contains("root="), "{}", plain.summary);
+    let prefix = format!("cwd=/work root={} access=read ", outside.display());
+    assert!(
+        escalated
+            .summary
+            .strip_prefix(&prefix)
+            .is_some_and(|rest| rest.starts_with("shell command level=confirm ")),
+        "{}",
+        escalated.summary
+    );
+    assert!(matches!(
+        with_escalate.outcome,
+        ToolGateOutcome::Executed(_)
+    ));
+    assert!(matches!(
+        without_escalate.outcome,
+        ToolGateOutcome::Executed(_)
+    ));
+}
+
+#[test]
+fn h01_a_host_escalated_read_asks_with_a_path_suggestion_and_mounts_its_one_shot_root() {
+    use rsia_core::permissions::OneShotRoot;
+
+    let outside_temp = tempfile::tempdir().expect("an external directory");
+    let outside =
+        std::fs::canonicalize(outside_temp.path()).expect("a canonical external directory");
+    let run = run_host_gate(
+        json!({
+            "argv": ["true"],
+            "escalate": {"root": outside.display().to_string(), "access": "read"}
+        }),
+        None,
+        Some(approval_grant(vec![OneShotRoot {
+            path: outside.clone(),
+            mode: RootMode::Ro,
+        }])),
+    );
+
+    {
+        let requests = run.sender.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "exactly one prompt");
+        let payload = &requests[0].1;
+        assert_eq!(
+            payload.summary,
+            format!(
+                "cwd=/work root={} access=read cmd=true read access outside the workspace",
+                outside.display()
+            )
+        );
+        assert_eq!(
+            payload.display,
+            Some(ApprovalDisplayView {
+                action: ApprovalAction::ReadFile,
+                target: outside.display().to_string(),
+            })
+        );
+        assert_eq!(payload.can_remember, Some(true));
+        assert_eq!(payload.can_remember_session, Some(true));
+        assert_eq!(payload.suggestions.len(), 1, "{:?}", payload.suggestions);
+        assert_eq!(
+            payload.suggestions[0].matcher,
+            PermissionMatcherView::Path {
+                path: outside.display().to_string(),
+                access: rsia_protocol::PathAccess::Read,
+            }
+        );
+        assert_eq!(
+            payload.suggestions[0].scope,
+            rsia_protocol::PermissionScope::Project
+        );
+    }
+    assert!(
+        matches!(run.outcome, ToolGateOutcome::Executed(_)),
+        "{:?}",
+        run.outcome
+    );
+    assert_eq!(run.dispatch.calls(), 1);
+    let roots = run.dispatch.roots();
+    assert_eq!(roots.len(), 1);
+    assert!(
+        roots[0]
+            .one_shot
+            .iter()
+            .any(|root| root.path == outside && root.mode == RootMode::Ro),
+        "the one-shot root reaches the dispatch: {roots:?}"
+    );
+
+    let denied = run_host_gate(
+        json!({
+            "argv": ["true"],
+            "escalate": {"root": outside.display().to_string(), "access": "read"}
+        }),
+        None,
+        None,
+    );
+    assert_eq!(
+        denial_reason(&denied.outcome),
+        Some(ApprovalDenyReason::NoApprover)
+    );
+    assert!(denied.sender.requests.lock().unwrap().is_empty());
+    assert_eq!(denied.dispatch.calls(), 0);
+}
+
+#[test]
+fn h02_a_host_confirm_card_with_escalate_offers_no_path_suggestion() {
+    let outside_temp = tempfile::tempdir().expect("an external directory");
+    let outside =
+        std::fs::canonicalize(outside_temp.path()).expect("a canonical external directory");
+    let args = json!({
+        "command": "rm -rf src",
+        "escalate": {"root": outside.display().to_string(), "access": "read"}
+    });
+    let run = run_host_gate(args.clone(), None, Some(approval_grant(Vec::new())));
+    {
+        let requests = run.sender.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "exactly one prompt");
+        let payload = &requests[0].1;
+        let prefix = format!(
+            "cwd=/work root={} access=read shell command level=confirm ",
+            outside.display()
+        );
+        assert!(payload.summary.starts_with(&prefix), "{}", payload.summary);
+        assert!(
+            payload.summary.contains("backend=host"),
+            "{}",
+            payload.summary
+        );
+        assert!(
+            payload
+                .summary
+                .contains("isolation=files:none,network:open"),
+            "{}",
+            payload.summary
+        );
+        assert_eq!(
+            payload.display,
+            Some(ApprovalDisplayView {
+                action: ApprovalAction::RunCommand,
+                target: "rm -rf src".to_owned(),
+            })
+        );
+        assert_eq!(payload.can_remember, Some(false));
+        assert_eq!(payload.can_remember_session, None);
+        assert!(payload.suggestions.is_empty(), "{:?}", payload.suggestions);
+    }
+    assert!(
+        matches!(run.outcome, ToolGateOutcome::Executed(_)),
+        "{:?}",
+        run.outcome
+    );
+    assert_eq!(run.dispatch.calls(), 1);
+    assert!(run.dispatch.roots()[0].one_shot.is_empty());
+
+    let denied = run_host_gate(args, None, None);
+    assert_eq!(
+        denial_reason(&denied.outcome),
+        Some(ApprovalDenyReason::NoApprover)
+    );
+    assert!(denied.sender.requests.lock().unwrap().is_empty());
+    assert_eq!(denied.dispatch.calls(), 0);
 }
 
 #[test]
@@ -1426,15 +1775,10 @@ fn posix_shell_external_read_requires_one_shot_path_approval() {
     let approved = run_host_gate(
         json!({"argv": ["sh", "-c", format!("wc {}", outside_file.display())]}),
         None,
-        Some(ApprovalGrant {
-            remember: false,
-            session: false,
-            one_shot: vec![OneShotRoot {
-                path: outside_file.clone(),
-                mode: RootMode::Ro,
-            }],
-            scope: rsia_protocol::ApprovalGrantScope::Once,
-        }),
+        Some(approval_grant(vec![OneShotRoot {
+            path: outside_file.clone(),
+            mode: RootMode::Ro,
+        }])),
     );
     {
         let requests = approved.sender.requests.lock().unwrap();

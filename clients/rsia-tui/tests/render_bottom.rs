@@ -822,6 +822,23 @@ fn the_display_row_is_truncated_to_the_terminal_width() {
 }
 
 #[test]
+fn a_shell_escalation_detail_prefix_is_visible_in_an_eighty_column_modal() {
+    let mut card = interaction();
+    card.detail = "cwd=/w root=/ext access=read shell command level=confirm ruleset=rsia.shell.risk.v4 rule_ids=shell.risk.destructive fingerprint=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+    card.display = Some(rsia_protocol::ApprovalDisplayView {
+        action: rsia_protocol::ApprovalAction::RunCommand,
+        target: "rm -rf src".to_string(),
+    });
+    let mut view = view_with_interaction();
+    view.page.facts.pending_interaction = Some(card);
+    let text = headless_text(&view, 80, 24);
+    assert!(text.contains("[o] allow once"), "{text}");
+    assert!(text.contains("cwd=/w root=/ext access=read"), "{text}");
+    assert!(!text.contains("fingerprint="), "{text}");
+    assert!(text.contains("run_command rm -rf src"), "{text}");
+}
+
+#[test]
 fn a_missing_display_keeps_the_old_rows() {
     let lines = interaction_modal(&interaction(), ApprovalFocus::AllowOnce, 80);
     assert!(
