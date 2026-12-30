@@ -2,6 +2,7 @@
 
 use rsia_core::tools::shell::session::{
     HeadTailBuffer, SessionHandle, SessionStatus, TerminationReason, WaitStop, new_session_id,
+    session_id_epoch,
 };
 
 #[test]
@@ -89,14 +90,31 @@ fn a_reader_before_the_retained_window_reports_the_gap_without_error() {
 
 #[test]
 fn process_session_id_is_prefixed_and_unique() {
-    let first = new_session_id();
-    let second = new_session_id();
+    let epoch = "0123456789abcdef";
+    let first = new_session_id(epoch);
+    let second = new_session_id(epoch);
     assert!(first.starts_with("ps-"));
-    assert_eq!(first.len(), 29);
+    assert_eq!(session_id_epoch(&first), Some(epoch));
+    assert_eq!(first.len(), 46);
     assert_ne!(first, second);
-    let suffix = first.strip_prefix("ps-").expect("ps- prefix");
+    let suffix = first
+        .strip_prefix(&format!("ps-{epoch}-"))
+        .expect("ps-epoch- prefix");
     let parsed = ulid::Ulid::from_string(suffix).expect("a valid ULID");
     assert_eq!(parsed.to_string(), suffix);
+}
+
+#[test]
+fn session_id_epoch_only_accepts_the_epoch_shape() {
+    assert_eq!(session_id_epoch("ps-1"), None);
+    assert_eq!(session_id_epoch("ps-missing"), None);
+    assert_eq!(session_id_epoch("ps-0123456789abcde-x"), None);
+    assert_eq!(session_id_epoch("ps-0123456789ABCDEF-x"), None);
+    assert_eq!(session_id_epoch("ps-0123456789abcdef-"), None);
+    assert_eq!(
+        session_id_epoch("ps-0123456789abcdef-01JCE7Y8Z6QK4M2N8V3T5B9X1B"),
+        Some("0123456789abcdef")
+    );
 }
 
 #[test]

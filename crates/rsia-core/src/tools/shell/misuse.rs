@@ -90,6 +90,7 @@ mod tests {
     fn command(text: &str) -> ShellRequest {
         ShellRequest {
             yield_ms: None,
+            persist: None,
             pty: None,
             argv: None,
             command: Some(text.to_owned()),
@@ -103,6 +104,7 @@ mod tests {
     fn argv(words: &[&str]) -> ShellRequest {
         ShellRequest {
             yield_ms: None,
+            persist: None,
             pty: None,
             argv: Some(words.iter().map(|word| (*word).to_owned()).collect()),
             command: None,
@@ -254,6 +256,7 @@ mod tests {
         }
         let empty = ShellRequest {
             yield_ms: None,
+            persist: None,
             pty: None,
             argv: None,
             command: None,

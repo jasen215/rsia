@@ -216,15 +216,15 @@ async fn the_handoff_output_is_not_repeated_by_the_default_read() {
 
 #[test]
 fn yield_window_clamps_nonzero_values_and_pty_defaults_to_10000() {
-    assert_eq!(session_window(Some(0), None), Some(0));
-    assert_eq!(session_window(Some(0), Some(true)), Some(0));
-    assert_eq!(session_window(Some(1), None), Some(250));
-    assert_eq!(session_window(Some(250), None), Some(250));
-    assert_eq!(session_window(Some(30_001), None), Some(30_000));
-    assert_eq!(session_window(Some(500), None), Some(500));
-    assert_eq!(session_window(None, Some(true)), Some(10_000));
-    assert_eq!(session_window(None, Some(false)), None);
-    assert_eq!(session_window(None, None), None);
+    assert_eq!(session_window(Some(0), None, None), Some(0));
+    assert_eq!(session_window(Some(0), Some(true), None), Some(0));
+    assert_eq!(session_window(Some(1), None, None), Some(250));
+    assert_eq!(session_window(Some(250), None, None), Some(250));
+    assert_eq!(session_window(Some(30_001), None, None), Some(30_000));
+    assert_eq!(session_window(Some(500), None, None), Some(500));
+    assert_eq!(session_window(None, Some(true), None), Some(10_000));
+    assert_eq!(session_window(None, Some(false), None), None);
+    assert_eq!(session_window(None, None, None), None);
 }
 
 #[tokio::test]

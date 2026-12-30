@@ -11,7 +11,8 @@ use rsia_extension::{CancelToken, SandboxProcess, SeamFuture};
 
 use super::error::ShellError;
 use super::exec::{
-    CommandCapture, CommandExecutor, ExecRequest, SIGTERM_GRACE_MS, map_process_error,
+    CommandCapture, CommandExecutor, ExecRequest, PersistFiles, PersistProcess, SIGTERM_GRACE_MS,
+    map_process_error,
 };
 use super::types::ExecutionBackend;
 use crate::process::exec::ProcessRunOptions;
@@ -59,6 +60,24 @@ impl CommandExecutor for HostExecutor {
 
     fn supports_pty(&self) -> bool {
         true
+    }
+
+    fn supports_persist(&self) -> bool {
+        true
+    }
+
+    fn spawn_persist_session(
+        &self,
+        request: ExecRequest,
+        files: PersistFiles,
+    ) -> SeamFuture<'_, Result<Box<dyn PersistProcess>, ShellError>> {
+        Box::pin(async move {
+            super::session::spawn::spawn_host_persist(
+                &request.plan,
+                request.git_author.as_ref(),
+                files,
+            )
+        })
     }
 }
 

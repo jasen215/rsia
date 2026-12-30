@@ -60,3 +60,5 @@
 {"code":1054,"message":"pty is unavailable","data":{"class":"sandbox","code":"pty_unavailable","message":"pty is unavailable","retryable":false}}
 {"code":1055,"message":"process group termination was not confirmed","data":{"class":"conflict","code":"kill_unconfirmed","message":"process group termination was not confirmed","retryable":true}}
 {"code":1056,"message":"process session boundary is wider than the current policy allows","data":{"class":"sandbox","code":"session_posture_narrowed","message":"process session boundary is wider than the current policy allows","retryable":false}}
+{"code":1057,"message":"process session has no stdin","data":{"class":"validation","code":"write_unavailable","message":"process session has no stdin","retryable":false}}
+{"code":1058,"message":"process session is from a previous daemon run","data":{"class":"not_found","code":"stale_session","message":"process session is from a previous daemon run","retryable":false}}

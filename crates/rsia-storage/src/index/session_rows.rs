@@ -62,6 +62,20 @@ impl SqliteIndex {
         Ok(ids)
     }
 
+    /// Whether session `id` is still active, treating a missing status as
+    /// active and an archived row as inactive (spec 52.10 §3 rule 5, plan
+    /// P-12).
+    ///
+    /// # Errors
+    ///
+    /// Returns the storage error when the query fails.
+    pub fn session_is_active(&self, id: SessionId) -> Result<bool, StorageError> {
+        Ok(matches!(
+            crate::session_status(self, id)?,
+            Some(rsia_core::domain::SessionStatus::Active)
+        ))
+    }
+
     /// One row's binding columns, or `None` when the session has no row.
     pub fn session_binding(&self, id: SessionId) -> Result<Option<StoredBinding>, StorageError> {
         let conn = self.lock();

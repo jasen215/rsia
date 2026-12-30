@@ -66,6 +66,17 @@ pub enum SessionError {
         /// The session whose boundary is no longer covered.
         session_id: String,
     },
+    /// The session was started with `persist` and has no stdin (spec 52.10 §3
+    /// rule 6).
+    WriteUnavailable {
+        /// The session that has no stdin.
+        session_id: String,
+    },
+    /// The session id belongs to a previous daemon run (spec 52.10 §3 rule 5).
+    StaleSession {
+        /// The id from the previous daemon run.
+        session_id: String,
+    },
     /// The manager failed for a reason it does not classify further.
     Internal {
         /// The secret-free detail.
@@ -88,6 +99,8 @@ impl SessionError {
             Self::PtyUnavailable { .. } => ErrorCode::PtyUnavailable,
             Self::KillUnconfirmed { .. } => ErrorCode::KillUnconfirmed,
             Self::PostureNarrowed { .. } => ErrorCode::SessionPostureNarrowed,
+            Self::WriteUnavailable { .. } => ErrorCode::WriteUnavailable,
+            Self::StaleSession { .. } => ErrorCode::StaleSession,
             Self::Backend { code, .. } => *code,
             Self::Internal { .. } | Self::Cancelled => ErrorCode::InternalError,
         }
@@ -120,6 +133,9 @@ impl SessionError {
                 "group_kill": group_kill,
             }),
             Self::PostureNarrowed { session_id } => json!({ "session_id": session_id }),
+            Self::WriteUnavailable { session_id } | Self::StaleSession { session_id } => {
+                json!({ "session_id": session_id })
+            }
             Self::Backend { details, .. } => details.clone(),
             Self::Internal { detail } => json!({ "detail": detail }),
             Self::Cancelled => Value::Null,
@@ -172,6 +188,16 @@ impl SessionError {
             Self::PostureNarrowed { .. } => ErrorCode::SessionPostureNarrowed
                 .default_message()
                 .to_owned(),
+            Self::WriteUnavailable { session_id } => {
+                format!(
+                    "process session {session_id} has no stdin because it was started with persist"
+                )
+            }
+            Self::StaleSession { session_id } => {
+                format!(
+                    "process session {session_id} is from a previous daemon run; it is no longer available"
+                )
+            }
             Self::Backend { message, .. } => message.clone(),
             Self::Internal { detail } => format!("internal error: {detail}"),
             Self::Cancelled => "cancelled".to_owned(),

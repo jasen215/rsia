@@ -257,8 +257,8 @@ async fn an_explicit_yield_zero_keeps_the_session_shape() {
 
 #[tokio::test]
 async fn pty_true_keeps_its_own_ten_second_window_and_pty_false_takes_the_budget() {
-    assert_eq!(session_window(None, Some(true)), Some(10_000));
-    assert_eq!(session_window(None, Some(false)), None);
+    assert_eq!(session_window(None, Some(true), None), Some(10_000));
+    assert_eq!(session_window(None, Some(false), None), None);
 
     let manager = session_manager();
     let (config, _temp) = shell_config_with(host(), Some(Arc::clone(&manager)), Some(15_000));

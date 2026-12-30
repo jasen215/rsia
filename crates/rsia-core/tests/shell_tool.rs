@@ -178,6 +178,7 @@ fn a_denied_request_never_reaches_the_executor() {
         &config,
         &ShellRequest {
             yield_ms: None,
+            persist: None,
             pty: None,
             argv: None,
             command: Some("echo x > /dev/sda".into()),

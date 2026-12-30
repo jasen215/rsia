@@ -84,7 +84,8 @@ impl SandboxPromise {
 /// The declaration order is the boundary order the session posture guard
 /// compares (spec 52.14 §3 rule 2): `Isolated` < `Allowlisted` < `Open` <
 /// `Unavailable`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NetworkBoundary {
     /// Egress deny; IP and sockets both isolated.
     Isolated,
@@ -222,6 +223,11 @@ pub struct ShellRequest {
     /// (spec 52.1 §3 rule 12).
     #[serde(default)]
     pub pty: Option<bool>,
+    /// Whether the process session survives a daemon restart (spec 52.10 §3
+    /// rule 1). Mutually exclusive with `pty`; implies cross-turn residency
+    /// and starts with no stdin.
+    #[serde(default)]
+    pub persist: Option<bool>,
     /// A declared wider root this retry asks the approver to mount.
     pub escalate: Option<ShellEscalation>,
     /// Whether this call depends on the output or side effect of an earlier

@@ -89,6 +89,7 @@ fn an_agent_write_to_a_policy_path_needs_confirmation() {
     policy.origin = ShellOrigin::Agent;
     let request = ShellRequest {
         yield_ms: None,
+        persist: None,
         pty: None,
         argv: Some(vec![
             "touch".to_owned(),

@@ -13,6 +13,7 @@ use super::turn_fixture::{TurnFixture, default_input, empty_deployment};
 use rsia_core::config::{DeploymentConfig, load_deployment};
 use rsia_core::context::turn_context::TurnContextInput;
 use rsia_core::domain::{ResolvedWorkspace, SessionBinding, WorkspaceRoot};
+use rsia_core::process::identity::IdentityRegistry;
 use rsia_core::sandbox::{Platform, PlatformInfo, SandboxConfig, SandboxPaths, SandboxService};
 use rsia_core::tools::TASK_COMPLETE_ID;
 use rsia_core::tools::fs::WriteLocks;
@@ -276,9 +277,12 @@ impl Harness {
             SessionRegistry::new(
                 deployment.shell_config(),
                 rsia_daemon::turn::session_redaction_policy(),
-                None,
+                Some(Arc::new(IdentityRegistry::for_data_root(
+                    fixture.temp.root(),
+                ))),
             )
             .with_residency_ttl(deployment.session_ttl_ms())
+            .with_persist_dir(fixture.temp.root().join("run").join("sessions"))
             .with_audit(Arc::new(
                 rsia_daemon::turn::DaemonSessionLifecycleAudit::new(Arc::clone(&log)),
             )),

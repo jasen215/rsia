@@ -128,6 +128,45 @@ pub struct SessionDenialFacts {
     pub denied_hosts: Vec<String>,
 }
 
+/// The output and exit-code files of one persist session (spec 52.10 §3 rule
+/// 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistFiles {
+    /// The merged stdout and stderr file the wrapper appends to.
+    pub output: std::path::PathBuf,
+    /// The companion file the wrapper atomically replaces with the exit code.
+    pub exit: std::path::PathBuf,
+}
+
+/// One persist session process under an executor (spec 52.10 §3 rules 2, 4,
+/// 7).
+///
+/// The gate stays shut until the registry has written the durable record; the
+/// wrapper reads one line from stdin and exits 127 when the gate closes
+/// without one.
+pub trait PersistProcess: Send {
+    /// The child process id.
+    fn pid(&self) -> u32;
+    /// Writes the gate line and closes the child's stdin.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error when the gate byte cannot be written.
+    fn release_gate(&mut self) -> std::io::Result<()>;
+    /// Closes the gate without releasing it and reaps the child.
+    fn abort(&mut self);
+    /// The exit code the wrapper wrote, or `None` when the file is absent.
+    fn exit_code(&self) -> Option<i32>;
+    /// Whether the wrapper has exited, with its exit code or `-1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error when the child status cannot be observed.
+    fn try_wait(&mut self) -> std::io::Result<Option<i32>>;
+    /// Blocks until the wrapper exits and returns its exit code or `-1`.
+    fn wait(&mut self) -> i32;
+}
+
 /// Starts one command and returns its bounded capture.
 pub trait CommandExecutor: Send + Sync {
     /// Runs `request`, honouring `cancel`.
@@ -181,6 +220,35 @@ pub trait CommandExecutor: Send + Sync {
     /// (spec 52.1 §3 rule 12). Only the local host backend can.
     fn supports_pty(&self) -> bool {
         false
+    }
+
+    /// Whether this executor can start a persist session (spec 52.10 §3 rule
+    /// 1). Only the local host executor can.
+    fn supports_persist(&self) -> bool {
+        false
+    }
+
+    /// Starts `request` as a persist session whose output and exit code go to
+    /// `files` (spec 52.10 §3 rules 2 and 4).
+    ///
+    /// The default refuses: an executor without the local host path cannot
+    /// honour a process that outlives the daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShellError::InvalidParams`] unless the executor overrides
+    /// this method.
+    fn spawn_persist_session(
+        &self,
+        _request: ExecRequest,
+        _files: PersistFiles,
+    ) -> SeamFuture<'_, Result<Box<dyn PersistProcess>, ShellError>> {
+        Box::pin(async {
+            Err(ShellError::InvalidParams {
+                field: "persist".to_owned(),
+                message: "persist requires the local host backend".to_owned(),
+            })
+        })
     }
 }
 
@@ -258,6 +326,24 @@ impl CommandExecutor for TokioExecutor {
 
     fn supports_pty(&self) -> bool {
         true
+    }
+
+    fn supports_persist(&self) -> bool {
+        true
+    }
+
+    fn spawn_persist_session(
+        &self,
+        request: ExecRequest,
+        files: PersistFiles,
+    ) -> SeamFuture<'_, Result<Box<dyn PersistProcess>, ShellError>> {
+        Box::pin(async move {
+            super::session::spawn::spawn_host_persist(
+                &request.plan,
+                request.git_author.as_ref(),
+                files,
+            )
+        })
     }
 }
 

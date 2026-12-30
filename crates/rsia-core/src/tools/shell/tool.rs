@@ -334,10 +334,21 @@ pub fn execute_shell<'a>(
             });
             return Ok(ShellError::PolicyChanged.into_tool_result(call_id));
         }
-        // An explicit `yield_ms` or `pty: true` picks the window; otherwise the
-        // default foreground budget applies when the turn enabled it (spec 52.4
-        // §3 rule 1, §4 rule 2). `pty: false` is the same as no `pty`.
-        let explicit = session_window(args.yield_ms, args.pty);
+        // A persist session has no stdin and cannot run behind a PTY; the
+        // combination is refused before any evaluation or process start
+        // (spec 52.10 §3 rule 1).
+        if args.persist == Some(true) && args.pty == Some(true) {
+            return Ok(ShellError::InvalidParams {
+                field: "persist".to_owned(),
+                message: "persist cannot be combined with pty".to_owned(),
+            }
+            .into_tool_result(call_id));
+        }
+        // An explicit `yield_ms`, `pty: true`, or `persist: true` picks the
+        // window; otherwise the default foreground budget applies when the turn
+        // enabled it (spec 52.4 §3 rule 1, §4 rule 2; spec 52.10 §3 rule 1).
+        // `pty: false` and `persist: false` are the same as unset.
+        let explicit = session_window(args.yield_ms, args.pty, args.persist);
         let window = explicit.or_else(|| {
             config
                 .foreground_budget_ms
@@ -492,6 +503,7 @@ pub fn execute_shell<'a>(
                 SessionRun {
                     plan,
                     pty: args.pty == Some(true),
+                    persist: args.persist == Some(true),
                     window_ms,
                     timeout_ms: args.timeout_ms,
                     protected_write,
@@ -660,14 +672,18 @@ fn finish_outcome(
 /// clamped to `250..=30_000`. `pty: true` without `yield_ms` uses the fixed
 /// 10-second window. `None` keeps the one-shot path.
 #[must_use]
-pub fn session_window(yield_ms: Option<u64>, pty: Option<bool>) -> Option<u64> {
-    match (yield_ms, pty) {
-        (Some(0), _) => Some(0),
-        (Some(milliseconds), _) => {
+pub fn session_window(
+    yield_ms: Option<u64>,
+    pty: Option<bool>,
+    persist: Option<bool>,
+) -> Option<u64> {
+    match (yield_ms, pty, persist) {
+        (Some(0), _, _) => Some(0),
+        (Some(milliseconds), _, _) => {
             Some(milliseconds.clamp(FOREGROUND_BUDGET_MIN_MS, FOREGROUND_BUDGET_MAX_MS))
         }
-        (None, Some(true)) => Some(10_000),
-        (None, _) => None,
+        (None, _, Some(true)) | (None, Some(true), _) => Some(10_000),
+        (None, _, _) => None,
     }
 }
 
@@ -687,6 +703,8 @@ fn status_outcome(status: &SessionStatus) -> (bool, i32) {
 struct SessionRun {
     plan: Plan,
     pty: bool,
+    /// Whether this call declared `persist: true` (spec 52.10 §3 rule 1).
+    persist: bool,
     window_ms: u64,
     timeout_ms: Option<u64>,
     protected_write: Option<rsia_extension::ProtectedWritePlan>,
@@ -732,7 +750,13 @@ async fn run_session(
     ctx: &CallCtx<'_>,
 ) -> Result<ToolResult, ToolError> {
     let Some(manager) = config.sessions.as_ref() else {
-        let field = if run.pty { "pty" } else { "yield_ms" };
+        let field = if run.persist {
+            "persist"
+        } else if run.pty {
+            "pty"
+        } else {
+            "yield_ms"
+        };
         let error = ShellError::InvalidParams {
             field: field.to_owned(),
             message: "process sessions are available only to an agent turn".to_owned(),
@@ -742,6 +766,7 @@ async fn run_session(
     let SessionRun {
         mut plan,
         pty,
+        persist,
         window_ms,
         timeout_ms,
         protected_write,
@@ -759,6 +784,7 @@ async fn run_session(
                 executor: Arc::clone(&config.executor),
                 request: exec_request(config, call_id, plan, protected_write),
                 pty,
+                persist,
                 settle_ms: window_ms,
                 policy: Some(
                     config

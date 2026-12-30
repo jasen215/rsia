@@ -237,6 +237,12 @@ impl SessionManager {
         self.registry.write_surface(&self.owner, id)
     }
 
+    /// Whether session `id` was declared `persist` (spec 52.10 §3 rule 6).
+    #[must_use]
+    pub fn is_persist(&self, id: &str) -> bool {
+        self.registry.is_persist(&self.owner, id)
+    }
+
     /// The launch command summary of one session, for the approval card.
     #[must_use]
     pub fn command_summary(&self, id: &str) -> Option<String> {

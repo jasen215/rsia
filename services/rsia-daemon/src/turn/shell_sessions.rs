@@ -76,6 +76,19 @@ impl DaemonShellSessions {
         self.registry.scope(owner)
     }
 
+    /// Stops the persist records that are not in memory and writes one
+    /// `shell.session.estop_persist` line per attempted record (spec 52.10 §3
+    /// rule 9).
+    pub async fn estop_records(&self, owners: Option<&HashSet<SessionId>>, log: &DaemonLog) {
+        for (id, group_kill) in self.registry.estop_persist_records(owners).await {
+            let group_kill =
+                group_kill.map_or_else(|| "none".to_owned(), |kill| kill.as_str().to_owned());
+            log.line(&format!(
+                "shell.session.estop_persist session={id} group_kill={group_kill}"
+            ));
+        }
+    }
+
     /// Terminates resident sessions for a system-wide stop and writes one
     /// `shell.session.<tag>` line per attempted session (spec 52.7 §3 rule
     /// 5).

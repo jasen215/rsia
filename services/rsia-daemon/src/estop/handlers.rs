@@ -166,6 +166,7 @@ impl Handler for SecurityEstopHandler {
                                 &log,
                             )
                             .await;
+                        sessions.estop_records(owners.as_ref(), &log).await;
                     });
                 }
                 // The host reap waits for TERM and KILL grace per orphan. Do

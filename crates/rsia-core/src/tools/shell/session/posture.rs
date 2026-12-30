@@ -8,8 +8,60 @@
 
 use std::path::PathBuf;
 
+use crate::process::identity::PersistPosture;
 use crate::tools::shell::paths::{canonical_roots, under_any_canonical_root};
 use crate::tools::shell::types::CommandPolicy;
+
+/// The serializable start-boundary snapshot of one policy (spec 52.10 §3 rule
+/// 7).
+///
+/// It keeps exactly the fields [`covers`] compares, so a recovered session is
+/// judged against the boundary it started under even after a daemon restart.
+#[must_use]
+pub fn snapshot(policy: &CommandPolicy) -> PersistPosture {
+    PersistPosture {
+        sandbox_mode: policy.sandbox_mode,
+        execution: policy.execution,
+        files: policy.capabilities.files,
+        network: policy.capabilities.network,
+        read_roots: policy.read_roots.clone(),
+        write_roots: policy.writable.write_roots(),
+        read_only_roots: policy.read_only_roots.clone(),
+    }
+}
+
+/// Whether `current` still covers every boundary `started` recorded (spec
+/// 52.10 §3 rule 9).
+///
+/// The same comparison as [`covers`], with the start side read from the
+/// snapshot.
+#[must_use]
+pub fn covers_snapshot(started: &PersistPosture, current: &CommandPolicy) -> bool {
+    let start_write = canonical_roots(&started.write_roots);
+    current.sandbox_mode >= started.sandbox_mode
+        && current.execution.rank() >= started.execution.rank()
+        && (started.files || !current.capabilities.files)
+        && current.capabilities.network >= started.network
+        && roots_cover(&started.read_roots, &current.read_roots)
+        && roots_cover(&started.write_roots, &current.writable.write_roots())
+        && write_masks_cover(
+            &start_write,
+            &started.read_only_roots,
+            &current.read_only_roots,
+        )
+}
+
+/// Whether the guard refuses this pair (spec 52.10 §3 rule 9).
+///
+/// An unreadable current policy or a missing start snapshot fails closed, the
+/// same as [`refuses`].
+#[must_use]
+pub fn refuses_snapshot(started: Option<&PersistPosture>, current: Option<&CommandPolicy>) -> bool {
+    match (started, current) {
+        (Some(started), Some(current)) => !covers_snapshot(started, current),
+        _ => true,
+    }
+}
 
 /// Whether `current` still covers every boundary the session was started with
 /// (spec 52.14 §3 rule 2).
@@ -20,19 +72,7 @@ use crate::tools::shell::types::CommandPolicy;
 /// do not take part.
 #[must_use]
 pub fn covers(started: &CommandPolicy, current: &CommandPolicy) -> bool {
-    let start_write = canonical_roots(&started.writable.write_roots());
-    mode_and_backend_cover(started, current)
-        && capabilities_cover(started, current)
-        && roots_cover(&started.read_roots, &current.read_roots)
-        && roots_cover(
-            &started.writable.write_roots(),
-            &current.writable.write_roots(),
-        )
-        && write_masks_cover(
-            &start_write,
-            &started.read_only_roots,
-            &current.read_only_roots,
-        )
+    covers_snapshot(&snapshot(started), current)
 }
 
 /// Whether the guard refuses this pair (spec 52.14 §3 rule 1).
@@ -46,22 +86,6 @@ pub fn refuses(started: Option<&CommandPolicy>, current: Option<&CommandPolicy>)
         (Some(started), Some(current)) => !covers(started, current),
         _ => true,
     }
-}
-
-/// The mode grade and the execution backend are never narrower than at start
-/// (spec 52.14 §3 rule 2, D6); the backend order is
-/// [`ExecutionBackend::rank`](crate::tools::shell::types::ExecutionBackend::rank).
-fn mode_and_backend_cover(started: &CommandPolicy, current: &CommandPolicy) -> bool {
-    current.sandbox_mode >= started.sandbox_mode
-        && current.execution.rank() >= started.execution.rank()
-}
-
-/// The file and network boundaries are never narrower than at start
-/// (spec 52.14 §3 rule 2, D6).
-fn capabilities_cover(started: &CommandPolicy, current: &CommandPolicy) -> bool {
-    // `files: false` is wider than `files: true`.
-    let files_cover = started.capabilities.files || !current.capabilities.files;
-    files_cover && current.capabilities.network >= started.capabilities.network
 }
 
 /// Every root in `started` stays covered by some root in `current`

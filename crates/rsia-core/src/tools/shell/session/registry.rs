@@ -11,8 +11,8 @@
 //! and the exit wake bump, so a waiter never polls. `Drop` terminates what is
 //! still running, so a daemon exit cannot leak a process group.
 
-use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -24,8 +24,9 @@ use rsia_extension::{CallCtx, CancelToken};
 use rsia_protocol::{SessionId, Timestamp};
 use tokio::sync::watch;
 
-use crate::process::identity::IdentityRegistry;
+use crate::process::identity::{IdentityRegistry, PersistPosture, PersistRecord, ProcessIdentity};
 use crate::process::lifecycle::{self, GroupKill};
+use crate::sandbox::backend::{create_private_dir, open_private_file};
 use crate::sandbox::clock::{Clock, SystemClock};
 use crate::tools::output::{effective_max_bytes, process, trim_partial_utf8_prefix};
 use crate::tools::shell::audit::{
@@ -35,9 +36,11 @@ use crate::tools::shell::audit::{
 use crate::tools::shell::capture::{CapturedStream, StreamCapture, sha256_hex};
 use crate::tools::shell::error::ShellError;
 use crate::tools::shell::exec::{
-    CommandExecutor, ExecRequest, SIGTERM_GRACE_MS, SessionDenialFacts,
+    CommandExecutor, ExecRequest, PersistFiles, PersistProcess, SIGTERM_GRACE_MS,
+    SessionDenialFacts,
 };
 use crate::tools::shell::provider::SHELL_MAX_OUTPUT_BYTES;
+use crate::tools::shell::spill::is_private_dir;
 use crate::tools::shell::types::{CommandPolicy, SandboxCapabilities};
 
 use super::ansi::{AnsiState, SessionModes, strip_ansi_bytes};
@@ -46,9 +49,10 @@ use super::error::SessionError;
 use super::handoff::handoff_excerpt;
 use super::notice::{SessionNotice, tail_excerpt};
 use super::posture;
+use super::spawn::read_exit_file;
 use super::types::{
     OutputSlice, ProcessSessionId, ResidentShutdown, SessionHandle, SessionStatus, SessionSummary,
-    TerminationReason, TerminationSource, WaitStop, new_session_id,
+    TerminationReason, TerminationSource, WaitStop, new_session_id, session_id_epoch,
 };
 
 /// The longest `open` waits for the first output or an immediate exit.
@@ -146,6 +150,24 @@ pub struct SessionLimits {
     pub buffer_bytes: usize,
 }
 
+/// What one startup persist recovery scan did (spec 52.10 §3 rule 5, plan
+/// P-7).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PersistRecovery {
+    /// Sessions recovered as still running.
+    pub recovered_running: Vec<ProcessSessionId>,
+    /// Sessions recovered as already exited.
+    pub recovered_terminal: Vec<ProcessSessionId>,
+    /// Records whose pid was gone and whose files were removed.
+    pub removed: Vec<ProcessSessionId>,
+    /// Records whose identity or owner could not be confirmed and were kept.
+    pub unconfirmed: Vec<ProcessSessionId>,
+    /// Expired terminal records removed at once.
+    pub evicted_now: Vec<ProcessSessionId>,
+    /// Why the registry file could not be read; the file was left untouched.
+    pub error: Option<String>,
+}
+
 /// One session start request (spec 52.1 §3, D7).
 pub struct SessionSpawn {
     /// The executor that starts the process under the turn's isolation.
@@ -154,6 +176,8 @@ pub struct SessionSpawn {
     pub request: ExecRequest,
     /// Whether the process runs behind a pseudo-terminal.
     pub pty: bool,
+    /// Whether the session survives a daemon restart (spec 52.10 §3 rule 1).
+    pub persist: bool,
     /// The caller's handoff window in milliseconds: `open` waits at most
     /// [`SETTLE_WINDOW_MS`] and never longer than this, so `0` starts the
     /// process in the background and hands the handle off at once.
@@ -221,6 +245,14 @@ pub struct SessionRegistry {
     limits: SessionLimits,
     redaction: RedactionPolicy,
     identity_registry: Option<Arc<IdentityRegistry>>,
+    /// The private directory the persist output and exit files live in (spec
+    /// 52.10 §3 rule 2).
+    persist_dir: Option<PathBuf>,
+    /// The platform probe a persist declaration asks before it starts (spec
+    /// 52.10 §3 rule 7).
+    start_time_probe: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// This daemon's session id epoch (spec 52.10 §3 rule 5).
+    epoch: String,
     /// The default residency TTL in milliseconds (spec 52.7 §3 rule 1).
     residency_ttl_ms: u64,
     table: Mutex<SessionTable>,
@@ -268,7 +300,8 @@ struct SessionSlot {
     /// The wall-clock instant the process started, for the denial probe.
     started_wall: Timestamp,
     /// The executor that started the process; asked for denial facts at exit.
-    executor: Arc<dyn CommandExecutor>,
+    /// A recovered persist session has none (spec 52.10 §3 rule 2).
+    executor: Option<Arc<dyn CommandExecutor>>,
     /// The reader thread handles, joined before an exit projection.
     readers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Whether the process runs behind a pseudo-terminal (spec 52.1 §3 rule 12).
@@ -278,7 +311,13 @@ struct SessionSlot {
     ansi: Arc<Mutex<AnsiState>>,
     /// The command policy the session was started under (spec 52.14 §3 rule
     /// 2); only the posture guard reads it.
-    start_policy: Option<CommandPolicy>,
+    start_policy: Option<PersistPosture>,
+    /// Whether the session was declared `persist` (spec 52.10 §3 rule 1).
+    persist: bool,
+    /// The merged stdout and stderr file of a persist session.
+    output_path: Option<PathBuf>,
+    /// The exit-code file of a persist session.
+    exit_path: Option<PathBuf>,
     /// Held open for the session lifetime; the write action sends through it.
     stdin: Mutex<Option<Box<dyn Write + Send>>>,
     state: Mutex<SlotState>,
@@ -340,6 +379,9 @@ struct SlotState {
     /// The redacted handoff purpose, once a subagent handed the record to its
     /// parent (spec 52.9 §3 rule 8).
     handoff_note: Option<String>,
+    /// Whether a recovered session was adopted by an action (spec 52.10 §3
+    /// rule 6). A freshly declared session is already adopted.
+    adopted: bool,
 }
 
 impl SlotState {
@@ -361,6 +403,7 @@ impl SlotState {
     /// reader drained.
     fn notice_pending(&self) -> bool {
         self.resident
+            && self.adopted
             && self.notice == NoticeState::Idle
             && self.readers_open == 0
             && self.is_terminal()
@@ -380,11 +423,28 @@ impl SessionSlot {
         *lock(&self.owner) = owner;
     }
 
+    /// The output watermark: the file size for a persist session, the buffer
+    /// total otherwise (spec 52.10 §3 rule 2).
+    fn watermark(&self, state: &SlotState) -> u64 {
+        if self.persist {
+            self.output_path.as_deref().map_or(0, file_len)
+        } else {
+            state.buffer.total()
+        }
+    }
+
+    /// The merged output file of a persist session.
+    fn persist_output(&self) -> Option<&std::path::Path> {
+        self.persist
+            .then_some(self.output_path.as_deref())
+            .flatten()
+    }
+
     /// The handle a caller sees right now.
     fn handle(&self, state: &SlotState) -> SessionHandle {
         SessionHandle {
             id: self.id.clone(),
-            watermark: state.buffer.total(),
+            watermark: self.watermark(state),
             status: state.status.clone(),
             started_at_ms: self.started_at_ms,
         }
@@ -468,6 +528,9 @@ impl SessionRegistry {
             limits,
             redaction,
             identity_registry,
+            persist_dir: None,
+            start_time_probe: Arc::new(crate::process::identity::process_start_time_supported),
+            epoch: new_epoch(),
             residency_ttl_ms: DEFAULT_SESSION_TTL_MS,
             table: Mutex::new(SessionTable::default()),
             notice_version: watch::channel(0_u64).0,
@@ -479,6 +542,22 @@ impl SessionRegistry {
     #[must_use]
     pub fn with_audit(mut self, audit: Arc<dyn ShellAuditSink>) -> Self {
         self.audit = Some(audit);
+        self
+    }
+
+    /// Sets the private directory persist output and exit files live in (spec
+    /// 52.10 §3 rule 2). Without it a persist declaration is refused.
+    #[must_use]
+    pub fn with_persist_dir(mut self, dir: PathBuf) -> Self {
+        self.persist_dir = Some(dir);
+        self
+    }
+
+    /// Replaces the platform start-time probe a persist declaration asks
+    /// (spec 52.10 §3 rule 7).
+    #[must_use]
+    pub fn with_start_time_probe(mut self, probe: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.start_time_probe = probe;
         self
     }
 
@@ -496,6 +575,12 @@ impl SessionRegistry {
         self.residency_ttl_ms
     }
 
+    /// This daemon's session id epoch (spec 52.10 §3 rule 5).
+    #[must_use]
+    pub fn epoch(&self) -> &str {
+        &self.epoch
+    }
+
     /// Starts one session and returns its handle (spec 52.1 §3 rule 7).
     ///
     /// # Errors
@@ -511,17 +596,69 @@ impl SessionRegistry {
         ctx: &CallCtx<'_>,
     ) -> Result<SessionHandle, SessionError> {
         let pty = spawn.pty;
+        let persist = spawn.persist;
         if pty && !spawn.executor.supports_pty() {
             return Err(SessionError::PtyUnavailable {
                 reason: "pty requires the local host backend".to_owned(),
+            });
+        }
+        // A persist session has no stdin and cannot run behind a PTY; the
+        // combination is refused before a process starts (spec 52.10 §3 rule
+        // 1).
+        if persist && pty {
+            return Err(SessionError::InvalidParams {
+                field: "persist".to_owned(),
+                message: "persist cannot be combined with pty".to_owned(),
+            });
+        }
+        if persist && !spawn.executor.supports_persist() {
+            return Err(SessionError::InvalidParams {
+                field: "persist".to_owned(),
+                message: "persist requires the local host backend".to_owned(),
             });
         }
         // Refused before a process starts (rule 13: a new session is not
         // created over the limit), and checked again under the table lock once
         // it started, because two opens can pass the first check together.
         self.ensure_capacity(owner)?;
+        if persist && !(self.start_time_probe)() {
+            return Err(SessionError::InvalidParams {
+                field: "persist".to_owned(),
+                message: "this platform cannot read a process start time".to_owned(),
+            });
+        }
+        let start_policy = spawn.policy.as_ref().map(posture::snapshot);
+        let persist_setup = if persist {
+            let Some(dir) = self.persist_dir.clone() else {
+                return Err(SessionError::Internal {
+                    detail: "persist storage is not configured".to_owned(),
+                });
+            };
+            let Some(registry) = self.identity_registry.clone() else {
+                return Err(SessionError::Internal {
+                    detail: "persist storage is not configured".to_owned(),
+                });
+            };
+            if let Err(error) = create_private_dir(&dir) {
+                return Err(SessionError::Internal {
+                    detail: format!("the persist directory could not be created: {error}"),
+                });
+            }
+            if !is_private_dir(&dir) {
+                return Err(SessionError::Internal {
+                    detail: "the persist directory is not private".to_owned(),
+                });
+            }
+            let Some(snapshot) = start_policy.clone() else {
+                return Err(SessionError::Internal {
+                    detail: "persist session has no start policy snapshot".to_owned(),
+                });
+            };
+            Some((dir, registry, snapshot))
+        } else {
+            None
+        };
         let settle_ms = spawn.settle_ms;
-        let start_policy = spawn.policy;
         let mut request = spawn.request;
         request.identity_registry = self.identity_registry.clone();
         let command_summary = truncate_summary(&request.plan.launch.display_command());
@@ -530,29 +667,106 @@ impl SessionRegistry {
         let started = Instant::now();
         let started_wall = SystemClock.now();
         let started_at_ms = u64::try_from(started_wall.as_millis()).unwrap_or(0);
+        let initial_expires_at_ms = started_at_ms.saturating_add(self.residency_ttl_ms);
         let executor = Arc::clone(&spawn.executor);
-        let mut process = if pty {
-            super::pty::open_pty_child(
-                &request.plan,
-                request.git_author.as_ref(),
-                request.identity_registry.clone(),
-            )
-            .map_err(map_spawn_error)?
-        } else {
-            spawn
+        let session_id = new_session_id(&self.epoch);
+        let mut output_path: Option<PathBuf> = None;
+        let mut exit_path: Option<PathBuf> = None;
+        let pid: Option<u32>;
+        let mut process: Option<Box<dyn rsia_extension::SandboxProcess>> = None;
+        let mut persist_process: Option<Box<dyn PersistProcess>> = None;
+        let mut stdin: Option<Box<dyn Write + Send>> = None;
+        let mut stdout: Option<Box<dyn Read + Send>> = None;
+        let mut stderr: Option<Box<dyn Read + Send>> = None;
+        if let Some((dir, registry, snapshot)) = persist_setup {
+            let output = dir.join(format!("{session_id}.out"));
+            let exit = dir.join(format!("{session_id}.exit"));
+            if let Err(error) = open_private_file(&output, true) {
+                return Err(SessionError::Internal {
+                    detail: format!("the persist output file could not be created: {error}"),
+                });
+            }
+            output_path = Some(output.clone());
+            exit_path = Some(exit.clone());
+            let mut child = match spawn
                 .executor
-                .spawn_session(request, ctx.cancel.clone())
+                .spawn_persist_session(
+                    request,
+                    PersistFiles {
+                        output: output.clone(),
+                        exit: exit.clone(),
+                    },
+                )
                 .await
+            {
+                Ok(child) => child,
+                Err(error) => {
+                    remove_persist_files(Some(&output), Some(&exit));
+                    return Err(map_spawn_error(error));
+                }
+            };
+            let child_pid = child.pid();
+            let Some(identity) = ProcessIdentity::capture(child_pid) else {
+                abort_persist_start(child, &registry, &session_id, &output, &exit);
+                return Err(SessionError::Internal {
+                    detail: "the process start time could not be read".to_owned(),
+                });
+            };
+            let record = PersistRecord {
+                session_id: session_id.clone(),
+                owner: owner.to_string(),
+                pid: child_pid,
+                start_time: identity.start_time,
+                command_summary: command_summary.clone(),
+                cwd: cwd.clone(),
+                started_at_ms,
+                expires_at_ms: initial_expires_at_ms,
+                ttl_ms: self.residency_ttl_ms,
+                persist: true,
+                posture: snapshot,
+                output_path: output.clone(),
+                exit_path: exit.clone(),
+                watermark: 0,
+            };
+            if let Err(error) = registry.record_persist(&record) {
+                abort_persist_start(child, &registry, &session_id, &output, &exit);
+                return Err(SessionError::Internal {
+                    detail: format!("the persist record could not be written: {error}"),
+                });
+            }
+            if let Err(error) = child.release_gate() {
+                abort_persist_start(child, &registry, &session_id, &output, &exit);
+                return Err(SessionError::Internal {
+                    detail: format!("the persist gate could not be released: {error}"),
+                });
+            }
+            pid = Some(child_pid);
+            persist_process = Some(child);
+        } else {
+            let mut started_process = if pty {
+                super::pty::open_pty_child(
+                    &request.plan,
+                    request.git_author.as_ref(),
+                    request.identity_registry.clone(),
+                )
                 .map_err(map_spawn_error)?
-        };
-        let pid = process.pid();
-        let stdin = process.take_stdin();
-        let stdout = process.take_stdout();
-        let stderr = process.take_stderr();
+            } else {
+                spawn
+                    .executor
+                    .spawn_session(request, ctx.cancel.clone())
+                    .await
+                    .map_err(map_spawn_error)?
+            };
+            pid = started_process.pid();
+            stdin = started_process.take_stdin();
+            stdout = started_process.take_stdout();
+            stderr = started_process.take_stderr();
+            process = Some(started_process);
+        }
         let readers_open = usize::from(stdout.is_some()) + usize::from(stderr.is_some());
         let (version, _) = watch::channel(0_u64);
         let slot = Arc::new(SessionSlot {
-            id: new_session_id(),
+            id: session_id,
             owner: Mutex::new(*owner),
             command_summary,
             cwd,
@@ -560,11 +774,14 @@ impl SessionRegistry {
             pid,
             started,
             started_wall,
-            executor,
+            executor: Some(executor),
             readers: Mutex::new(Vec::new()),
             pty,
             ansi: Arc::new(Mutex::new(AnsiState::default())),
             start_policy,
+            persist,
+            output_path,
+            exit_path,
             stdin: Mutex::new(stdin),
             state: Mutex::new(SlotState {
                 notice: NoticeState::Idle,
@@ -576,10 +793,11 @@ impl SessionRegistry {
                 stdout: StreamCapture::new(capture_max),
                 stderr: StreamCapture::new(capture_max),
                 ended_at: None,
-                resident: false,
+                resident: persist,
                 ttl_ms: self.residency_ttl_ms,
-                expires_at_ms: None,
-                reside_deadline: None,
+                expires_at_ms: persist.then_some(initial_expires_at_ms),
+                reside_deadline: persist
+                    .then(|| started + Duration::from_millis(self.residency_ttl_ms)),
                 retain_deadline: None,
                 ended_at_ms: None,
                 termination_source: None,
@@ -587,6 +805,7 @@ impl SessionRegistry {
                 readers_open,
                 termination_audited: false,
                 handoff_note: None,
+                adopted: true,
             }),
             version,
             notice_version: self.notice_version.clone(),
@@ -604,7 +823,18 @@ impl SessionRegistry {
         };
         if let Some(running) = limit_hit {
             terminate_pid(pid, SIGTERM_GRACE_MS).await;
-            let _ = tokio::task::spawn_blocking(move || process.wait()).await;
+            if let Some(mut child) = persist_process.take() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = child.wait();
+                })
+                .await;
+                self.forget_persist_slot(&slot);
+            } else if let Some(mut started_process) = process.take() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = started_process.wait();
+                })
+                .await;
+            }
             return Err(SessionError::SessionLimit {
                 limit: self.limits.max_active,
                 sessions: running,
@@ -618,36 +848,307 @@ impl SessionRegistry {
             let handle = spawn_reader(Arc::clone(&slot), reader, StreamKind::Stderr);
             lock(&slot.readers).push(handle);
         }
-        let exit_slot = Arc::clone(&slot);
-        tokio::task::spawn_blocking(move || {
-            let code = process.wait().ok();
-            drop(process);
-            let mut state = lock(&exit_slot.state);
-            if matches!(state.status, SessionStatus::Running) {
-                state.status = match state.terminating.take() {
-                    Some(reason) => SessionStatus::Terminated { reason },
-                    None => SessionStatus::Exited {
-                        exit_code: code.unwrap_or(-1),
-                    },
-                };
-                if matches!(state.status, SessionStatus::Exited { .. })
-                    && state.termination_source.is_none()
-                {
-                    state.termination_source = Some(TerminationSource::Natural);
-                }
-            }
-            mark_ended(&mut state);
-            let audit = take_terminated_audit(&exit_slot, &mut state);
+        let registry = self.identity_registry.clone();
+        if let Some(mut child) = persist_process.take() {
+            let exit_slot = Arc::clone(&slot);
+            tokio::task::spawn_blocking(move || {
+                let code = child.wait();
+                finish_session_exit(&exit_slot, Some(code), registry.as_deref());
+            });
+        } else if let Some(mut started_process) = process.take() {
+            let exit_slot = Arc::clone(&slot);
+            tokio::task::spawn_blocking(move || {
+                let code = started_process.wait().ok();
+                drop(started_process);
+                finish_session_exit(&exit_slot, code, registry.as_deref());
+            });
+        }
+        if slot.persist {
+            let state = lock(&slot.state);
+            let audit = SessionLifecycleAudit {
+                session: slot.id.clone(),
+                owner: slot.owner().to_string(),
+                action: SessionLifecycleAction::PersistDeclared,
+                source: None,
+                reason: None,
+                ttl_ms: Some(state.ttl_ms),
+                expires_at_ms: state.expires_at_ms,
+                cause: None,
+                from_owner: None,
+                to_owner: None,
+                note: None,
+            };
             drop(state);
-            exit_slot.bump();
-            exit_slot.notify_notices();
-            if let Some(audit) = audit {
-                record_slot_lifecycle(&exit_slot, audit);
-            }
-        });
-        self.settle_initial_output(&slot, settle_ms).await;
+            record_slot_lifecycle(&slot, audit);
+        } else {
+            // A persist session has no reader streams, so there is no initial
+            // settle window (spec 52.10 §3 rule 2).
+            self.settle_initial_output(&slot, settle_ms).await;
+        }
         let state = lock(&slot.state);
         Ok(slot.handle(&state))
+    }
+
+    /// Scans the persist records at startup and recovers or cleans each one
+    /// (spec 52.10 §3 rule 5, plan P-7).
+    ///
+    /// The judgement order is fixed: a readable exit-code file is a terminal
+    /// recovery; a matching process identity with an active owner is a
+    /// running recovery; a pid that no longer exists without an exit file is
+    /// removed with `pid_gone`; everything else is kept unconfirmed and never
+    /// signalled.
+    #[must_use]
+    pub fn recover_persist(&self, owner_active: &dyn Fn(&SessionId) -> bool) -> PersistRecovery {
+        let mut report = PersistRecovery::default();
+        let Some(registry) = self.identity_registry.as_ref() else {
+            report.error = Some("persist storage is not configured".to_owned());
+            return report;
+        };
+        let records = match registry.persist_records() {
+            Ok(records) => records,
+            Err(error) => {
+                report.error = Some(error.to_string());
+                return report;
+            }
+        };
+        let now_ms = current_wall_ms();
+        for record in records {
+            let ttl_ms = record_ttl_ms(&record);
+            if let Some(exit_code) = read_exit_file(&record.exit_path) {
+                let ended_at_ms = file_mtime_ms(&record.exit_path).unwrap_or(now_ms);
+                let expires_at_ms = ended_at_ms.saturating_add(ttl_ms);
+                let owner = SessionId::parse(&record.owner).ok();
+                if now_ms >= expires_at_ms
+                    && let Some(owner) = owner
+                {
+                    self.record_recovered_audit(
+                        &record,
+                        Some(owner),
+                        SessionLifecycleAction::Evicted,
+                        Some(expires_at_ms),
+                        Some(SessionEvictionCause::Expired),
+                    );
+                    self.forget_persist_record(&record);
+                    report.evicted_now.push(record.session_id.clone());
+                    continue;
+                }
+                let Some(owner) = owner else {
+                    self.unconfirmed_record(&record, &mut report);
+                    continue;
+                };
+                let slot = self.build_recovered_slot(
+                    &record,
+                    owner,
+                    SessionStatus::Exited { exit_code },
+                    expires_at_ms,
+                    Some(ended_at_ms),
+                    now_ms,
+                );
+                self.insert_recovered_slot(&slot);
+                self.record_recovered_audit(
+                    &record,
+                    Some(owner),
+                    SessionLifecycleAction::Recovered,
+                    Some(expires_at_ms),
+                    None,
+                );
+                report.recovered_terminal.push(record.session_id.clone());
+                continue;
+            }
+            let current = ProcessIdentity::capture(record.pid);
+            let identity_matches = !record.start_time.is_empty()
+                && current
+                    .as_ref()
+                    .is_some_and(|current| current.start_time == record.start_time);
+            let owner = SessionId::parse(&record.owner).ok();
+            if let Some(owner_id) = owner
+                && identity_matches
+                && owner_active(&owner_id)
+            {
+                let slot = self.build_recovered_slot(
+                    &record,
+                    owner_id,
+                    SessionStatus::Running,
+                    record.expires_at_ms,
+                    None,
+                    now_ms,
+                );
+                self.insert_recovered_slot(&slot);
+                let identity = ProcessIdentity {
+                    pid: record.pid,
+                    start_time: record.start_time.clone(),
+                };
+                spawn_recovered_exit_poll(
+                    Arc::clone(&slot),
+                    identity,
+                    self.identity_registry.clone(),
+                );
+                self.record_recovered_audit(
+                    &record,
+                    Some(owner_id),
+                    SessionLifecycleAction::Recovered,
+                    None,
+                    None,
+                );
+                report.recovered_running.push(record.session_id.clone());
+                continue;
+            }
+            if current.is_none() && !record.exit_path.exists() {
+                self.record_recovered_audit(
+                    &record,
+                    owner,
+                    SessionLifecycleAction::Evicted,
+                    Some(record.expires_at_ms),
+                    Some(SessionEvictionCause::PidGone),
+                );
+                self.forget_persist_record(&record);
+                report.removed.push(record.session_id.clone());
+                continue;
+            }
+            self.unconfirmed_record(&record, &mut report);
+        }
+        report
+    }
+
+    /// Builds one recovered slot without inserting it (spec 52.10 §3 rule 5).
+    fn build_recovered_slot(
+        &self,
+        record: &PersistRecord,
+        owner: SessionId,
+        status: SessionStatus,
+        expires_at_ms: u64,
+        ended_at_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Arc<SessionSlot> {
+        let ttl_ms = record_ttl_ms(record);
+        let running = matches!(status, SessionStatus::Running);
+        let remaining = Duration::from_millis(expires_at_ms.saturating_sub(now_ms));
+        let deadline = Instant::now().checked_add(remaining);
+        let terminal = !running;
+        let (version, _) = watch::channel(0_u64);
+        Arc::new(SessionSlot {
+            id: record.session_id.clone(),
+            owner: Mutex::new(owner),
+            command_summary: record.command_summary.clone(),
+            cwd: record.cwd.clone(),
+            started_at_ms: record.started_at_ms,
+            pid: Some(record.pid),
+            started: Instant::now(),
+            started_wall: Timestamp::from_millis(i64::try_from(record.started_at_ms).unwrap_or(0)),
+            executor: None,
+            readers: Mutex::new(Vec::new()),
+            pty: false,
+            ansi: Arc::new(Mutex::new(AnsiState::default())),
+            start_policy: Some(record.posture.clone()),
+            persist: true,
+            output_path: Some(record.output_path.clone()),
+            exit_path: Some(record.exit_path.clone()),
+            stdin: Mutex::new(None),
+            state: Mutex::new(SlotState {
+                notice: if terminal {
+                    NoticeState::Claimed
+                } else {
+                    NoticeState::Idle
+                },
+                buffer: HeadTailBuffer::new(self.limits.buffer_bytes),
+                status,
+                last_output_at: Instant::now(),
+                last_returned_watermark: record.watermark,
+                terminating: None,
+                stdout: StreamCapture::new(0),
+                stderr: StreamCapture::new(0),
+                ended_at: terminal.then(Instant::now),
+                resident: true,
+                ttl_ms,
+                expires_at_ms: Some(expires_at_ms),
+                reside_deadline: if running { deadline } else { None },
+                retain_deadline: if terminal { deadline } else { None },
+                ended_at_ms,
+                termination_source: terminal.then_some(TerminationSource::Natural),
+                terminal_observed: false,
+                readers_open: 0,
+                termination_audited: false,
+                handoff_note: None,
+                adopted: false,
+            }),
+            version,
+            notice_version: self.notice_version.clone(),
+            audit: self.audit.clone(),
+        })
+    }
+
+    /// Inserts one recovered slot into the table (spec 52.10 §3 rule 5).
+    fn insert_recovered_slot(&self, slot: &Arc<SessionSlot>) {
+        lock(&self.table).sessions.push(Arc::clone(slot));
+    }
+
+    /// Records one recovery lifecycle audit (spec 52.10 §3 rule 10).
+    fn record_recovered_audit(
+        &self,
+        record: &PersistRecord,
+        owner: Option<SessionId>,
+        action: SessionLifecycleAction,
+        expires_at_ms: Option<u64>,
+        cause: Option<SessionEvictionCause>,
+    ) {
+        let audit = SessionLifecycleAudit {
+            session: record.session_id.clone(),
+            owner: owner.map_or_else(String::new, |owner| owner.to_string()),
+            action,
+            source: None,
+            reason: None,
+            ttl_ms: cause.map(|_| record_ttl_ms(record)),
+            expires_at_ms,
+            cause,
+            from_owner: None,
+            to_owner: None,
+            note: None,
+        };
+        self.record_lifecycle_audit(audit);
+    }
+
+    /// Keeps one unconfirmed record, writes its audit and operator log line
+    /// (spec 52.10 §3 rule 5).
+    fn unconfirmed_record(&self, record: &PersistRecord, report: &mut PersistRecovery) {
+        self.record_recovered_audit(
+            record,
+            SessionId::parse(&record.owner).ok(),
+            SessionLifecycleAction::Unconfirmed,
+            None,
+            None,
+        );
+        report.unconfirmed.push(record.session_id.clone());
+    }
+
+    /// Marks one recovered slot adopted and writes the one-time audit (spec
+    /// 52.10 §3 rule 6).
+    fn adopt_slot(&self, slot: &SessionSlot) {
+        let changed = {
+            let mut state = lock(&slot.state);
+            if state.adopted {
+                false
+            } else {
+                state.adopted = true;
+                true
+            }
+        };
+        if !changed {
+            return;
+        }
+        let audit = SessionLifecycleAudit {
+            session: slot.id.clone(),
+            owner: slot.owner().to_string(),
+            action: SessionLifecycleAction::Adopted,
+            source: None,
+            reason: None,
+            ttl_ms: None,
+            expires_at_ms: None,
+            cause: None,
+            from_owner: None,
+            to_owner: None,
+            note: None,
+        };
+        record_slot_lifecycle(slot, audit);
     }
 
     /// Reads the output at or after `offset`, or after the last returned
@@ -664,17 +1165,33 @@ impl SessionRegistry {
         max_output_bytes: usize,
     ) -> Result<(SessionHandle, OutputSlice), SessionError> {
         let slot = self.slot_for(owner, id)?;
-        let (handle, window) = {
-            let mut state = lock(&slot.state);
-            let from = offset.unwrap_or(state.last_returned_watermark);
-            let window = state.buffer.read_from(from);
-            if offset.is_none() {
-                state.last_returned_watermark = state.buffer.total();
+        let result = (|| -> Result<(SessionHandle, OutputSlice), SessionError> {
+            let (handle, window, watermark) = if slot.persist {
+                let (handle, window, next) =
+                    self.read_persist_window(&slot, offset, offset.is_none())?;
+                (handle, window, offset.is_none().then_some(next))
+            } else {
+                let (handle, window) = {
+                    let mut state = lock(&slot.state);
+                    let from = offset.unwrap_or(state.last_returned_watermark);
+                    let window = state.buffer.read_from(from);
+                    if offset.is_none() {
+                        state.last_returned_watermark = state.buffer.total();
+                    }
+                    (slot.handle(&state), window)
+                };
+                (handle, window, None)
+            };
+            if let Some(watermark) = watermark {
+                self.write_persist_watermark(&slot, watermark);
             }
-            (slot.handle(&state), window)
-        };
-        let slice = render_window(&self.redaction, window, max_output_bytes)?;
-        Ok((handle, slice))
+            let slice = render_window(&self.redaction, window, max_output_bytes)?;
+            Ok((handle, slice))
+        })();
+        if result.is_ok() && slot.persist {
+            self.adopt_slot(&slot);
+        }
+        result
     }
 
     /// Reads the handoff output from the buffer start and moves the default
@@ -693,14 +1210,144 @@ impl SessionRegistry {
         max_output_bytes: usize,
     ) -> Result<(SessionHandle, OutputSlice), SessionError> {
         let slot = self.slot_for(owner, id)?;
-        let (handle, window) = {
-            let mut state = lock(&slot.state);
-            let window = state.buffer.read_from(0);
-            state.last_returned_watermark = state.buffer.total();
-            (slot.handle(&state), window)
+        let (handle, window, watermark) = if slot.persist {
+            let (handle, window, next) = self.read_persist_window(&slot, Some(0), true)?;
+            (handle, window, Some(next))
+        } else {
+            let (handle, window) = {
+                let mut state = lock(&slot.state);
+                let window = state.buffer.read_from(0);
+                state.last_returned_watermark = state.buffer.total();
+                (slot.handle(&state), window)
+            };
+            (handle, window, None)
         };
+        if let Some(watermark) = watermark {
+            self.write_persist_watermark(&slot, watermark);
+        }
         let slice = render_window(&self.redaction, window, max_output_bytes)?;
         Ok((handle, slice))
+    }
+
+    /// Reads one persist session window from the merged output file and moves
+    /// the default cursor (spec 52.10 §3 rules 2 and 7).
+    ///
+    /// Returns the handle, the bounded window, and the new default cursor.
+    fn read_persist_window(
+        &self,
+        slot: &SessionSlot,
+        offset: Option<u64>,
+        advance: bool,
+    ) -> Result<(SessionHandle, BufferedWindow, u64), SessionError> {
+        let Some(path) = slot.persist_output() else {
+            return Err(SessionError::Internal {
+                detail: format!("persist session {} has no output file", slot.id),
+            });
+        };
+        let mut from = {
+            let state = lock(&slot.state);
+            offset.unwrap_or(state.last_returned_watermark)
+        };
+        loop {
+            let (total, window) = read_file_window(path, from, self.limits.buffer_bytes);
+            let handle = {
+                let mut state = lock(&slot.state);
+                if advance && state.last_returned_watermark != from {
+                    drop(state);
+                    from = lock(&slot.state).last_returned_watermark;
+                    continue;
+                }
+                if advance {
+                    state.last_returned_watermark = total;
+                }
+                slot.handle(&state)
+            };
+            return Ok((handle, window, total));
+        }
+    }
+
+    /// Writes the default read cursor back to the persist record; a failed
+    /// write is logged and never fails the call (spec 52.10 §3 rule 7).
+    fn write_persist_watermark(&self, slot: &SessionSlot, watermark: u64) {
+        if !slot.persist {
+            return;
+        }
+        let Some(registry) = self.identity_registry.as_ref() else {
+            return;
+        };
+        if let Err(error) = registry.update_persist(&slot.id, |record| {
+            record.watermark = watermark;
+        }) {
+            tracing::warn!(
+                session = %slot.id,
+                %error,
+                "could not write the persist session watermark"
+            );
+        }
+    }
+
+    /// Writes the new owner of a handed-off persist record (spec 52.10 §3
+    /// rule 8).
+    fn write_persist_owner(&self, slot: &SessionSlot, owner: &SessionId) {
+        if !slot.persist {
+            return;
+        }
+        let Some(registry) = self.identity_registry.as_ref() else {
+            return;
+        };
+        if let Err(error) = registry.update_persist(&slot.id, |record| {
+            record.owner = owner.to_string();
+        }) {
+            tracing::warn!(
+                session = %slot.id,
+                %error,
+                "could not write the persist session owner"
+            );
+        }
+    }
+
+    /// Writes the residency or retention deadline and TTL back to the persist
+    /// record (spec 52.10 §3 rule 7).
+    fn write_persist_deadline(
+        &self,
+        slot: &SessionSlot,
+        expires_at_ms: Option<u64>,
+        ttl_ms: Option<u64>,
+    ) {
+        if !slot.persist {
+            return;
+        }
+        update_persist_deadline(
+            self.identity_registry.as_deref(),
+            &slot.id,
+            expires_at_ms,
+            ttl_ms,
+        );
+    }
+
+    /// Removes one persist slot's record and its output and exit files (spec
+    /// 52.10 §3 rule 7).
+    fn forget_persist_slot(&self, slot: &SessionSlot) {
+        self.remove_persist_record(&slot.id);
+        remove_persist_files(slot.output_path.as_deref(), slot.exit_path.as_deref());
+    }
+
+    /// Removes one persist record and its output and exit files (spec 52.10 §3
+    /// rule 7).
+    fn forget_persist_record(&self, record: &PersistRecord) {
+        self.remove_persist_record(&record.session_id);
+        remove_persist_files(Some(&record.output_path), Some(&record.exit_path));
+    }
+
+    /// Removes the persist record and its output and exit files, logging any
+    /// failure (spec 52.10 §3 rule 7).
+    fn remove_persist_record(&self, session_id: &str) {
+        let Some(registry) = self.identity_registry.as_ref() else {
+            return;
+        };
+        if let Err(error) = registry.remove_persist(session_id) {
+            tracing::warn!(session = %session_id, %error, "could not remove the persist record");
+        }
     }
 
     /// Returns the handle, waiting until the process exits, is terminated, its
@@ -725,6 +1372,15 @@ impl SessionRegistry {
         cancel: CancelToken,
     ) -> Result<WaitOutcome, SessionError> {
         let slot = self.slot_for(owner, id)?;
+        if slot.persist {
+            let result = self
+                .wait_persist(&slot, timeout_ms, idle_ms, max_output_bytes, cancel)
+                .await;
+            if result.is_ok() {
+                self.adopt_slot(&slot);
+            }
+            return result;
+        }
         let started = Instant::now();
         // A model-supplied `u64` deadline that overflows `Instant` means "no
         // deadline", never a panic (spec 52.1 §4).
@@ -783,6 +1439,84 @@ impl SessionRegistry {
         }
     }
 
+    /// The longest pause between checks of a persist session's output size
+    /// (spec 52.10 §3 rule 2).
+    const PERSIST_POLL_STEP_MS: u64 = 100;
+
+    /// The persist branch of `wait` (spec 52.10 §3 rule 2): the merged output
+    /// file supplies the window, the file size is the idle signal, and an exit
+    /// wakes through the session version channel.
+    async fn wait_persist(
+        &self,
+        slot: &Arc<SessionSlot>,
+        timeout_ms: u64,
+        idle_ms: u64,
+        max_output_bytes: usize,
+        cancel: CancelToken,
+    ) -> Result<WaitOutcome, SessionError> {
+        let started = Instant::now();
+        let deadline = started.checked_add(Duration::from_millis(timeout_ms));
+        let mut version = slot.version.subscribe();
+        let mut last_size = {
+            let state = lock(&slot.state);
+            slot.watermark(&state)
+        };
+        let mut last_change = Instant::now();
+        loop {
+            let now = Instant::now();
+            let size = {
+                let state = lock(&slot.state);
+                slot.watermark(&state)
+            };
+            if size != last_size {
+                last_size = size;
+                last_change = now;
+            }
+            let idle_at = idle_deadline(idle_ms, last_change);
+            let stop = {
+                let state = lock(&slot.state);
+                match &state.status {
+                    SessionStatus::Exited { .. } => Some(WaitStop::Exited),
+                    SessionStatus::Terminated { .. } => Some(WaitStop::Terminated),
+                    SessionStatus::Running => {
+                        if idle_at.is_some_and(|at| now >= at) {
+                            Some(WaitStop::Idle)
+                        } else if deadline.is_some_and(|at| now >= at) {
+                            Some(WaitStop::WaitExpired)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(stop) = stop {
+                let (handle, window, next) = self.read_persist_window(slot, None, true)?;
+                self.write_persist_watermark(slot, next);
+                let slice = render_window(&self.redaction, window, max_output_bytes)?;
+                return Ok(WaitOutcome {
+                    handle,
+                    slice,
+                    waited_ms: elapsed_ms(started),
+                    stop,
+                });
+            }
+            let poll =
+                (idle_ms > 0).then(|| now + Duration::from_millis(Self::PERSIST_POLL_STEP_MS));
+            let next = [idle_at, deadline, poll].into_iter().flatten().min();
+            tokio::select! {
+                changed = version.changed() => {
+                    if changed.is_err() {
+                        return Err(SessionError::Internal {
+                            detail: "the session version channel closed".to_owned(),
+                        });
+                    }
+                }
+                () = wait_until(next) => {}
+                () = cancel.cancelled() => return Err(SessionError::Cancelled),
+            }
+        }
+    }
+
     /// Waits for the process to exit within `yield_ms`, or hands the running
     /// process off as a handle (spec 52.1 §3 rules 7 and 8).
     ///
@@ -814,19 +1548,24 @@ impl SessionRegistry {
             let step = {
                 let mut state = lock(&slot.state);
                 if !matches!(state.status, SessionStatus::Running) {
-                    state.last_returned_watermark = state.buffer.total();
+                    state.last_returned_watermark = slot.watermark(&state);
                     AwaitStep::Done(slot.handle(&state))
                 } else if timeout_at.is_some_and(|at| Instant::now() >= at) {
                     AwaitStep::ExpireTimeout
                 } else if Instant::now() >= yield_at {
-                    state.last_returned_watermark = state.buffer.total();
+                    state.last_returned_watermark = slot.watermark(&state);
                     AwaitStep::Done(slot.handle(&state))
                 } else {
                     AwaitStep::Wait(Some(timeout_at.map_or(yield_at, |at| at.min(yield_at))))
                 }
             };
             match step {
-                AwaitStep::Done(handle) => return Ok(handle),
+                AwaitStep::Done(handle) => {
+                    if slot.persist {
+                        self.write_persist_watermark(&slot, handle.watermark);
+                    }
+                    return Ok(handle);
+                }
                 AwaitStep::ExpireTimeout => {
                     let _ = self
                         .terminate(
@@ -835,9 +1574,15 @@ impl SessionRegistry {
                             TerminationSource::ExplicitTimeout,
                         )
                         .await;
-                    let mut state = lock(&slot.state);
-                    state.last_returned_watermark = state.buffer.total();
-                    return Ok(slot.handle(&state));
+                    let (handle, watermark) = {
+                        let mut state = lock(&slot.state);
+                        state.last_returned_watermark = slot.watermark(&state);
+                        (slot.handle(&state), state.last_returned_watermark)
+                    };
+                    if slot.persist {
+                        self.write_persist_watermark(&slot, watermark);
+                    }
+                    return Ok(handle);
                 }
                 AwaitStep::Wait(next) => {
                     tokio::select! {
@@ -871,6 +1616,9 @@ impl SessionRegistry {
         let group_kill = self
             .terminate(&slot, TerminationReason::Killed, TerminationSource::Kill)
             .await;
+        if slot.persist {
+            self.adopt_slot(&slot);
+        }
         let state = lock(&slot.state);
         Ok((slot.handle(&state), group_kill))
     }
@@ -907,6 +1655,10 @@ impl SessionRegistry {
         let audit = eviction_audit(&slot, &state, SessionEvictionCause::Closed);
         drop(state);
         record_slot_lifecycle(&slot, audit);
+        if slot.persist {
+            self.adopt_slot(&slot);
+            self.forget_persist_slot(&slot);
+        }
         Ok((slot.id.clone(), group_kill))
     }
 
@@ -927,6 +1679,11 @@ impl SessionRegistry {
         submit: bool,
     ) -> Result<(SessionHandle, u64), SessionError> {
         let slot = self.slot_for(owner, id)?;
+        if slot.persist {
+            return Err(SessionError::WriteUnavailable {
+                session_id: slot.id.clone(),
+            });
+        }
         let mut bytes = Vec::with_capacity(text.len() + usize::from(submit));
         bytes.extend_from_slice(text.as_bytes());
         if submit {
@@ -950,6 +1707,11 @@ impl SessionRegistry {
         bytes: &[u8],
     ) -> Result<(SessionHandle, u64), SessionError> {
         let slot = self.slot_for(owner, id)?;
+        if slot.persist {
+            return Err(SessionError::WriteUnavailable {
+                session_id: slot.id.clone(),
+            });
+        }
         write_to_slot(&slot, bytes)
     }
 
@@ -961,6 +1723,11 @@ impl SessionRegistry {
     /// Returns [`SessionError::NotFound`] for an unknown or closed id.
     pub fn write_surface(&self, owner: &SessionId, id: &str) -> Result<WriteSurface, SessionError> {
         let slot = self.slot_for(owner, id)?;
+        if slot.persist {
+            return Err(SessionError::WriteUnavailable {
+                session_id: slot.id.clone(),
+            });
+        }
         if !matches!(lock(&slot.state).status, SessionStatus::Running) {
             return Err(SessionError::InvalidParams {
                 field: "session_id".to_owned(),
@@ -1002,6 +1769,11 @@ impl SessionRegistry {
         let slot = self.slot_for(owner, id)?;
         let ttl_ms = clamp_session_ttl(ttl_ms.unwrap_or(self.residency_ttl_ms));
         let mut state = lock(&slot.state);
+        if slot.persist && !state.adopted {
+            return Err(SessionError::StaleSession {
+                session_id: slot.id.clone(),
+            });
+        }
         if !matches!(state.status, SessionStatus::Running) {
             return Err(SessionError::InvalidParams {
                 field: "session_id".to_owned(),
@@ -1013,8 +1785,10 @@ impl SessionRegistry {
         state.ttl_ms = ttl_ms;
         state.expires_at_ms = Some(expires_at_ms);
         // TTL starts at session creation, the same base `expires_at_ms` uses
-        // (spec 52.7 §3 rule 1).
-        state.reside_deadline = Some(slot.started + Duration::from_millis(ttl_ms));
+        // (spec 52.7 §3 rule 1). A recovered slot's `started` is the recovery
+        // instant, so derive the remaining window from the wall-clock deadline.
+        let remaining_ms = expires_at_ms.saturating_sub(current_wall_ms());
+        state.reside_deadline = Some(Instant::now() + Duration::from_millis(remaining_ms));
         let handle = slot.handle(&state);
         let audit = SessionLifecycleAudit {
             session: slot.id.clone(),
@@ -1031,6 +1805,7 @@ impl SessionRegistry {
         };
         drop(state);
         record_slot_lifecycle(&slot, audit);
+        self.write_persist_deadline(&slot, Some(expires_at_ms), Some(ttl_ms));
         Ok(ResideOutcome {
             handle,
             expires_at_ms,
@@ -1106,6 +1881,7 @@ impl SessionRegistry {
             (slot, audit)
         };
         record_slot_lifecycle(&slot, audit);
+        self.write_persist_owner(&slot, parent);
         Ok(())
     }
 
@@ -1214,6 +1990,14 @@ impl SessionRegistry {
         id: &str,
     ) -> Result<SessionOneShot, SessionError> {
         let slot = self.slot_for(owner, id)?;
+        if slot.persist {
+            return Err(SessionError::Internal {
+                detail: format!(
+                    "persist session {} has only a merged output stream",
+                    slot.id
+                ),
+            });
+        }
         drain_readers(&slot).await;
         let (status, duration_ms, stdout, stderr) = {
             let state = lock(&slot.state);
@@ -1228,11 +2012,12 @@ impl SessionRegistry {
                 state.stderr.clone().finish(),
             )
         };
-        let denials = slot.executor.session_denial_facts(
-            slot.started_wall,
-            status_code(&status),
-            &stderr.tail,
-        );
+        let denials = match slot.executor.as_ref() {
+            Some(executor) => {
+                executor.session_denial_facts(slot.started_wall, status_code(&status), &stderr.tail)
+            }
+            None => SessionDenialFacts::default(),
+        };
         Ok(SessionOneShot {
             status,
             duration_ms,
@@ -1259,16 +2044,25 @@ impl SessionRegistry {
         id: &str,
     ) -> Result<SessionDenialView, SessionError> {
         let slot = self.slot_for(owner, id)?;
+        if slot.persist {
+            return Err(SessionError::Internal {
+                detail: format!(
+                    "persist session {} has only a merged output stream",
+                    slot.id
+                ),
+            });
+        }
         drain_readers(&slot).await;
         let (status, stderr) = {
             let state = lock(&slot.state);
             (state.status.clone(), state.stderr.clone().finish())
         };
-        let denials = slot.executor.session_denial_facts(
-            slot.started_wall,
-            status_code(&status),
-            &stderr.tail,
-        );
+        let denials = match slot.executor.as_ref() {
+            Some(executor) => {
+                executor.session_denial_facts(slot.started_wall, status_code(&status), &stderr.tail)
+            }
+            None => SessionDenialFacts::default(),
+        };
         Ok(SessionDenialView {
             status,
             denials,
@@ -1293,7 +2087,10 @@ impl SessionRegistry {
         current: Option<&CommandPolicy>,
     ) -> Result<bool, SessionError> {
         let slot = self.slot_for(owner, id)?;
-        Ok(posture::refuses(slot.start_policy.as_ref(), current))
+        Ok(posture::refuses_snapshot(
+            slot.start_policy.as_ref(),
+            current,
+        ))
     }
 
     /// The sandbox capabilities session `id` started under, when its record
@@ -1309,7 +2106,13 @@ impl SessionRegistry {
         id: &str,
     ) -> Result<Option<SandboxCapabilities>, SessionError> {
         let slot = self.slot_for(owner, id)?;
-        Ok(slot.start_policy.as_ref().map(|policy| policy.capabilities))
+        Ok(slot
+            .start_policy
+            .as_ref()
+            .map(|posture| SandboxCapabilities {
+                files: posture.files,
+                network: posture.network,
+            }))
     }
 
     /// Lists `owner`'s sessions, its active count, and the active limit (spec
@@ -1333,10 +2136,10 @@ impl SessionRegistry {
                     cwd: slot.cwd.clone(),
                     status: state.status.clone(),
                     started_at_ms: slot.started_at_ms,
-                    watermark: state.buffer.total(),
+                    watermark: slot.watermark(&state),
                     resident: state.resident,
                     expires_at_ms: state.expires_at_ms,
-                    persist: false,
+                    persist: slot.persist,
                 }
             })
             .collect();
@@ -1408,6 +2211,7 @@ impl SessionRegistry {
             .sessions
             .iter()
             .filter(|slot| owners.is_none_or(|set| set.contains(&slot.owner())))
+            .filter(|slot| !slot.persist || shutdown.affects_persist())
             .filter(|slot| {
                 let state = lock(&slot.state);
                 matches!(state.status, SessionStatus::Running) && state.resident
@@ -1417,9 +2221,139 @@ impl SessionRegistry {
         let pending = slots.into_iter().map(|slot| async move {
             let id = slot.id.clone();
             let group_kill = self.terminate(&slot, reason, source).await;
-            (id, group_kill)
+            (slot, id, group_kill)
         });
-        futures_util::future::join_all(pending).await
+        let results = futures_util::future::join_all(pending).await;
+        let mut report = Vec::with_capacity(results.len());
+        for (slot, id, group_kill) in results {
+            if slot.persist && group_kill == Some(GroupKill::Ok) {
+                lock(&self.table)
+                    .sessions
+                    .retain(|record| record.id != slot.id);
+                let state = lock(&slot.state);
+                let audit = eviction_audit(&slot, &state, SessionEvictionCause::Closed);
+                drop(state);
+                record_slot_lifecycle(&slot, audit);
+                self.forget_persist_slot(&slot);
+            }
+            report.push((id, group_kill));
+        }
+        report
+    }
+
+    /// Stops the persist records that are not in memory, such as unconfirmed
+    /// records and records left by an earlier scan (spec 52.10 §3 rule 9, plan
+    /// P-9).
+    ///
+    /// A matching identity is signalled and its record and files are removed
+    /// only after a confirmed group kill; an identity mismatch or a vanished
+    /// pid removes the record and files without a signal; an unconfirmed kill
+    /// keeps the record and writes the `unconfirmed` audit.
+    pub async fn estop_persist_records(
+        &self,
+        owners: Option<&std::collections::HashSet<SessionId>>,
+    ) -> Vec<(ProcessSessionId, Option<GroupKill>)> {
+        let Some(registry) = self.identity_registry.clone() else {
+            return Vec::new();
+        };
+        let records = match registry.persist_records() {
+            Ok(records) => records,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the persist records for estop");
+                return Vec::new();
+            }
+        };
+        let in_memory: std::collections::HashSet<String> = lock(&self.table)
+            .sessions
+            .iter()
+            .map(|slot| slot.id.clone())
+            .collect();
+        let mut report = Vec::new();
+        for record in records {
+            if in_memory.contains(&record.session_id) {
+                continue;
+            }
+            let owner = SessionId::parse(&record.owner).ok();
+            if let Some(set) = owners
+                && !owner.is_some_and(|owner| set.contains(&owner))
+            {
+                continue;
+            }
+            let identity = ProcessIdentity {
+                pid: record.pid,
+                start_time: record.start_time.clone(),
+            };
+            if !identity.matches() {
+                self.record_recovered_audit(
+                    &record,
+                    owner,
+                    SessionLifecycleAction::Evicted,
+                    Some(record.expires_at_ms),
+                    Some(SessionEvictionCause::PidGone),
+                );
+                self.forget_persist_record(&record);
+                report.push((record.session_id.clone(), None));
+                continue;
+            }
+            let grace = Duration::from_millis(SIGTERM_GRACE_MS);
+            let pid = record.pid;
+            let attempt = tokio::task::spawn_blocking(move || {
+                lifecycle::terminate_group(pid, grace, KILL_CONFIRM)
+            })
+            .await;
+            let group_kill = match attempt {
+                Ok(termination) => termination.group_kill,
+                Err(_) => GroupKill::Unobserved,
+            };
+            if group_kill == GroupKill::Ok {
+                let audit = SessionLifecycleAudit {
+                    session: record.session_id.clone(),
+                    owner: owner.map_or_else(String::new, |owner| owner.to_string()),
+                    action: SessionLifecycleAction::Terminated,
+                    source: Some(TerminationSource::Estop.as_str().to_owned()),
+                    reason: Some(TerminationReason::Cancelled.as_str().to_owned()),
+                    ttl_ms: Some(record_ttl_ms(&record)),
+                    expires_at_ms: Some(record.expires_at_ms),
+                    cause: None,
+                    from_owner: None,
+                    to_owner: None,
+                    note: None,
+                };
+                self.record_lifecycle_audit(audit);
+                self.record_recovered_audit(
+                    &record,
+                    owner,
+                    SessionLifecycleAction::Evicted,
+                    Some(record.expires_at_ms),
+                    Some(SessionEvictionCause::Closed),
+                );
+                self.forget_persist_record(&record);
+            } else {
+                let audit = SessionLifecycleAudit {
+                    session: record.session_id.clone(),
+                    owner: owner.map_or_else(String::new, |owner| owner.to_string()),
+                    action: SessionLifecycleAction::Unconfirmed,
+                    source: None,
+                    reason: None,
+                    ttl_ms: None,
+                    expires_at_ms: None,
+                    cause: None,
+                    from_owner: None,
+                    to_owner: None,
+                    note: None,
+                };
+                self.record_lifecycle_audit(audit);
+            }
+            report.push((record.session_id.clone(), Some(group_kill)));
+        }
+        report
+    }
+
+    /// Sends one already-built lifecycle audit to this registry's sink.
+    fn record_lifecycle_audit(&self, audit: SessionLifecycleAudit) {
+        if let Some(sink) = self.audit.as_ref() {
+            sink.record(ShellAuditEvent::session_lifecycle(audit));
+        }
     }
 
     /// Subscribes to the registry's notice wakeups (spec 52.7 §3 rule 6).
@@ -1453,6 +2387,11 @@ impl SessionRegistry {
     /// it reads cannot change under an open turn.
     #[must_use]
     pub fn claim_due_notices_for(&self, owner: &SessionId) -> Vec<SessionNotice> {
+        /// Where one claimed notice's tail bytes come from.
+        enum NoticeSource {
+            Buffer(Vec<u8>),
+            File { path: PathBuf, start: u64, len: u64 },
+        }
         let mut claimed = Vec::new();
         {
             let table = lock(&self.table);
@@ -1464,11 +2403,12 @@ impl SessionRegistry {
                 if !state.notice_pending() {
                     continue;
                 }
+                let total = slot.watermark(&state);
                 let eligible = match state.termination_source {
                     Some(TerminationSource::Natural) | Some(TerminationSource::TtlSweep) => {
                         !state.terminal_observed
                             && !(matches!(state.status, SessionStatus::Exited { exit_code: 0 })
-                                && state.buffer.total() == 0)
+                                && total == 0)
                     }
                     _ => false,
                 };
@@ -1478,18 +2418,24 @@ impl SessionRegistry {
                 }
                 // Only the buffer window is copied under the locks; redaction
                 // runs after both are released, like `read` (spec 52.7 §3
-                // rule 3).
-                let total = state.buffer.total();
-                let window = state
-                    .buffer
-                    .read_from(total.saturating_sub(NOTICE_TAIL_WINDOW_BYTES))
-                    .bytes;
+                // rule 3). A persist session reads its merged output file
+                // after the locks are released.
+                let start = total.saturating_sub(NOTICE_TAIL_WINDOW_BYTES);
+                let source = if let Some(path) = slot.persist_output() {
+                    NoticeSource::File {
+                        path: path.to_owned(),
+                        start,
+                        len: total.saturating_sub(start),
+                    }
+                } else {
+                    NoticeSource::Buffer(state.buffer.read_from(start).bytes)
+                };
                 state.notice = NoticeState::Claimed;
                 claimed.push((
                     slot.id.clone(),
                     slot.command_summary.clone(),
                     state.status.clone(),
-                    window,
+                    source,
                     state.handoff_note.clone(),
                 ));
             }
@@ -1497,11 +2443,16 @@ impl SessionRegistry {
         claimed
             .into_iter()
             .map(
-                |(session_id, command_summary, status, window, handoff_note)| SessionNotice {
+                |(session_id, command_summary, status, source, handoff_note)| SessionNotice {
                     session_id,
                     status,
                     command_summary,
-                    tail: self.notice_tail(window),
+                    tail: self.notice_tail(match source {
+                        NoticeSource::Buffer(bytes) => bytes,
+                        NoticeSource::File { path, start, len } => {
+                            read_file_range(&path, start, len)
+                        }
+                    }),
                     handoff_note,
                 },
             )
@@ -1597,23 +2548,46 @@ impl SessionRegistry {
             drop(table);
             for (slot, audit) in audits {
                 record_slot_lifecycle(&slot, audit);
+                if slot.persist {
+                    self.forget_persist_slot(&slot);
+                }
             }
             report.evicted = evicted;
         }
         report
     }
 
+    /// Whether `owner`'s session `id` was declared `persist` (spec 52.10 §3
+    /// rule 6).
+    #[must_use]
+    pub fn is_persist(&self, owner: &SessionId, id: &str) -> bool {
+        self.slot_for(owner, id).is_ok_and(|slot| slot.persist)
+    }
+
     /// The session record for `id` when `owner` owns it (spec 52.7 §3 rule
     /// 10); an unknown id and another owner's id both return `NotFound`.
     fn slot_for(&self, owner: &SessionId, id: &str) -> Result<Arc<SessionSlot>, SessionError> {
-        lock(&self.table)
+        if let Some(slot) = lock(&self.table)
             .sessions
             .iter()
             .find(|slot| slot.owner() == *owner && slot.id == id)
             .cloned()
-            .ok_or_else(|| SessionError::NotFound {
+        {
+            return Ok(slot);
+        }
+        // An id minted by another daemon run is stale; an unknown shape, an id
+        // from this run that was closed, and another owner's id stay
+        // `not_found` (spec 52.10 §3 rule 5, plan P-6).
+        if let Some(epoch) = session_id_epoch(id)
+            && epoch != self.epoch
+        {
+            return Err(SessionError::StaleSession {
                 session_id: id.to_owned(),
-            })
+            });
+        }
+        Err(SessionError::NotFound {
+            session_id: id.to_owned(),
+        })
     }
 
     /// Fails fast when `owner`'s active limit is already reached.
@@ -1692,17 +2666,324 @@ impl SessionRegistry {
             state.terminating = None;
             mark_ended(&mut state);
             let audit = take_terminated_audit(slot, &mut state);
+            let expires_at_ms = state.expires_at_ms;
             drop(state);
             slot.bump();
             slot.notify_notices();
             if let Some(audit) = audit {
                 record_slot_lifecycle(slot, audit);
             }
+            self.write_persist_deadline(slot, expires_at_ms, None);
         } else {
             // Unconfirmed: the handle must not claim an exit nobody observed.
             state.terminating = None;
+            let audit = slot.persist.then(|| SessionLifecycleAudit {
+                session: slot.id.clone(),
+                owner: slot.owner().to_string(),
+                action: SessionLifecycleAction::Unconfirmed,
+                source: None,
+                reason: None,
+                ttl_ms: None,
+                expires_at_ms: None,
+                cause: None,
+                from_owner: None,
+                to_owner: None,
+                note: None,
+            });
+            drop(state);
+            if let Some(audit) = audit {
+                record_slot_lifecycle(slot, audit);
+            }
         }
         Some(report.group_kill)
+    }
+}
+
+/// Stops a persist child that failed before its slot existed, removing any
+/// record and its files (spec 52.10 §3 rule 2).
+fn abort_persist_start(
+    mut child: Box<dyn PersistProcess>,
+    registry: &IdentityRegistry,
+    session_id: &str,
+    output: &Path,
+    exit: &Path,
+) {
+    child.abort();
+    if let Err(error) = registry.remove_persist(session_id) {
+        tracing::warn!(session = %session_id, %error, "could not remove the persist record");
+    }
+    remove_persist_files(Some(output), Some(exit));
+}
+
+/// One persist record's TTL, falling back to the recorded window for records
+/// written before `ttl_ms` existed (spec 52.10 §3 rules 3 and 7).
+fn record_ttl_ms(record: &PersistRecord) -> u64 {
+    if record.ttl_ms == 0 {
+        clamp_session_ttl(record.expires_at_ms.saturating_sub(record.started_at_ms))
+    } else {
+        clamp_session_ttl(record.ttl_ms)
+    }
+}
+
+/// Updates a persist record's deadline and TTL, logging a failed write (spec
+/// 52.10 §3 rule 7).
+fn update_persist_deadline(
+    registry: Option<&IdentityRegistry>,
+    session_id: &str,
+    expires_at_ms: Option<u64>,
+    ttl_ms: Option<u64>,
+) {
+    if expires_at_ms.is_none() && ttl_ms.is_none() {
+        return;
+    }
+    let Some(registry) = registry else {
+        return;
+    };
+    if let Err(error) = registry.update_persist(session_id, |record| {
+        if let Some(expires) = expires_at_ms {
+            record.expires_at_ms = expires;
+        }
+        if let Some(ttl) = ttl_ms {
+            record.ttl_ms = ttl;
+        }
+    }) {
+        tracing::warn!(
+            session = %session_id,
+            %error,
+            "could not write the persist session deadline"
+        );
+    }
+}
+
+/// Records a session end into the slot state and its persist record (spec
+/// 52.1 §3 rule 9, spec 52.10 §3 rule 7).
+fn finish_session_exit(
+    exit_slot: &Arc<SessionSlot>,
+    code: Option<i32>,
+    registry: Option<&IdentityRegistry>,
+) {
+    let mut state = lock(&exit_slot.state);
+    if matches!(state.status, SessionStatus::Running) {
+        state.status = match state.terminating.take() {
+            Some(reason) => SessionStatus::Terminated { reason },
+            None => SessionStatus::Exited {
+                exit_code: code.unwrap_or(-1),
+            },
+        };
+        if matches!(state.status, SessionStatus::Exited { .. })
+            && state.termination_source.is_none()
+        {
+            state.termination_source = Some(TerminationSource::Natural);
+        }
+    }
+    mark_ended(&mut state);
+    let expires_at_ms = state.expires_at_ms;
+    let audit = take_terminated_audit(exit_slot, &mut state);
+    drop(state);
+    exit_slot.bump();
+    exit_slot.notify_notices();
+    if let Some(audit) = audit {
+        record_slot_lifecycle(exit_slot, audit);
+    }
+    if exit_slot.persist {
+        update_persist_deadline(registry, &exit_slot.id, expires_at_ms, None);
+    }
+}
+
+/// How often a recovered session polls its exit file and identity (spec 52.10
+/// §3 rule 5, plan P-7).
+const PERSIST_POLL_MS: u64 = 500;
+
+/// The wall clock in milliseconds since the Unix epoch.
+fn current_wall_ms() -> u64 {
+    u64::try_from(SystemClock.now().as_millis()).unwrap_or(0)
+}
+
+/// The modification time of one file in milliseconds since the Unix epoch.
+fn file_mtime_ms(path: &Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let duration = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(duration.as_millis()).ok()
+}
+
+/// Polls a recovered running session's exit file and process identity until it
+/// ends or the registry lets go of the record (spec 52.10 §3 rule 5).
+fn spawn_recovered_exit_poll(
+    slot: Arc<SessionSlot>,
+    identity: ProcessIdentity,
+    registry: Option<Arc<IdentityRegistry>>,
+) {
+    let slot = Arc::downgrade(&slot);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(PERSIST_POLL_MS)).await;
+            let Some(strong) = slot.upgrade() else {
+                break;
+            };
+            {
+                let state = lock(&strong.state);
+                if !matches!(state.status, SessionStatus::Running) {
+                    break;
+                }
+            }
+            if let Some(path) = strong.exit_path.as_deref()
+                && let Some(code) = read_exit_file(path)
+            {
+                let ended_at_ms = file_mtime_ms(path).unwrap_or_else(current_wall_ms);
+                finish_recovered_exit(&strong, code, ended_at_ms, registry.as_deref());
+                break;
+            }
+            if !identity.matches() {
+                finish_recovered_exit(&strong, -1, current_wall_ms(), registry.as_deref());
+                break;
+            }
+        }
+    });
+}
+
+/// Records the end of a recovered running session discovered by polling (spec
+/// 52.10 §3 rules 2 and 5).
+fn finish_recovered_exit(
+    slot: &Arc<SessionSlot>,
+    code: i32,
+    ended_at_ms: u64,
+    registry: Option<&IdentityRegistry>,
+) {
+    let mut state = lock(&slot.state);
+    if !matches!(state.status, SessionStatus::Running) {
+        return;
+    }
+    state.status = match state.terminating.take() {
+        Some(reason) => SessionStatus::Terminated { reason },
+        None => SessionStatus::Exited { exit_code: code },
+    };
+    if matches!(state.status, SessionStatus::Exited { .. }) && state.termination_source.is_none() {
+        state.termination_source = Some(TerminationSource::Natural);
+    }
+    state.ended_at = Some(Instant::now());
+    state.ended_at_ms = Some(ended_at_ms);
+    let expires_at_ms = ended_at_ms.saturating_add(state.ttl_ms);
+    state.expires_at_ms = Some(expires_at_ms);
+    let remaining = expires_at_ms.saturating_sub(current_wall_ms());
+    state.retain_deadline = Some(Instant::now() + Duration::from_millis(remaining));
+    let audit = take_terminated_audit(slot, &mut state);
+    drop(state);
+    slot.bump();
+    slot.notify_notices();
+    if let Some(audit) = audit {
+        record_slot_lifecycle(slot, audit);
+    }
+    if slot.persist {
+        update_persist_deadline(registry, &slot.id, Some(expires_at_ms), None);
+    }
+}
+
+/// One random 16-character lowercase hexadecimal daemon epoch (spec 52.10 §3
+/// rule 5).
+fn new_epoch() -> String {
+    let mut bytes = [0_u8; 8];
+    if getrandom::fill(&mut bytes).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0_u64, |duration| duration.as_nanos() as u64);
+        let mixed = nanos ^ (u64::from(std::process::id()) << 32);
+        bytes = mixed.to_le_bytes();
+    }
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The size of one file, or `0` when it is absent (spec 52.10 §3 rule 2).
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |metadata| metadata.len())
+}
+
+/// Reads `len` bytes at `start` of one file, best effort (spec 52.10 §3 rule
+/// 2).
+fn read_file_range(path: &Path, start: u64, len: u64) -> Vec<u8> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    let _ = file.take(len).read_to_end(&mut bytes);
+    bytes
+}
+
+/// The head-tail window of one persist output file at `offset` (spec 52.10 §3
+/// rule 2, the same bounds as spec 52.1 rule 3).
+fn read_file_window(path: &Path, offset: u64, capacity: usize) -> (u64, BufferedWindow) {
+    let total = file_len(path);
+    if offset >= total {
+        return (
+            total,
+            BufferedWindow {
+                bytes: Vec::new(),
+                omitted: 0,
+            },
+        );
+    }
+    let capacity = u64::try_from(capacity).unwrap_or(u64::MAX);
+    let head_cap = capacity / 2;
+    let head_len = total.min(head_cap);
+    let tail_len = (total - head_len).min(capacity - head_len);
+    let tail_start = total - tail_len;
+    if offset < head_len {
+        let mut bytes = read_file_range(path, offset, head_len - offset);
+        bytes.extend(read_file_range(path, tail_start, tail_len));
+        (
+            total,
+            BufferedWindow {
+                bytes,
+                omitted: tail_start - head_len,
+            },
+        )
+    } else if offset < tail_start {
+        (
+            total,
+            BufferedWindow {
+                bytes: read_file_range(path, tail_start, tail_len),
+                omitted: tail_start - offset,
+            },
+        )
+    } else {
+        (
+            total,
+            BufferedWindow {
+                bytes: read_file_range(path, offset, total - offset),
+                omitted: 0,
+            },
+        )
+    }
+}
+
+/// Removes the output, exit-code, and temporary exit-code files of one persist
+/// session, logging failures other than absence (spec 52.10 §3 rule 7).
+fn remove_persist_files(output: Option<&Path>, exit: Option<&Path>) {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Some(output) = output {
+        paths.push(output.to_path_buf());
+    }
+    if let Some(exit) = exit {
+        paths.push(exit.to_path_buf());
+        let mut tmp = exit.as_os_str().to_os_string();
+        tmp.push(".tmp");
+        paths.push(PathBuf::from(tmp));
+    }
+    for path in paths {
+        if let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "could not remove a persist session file"
+            );
+        }
     }
 }
 
@@ -1711,6 +2992,11 @@ impl Drop for SessionRegistry {
         let table = self.table.get_mut().unwrap_or_else(PoisonError::into_inner);
         let mut orphans = Vec::new();
         for slot in &table.sessions {
+            // A persist session outlives the daemon on purpose (spec 52.10 §3
+            // rule 4).
+            if slot.persist {
+                continue;
+            }
             let pid = slot.pid;
             let running = slot
                 .state

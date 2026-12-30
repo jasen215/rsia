@@ -24,6 +24,7 @@ use tempfile::TempDir;
 pub fn request(argv: &[&str]) -> ShellRequest {
     ShellRequest {
         yield_ms: None,
+        persist: None,
         pty: None,
         argv: Some(argv.iter().map(|arg| (*arg).to_owned()).collect()),
         command: None,
@@ -39,6 +40,7 @@ pub fn request(argv: &[&str]) -> ShellRequest {
 pub fn command_request(command: &str) -> ShellRequest {
     ShellRequest {
         yield_ms: None,
+        persist: None,
         pty: None,
         argv: None,
         command: Some(command.to_owned()),

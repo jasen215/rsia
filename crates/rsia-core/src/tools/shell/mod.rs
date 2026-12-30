@@ -55,9 +55,9 @@ pub use env::build_env;
 pub use env_scan::{ENV_ASSIGNMENT_RULE_ID, first_assignment, scan_assignments};
 pub use error::ShellError;
 pub use exec::{
-    CommandCapture, CommandExecutor, DenialReason, ExecRequest, ExecutorAudit, SIGTERM_GRACE_MS,
-    SandboxExecutor, SandboxRebinder, SessionDenialFacts, TokioExecutor, UnavailableRebinder,
-    read_bounded,
+    CommandCapture, CommandExecutor, DenialReason, ExecRequest, ExecutorAudit, PersistFiles,
+    PersistProcess, SIGTERM_GRACE_MS, SandboxExecutor, SandboxRebinder, SessionDenialFacts,
+    TokioExecutor, UnavailableRebinder, read_bounded,
 };
 pub use gitignore::gitignored;
 pub use hardline_scan::{scan_text, scan_words};
