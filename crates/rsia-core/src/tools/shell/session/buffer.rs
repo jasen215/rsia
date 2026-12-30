@@ -15,6 +15,10 @@ pub struct BufferedWindow {
     pub bytes: Vec<u8>,
     /// How many bytes inside the requested window were dropped.
     pub omitted: u64,
+    /// Byte index in `bytes` where the dropped middle starts (spec 52.1 §3
+    /// rule 3, D36); `Some` exactly when `omitted > 0`. `0` means the gap sits
+    /// at the start of the window, a length means it sits at the end.
+    pub gap_at: Option<usize>,
 }
 
 /// A bounded buffer that keeps the head and the tail of a byte stream.
@@ -92,6 +96,7 @@ impl HeadTailBuffer {
             return BufferedWindow {
                 bytes: Vec::new(),
                 omitted: 0,
+                gap_at: None,
             };
         }
         let head_len = u64::try_from(self.head.len()).unwrap_or(u64::MAX);
@@ -99,9 +104,11 @@ impl HeadTailBuffer {
         let tail_start = self.total - tail_len;
         if offset < head_len {
             let start = usize::try_from(offset).unwrap_or(0);
-            let mut bytes = self.head.get(start..).map_or_else(Vec::new, <[u8]>::to_vec);
+            let kept_head = self.head.get(start..).unwrap_or(&[]);
+            let mut bytes = kept_head.to_vec();
             bytes.extend(self.tail.iter().copied());
             BufferedWindow {
+                gap_at: (tail_start > head_len).then_some(kept_head.len()),
                 bytes,
                 omitted: tail_start.saturating_sub(head_len),
             }
@@ -109,12 +116,14 @@ impl HeadTailBuffer {
             BufferedWindow {
                 bytes: self.tail.iter().copied().collect(),
                 omitted: tail_start - offset,
+                gap_at: Some(0),
             }
         } else {
             let start = usize::try_from(offset - tail_start).unwrap_or(usize::MAX);
             BufferedWindow {
                 bytes: self.tail.range(start..).copied().collect(),
                 omitted: 0,
+                gap_at: None,
             }
         }
     }

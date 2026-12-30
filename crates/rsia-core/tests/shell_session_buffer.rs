@@ -38,15 +38,23 @@ fn small_buffers_keep_head_and_tail_and_count_the_middle() {
     let start = buffer.read_from(0);
     assert_eq!(start.bytes, b"01236789");
     assert_eq!(start.omitted, 2);
+    assert_eq!(start.gap_at, Some(4));
     let from_two = buffer.read_from(2);
     assert_eq!(from_two.bytes, b"236789");
     assert_eq!(from_two.omitted, 2);
+    assert_eq!(from_two.gap_at, Some(2));
     let from_four = buffer.read_from(4);
     assert_eq!(from_four.bytes, b"6789");
     assert_eq!(from_four.omitted, 2);
+    assert_eq!(
+        from_four.gap_at,
+        Some(0),
+        "a read inside the gap starts with it"
+    );
     let from_eight = buffer.read_from(8);
     assert_eq!(from_eight.bytes, b"89");
     assert_eq!(from_eight.omitted, 0);
+    assert_eq!(from_eight.gap_at, None);
 }
 
 #[test]
@@ -59,6 +67,7 @@ fn repeated_overflows_merge_omission_and_keep_the_newest_tail() {
     let window = buffer.read_from(0);
     assert_eq!(window.bytes, b"0123cdef");
     assert_eq!(window.omitted, 8);
+    assert_eq!(window.gap_at, Some(4));
 }
 
 #[test]
@@ -68,6 +77,7 @@ fn exact_capacity_keeps_everything() {
     let window = buffer.read_from(0);
     assert_eq!(window.bytes, b"abcd");
     assert_eq!(window.omitted, 0);
+    assert_eq!(window.gap_at, None);
 }
 
 #[test]
@@ -86,6 +96,7 @@ fn a_reader_before_the_retained_window_reports_the_gap_without_error() {
     let window = buffer.read_from(0);
     assert_eq!(window.bytes, b"01236789");
     assert_eq!(window.omitted, 2);
+    assert_eq!(window.gap_at, Some(4));
 }
 
 #[test]
