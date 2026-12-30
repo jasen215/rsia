@@ -26,6 +26,7 @@ fn config(
 ) -> (ShellToolConfig, tempfile::TempDir) {
     let fixture = fixture();
     let config = ShellToolConfig {
+        sticky: None,
         session_policy: None,
         sessions: None,
         foreground_budget_ms: None,
@@ -295,6 +296,7 @@ fn a_pre_execution_refusal_carries_no_guidance() {
     let fixture = fixture();
     let executor = Arc::new(RecordingExecutor::new(b"", b""));
     let config = ShellToolConfig {
+        sticky: None,
         session_policy: None,
         sessions: None,
         foreground_budget_ms: None,

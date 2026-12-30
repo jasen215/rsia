@@ -12,8 +12,10 @@ use super::ToolingError;
 pub(super) fn fresh_visible(
     view: &ToolView,
     foreground_budget_ms: Option<u64>,
+    sticky: bool,
 ) -> Result<Vec<ToolSpec>, ToolingError> {
-    let builtins = rsia_core::tools::builtin_tool_specs_with_default_handoff(foreground_budget_ms);
+    let builtins =
+        rsia_core::tools::builtin_tool_specs_with_default_handoff(foreground_budget_ms, sticky);
     select_visible(view, builtins)
 }
 
@@ -42,9 +44,10 @@ pub(super) fn validate_frozen(
     frozen: &[ToolSpec],
     view: &ToolView,
     foreground_budget_ms: Option<u64>,
+    sticky: bool,
 ) -> Result<Vec<ToolSpec>, ToolingError> {
     let builtin_specs =
-        rsia_core::tools::builtin_tool_specs_with_default_handoff(foreground_budget_ms);
+        rsia_core::tools::builtin_tool_specs_with_default_handoff(foreground_budget_ms, sticky);
     let builtin_ids: std::collections::BTreeSet<String> = builtin_specs
         .iter()
         .map(|spec| spec.id.as_str().to_owned())
@@ -100,7 +103,7 @@ mod tests {
             excluded_tool_ids: std::collections::BTreeSet::new(),
             excluded_tool_prefixes: Vec::new(),
         };
-        let mut frozen = fresh_visible(&view, None).expect("fresh selection");
+        let mut frozen = fresh_visible(&view, None, false).expect("fresh selection");
         let mut legacy = ToolSpec::new(
             ToolId::new("mcp.legacy.echo").expect("id"),
             "mcp__legacy__echo",
@@ -112,6 +115,6 @@ mod tests {
         );
         legacy.capabilities = vec![Capability::McpConnect];
         frozen.push(legacy);
-        validate_frozen(&frozen, &view, None).expect("a legacy MCP spec validates");
+        validate_frozen(&frozen, &view, None, false).expect("a legacy MCP spec validates");
     }
 }

@@ -298,7 +298,8 @@ fn map_exec_error(error: &ShellError) -> &'static str {
         ShellError::InvalidParams { .. }
         | ShellError::Blocked { .. }
         | ShellError::ApprovalDenied
-        | ShellError::Cancelled => "internal_error",
+        | ShellError::Cancelled
+        | ShellError::StickyShellUncertain => "internal_error",
     }
 }
 

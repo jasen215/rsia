@@ -8,17 +8,24 @@ use rsia_extension::{
 /// budget (spec 52.4 §2.1 item 5).
 #[must_use]
 pub fn builtin_tool_specs() -> Vec<ToolSpec> {
-    builtin_tool_specs_with_default_handoff(Some(crate::config::DEFAULT_FOREGROUND_BUDGET_MS))
+    builtin_tool_specs_with_default_handoff(
+        Some(crate::config::DEFAULT_FOREGROUND_BUDGET_MS),
+        false,
+    )
 }
 
 /// Every builtin tool, in registration order, with the `shell.exec` description
-/// for `foreground_budget_ms` (spec 52.4 §2.1 item 5); `None` omits the
-/// default-handoff paragraph.
+/// for `foreground_budget_ms` (spec 52.4 §2.1 item 5) and the sticky switch
+/// (spec 52.6 §3 rule 11); `None` omits the default-handoff paragraph.
 #[must_use]
-pub fn builtin_tool_specs_with_default_handoff(foreground_budget_ms: Option<u64>) -> Vec<ToolSpec> {
+pub fn builtin_tool_specs_with_default_handoff(
+    foreground_budget_ms: Option<u64>,
+    sticky: bool,
+) -> Vec<ToolSpec> {
     let mut specs = crate::tools::fs::fs_tool_specs();
     specs.push(crate::tools::shell::shell_exec_spec_with_default_handoff(
         foreground_budget_ms,
+        sticky,
     ));
     specs.push(crate::tools::shell::session::shell_session_spec());
     specs.push(crate::tools::ssh::ssh_exec_spec());

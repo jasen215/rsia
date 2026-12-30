@@ -34,6 +34,7 @@ use super::render;
 use super::session::{
     SessionHandle, SessionManager, SessionSpawn, SessionStatus, TerminationReason,
 };
+use super::sticky::{BindingView, StickyExec, StickyOutcome, StickyShells, sticky_eligible};
 use super::types::{
     CommandPolicy, ExecutionBackend, MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES,
     OutputSpill, Plan, RULESET_V3, RiskLevel, SandboxCapabilities, ShellOrigin, ShellRequest,
@@ -81,6 +82,23 @@ pub struct ShellToolConfig {
     /// still the turn-level policy: an invocation that mounts external roots
     /// replaces `policy` and keeps the pre-mount value here.
     pub session_policy: Option<Arc<CommandPolicy>>,
+    /// The turn's sticky shell state; `None` means sticky reuse is off
+    /// (spec 52.6 §2.1, D1).
+    pub sticky: Option<Arc<StickyShells>>,
+}
+
+impl ShellToolConfig {
+    /// The turn-level policy a new process session or resident sticky shell
+    /// records as its start snapshot (spec 52.14 §3 rule 4).
+    ///
+    /// `session_policy` is `None` while an invocation has not mounted external
+    /// roots: `policy` is then still the turn-level policy.
+    #[must_use]
+    pub fn start_policy(&self) -> Arc<CommandPolicy> {
+        self.session_policy
+            .clone()
+            .unwrap_or_else(|| Arc::new(self.policy.clone()))
+    }
 }
 
 /// The fixed model-facing copy for a sandbox denial (spec 53 §4.5 item 24,
@@ -309,6 +327,13 @@ pub fn execute_shell<'a>(
     Box::pin(async move {
         let policy = config.policy.for_call(Some(&call_id));
         let writable = policy.writable_fingerprint();
+        // Sticky reuse (spec 52.6): only a plain `command` call reuses the
+        // resident shell, and its classification baseline follows the shell's
+        // current cwd (rules 4 and 7).
+        let sticky = config.sticky.as_ref().filter(|_| sticky_eligible(&args));
+        let base_cwd = sticky
+            .and_then(|sticky| sticky.default_cwd(&policy, &args))
+            .unwrap_or_else(|| config.cwd.clone());
         let (isolation, authorization, roots_fingerprint, generation) = posture_fields(&policy);
         if let Some(changed) = changed_policy_paths(config.policy_integrity.as_deref()) {
             config.audit.record(ShellAuditEvent {
@@ -327,7 +352,7 @@ pub fn execute_shell<'a>(
                 level: RiskLevel::Deny,
                 ruleset: RULESET_V3.to_owned(),
                 rule_ids: vec!["shell.policy.changed".to_owned()],
-                fingerprint: fingerprint(&args, &config.cwd, RULESET_V3, &writable),
+                fingerprint: fingerprint(&args, &base_cwd, RULESET_V3, &writable),
                 spill: None,
                 session_write: None,
                 session_lifecycle: None,
@@ -349,11 +374,18 @@ pub fn execute_shell<'a>(
         // enabled it (spec 52.4 §3 rule 1, §4 rule 2; spec 52.10 §3 rule 1).
         // `pty: false` and `persist: false` are the same as unset.
         let explicit = session_window(args.yield_ms, args.pty, args.persist);
-        let window = explicit.or_else(|| {
-            config
-                .foreground_budget_ms
-                .filter(|_| config.sessions.is_some())
-        });
+        // A sticky call takes no default foreground budget window (spec 52.6
+        // §3 rule 8): only `timeout_ms` applies, so `deadline` falls back to
+        // the call budget just as rule 3 states.
+        let window = if sticky.is_some() {
+            None
+        } else {
+            explicit.or_else(|| {
+                config
+                    .foreground_budget_ms
+                    .filter(|_| config.sessions.is_some())
+            })
+        };
         let default_handoff = explicit.is_none() && window.is_some();
         // Session mode only honours an explicit timeout_ms (spec 52.1 §3
         // rule 8): the manager owns the deadline, so the evaluator sees none.
@@ -361,7 +393,7 @@ pub fn execute_shell<'a>(
         // the same reason (spec 52.4 §4 rule 1).
         let deadline = (window.is_none() && ctx.limits.timeout_ms != u64::MAX)
             .then_some(ctx.limits.timeout_ms);
-        let plan = match evaluate(&args, &policy, &config.cwd, deadline) {
+        let plan = match evaluate(&args, &policy, &base_cwd, deadline) {
             Ok(plan) => plan,
             Err(ShellError::Blocked { verdict }) => {
                 config.audit.record(ShellAuditEvent {
@@ -380,7 +412,7 @@ pub fn execute_shell<'a>(
                     level: verdict.level,
                     ruleset: verdict.ruleset.clone(),
                     rule_ids: verdict.rule_ids(),
-                    fingerprint: fingerprint(&args, &config.cwd, RULESET_V3, &writable),
+                    fingerprint: fingerprint(&args, &base_cwd, RULESET_V3, &writable),
                     spill: None,
                     session_write: None,
                     session_lifecycle: None,
@@ -441,7 +473,7 @@ pub fn execute_shell<'a>(
                         level: RiskLevel::Deny,
                         ruleset: RULESET_V3.to_owned(),
                         rule_ids: vec!["shell.protected.freeze".to_owned()],
-                        fingerprint: fingerprint(&args, &config.cwd, RULESET_V3, &writable),
+                        fingerprint: fingerprint(&args, &base_cwd, RULESET_V3, &writable),
                         spill: None,
                         session_write: None,
                         session_lifecycle: None,
@@ -487,12 +519,32 @@ pub fn execute_shell<'a>(
             level: plan.verdict.level,
             ruleset: plan.verdict.ruleset.clone(),
             rule_ids: plan.verdict.rule_ids(),
-            fingerprint: fingerprint(&args, &config.cwd, RULESET_V3, &writable),
+            fingerprint: fingerprint(&args, &base_cwd, RULESET_V3, &writable),
             spill: None,
             session_write: None,
             session_lifecycle: None,
         };
         config.audit.record(executed.clone());
+
+        if let Some(sticky) = sticky {
+            let guide_in_place_edit = super::misuse::detects_in_place_file_edit(&args);
+            return run_sticky(
+                config,
+                call_id,
+                ctx,
+                &policy,
+                sticky,
+                StickyInvocation {
+                    plan,
+                    args,
+                    protected_write,
+                    risk,
+                    executed,
+                    guide_in_place_edit,
+                },
+            )
+            .await;
+        }
 
         if let Some(window_ms) = window {
             let guide_in_place_edit = super::misuse::detects_in_place_file_edit(&args);
@@ -526,9 +578,7 @@ pub fn execute_shell<'a>(
             .await
         {
             Ok(capture) => capture,
-            Err(ShellError::ToolTimeout { .. }) => return Err(ToolError::ToolTimeout),
-            Err(ShellError::Cancelled) => return Err(ToolError::Cancelled),
-            Err(error) => return Ok(error.into_tool_result(call_id)),
+            Err(error) => return exec_failure(call_id, error),
         };
 
         finish_outcome(
@@ -577,9 +627,10 @@ struct FinishedCommand<'a> {
 /// Builds the one-shot result of one finished command (spec 52.4 §3 rule 9,
 /// D27).
 ///
-/// The one-shot path and the default-budget window exit both come here, so a
-/// short command's text, denial copy, path hint, misuse guidance, spill, and
-/// output meta are assembled in one place and cannot drift apart.
+/// The one-shot path, the default-budget window exit, and the sticky shell
+/// exit all come here, so a short command's text, denial copy, path hint,
+/// misuse guidance, spill, and output meta are assembled in one place and
+/// cannot drift apart.
 fn finish_outcome(
     config: &ShellToolConfig,
     call_id: ToolCallId,
@@ -663,6 +714,132 @@ fn finish_outcome(
         .then_some(super::misuse::IN_PLACE_EDIT_GUIDANCE);
     let output = render::render_model_visible(&outcome, guidance);
     Ok(ToolResult::new(call_id, output, is_error).with_output_meta(processed.meta))
+}
+
+/// Everything one sticky execution needs after classification and audit.
+struct StickyInvocation {
+    /// The evaluated plan of this call; its cwd seeds the resident shell.
+    plan: Plan,
+    /// The request being executed.
+    args: ShellRequest,
+    /// The frozen protected-write plan of this call.
+    protected_write: Option<rsia_extension::ProtectedWritePlan>,
+    /// The verdict summary kept in the outcome.
+    risk: RiskSummary,
+    /// The `Executed` audit event this call already recorded.
+    executed: ShellAuditEvent,
+    /// Whether the command is the in-place file edit 52.11 guides about.
+    guide_in_place_edit: bool,
+}
+
+/// Maps one executor failure onto the tool error the gate owns (spec 52 §5).
+fn exec_failure(call_id: ToolCallId, error: ShellError) -> Result<ToolResult, ToolError> {
+    match error {
+        ShellError::ToolTimeout { .. } => Err(ToolError::ToolTimeout),
+        ShellError::Cancelled => Err(ToolError::Cancelled),
+        error => Ok(error.into_tool_result(call_id)),
+    }
+}
+
+/// Runs one call through the turn's sticky shell (spec 52.6 §4).
+///
+/// The result is assembled by the same [`finish_outcome`] the one-shot path
+/// uses, so truncation, spill, denial copy, and output meta cannot drift.
+async fn run_sticky(
+    config: &ShellToolConfig,
+    call_id: ToolCallId,
+    ctx: &CallCtx<'_>,
+    policy: &CommandPolicy,
+    sticky: &Arc<StickyShells>,
+    call: StickyInvocation,
+) -> Result<ToolResult, ToolError> {
+    let StickyInvocation {
+        plan,
+        args,
+        protected_write,
+        risk,
+        executed,
+        guide_in_place_edit,
+    } = call;
+    let command = args.command.as_deref().unwrap_or_default();
+    let view = BindingView::new(policy, args.cwd.is_some());
+    let request = exec_request(config, call_id, plan, protected_write);
+    let outcome = sticky
+        .execute(StickyExec {
+            executor: &config.executor,
+            request,
+            view,
+            command,
+            start_policy: config.start_policy(),
+            cancel: ctx.cancel,
+        })
+        .await;
+    let captured = |status: i32, timed_out: bool, duration_ms: u64| OutcomeInput {
+        status,
+        timed_out,
+        duration_ms,
+        denied: false,
+        denial_reason: None,
+        denied_hosts: Vec::new(),
+        backend: config.execution,
+    };
+    let (capture, stdout, stderr, group_kill) = match outcome {
+        StickyOutcome::Complete {
+            exit_code,
+            stdout,
+            stderr,
+            duration_ms,
+        } => (
+            captured(exit_code, false, duration_ms),
+            stdout,
+            stderr,
+            GroupKill::Unobserved,
+        ),
+        StickyOutcome::Exited {
+            exit_code,
+            stdout,
+            stderr,
+            duration_ms,
+        } => (
+            captured(exit_code, false, duration_ms),
+            stdout,
+            stderr,
+            GroupKill::Unobserved,
+        ),
+        StickyOutcome::Timeout {
+            stdout,
+            stderr,
+            duration_ms,
+            group_kill,
+        } => {
+            // The timeout result keeps the shape the executor reports for a
+            // one-shot call (spec 52.6 §3 rule 3; spec 52.4 §3 rule 9).
+            if config.executor.timeout_is_error() {
+                return Err(ToolError::ToolTimeout);
+            }
+            (captured(124, true, duration_ms), stdout, stderr, group_kill)
+        }
+        StickyOutcome::Uncertain => {
+            return Ok(ShellError::StickyShellUncertain.into_tool_result(call_id));
+        }
+        StickyOutcome::Cancelled => return Err(ToolError::Cancelled),
+        StickyOutcome::Failed(error) => return exec_failure(call_id, error),
+    };
+    finish_outcome(
+        config,
+        call_id,
+        ctx,
+        policy,
+        FinishedCommand {
+            capture,
+            stdout,
+            stderr,
+            group_kill,
+            executed: &executed,
+        },
+        risk,
+        guide_in_place_edit,
+    )
 }
 
 /// The wait window in milliseconds when a call enters session mode
@@ -786,13 +963,7 @@ async fn run_session(
                 pty,
                 persist,
                 settle_ms: window_ms,
-                policy: Some(
-                    config
-                        .session_policy
-                        .as_deref()
-                        .unwrap_or(&config.policy)
-                        .clone(),
-                ),
+                policy: Some(config.start_policy().as_ref().clone()),
             },
             ctx,
         )

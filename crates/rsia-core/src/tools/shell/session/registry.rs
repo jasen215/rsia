@@ -63,21 +63,19 @@ use super::types::{
 /// the caller's own handoff window, so `yield_ms = 0` waits nothing.
 pub const SETTLE_WINDOW_MS: u64 = 200;
 
-/// Read block size of one session reader thread.
+/// Read block size of one session reader thread, shared with the sticky shell
+/// reader (spec 52.6 §3 rule 12).
 ///
 /// One block is one wake of the session's version channel, so a wide block
 /// keeps a fast producer from waking waiters thousands of times per second.
-const READ_BLOCK_BYTES: usize = 64 * 1024;
+pub(crate) const READ_BLOCK_BYTES: usize = 64 * 1024;
 
-/// How long a termination waits for the group to disappear after SIGKILL.
-const KILL_CONFIRM: Duration = Duration::from_secs(5);
-
-/// How long the one-shot view waits for the readers to reach end of file
-/// (spec 52.4 D27).
+/// How long the one-shot view and the sticky shell wait for their readers to
+/// reach end of file (spec 52.4 D27, spec 52.6 §3 rule 12).
 ///
 /// A grandchild that inherited the pipes keeps them open after the command
 /// exits; the projection still returns what was captured so far.
-const READER_DRAIN_MS: u64 = 500;
+pub(crate) const READER_DRAIN_MS: u64 = 500;
 
 /// Which stream a session reader appends to (spec 52.4 D27).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -822,7 +820,7 @@ impl SessionRegistry {
             }
         };
         if let Some(running) = limit_hit {
-            terminate_pid(pid, SIGTERM_GRACE_MS).await;
+            lifecycle::terminate_pid(pid, SIGTERM_GRACE_MS).await;
             if let Some(mut child) = persist_process.take() {
                 let _ = tokio::task::spawn_blocking(move || {
                     let _ = child.wait();
@@ -2295,16 +2293,9 @@ impl SessionRegistry {
                 report.push((record.session_id.clone(), None));
                 continue;
             }
-            let grace = Duration::from_millis(SIGTERM_GRACE_MS);
             let pid = record.pid;
-            let attempt = tokio::task::spawn_blocking(move || {
-                lifecycle::terminate_group(pid, grace, KILL_CONFIRM)
-            })
-            .await;
-            let group_kill = match attempt {
-                Ok(termination) => termination.group_kill,
-                Err(_) => GroupKill::Unobserved,
-            };
+            let termination = lifecycle::terminate_pid(Some(pid), SIGTERM_GRACE_MS).await;
+            let group_kill = termination.group_kill;
             if group_kill == GroupKill::Ok {
                 let audit = SessionLifecycleAudit {
                     session: record.session_id.clone(),
@@ -2656,7 +2647,7 @@ impl SessionRegistry {
                 state.termination_source = Some(source);
             }
         }
-        let report = terminate_pid(Some(pid), SIGTERM_GRACE_MS).await;
+        let report = lifecycle::terminate_pid(Some(pid), SIGTERM_GRACE_MS).await;
         let confirmed = report.group_kill == GroupKill::Ok;
         let mut state = lock(&slot.state);
         if confirmed {
@@ -3013,17 +3004,7 @@ impl Drop for SessionRegistry {
         // `Drop` can run on a tokio worker (a turn that ended without
         // `shutdown_owned`), and one termination waits out a grace period plus a
         // confirm window. The groups are still terminated, off the worker.
-        let _ = std::thread::Builder::new()
-            .name("rsia-session-reap".into())
-            .spawn(move || {
-                for pid in orphans {
-                    let _ = lifecycle::terminate_group(
-                        pid,
-                        Duration::from_millis(SIGTERM_GRACE_MS),
-                        KILL_CONFIRM,
-                    );
-                }
-            });
+        lifecycle::terminate_groups_off_worker("rsia-session-reap", SIGTERM_GRACE_MS, orphans);
     }
 }
 
@@ -3121,21 +3102,6 @@ fn running_slots<'a>(
         .sessions
         .iter()
         .filter(move |slot| slot.owner() == *owner && slot.is_running())
-}
-
-/// Sends TERM, waits `grace_ms`, sends KILL, and reports what happened.
-async fn terminate_pid(pid: Option<u32>, grace_ms: u64) -> lifecycle::TerminationReport {
-    let unobserved = lifecycle::TerminationReport::unobserved();
-    let Some(pid) = pid else {
-        return unobserved;
-    };
-    let grace = Duration::from_millis(grace_ms);
-    match tokio::task::spawn_blocking(move || lifecycle::terminate_group(pid, grace, KILL_CONFIRM))
-        .await
-    {
-        Ok(report) => report,
-        Err(_) => unobserved,
-    }
 }
 
 /// Writes `bytes` to one slot's stdin (spec 52.1 §3 rule 9).

@@ -37,6 +37,12 @@ pub(crate) const SESSION_ESCALATE_REMEDIATION: &str = "To widen the sandbox, clo
 session and resend the command with shell.exec and escalate; the retry asks the user for \
 approval.";
 
+/// The next step after a sticky shell boundary could not be read
+/// (spec 52.6 §3 rule 2): the shell was terminated, and the next call starts
+/// from a clean one.
+pub(crate) const STICKY_SHELL_UNCERTAIN_REMEDIATION: &str =
+    "Retry once; the next call starts from a clean sticky shell.";
+
 /// The next step the model can take after this failure code.
 ///
 /// Static by construction: the text never interpolates the failure message,
@@ -80,6 +86,7 @@ pub(crate) fn remediation_for(code: ErrorCode) -> Option<&'static str> {
             Some("Retry once; if it fails again, report the error to the user.")
         }
         ErrorCode::SessionPostureNarrowed => Some(SESSION_ESCALATE_REMEDIATION),
+        ErrorCode::StickyShellUncertain => Some(STICKY_SHELL_UNCERTAIN_REMEDIATION),
         _ => None,
     }
 }
@@ -117,6 +124,7 @@ mod tests {
         ErrorCode::CronInvalidRule,
         ErrorCode::CronTimeout,
         ErrorCode::SessionPostureNarrowed,
+        ErrorCode::StickyShellUncertain,
     ];
 
     #[test]

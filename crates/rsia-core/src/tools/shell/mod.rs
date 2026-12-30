@@ -33,6 +33,7 @@ pub mod session;
 pub mod shell_path;
 pub mod spill;
 pub mod ssh_deny;
+pub mod sticky;
 pub mod tool;
 pub mod types;
 pub mod unwrap;
@@ -93,8 +94,9 @@ pub use session::{
     BufferedWindow, HeadTailBuffer, OutputSlice, ProcessSessionId, SessionHandle, SessionOutcome,
     SessionStatus, SessionSummary, TerminationReason, WaitStop, new_session_id,
 };
-pub use shell_path::{default_shell, is_supported_shell, shell_args};
+pub use shell_path::{default_shell, is_supported_shell, resident_shell_args, shell_args};
 pub use spill::{SPILL_STATUS_PREFIX, SPILL_STATUS_SUFFIX, status_line};
+pub use sticky::StickyShells;
 pub use tool::{
     ESCALATE_GUIDANCE, RiskSummary, SANDBOX_DENIAL_NOTICE, ShellOutcome, ShellToolConfig,
     execute_shell, session_window,

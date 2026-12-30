@@ -263,7 +263,7 @@ fn the_three_new_error_codes_are_in_the_catalog() {
     assert_eq!(ErrorCode::KillUnconfirmed.number(), 1055);
     assert_eq!(ErrorCode::KillUnconfirmed.class(), ErrorClass::Conflict);
     assert!(ErrorCode::KillUnconfirmed.retryable());
-    assert_eq!(ErrorCode::ALL.len(), 64);
+    assert_eq!(ErrorCode::ALL.len(), 65);
 }
 
 #[tokio::test]

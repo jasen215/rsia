@@ -62,3 +62,4 @@
 {"code":1056,"message":"process session boundary is wider than the current policy allows","data":{"class":"sandbox","code":"session_posture_narrowed","message":"process session boundary is wider than the current policy allows","retryable":false}}
 {"code":1057,"message":"process session has no stdin","data":{"class":"validation","code":"write_unavailable","message":"process session has no stdin","retryable":false}}
 {"code":1058,"message":"process session is from a previous daemon run","data":{"class":"not_found","code":"stale_session","message":"process session is from a previous daemon run","retryable":false}}
+{"code":1059,"message":"sticky shell state is uncertain after an incomplete command","data":{"class":"conflict","code":"sticky_shell_uncertain","message":"sticky shell state is uncertain after an incomplete command","retryable":true}}

@@ -402,7 +402,7 @@ fn the_description_states_the_default_handoff_window_and_the_wait_recipe() {
 
 #[test]
 fn the_description_without_the_budget_omits_the_handoff_paragraph() {
-    let description = shell_exec_spec_with_default_handoff(None).description;
+    let description = shell_exec_spec_with_default_handoff(None, false).description;
     for anchor in [
         "default window",
         "foreground",
@@ -419,8 +419,57 @@ fn the_description_without_the_budget_omits_the_handoff_paragraph() {
 
 #[test]
 fn a_custom_budget_shows_its_own_window_in_the_description() {
-    let description = shell_exec_spec_with_default_handoff(Some(4_000)).description;
+    let description = shell_exec_spec_with_default_handoff(Some(4_000), false).description;
     assert!(description.contains("4000 ms"), "{description}");
     assert!(!description.contains("15000 ms"), "{description}");
     assert!(description.contains("pty: true keeps its own 10000 ms window"));
+}
+
+#[test]
+fn the_description_states_sticky_persistence_only_when_it_is_on() {
+    let sticky = shell_exec_spec_with_default_handoff(None, true);
+    assert!(
+        sticky.description.contains(
+            "Within one turn, cd, export, and an activated environment persist across \
+             calls that do not pass yield_ms, pty, or persist; pass one of those for a \
+             clean one-shot shell."
+        ),
+        "{}",
+        sticky.description
+    );
+    assert!(
+        !sticky
+            .description
+            .contains("cd and export do not persist across calls"),
+        "{}",
+        sticky.description
+    );
+    let sticky_cwd = sticky.schema["properties"]["cwd"]["description"]
+        .as_str()
+        .expect("the cwd field description");
+    assert!(
+        sticky_cwd.contains("Pass yield_ms, pty, or persist for a clean one-shot shell")
+            && sticky_cwd.contains("argv calls always run one-shot"),
+        "{sticky_cwd}"
+    );
+
+    let one_shot = shell_exec_spec_with_default_handoff(None, false);
+    assert!(
+        one_shot
+            .description
+            .contains("cd and export do not persist across calls"),
+        "{}",
+        one_shot.description
+    );
+    assert!(
+        !one_shot.description.contains("Within one turn"),
+        "sticky off keeps the one-shot text: {}",
+        one_shot.description
+    );
+    assert_eq!(
+        one_shot.schema["properties"]["cwd"]["description"]
+            .as_str()
+            .expect("the cwd field description"),
+        "Working directory; defaults to the session cwd. cd and export do not persist across calls."
+    );
 }

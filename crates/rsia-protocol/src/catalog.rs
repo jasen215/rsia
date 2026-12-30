@@ -191,6 +191,13 @@ error_codes! {
         NotFound,
         "process session is from a previous daemon run"
     ),
+    (
+        StickyShellUncertain,
+        "sticky_shell_uncertain",
+        1059,
+        Conflict,
+        "sticky shell state is uncertain after an incomplete command"
+    ),
 }
 
 impl ErrorCode {
@@ -251,12 +258,12 @@ mod tests {
         numbers.sort_unstable();
         numbers.dedup();
         assert_eq!(numbers.len(), total, "integer codes must be unique");
-        assert_eq!(total, 64);
+        assert_eq!(total, 65);
         for code in ErrorCode::ALL {
             let number = code.number();
             let protocol = matches!(number, -32700 | -32600 | -32601 | -32602 | -32001 | -32002);
             assert!(
-                protocol || (1001..=1058).contains(&number),
+                protocol || (1001..=1059).contains(&number),
                 "{code} has {number}"
             );
         }

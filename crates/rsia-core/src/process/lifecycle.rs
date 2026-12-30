@@ -365,6 +365,43 @@ pub fn open_max() -> i32 {
     configured
 }
 
+/// Signals one process group with the shared TERM, grace, KILL sequence, off
+/// the async worker (spec 52.1 §3 rule 9, spec 52.6 §3 rule 10).
+///
+/// `None` is an executor that reported no pid: nothing was signalled, and the
+/// report says so.
+pub async fn terminate_pid(pid: Option<u32>, grace_ms: u64) -> TerminationReport {
+    let unobserved = TerminationReport::unobserved();
+    let Some(pid) = pid else {
+        return unobserved;
+    };
+    let grace = Duration::from_millis(grace_ms);
+    match tokio::task::spawn_blocking(move || terminate_group(pid, grace, KILL_CONFIRM)).await {
+        Ok(report) => report,
+        Err(_) => unobserved,
+    }
+}
+
+/// Terminates process groups on a detached thread, for the `Drop` paths of the
+/// session manager and the sticky shell (spec 52.1 §3 rule 9, spec 52.6 §3
+/// rule 10).
+///
+/// `Drop` can run on a tokio worker and one termination waits out a grace
+/// period plus a confirm window, so the groups are killed off the worker.
+pub fn terminate_groups_off_worker(thread_name: &str, grace_ms: u64, pids: Vec<u32>) {
+    if pids.is_empty() {
+        return;
+    }
+    let grace = Duration::from_millis(grace_ms);
+    let _ = std::thread::Builder::new()
+        .name(thread_name.to_owned())
+        .spawn(move || {
+            for pid in pids {
+                let _ = terminate_group(pid, grace, KILL_CONFIRM);
+            }
+        });
+}
+
 /// Install the parent-death signal in the child, on Linux only.
 ///
 /// A restricted environment (a user namespace or a seccomp policy) can refuse
