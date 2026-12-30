@@ -792,6 +792,7 @@ pub async fn build_turn_tooling(
         ssh.hook,
         git.hook,
         git_fetch.hook,
+        Arc::clone(deps.permissions),
     ));
     let preconditions = Arc::new(DaemonPreExecution {
         shell: shell.precondition,
@@ -819,6 +820,7 @@ pub async fn build_turn_tooling(
         Arc::clone(&turn_set),
         deps.cron_origin,
         deps.cron,
+        Arc::clone(deps.permissions),
     ));
     let observer = Arc::new(DaemonPolicyObserver {
         log: Arc::clone(deps.log),

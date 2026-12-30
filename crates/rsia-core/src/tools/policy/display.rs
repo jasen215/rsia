@@ -9,9 +9,10 @@ use rsia_extension::ToolSpec;
 use rsia_extension::tool::output::{RedactionMode, SourceKind};
 use rsia_protocol::{ApprovalAction, ApprovalDisplayView};
 
-use crate::permissions::ClassifiedPath;
+use crate::permissions::{ClassifiedPath, PathAccess, PermissionMatcher};
 use crate::tools::fs::{FS_EDIT_ID, FS_LIST_ID, FS_READ_ID, FS_WRITE_ID};
 use crate::tools::output::{default_policy, redact};
+use crate::tools::permission_request::PERMISSION_REQUEST_ID;
 use crate::tools::shell::SHELL_EXEC_ID;
 
 use super::{Access, ApprovalContext, ApprovalNeed};
@@ -30,17 +31,65 @@ pub fn build_display(
     verdict: &ApprovalContext,
     paths: &[ClassifiedPath],
 ) -> Option<ApprovalDisplayView> {
-    let (action, raw) = match spec.id.as_str() {
-        FS_READ_ID | FS_LIST_ID => (ApprovalAction::ReadFile, path_with(paths, Access::Read)?),
-        FS_WRITE_ID | FS_EDIT_ID => (ApprovalAction::WriteFile, path_with(paths, Access::Write)?),
-        SHELL_EXEC_ID => escalation_display(verdict, paths).unwrap_or((
-            ApprovalAction::RunCommand,
-            verdict.command_display.as_deref()?,
-        )),
-        _ => (ApprovalAction::CallTool, spec.id.as_str()),
+    let (action, raw): (ApprovalAction, String) = match spec.id.as_str() {
+        FS_READ_ID | FS_LIST_ID => (
+            ApprovalAction::ReadFile,
+            path_with(paths, Access::Read)?.to_owned(),
+        ),
+        FS_WRITE_ID | FS_EDIT_ID => (
+            ApprovalAction::WriteFile,
+            path_with(paths, Access::Write)?.to_owned(),
+        ),
+        SHELL_EXEC_ID => {
+            let (action, target) = escalation_display(verdict, paths).unwrap_or((
+                ApprovalAction::RunCommand,
+                verdict.command_display.as_deref()?,
+            ));
+            (action, target.to_owned())
+        }
+        PERMISSION_REQUEST_ID => permission_request_display(verdict)?,
+        _ => (ApprovalAction::CallTool, spec.id.as_str().to_owned()),
     };
-    let target = sanitize(raw)?;
+    let target = sanitize(&raw)?;
     Some(ApprovalDisplayView { action, target })
+}
+
+/// The card for a `permission.request` (spec 305 §3.2.8).
+///
+/// The action is a write when any entry asks for write, otherwise a read. The
+/// single entry shows its stored root; several entries show a count and the
+/// first root, never the whole list (that lives in `suggestions` and
+/// `summary`).
+fn permission_request_display(verdict: &ApprovalContext) -> Option<(ApprovalAction, String)> {
+    let suggestions = &verdict.meta.suggestions;
+    let first = suggestions.first()?;
+    let write = suggestions.iter().any(|suggestion| {
+        matches!(
+            &suggestion.matcher,
+            PermissionMatcher::Path {
+                access: PathAccess::Write,
+                ..
+            }
+        )
+    });
+    let PermissionMatcher::Path {
+        path: first_path, ..
+    } = &first.matcher
+    else {
+        return None;
+    };
+    let action = if write {
+        ApprovalAction::WriteFile
+    } else {
+        ApprovalAction::ReadFile
+    };
+    let first = first_path.display();
+    let target = if suggestions.len() == 1 {
+        first.to_string()
+    } else {
+        format!("{} paths (first: {first})", suggestions.len())
+    };
+    Some((action, target))
 }
 
 /// The card for a model-declared escalation root (spec 45.7 §3.1).

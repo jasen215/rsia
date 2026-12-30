@@ -163,42 +163,37 @@ pub fn evaluate(
     }
 
     // 5. A session grant is a user action for this session only; a long-lived
-    // user-scope Ask still wins (spec 142 §3.5).
-    if let Some(grant) = facts
-        .session_grants
-        .iter()
-        .filter(|grant| grant.key.matcher.matches(&subject))
-        .max_by_key(|grant| grant.key.matcher.specificity())
-        && !user_ask_matches(snapshot, &subject)
-    {
-        return PermissionDecision::AllowSession(grant.rule_id);
+    //    user-scope Ask still wins (spec 142 §3.5). Under
+    //    `require_all_targets` every target must be covered (spec 305 §3.2.1).
+    if let Some(rule_id) = session_grant_decision(facts, &targets, snapshot, &subject, defaults) {
+        return PermissionDecision::AllowSession(rule_id);
     }
 
     // A user-scope `Ask` owns the call, so a session grant could never apply;
     // the approval surface must not offer `s` (spec 142 §3.5, AC-8b).
-    let session_grantable = !user_ask_matches(snapshot, &subject);
+    let session_grantable = if facts.require_all_targets {
+        !targets
+            .iter()
+            .any(|target| user_ask_matches(snapshot, &single_target_subject(facts, target)))
+    } else {
+        !user_ask_matches(snapshot, &subject)
+    };
 
     // 6. The most specific matching allow or ask rule.
+    if facts.require_all_targets {
+        return evaluate_all_targets(
+            facts,
+            &targets,
+            &rules,
+            defaults,
+            matched,
+            session_grantable,
+        );
+    }
     if let Some(rule) = matched {
         return match rule.effect {
             PermissionEffect::Allow => PermissionDecision::AllowRule(rule.id),
-            PermissionEffect::Ask => {
-                // The approver still gets the same path suggestion an external
-                // ask would: `o` mounts the target for this call and `a` adds
-                // the narrower rule that would have allowed it (spec 45.2
-                // §3.5, §3.6).
-                let suggestions = ask_rule_suggestions(rule, facts);
-                let rememberable = facts.hook.meta.rememberable || !suggestions.is_empty();
-                let rule_resolvable = facts.hook.meta.rule_resolvable || !suggestions.is_empty();
-                PermissionDecision::Ask(ApprovalAsk {
-                    reason: hook_reason(facts, "permission_rule", "a permission rule asks first"),
-                    rememberable,
-                    rule_resolvable,
-                    session_grantable,
-                    suggestions,
-                    rule_id: Some(rule.id),
-                })
-            }
+            PermissionEffect::Ask => ask_from_rule(rule, facts, session_grantable),
             // A deny was returned in step 1.
             PermissionEffect::Deny => PermissionDecision::FallThrough,
         };
@@ -206,6 +201,156 @@ pub fn evaluate(
 
     // 7. Workspace and external boundaries.
     boundary(facts, &rules, defaults, session_grantable)
+}
+
+/// The subject restricted to one target, for per-target matching (spec 305 §3.2.1).
+fn single_target_subject<'a>(
+    facts: &'a PermissionFacts<'_>,
+    target: &'a CanonicalTarget,
+) -> MatchSubject<'a> {
+    MatchSubject {
+        tool_id: facts.tool_id,
+        argv: facts.command,
+        targets: std::slice::from_ref(target),
+    }
+}
+
+/// The rule id of the session grant that decides the call, if one does.
+///
+/// Without `require_all_targets` a grant matching any target decides, as
+/// before. Under it every target must match some grant and no target may
+/// match a user-scope `Ask`; the most specific covering grant is named.
+fn session_grant_decision(
+    facts: &PermissionFacts<'_>,
+    targets: &[CanonicalTarget],
+    snapshot: &PermissionSnapshot,
+    subject: &MatchSubject<'_>,
+    defaults: PermissionDefaults,
+) -> Option<PermissionRuleId> {
+    if !facts.require_all_targets {
+        let grant = facts
+            .session_grants
+            .iter()
+            .filter(|grant| grant.key.matcher.matches(subject))
+            .max_by_key(|grant| grant.key.matcher.specificity())?;
+        return (!user_ask_matches(snapshot, subject)).then_some(grant.rule_id);
+    }
+    let mut best: Option<&crate::permissions::SessionGrant> = None;
+    for (target, path) in targets.iter().zip(facts.paths) {
+        let single = single_target_subject(facts, target);
+        if user_ask_matches(snapshot, &single) {
+            return None;
+        }
+        let grant = facts
+            .session_grants
+            .iter()
+            .filter(|grant| grant.key.matcher.matches(&single))
+            .max_by_key(|grant| grant.key.matcher.specificity());
+        match grant {
+            Some(grant) => {
+                if best.is_none_or(|current| {
+                    grant.key.matcher.specificity() > current.key.matcher.specificity()
+                }) {
+                    best = Some(grant);
+                }
+            }
+            // A workspace target or a full-disk read needs no session grant
+            // (spec 305 AC-2), so it does not block the session decision.
+            None if target_needs_no_grant(facts, path, defaults) => {}
+            None => return None,
+        }
+    }
+    best.map(|grant| grant.rule_id)
+}
+
+/// Whether a target is already authorized without any session grant.
+///
+/// A workspace read, a workspace write under the `auto` default, and an
+/// external read under the full-disk view need no grant; anything else must
+/// be covered by a session grant under `require_all_targets` (spec 305
+/// §3.2.1, AC-2).
+fn target_needs_no_grant(
+    facts: &PermissionFacts<'_>,
+    target: &ClassifiedPath,
+    defaults: PermissionDefaults,
+) -> bool {
+    let access = access_of(target);
+    match &target.class {
+        super::types::PathClass::Workspace {
+            mode: RootMode::Rw, ..
+        } => access == PathAccess::Read || defaults.workspace_write == WorkspaceWriteDefault::Auto,
+        super::types::PathClass::Workspace {
+            mode: RootMode::Ro, ..
+        } => access == PathAccess::Read,
+        super::types::PathClass::External => facts.full_disk_read && access == PathAccess::Read,
+    }
+}
+
+/// Step 6 under `require_all_targets`: every target must be allowed by a rule
+/// (spec 305 §3.2.1).
+///
+/// A target whose best matching rule is `Ask` keeps the call asking. When every
+/// target is covered by `Allow` rules the whole-subject best match names the
+/// decision; otherwise the boundary decides for the remaining targets.
+fn evaluate_all_targets(
+    facts: &PermissionFacts<'_>,
+    targets: &[CanonicalTarget],
+    rules: &[&PermissionRule],
+    defaults: PermissionDefaults,
+    matched: Option<&PermissionRule>,
+    session_grantable: bool,
+) -> PermissionDecision {
+    let mut ask: Option<&PermissionRule> = None;
+    let mut first_allow: Option<PermissionRuleId> = None;
+    let mut all_allow = !targets.is_empty();
+    for target in targets {
+        let single = single_target_subject(facts, target);
+        match best_match_iter(rules.iter().copied(), &single) {
+            Some(rule) if rule.effect == PermissionEffect::Ask => {
+                ask = Some(rule);
+                break;
+            }
+            Some(rule) if rule.effect == PermissionEffect::Allow => {
+                first_allow.get_or_insert(rule.id);
+            }
+            _ => all_allow = false,
+        }
+    }
+    if let Some(rule) = ask {
+        return ask_from_rule(rule, facts, session_grantable);
+    }
+    if all_allow
+        && let Some(rule_id) = matched
+            .filter(|rule| rule.effect == PermissionEffect::Allow)
+            .map(|rule| rule.id)
+            .or(first_allow)
+    {
+        return PermissionDecision::AllowRule(rule_id);
+    }
+    boundary(facts, rules, defaults, session_grantable)
+}
+
+/// The `Ask` decision a matching `Ask` rule produces.
+fn ask_from_rule(
+    rule: &PermissionRule,
+    facts: &PermissionFacts<'_>,
+    session_grantable: bool,
+) -> PermissionDecision {
+    // The approver still gets the same path suggestion an external
+    // ask would: `o` mounts the target for this call and `a` adds
+    // the narrower rule that would have allowed it (spec 45.2
+    // §3.5, §3.6).
+    let suggestions = ask_rule_suggestions(rule, facts);
+    let rememberable = facts.hook.meta.rememberable || !suggestions.is_empty();
+    let rule_resolvable = facts.hook.meta.rule_resolvable || !suggestions.is_empty();
+    PermissionDecision::Ask(ApprovalAsk {
+        reason: hook_reason(facts, "permission_rule", "a permission rule asks first"),
+        rememberable,
+        rule_resolvable,
+        session_grantable,
+        suggestions,
+        rule_id: Some(rule.id),
+    })
 }
 
 /// Whether a user-scope `Ask` rule matches the subject.
@@ -260,6 +405,21 @@ fn hook_reason(
     }
 }
 
+/// The reason a boundary ask carries.
+///
+/// A batched request keeps the hook's own reason, whose summary lists every
+/// entry (spec 305 §3.2.8); other tools keep the generic boundary reason.
+fn boundary_reason(facts: &PermissionFacts<'_>, code: &str, summary: &str) -> ApprovalReason {
+    if facts.require_all_targets {
+        hook_reason(facts, code, summary)
+    } else {
+        ApprovalReason {
+            code: code.to_owned(),
+            summary: summary.to_owned(),
+        }
+    }
+}
+
 /// The workspace and external boundary (spec 45.2 §3.3 step 6, §3.4).
 fn boundary(
     facts: &PermissionFacts<'_>,
@@ -292,11 +452,15 @@ fn boundary(
                         .filter_map(|target| suggest_path(&target.check, &target.canonical))
                         .collect();
                     let rememberable = !suggestions.is_empty();
+                    // A batched request keeps the hook's own reason (spec 305
+                    // §3.2.8); other tools keep the generic boundary reason.
+                    let reason = boundary_reason(
+                        facts,
+                        "workspace_write",
+                        "workspace writes are configured to ask",
+                    );
                     ask = Some(ApprovalAsk {
-                        reason: ApprovalReason {
-                            code: "workspace_write".to_owned(),
-                            summary: "workspace writes are configured to ask".to_owned(),
-                        },
+                        reason,
                         rememberable,
                         rule_resolvable: rememberable,
                         session_grantable,
@@ -365,10 +529,7 @@ fn external_ask(
         PathAccess::Write => ("external_write", "write access outside the workspace"),
     };
     ApprovalAsk {
-        reason: ApprovalReason {
-            code: code.to_owned(),
-            summary: summary.to_owned(),
-        },
+        reason: boundary_reason(facts, code, summary),
         rememberable: facts.hook.meta.rememberable,
         rule_resolvable: facts.hook.meta.rule_resolvable,
         session_grantable,

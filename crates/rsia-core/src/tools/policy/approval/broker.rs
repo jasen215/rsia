@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 
 use rsia_extension::{CancelFuture, SeamFuture, ToolId};
 use rsia_protocol::{
-    ApprovalDecidedBy, ApprovalDecidedPayload, ApprovalDecision, ApprovalDisplayView, ApprovalId,
-    ApprovalKind, ApprovalRequestedPayload, ApprovalSuggestionView, PathAccess as WirePathAccess,
-    PermissionMatcherView, PermissionScope as WirePermissionScope, SessionId, TaskId, Timestamp,
-    TurnId, UlidId,
+    ApprovalDecidedBy, ApprovalDecidedPayload, ApprovalDecision, ApprovalDisplayView,
+    ApprovalGrantScope, ApprovalId, ApprovalKind, ApprovalRequestedPayload, ApprovalSuggestionView,
+    PathAccess as WirePathAccess, PermissionMatcherView, PermissionScope as WirePermissionScope,
+    SessionId, TaskId, Timestamp, TurnId, UlidId,
 };
 
 use crate::permissions::{PathAccess, PermissionMatcher, PermissionScope};
@@ -167,6 +167,7 @@ impl ApprovalBroker {
                 remember,
                 session: false,
                 one_shot: Vec::new(),
+                scope: ApprovalGrantScope::Once,
             },
         )
     }

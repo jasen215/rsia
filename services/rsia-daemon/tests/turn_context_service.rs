@@ -958,6 +958,7 @@ async fn a_started_turn_freezes_the_sixteen_parent_builtins_in_sorted_order() {
             "git.fetch",
             "git.push",
             "memory.write",
+            "permission.request",
             "shell.exec",
             "shell.session",
             "skill.manage",

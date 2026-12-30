@@ -638,6 +638,7 @@ fn an_ask_path_rule_carries_the_path_suggestion_and_names_itself() {
                 path: outside.clone(),
                 mode: RootMode::Ro,
             }],
+            scope: rsia_protocol::ApprovalGrantScope::Once,
         },
     );
     assert!(matches!(
@@ -867,6 +868,7 @@ fn an_approval_grant_reaches_dispatch_with_the_one_shot_root() {
             remember: false,
             session: false,
             one_shot: vec![one_shot.clone()],
+            scope: rsia_protocol::ApprovalGrantScope::Once,
         },
     );
     let abort = AbortCell::new();

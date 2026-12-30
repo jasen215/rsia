@@ -411,9 +411,15 @@ fn draw_modal(
     buffer: &mut Buffer,
 ) {
     // The rule is a frame row, so it does not count against the content rows.
-    let mut lines = vec![view::modal_rule(usize::from(width))];
-    lines.extend(interaction_modal(interaction, focus, usize::from(width)));
     let floor = top_bar.y.saturating_add(top_bar.height);
+    let available = status_top.saturating_sub(floor).saturating_sub(1).into();
+    let mut lines = vec![view::modal_rule(usize::from(width))];
+    lines.extend(view::modal_lines(
+        interaction,
+        focus,
+        usize::from(width),
+        available,
+    ));
     let height = u16::try_from(lines.len())
         .unwrap_or(u16::MAX)
         .min(status_top.saturating_sub(floor));

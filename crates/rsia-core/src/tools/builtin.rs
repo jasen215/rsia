@@ -37,6 +37,7 @@ pub fn builtin_tool_specs_with_default_handoff(
     specs.extend(crate::tools::task::task_tool_specs());
     specs.push(crate::tools::git::git_fetch_spec());
     specs.push(crate::tools::git::git_push_spec());
+    specs.push(crate::tools::permission_request::permission_request_spec());
     specs
 }
 
@@ -76,7 +77,7 @@ mod tests {
     use super::builtin_tool_specs;
 
     #[test]
-    fn the_static_tool_catalog_is_exactly_twenty_two_builtins() {
+    fn the_static_tool_catalog_is_exactly_twenty_three_builtins() {
         let specs = builtin_tool_specs();
         let ids: Vec<&str> = specs.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
@@ -103,7 +104,8 @@ mod tests {
                 "task.delegate",
                 "task.complete",
                 "git.fetch",
-                "git.push"
+                "git.push",
+                "permission.request"
             ]
         );
     }

@@ -463,6 +463,20 @@ fn a_tool_allow_rule_may_not_name_a_builtin_shell_or_fs_tool() {
 }
 
 #[test]
+fn a_tool_allow_rule_may_not_name_permission_request() {
+    let error = validate_tool("permission.request")
+        .expect_err("permission.request must be approved on every call");
+    assert!(
+        matches!(&error, RuleValidationError::Forbidden { field, .. } if field == "tool_id"),
+        "{error:?}"
+    );
+    assert!(
+        suggest_tool(&ToolId::new("permission.request").expect("a non-empty tool id")).is_none(),
+        "no blanket allow suggestion may be offered for permission.request"
+    );
+}
+
+#[test]
 fn command_prefixes_reject_wrappers_metacharacters_and_more_than_eight_tokens() {
     assert!(validate_command(&["sudo", "ls"]).is_err());
     assert!(validate_command(&["env", "FOO=1", "ls"]).is_err());

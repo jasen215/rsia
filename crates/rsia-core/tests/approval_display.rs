@@ -235,3 +235,92 @@ fn display_command_carries_the_whole_exec_vehicle_payload() {
     assert!(view.target.contains("rtk run"));
     assert!(view.target.contains("rm -rf /Users/alice"));
 }
+
+// --- spec 305: permission.request display ---
+
+fn request_hook(suggestions: Vec<rsia_core::tools::policy::ApprovalSuggestion>) -> ApprovalContext {
+    ApprovalContext {
+        need: ApprovalNeed::Required {
+            reason: rsia_core::tools::policy::ApprovalReason {
+                code: "permission_request".to_owned(),
+                summary: "2 path(s): x".to_owned(),
+            },
+            rememberable: false,
+        },
+        meta: ApprovalRequestMeta {
+            rememberable: false,
+            rule_resolvable: true,
+            suggestions,
+            session_rememberable: false,
+        },
+        command: None,
+        command_display: None,
+    }
+}
+
+fn request_suggestion(
+    path: &str,
+    access: rsia_core::permissions::PathAccess,
+) -> rsia_core::tools::policy::ApprovalSuggestion {
+    let matcher = rsia_core::permissions::PermissionMatcher::Path {
+        path: PathBuf::from(path),
+        access,
+    };
+    rsia_core::tools::policy::ApprovalSuggestion {
+        scope: rsia_core::permissions::PermissionScope::Project,
+        summary: rsia_core::permissions::render_matcher(&matcher),
+        matcher,
+    }
+}
+
+#[test]
+fn d_01_a_single_permission_request_shows_its_stored_root() {
+    let request = rsia_core::tools::permission_request_spec();
+    let verdict = request_hook(vec![request_suggestion(
+        "/ext/repo-a",
+        rsia_core::permissions::PathAccess::Read,
+    )]);
+    let display = build_display(&request, &verdict, &[]).expect("a display");
+    assert_eq!(display.action, ApprovalAction::ReadFile);
+    assert_eq!(display.target, "/ext/repo-a");
+}
+
+#[test]
+fn d_02_several_entries_show_a_count_and_the_first_root_and_a_write_action() {
+    let request = rsia_core::tools::permission_request_spec();
+    let verdict = request_hook(vec![
+        request_suggestion("/ext/repo-a", rsia_core::permissions::PathAccess::Read),
+        request_suggestion("/ext/repo-b", rsia_core::permissions::PathAccess::Write),
+    ]);
+    let display = build_display(&request, &verdict, &[]).expect("a display");
+    assert_eq!(display.action, ApprovalAction::WriteFile);
+    assert_eq!(display.target, "2 paths (first: /ext/repo-a)");
+    assert!(!display.target.contains("always allow"));
+
+    let all_read = request_hook(vec![
+        request_suggestion("/ext/repo-a", rsia_core::permissions::PathAccess::Read),
+        request_suggestion("/ext/repo-b", rsia_core::permissions::PathAccess::Read),
+    ]);
+    let display = build_display(&request, &all_read, &[]).expect("a display");
+    assert_eq!(display.action, ApprovalAction::ReadFile);
+}
+
+#[test]
+fn d_03_a_permission_request_target_is_capped_at_512_bytes_by_the_existing_sanitize() {
+    let request = rsia_core::tools::permission_request_spec();
+    let root = format!("/{}", "x".repeat(600));
+    let verdict = request_hook(vec![request_suggestion(
+        &root,
+        rsia_core::permissions::PathAccess::Read,
+    )]);
+    let display = build_display(&request, &verdict, &[]).expect("a display");
+    assert!(display.target.len() <= 512);
+    assert!(display.target.ends_with('…'));
+}
+
+#[test]
+fn d_04_a_permission_request_without_suggestions_has_no_display() {
+    let request = rsia_core::tools::permission_request_spec();
+    let verdict = request_hook(Vec::new());
+    assert!(build_display(&request, &verdict, &[]).is_none());
+}

@@ -1,12 +1,14 @@
 //! The approval modal (spec 60.0 §8.3, keys frozen by 60.2 §3.6, selection by
 //! 60.16 §3.4).
 //!
-//! It returns two to seven content rows: the title, up to three detail rows,
-//! an optional display row, and two to four fixed choices. The `[s]` row is
-//! present only when the daemon offers a session rule; the `[a]` row carries
-//! the server's rule summary and is absent when the daemon did not offer a
-//! persistent project rule. The renderer draws [`modal_rule`] as one extra row
-//! above them, and while the modal is visible the editor is not drawn.
+//! It returns up to fifteen content rows: the title, detail rows, an optional
+//! display row, one row per suggestion when a card carries several, and two to
+//! four fixed choices. The `[s]` row is present only when the daemon offers a
+//! session rule; the `[a]` row carries the server's rule summary and is absent
+//! when the daemon did not offer a persistent project rule. The choice rows
+//! are always kept: when the height is short the detail and suggestion rows go
+//! first. The renderer draws [`modal_rule`] as one extra row above them, and
+//! while the modal is visible the editor is not drawn.
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -45,9 +47,11 @@ fn truncate_to_width(text: &str, width: usize) -> String {
 
 /// The most content rows [`interaction_modal`] returns.
 ///
-/// The renderer draws one rule row above them, so the modal occupies one more
+/// A batched `permission.request` card lists up to eight paths, so the budget
+/// fits title, detail, display, eight suggestion rows, and the choices. The
+/// renderer draws one rule row above them, so the modal occupies one more
 /// terminal row than this cap.
-pub const MAX_ROWS: usize = 7;
+pub const MAX_ROWS: usize = 15;
 
 /// The fewest content rows [`interaction_modal`] returns.
 pub const MIN_ROWS: usize = 3;
@@ -61,7 +65,7 @@ pub fn modal_rule(width: usize) -> Line<'static> {
     crate::view::surface::rule_row(width)
 }
 
-/// Builds the modal lines for `view`.
+/// Builds the modal lines for `view` at the full [`MAX_ROWS`] budget.
 ///
 /// `focus` selects the row that carries the shared `"› "` marker. The `[a]`
 /// label comes from the `always_allow` option, so the modal names the exact
@@ -74,9 +78,38 @@ pub fn interaction_modal(
     focus: ApprovalFocus,
     width: usize,
 ) -> Vec<Line<'static>> {
+    modal_lines(view, focus, width, MAX_ROWS)
+}
+
+/// Builds the modal lines for `view` within `available_rows`.
+///
+/// Row order is title, `detail`, `display`, one row per suggestion (only when
+/// the card carries several, spec 305 §8.8), then the choice rows. The title
+/// and every choice row are always kept; the remaining budget goes to the
+/// detail, display, and suggestion rows in that order, dropping the tail when
+/// it runs out. A short `available_rows` never removes a choice row.
+#[must_use]
+pub fn modal_lines(
+    view: &InteractionView,
+    focus: ApprovalFocus,
+    width: usize,
+    available_rows: usize,
+) -> Vec<Line<'static>> {
     let label = project_label(view);
     let session = can_remember_session(view);
     let display = view.display.as_ref().map(|display| display.line());
+    let suggestion_rows: Vec<String> = if view.suggestions.len() > 1 {
+        view.suggestions
+            .iter()
+            .map(|suggestion| truncate_to_width(&suggestion.summary, width))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let fixed_rows = 1 + 2 + usize::from(session) + usize::from(label.is_some());
+    let budget = available_rows.max(fixed_rows).min(MAX_ROWS);
+    let mut remaining = budget.saturating_sub(fixed_rows);
+
     let mut lines = vec![Line::from(Span::styled(
         if view.title.is_empty() {
             "Approval required".to_string()
@@ -85,24 +118,25 @@ pub fn interaction_modal(
         },
         Style::default().add_modifier(Modifier::BOLD),
     ))];
-
-    let fixed_rows = lines.len()
-        + 2
-        + usize::from(session)
-        + usize::from(label.is_some())
-        + usize::from(display.is_some());
-    let body_rows = MAX_ROWS.saturating_sub(fixed_rows);
-    for detail in view
-        .detail
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .take(body_rows)
-    {
+    for detail in view.detail.lines().filter(|line| !line.trim().is_empty()) {
+        if remaining == 0 {
+            break;
+        }
         lines.push(Line::from(detail.to_string()));
+        remaining -= 1;
     }
-
-    if let Some(line) = display {
+    if let Some(line) = display
+        && remaining > 0
+    {
         lines.push(Line::from(truncate_to_width(&line, width)));
+        remaining -= 1;
+    }
+    for row in suggestion_rows {
+        if remaining == 0 {
+            break;
+        }
+        lines.push(Line::from(row));
+        remaining -= 1;
     }
 
     lines.push(focus_row(
@@ -129,6 +163,6 @@ pub fn interaction_modal(
         focus == ApprovalFocus::Deny,
         Style::default().fg(theme().error),
     ));
-    debug_assert!(lines.len() >= MIN_ROWS && lines.len() <= MAX_ROWS);
+    debug_assert!(lines.len() <= budget && lines.len() <= MAX_ROWS);
     lines
 }

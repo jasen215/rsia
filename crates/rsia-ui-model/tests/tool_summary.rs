@@ -44,6 +44,11 @@ fn display_name_normalizes_every_registered_tool_in_both_spellings() {
         ("fs_edit", "fs.edit", "edit"),
         ("shell_exec", "shell.exec", "bash"),
         ("ssh_exec", "ssh.exec", "ssh"),
+        (
+            "permission_request",
+            "permission.request",
+            "permission_request",
+        ),
         ("todo_write", "todo.write", "todo"),
         ("skill_manage", "skill.manage", "skill_manage"),
         ("memory_write", "memory.write", "memory_write"),

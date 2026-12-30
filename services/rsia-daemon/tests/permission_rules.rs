@@ -229,6 +229,7 @@ fn command_facts<'a>(
         risk_kinds: &[],
         session_grants: &[],
         workspace_roots: &[],
+        require_all_targets: false,
         full_disk_read: false,
     }
 }
@@ -1451,6 +1452,7 @@ async fn a_tool_rule_skips_the_mcp_prompt() {
         risk_kinds: &[],
         session_grants: &[],
         workspace_roots: &[],
+        require_all_targets: false,
         full_disk_read: false,
     };
     assert_eq!(
@@ -1694,6 +1696,7 @@ async fn an_ask_path_rule_mounts_the_target_once_for_o() {
         risk_kinds: &[],
         session_grants: &[],
         workspace_roots: &[],
+        require_all_targets: false,
         full_disk_read: false,
     };
     let evaluator = TurnPermissionEvaluator::new(

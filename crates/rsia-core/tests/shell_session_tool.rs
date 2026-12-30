@@ -169,7 +169,7 @@ fn the_catalog_has_shell_session_right_after_shell_exec() {
         .iter()
         .map(|spec| spec.id.as_str().to_owned())
         .collect();
-    assert_eq!(ids.len(), 22);
+    assert_eq!(ids.len(), 23);
     let shell = ids
         .iter()
         .position(|id| id == "shell.exec")

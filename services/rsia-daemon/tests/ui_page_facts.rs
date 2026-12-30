@@ -256,6 +256,74 @@ fn a_pending_approval_becomes_a_three_option_interaction() {
 }
 
 #[test]
+fn a_batched_path_approval_labels_the_session_choice_by_count() {
+    let suggestions = vec![
+        rsia_core::tools::permission_request::entry_suggestion(
+            std::path::Path::new("/ext/a"),
+            rsia_core::tools::permission_request::PermissionRequestAccess::Read,
+        ),
+        rsia_core::tools::permission_request::entry_suggestion(
+            std::path::Path::new("/ext/b"),
+            rsia_core::tools::permission_request::PermissionRequestAccess::Read,
+        ),
+    ];
+    let pending = |suggestions: Vec<rsia_core::tools::policy::ApprovalSuggestion>| {
+        vec![PendingApprovalView {
+            approval_id: rsia_protocol::ApprovalId::parse("01JCE7Y8Z6QK4M2N8V3T5B9X1E")
+                .expect("valid approval id"),
+            tool_id: Some(ToolId::new("permission.request").expect("valid tool id")),
+            summary: "2 path(s): read /ext/a; read /ext/b".into(),
+            suggestions,
+            can_remember: false,
+            can_remember_session: true,
+            display: None,
+        }]
+    };
+
+    let facts = build_facts(
+        &[],
+        &SessionUsage::default(),
+        None,
+        None,
+        None,
+        &pending(suggestions.clone()),
+    );
+    let interaction = facts
+        .pending_interaction
+        .expect("a pending approval is an interaction");
+    let session = interaction
+        .options
+        .iter()
+        .find(|option| option.id == "allow_session")
+        .expect("the session choice");
+    assert_eq!(session.label, "Allow 2 paths for this session");
+    assert!(
+        interaction
+            .options
+            .iter()
+            .all(|option| option.id != "always_allow")
+    );
+
+    let facts = build_facts(
+        &[],
+        &SessionUsage::default(),
+        None,
+        None,
+        None,
+        &pending(vec![suggestions[0].clone()]),
+    );
+    let interaction = facts
+        .pending_interaction
+        .expect("a pending approval is an interaction");
+    let session = interaction
+        .options
+        .iter()
+        .find(|option| option.id == "allow_session")
+        .expect("the session choice");
+    assert_eq!(session.label, suggestions[0].summary);
+}
+
+#[test]
 fn only_the_first_pending_approval_is_shown() {
     let pending = vec![
         PendingApprovalView {

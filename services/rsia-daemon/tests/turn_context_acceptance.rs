@@ -460,6 +460,7 @@ fn the_frozen_preset_binding_and_tool_set_are_stored() {
             "git.fetch",
             "git.push",
             "memory.write",
+            "permission.request",
             "shell.exec",
             "shell.session",
             "skill.manage",

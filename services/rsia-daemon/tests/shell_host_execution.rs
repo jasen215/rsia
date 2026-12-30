@@ -912,6 +912,7 @@ fn d04_a_stored_command_prefix_rule_matches_single_segment_shell_launches() {
         risk_kinds: &[],
         session_grants: &[],
         workspace_roots: &[],
+        require_all_targets: false,
         full_disk_read: false,
     };
     assert!(matches!(

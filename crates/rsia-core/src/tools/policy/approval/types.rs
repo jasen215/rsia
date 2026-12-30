@@ -9,9 +9,9 @@ use std::task::{Context, Poll, Waker};
 
 use rsia_extension::ToolId;
 use rsia_protocol::{
-    AgentId, ApprovalDecidedPayload, ApprovalDecision, ApprovalDisplayView, ApprovalId,
-    ApprovalKind, ApprovalRequestedPayload, BotId, ChannelId, PeerId, SessionId, TargetKind,
-    ThreadId, Timestamp, ToolCallId, TurnId,
+    AgentId, ApprovalDecidedPayload, ApprovalDecision, ApprovalDisplayView, ApprovalGrantScope,
+    ApprovalId, ApprovalKind, ApprovalRequestedPayload, BotId, ChannelId, PeerId, SessionId,
+    TargetKind, ThreadId, Timestamp, ToolCallId, TurnId,
 };
 
 use super::super::cache::ApprovalKey;
@@ -214,6 +214,9 @@ pub struct ApprovalGrant {
     pub session: bool,
     /// The roots `o` mounted for exactly this invocation.
     pub one_shot: Vec<OneShotRoot>,
+    /// The scope this answer was given at (spec 305 §2.1 item 5). An internal
+    /// fact only: `permission.request` reports it as the tool result status.
+    pub scope: ApprovalGrantScope,
 }
 
 /// The identity of the connection answering an approval.
