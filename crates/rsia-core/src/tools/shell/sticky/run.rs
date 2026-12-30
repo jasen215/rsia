@@ -25,7 +25,7 @@ use crate::tools::shell::shell_path::{default_shell, is_supported_shell, residen
 use crate::tools::shell::types::{Launch, MAX_CAPTURE_BYTES_PER_STREAM};
 
 use super::binding::{BindingView, StickyBinding, cwd_is_usable};
-use super::wrapper::{Delimited, Delimiter, new_nonce, wrap_command};
+use super::wrapper::{Delimited, Delimiter, StderrSync, new_nonce, wrap_command};
 
 /// The outcome of one sticky command, ready for the one-shot result builder
 /// (spec 52.6 §4).
@@ -109,6 +109,8 @@ struct ShellState {
     stdout: StreamCapture,
     /// The stderr capture of the current generation.
     stderr: StreamCapture,
+    /// The line-anchored stderr sync filter of the current command.
+    stderr_sync: StderrSync,
     /// The armed delimiter of the current command, if one is running.
     delimiter: Option<Delimiter>,
     /// The settled boundary of the current command.
@@ -123,6 +125,7 @@ impl ShellState {
             stderr_done: false,
             stdout: StreamCapture::new(MAX_CAPTURE_BYTES_PER_STREAM),
             stderr: StreamCapture::new(MAX_CAPTURE_BYTES_PER_STREAM),
+            stderr_sync: StderrSync::new(),
             delimiter: None,
             outcome: None,
         }
@@ -136,6 +139,17 @@ impl ShellState {
             StreamCapture::new(MAX_CAPTURE_BYTES_PER_STREAM),
         )
         .finish();
+        // Bytes the sync filter still holds back are command output: the
+        // window closed before they could complete a sync line.
+        {
+            let Self {
+                stderr,
+                stderr_sync,
+                ..
+            } = self;
+            let mut push = |chunk: &[u8]| stderr.push(chunk);
+            stderr_sync.flush(&mut push);
+        }
         let stderr = std::mem::replace(
             &mut self.stderr,
             StreamCapture::new(MAX_CAPTURE_BYTES_PER_STREAM),
@@ -325,6 +339,7 @@ impl StickyShell {
             // from an earlier command's background writer (rule 12).
             state.stdout = StreamCapture::new(MAX_CAPTURE_BYTES_PER_STREAM);
             state.stderr = StreamCapture::new(MAX_CAPTURE_BYTES_PER_STREAM);
+            state.stderr_sync.arm(&nonce);
             state.delimiter = Some(Delimiter::new(&nonce));
             state.outcome = None;
         }
@@ -334,11 +349,17 @@ impl StickyShell {
         let started = Instant::now();
         let deadline = started.checked_add(Duration::from_millis(timeout_ms));
         let mut exit_drain_deadline: Option<Instant> = None;
+        let mut sync_deadline: Option<Instant> = None;
         let mut version = self.inner.version.subscribe();
         loop {
             let snapshot = {
                 let mut state = lock(&self.inner.state);
-                snapshot(&mut state, deadline, &mut exit_drain_deadline)
+                snapshot(
+                    &mut state,
+                    deadline,
+                    &mut exit_drain_deadline,
+                    &mut sync_deadline,
+                )
             };
             match snapshot {
                 Snapshot::Settled {
@@ -429,9 +450,24 @@ fn snapshot(
     state: &mut ShellState,
     deadline: Option<Instant>,
     exit_drain_deadline: &mut Option<Instant>,
+    sync_deadline: &mut Option<Instant>,
 ) -> Snapshot {
     if let Some(outcome) = state.outcome.clone() {
-        return settle(state, outcome);
+        // The stdout boundary settled, but the stderr reader runs on its own
+        // thread: close the stderr window only after it has read the sync line
+        // the wrapper printed after the end marker, so every stderr byte the
+        // command wrote before the marker is captured (rule 12). End of file
+        // closes the window too; the deadline is the safety net for a shell
+        // whose stderr never reaches this pipe.
+        if state.stderr_sync.is_synced() || state.stderr_done {
+            return settle(state, outcome);
+        }
+        let at = *sync_deadline
+            .get_or_insert_with(|| Instant::now() + Duration::from_millis(READER_DRAIN_MS));
+        if Instant::now() >= at {
+            return settle(state, outcome);
+        }
+        return Snapshot::Wait(Some(at));
     }
     if let Some(exit_code) = state.exited {
         // The shell exited: give the readers their bounded drain so the last
@@ -512,13 +548,13 @@ fn spawn_reader(inner: Arc<ShellInner>, mut reader: Box<dyn Read + Send>, kind: 
             match reader.read(&mut block) {
                 Ok(0) => break,
                 Ok(read) => {
-                    let settled = {
+                    let wake = {
                         let mut state = lock(&inner.state);
-                        if state.outcome.is_some() {
-                            false
-                        } else {
-                            match kind {
-                                StreamKind::Stdout => {
+                        match kind {
+                            StreamKind::Stdout => {
+                                if state.outcome.is_some() {
+                                    false
+                                } else {
                                     let settled = {
                                         let ShellState {
                                             delimiter, stdout, ..
@@ -535,14 +571,23 @@ fn spawn_reader(inner: Arc<ShellInner>, mut reader: Box<dyn Read + Send>, kind: 
                                         false
                                     }
                                 }
-                                StreamKind::Stderr => {
-                                    state.stderr.push(&block[..read]);
-                                    false
-                                }
+                            }
+                            StreamKind::Stderr => {
+                                // Stderr keeps feeding the sync filter after the
+                                // stdout boundary settles: the line written
+                                // after the end marker is what closes its
+                                // window, and later bytes are dropped.
+                                let ShellState {
+                                    stderr,
+                                    stderr_sync,
+                                    ..
+                                } = &mut *state;
+                                let mut body = |chunk: &[u8]| stderr.push(chunk);
+                                stderr_sync.push(&block[..read], &mut body)
                             }
                         }
                     };
-                    if settled {
+                    if wake {
                         inner.bump();
                     }
                 }

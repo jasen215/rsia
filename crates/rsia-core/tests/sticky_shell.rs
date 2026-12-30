@@ -560,6 +560,57 @@ async fn stdout_and_stderr_stay_separate_and_carry_no_markers() {
 }
 
 #[tokio::test]
+async fn xtrace_on_stderr_does_not_cut_the_stderr_capture_short() {
+    let workspace = Workspace::new();
+    let config = workspace.sticky_config();
+    // `set -x` traces the wrapper line, including the sync line's printf, to
+    // stderr. The trace must stay in the capture instead of closing it early,
+    // and the next call must still capture its own stderr.
+    let result = call(&config, command_request("set -x; echo err_line >&2")).await;
+    assert!(!result.is_error, "{}", result.output);
+    assert!(result.output.contains("err_line"), "{}", result.output);
+
+    let next = call(&config, command_request("echo err_line_two >&2")).await;
+    assert!(!next.is_error, "{}", next.output);
+    assert!(next.output.contains("err_line_two"), "{}", next.output);
+}
+
+#[tokio::test]
+async fn stderr_without_a_trailing_newline_is_captured() {
+    let workspace = Workspace::new();
+    let config = workspace.sticky_config();
+    let result = call(&config, command_request("printf 'no_newline' >&2")).await;
+    assert!(!result.is_error, "{}", result.output);
+    assert!(result.output.contains("no_newline"), "{}", result.output);
+    // The wrapper newline that opens the sync line is not body.
+    assert!(
+        !result.output.contains(
+            "no_newline
+"
+        ),
+        "{}",
+        result.output
+    );
+}
+
+#[tokio::test]
+async fn a_shell_that_merges_stderr_into_stdout_still_settles() {
+    let workspace = Workspace::new();
+    let config = workspace.sticky_config();
+    // `exec 2>&1` moves the shell's stderr off this pipe for good, so the sync
+    // line can no longer reach the stderr reader; end of file closes the
+    // stderr window instead of holding the call open.
+    let result = call(
+        &config,
+        command_request("exec 2>&1; echo out_line; echo err_line >&2"),
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.output);
+    assert!(result.output.contains("out_line"), "{}", result.output);
+    assert!(result.output.contains("err_line"), "{}", result.output);
+}
+
+#[tokio::test]
 async fn b07_concurrent_sticky_calls_are_serialised_in_one_shell() {
     let workspace = Workspace::new();
     let config = workspace.sticky_config();
