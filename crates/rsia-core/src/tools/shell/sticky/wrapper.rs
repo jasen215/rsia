@@ -4,13 +4,18 @@
 //! One command is written to the resident shell as one physical line:
 //!
 //! ```text
-//! printf '%s\n' <start>; eval <quoted command> </dev/null; __rsia_sticky_rc=$?; printf '%s%s %s\n' <end> "$__rsia_sticky_rc" "$PWD"
+//! printf '%s\n' <start>; eval <quoted command> </dev/null; __rsia_sticky_rc=$?; printf '%s%s %s\n' <end> "$__rsia_sticky_rc" "$PWD"; printf '\n%s\n' <sync> >&2
 //! ```
 //!
 //! The start and end markers carry a per-command random nonce, so command
 //! output cannot forge the terminator. Only stdout carries the markers; stderr
-//! is captured on its own stream. The end marker is followed by the exit code,
-//! one space, and the shell's `$PWD` on the same line.
+//! is captured on its own stream and carries one sync line, which tells the
+//! waiter that the stderr reader has read everything the command wrote before
+//! the end marker (rule 12). The newline that opens the sync line is the
+//! wrapper's own: it makes the line recognizable even when the command's stderr
+//! did not end with one, and the filter consumes it with the line. The end
+//! marker is followed by the exit code, one space, and the shell's `$PWD` on
+//! the same line.
 
 use std::path::PathBuf;
 
@@ -24,13 +29,22 @@ const START_SUFFIX: &str = "__";
 const END_PREFIX: &str = "__RSIA_STICKY_END_";
 /// The end-marker suffix.
 const END_SUFFIX: &str = ":";
+/// The stderr sync line prefix: `__RSIA_STICKY_SYNC_<nonce>__`.
+const SYNC_PREFIX: &str = "__RSIA_STICKY_SYNC_";
+/// The stderr sync line suffix.
+const SYNC_SUFFIX: &str = "__";
 /// The shell variable that carries the command's exit status.
 const RC_VARIABLE: &str = "__rsia_sticky_rc";
 /// The longest end-marker suffix accepted before the boundary is judged
 /// malformed (an integer, a space, and a cwd; no newline in between).
 const MAX_SUFFIX_BYTES: usize = 8 * 1024;
-/// The nonce length in random bytes (32 hexadecimal characters).
+/// The nonce length in random bytes (16 hexadecimal characters).
 const NONCE_BYTES: usize = 16;
+/// The nonce length in hexadecimal characters.
+const NONCE_CHARS: usize = NONCE_BYTES * 2;
+/// The fixed length of one sync line: the leading newline, the prefix, the
+/// nonce, the suffix, and the closing newline.
+const SYNC_LINE_LEN: usize = 1 + SYNC_PREFIX.len() + NONCE_CHARS + SYNC_SUFFIX.len() + 1;
 
 /// The settled reading of one command's stdout boundary (spec 52.6 §3 rule 2).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,14 +96,25 @@ fn markers(nonce: &str) -> (String, String) {
 /// `eval` takes no `--`: dash reads `--` as the command name and exits 127.
 /// Without it, a command whose first character is `-` fails with
 /// `eval: invalid option` and exit status 2, the same class of failure.
+///
+/// The sync line follows the end marker on stderr: it is written on the same
+/// pipe as the command's stderr, so its arrival proves every stderr byte the
+/// command wrote before the end marker has been read (rule 12).
 #[must_use]
 pub(crate) fn wrap_command(nonce: &str, command: &str) -> String {
     let (start, end) = markers(nonce);
+    let sync = sync_line(nonce);
     format!(
         "printf '%s\\n' {start}; eval {} </dev/null; {RC_VARIABLE}=$?; \
-         printf '%s%s %s\\n' {end} \"${RC_VARIABLE}\" \"$PWD\"",
+         printf '%s%s %s\\n' {end} \"${RC_VARIABLE}\" \"$PWD\"; \
+         printf '\\n%s\\n' {sync} >&2",
         quote_command(command)
     )
+}
+
+/// The sync line one command prints to stderr, without the trailing newline.
+fn sync_line(nonce: &str) -> String {
+    format!("{SYNC_PREFIX}{nonce}{SYNC_SUFFIX}")
 }
 
 /// Quotes `command` as one single-quoted shell word per line, joining lines
@@ -280,6 +305,177 @@ impl Delimiter {
     }
 }
 
+/// The line-anchored stderr sync filter of one command (spec 52.6 §3 rule 12).
+///
+/// The wrapper prints one sync line to stderr after the end marker, opened by a
+/// newline of its own: `\n__RSIA_STICKY_SYNC_<nonce>__\n`. It shares stderr's
+/// pipe with the command's own stderr, so reading it proves that every stderr
+/// byte written before the end marker has been read; the waiter closes the
+/// stderr window only once the line is seen. The shape needs the leading
+/// newline, which the filter consumes with the line (the previous line has
+/// already ended by then, with or without a newline of the command's own), so
+/// a `set -x` trace (`+ printf '\n%s\n' <sync>`) or a `set -v` echo of the
+/// wrapper line, neither of which has a raw newline before the marker, can
+/// never match it. A sync line for another command's nonce is residue and is
+/// dropped.
+pub(crate) struct StderrSync {
+    /// The current command's sync line including both newlines; empty when
+    /// unarmed.
+    current: Vec<u8>,
+    /// Bytes held back because they may still begin a sync line.
+    pending: Vec<u8>,
+    /// Whether the current command's sync line was consumed.
+    synced: bool,
+}
+
+impl StderrSync {
+    /// A filter with no command armed: every byte is captured as residue.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            current: Vec::new(),
+            pending: Vec::new(),
+            synced: false,
+        }
+    }
+
+    /// Arms the filter for the next command's sync line.
+    pub(crate) fn arm(&mut self, nonce: &str) {
+        let mut current = Vec::with_capacity(SYNC_LINE_LEN);
+        current.push(b'\n');
+        current.extend_from_slice(sync_line(nonce).as_bytes());
+        current.push(b'\n');
+        *self = Self {
+            current,
+            pending: Vec::new(),
+            synced: false,
+        };
+    }
+
+    /// Whether the current command's sync line was consumed.
+    #[must_use]
+    pub(crate) fn is_synced(&self) -> bool {
+        self.synced
+    }
+
+    /// Feeds one stderr chunk, emitting the bytes that are command output.
+    ///
+    /// Returns `true` exactly when this chunk consumed the current command's
+    /// sync line; bytes after it belong to no call and are dropped until the
+    /// next `arm`.
+    pub(crate) fn push(&mut self, bytes: &[u8], emit: &mut dyn FnMut(&[u8])) -> bool {
+        if self.synced {
+            return false;
+        }
+        self.pending.extend_from_slice(bytes);
+        loop {
+            let Some(at) = find_sync_start(&self.pending) else {
+                // No full start marker; keep only a tail that could still
+                // begin one.
+                let keep = longest_sync_start_suffix(&self.pending);
+                let emit_len = self.pending.len() - keep;
+                emit(&self.pending[..emit_len]);
+                self.pending.drain(..emit_len);
+                return false;
+            };
+            let available = self.pending.len() - at;
+            let checked = available.min(SYNC_LINE_LEN);
+            if !shape_ok(&self.pending[at..at + checked]) {
+                // Not a sync line after all: emit through the newline that
+                // opened the candidate and keep scanning.
+                emit(&self.pending[..=at]);
+                self.pending.drain(..=at);
+                continue;
+            }
+            if available < SYNC_LINE_LEN {
+                emit(&self.pending[..at]);
+                self.pending.drain(..at);
+                return false;
+            }
+            let line: Vec<u8> = self.pending[at..at + SYNC_LINE_LEN].to_vec();
+            emit(&self.pending[..at]);
+            self.pending.drain(..at + SYNC_LINE_LEN);
+            if line == self.current {
+                self.synced = true;
+                self.pending.clear();
+                return true;
+            }
+            // Another command's sync line: residue, dropped.
+        }
+    }
+
+    /// Emits bytes held back as a possible sync-line prefix when the call
+    /// settles by timeout, exit, or the sync deadline.
+    pub(crate) fn flush(&mut self, emit: &mut dyn FnMut(&[u8])) {
+        if !self.pending.is_empty() {
+            emit(&self.pending);
+            self.pending.clear();
+        }
+    }
+}
+
+/// The first newline in `pending` that is followed by the full sync prefix.
+fn find_sync_start(pending: &[u8]) -> Option<usize> {
+    let prefix = SYNC_PREFIX.as_bytes();
+    let mut at = 0;
+    while at + 1 + prefix.len() <= pending.len() {
+        if pending[at] == b'\n' && pending[at + 1..at + 1 + prefix.len()] == *prefix {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// How many trailing bytes of `pending` could still begin a sync line: a
+/// newline followed by a prefix of the sync prefix.
+fn longest_sync_start_suffix(pending: &[u8]) -> usize {
+    let prefix = SYNC_PREFIX.as_bytes();
+    let max = (prefix.len() + 1).min(pending.len());
+    for keep in (1..=max).rev() {
+        let tail = &pending[pending.len() - keep..];
+        if tail[0] != b'\n' {
+            continue;
+        }
+        let rest = &tail[1..];
+        if rest.len() <= prefix.len() && rest == &prefix[..rest.len()] {
+            return keep;
+        }
+    }
+    0
+}
+
+/// Whether `bytes` has the shape of the start of a sync line.
+fn shape_ok(bytes: &[u8]) -> bool {
+    bytes.len() <= SYNC_LINE_LEN
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| sync_shape_byte(index, *byte))
+}
+
+/// Whether `byte` at `index` of a sync line has the shape the wrapper prints:
+/// leading newline, prefix, lower-case hexadecimal nonce, suffix, newline.
+fn sync_shape_byte(index: usize, byte: u8) -> bool {
+    if index == 0 {
+        return byte == b'\n';
+    }
+    let prefix = SYNC_PREFIX.as_bytes();
+    if index <= prefix.len() {
+        return byte == prefix[index - 1];
+    }
+    let at = index - 1 - prefix.len();
+    if at < NONCE_CHARS {
+        return byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+    }
+    let suffix = SYNC_SUFFIX.as_bytes();
+    let at = at - NONCE_CHARS;
+    if at < suffix.len() {
+        return byte == suffix[at];
+    }
+    at == suffix.len() && byte == b'\n'
+}
+
 /// The first occurrence of `needle` in `haystack`.
 ///
 /// The scan skips to the next candidate first byte instead of comparing every
@@ -331,9 +527,16 @@ fn parse_suffix(suffix: &[u8]) -> Delimited {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Delimited, Delimiter, MAX_SUFFIX_BYTES, new_nonce, parse_delimited, wrap_command};
+    use super::{
+        Delimited, Delimiter, MAX_SUFFIX_BYTES, SYNC_LINE_LEN, StderrSync, new_nonce,
+        parse_delimited, wrap_command,
+    };
 
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+    fn sync_line(nonce: &str) -> String {
+        format!("\n__RSIA_STICKY_SYNC_{nonce}__\n")
+    }
 
     fn markers(nonce: &str) -> (String, String) {
         (
@@ -360,6 +563,12 @@ mod tests {
             line.contains(&format!(
                 "printf '%s%s %s\\n' {end} \"$__rsia_sticky_rc\" \"$PWD\""
             )),
+            "{line}"
+        );
+        let sync = sync_line(NONCE);
+        let sync = sync.trim();
+        assert!(
+            line.contains(&format!("printf '\\n%s\\n' {sync} >&2")),
             "{line}"
         );
         assert!(!line.contains("eval --"), "{line}");
@@ -560,9 +769,125 @@ mod tests {
     }
 
     #[test]
-    fn w11_the_markers_never_go_to_stderr() {
+    fn w11_only_the_sync_line_goes_to_stderr() {
         let line = wrap_command(NONCE, "echo hi");
-        assert!(!line.contains(">&2"), "{line}");
+        let (start, end) = markers(NONCE);
+        // The stdout markers never go to stderr: `set -x` and `set -v` echo the
+        // wrapper line to stderr, and a marker there would collide with the
+        // trace echo. The sync line is line-anchored and marker-free.
+        for marker in [start.trim_end(), end.as_str()] {
+            let written = format!("{marker} >&2");
+            assert!(!line.contains(&written), "{line}");
+        }
+        assert_eq!(line.matches(">&2").count(), 1, "{line}");
+        assert!(
+            line.contains("printf '\\n%s\\n' __RSIA_STICKY_SYNC_"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_stderr_sync_line_is_dropped_at_a_line_start_and_closes_the_window() {
+        let mut sync = StderrSync::new();
+        sync.arm(NONCE);
+        let mut body = Vec::new();
+        let mut emit = |chunk: &[u8]| body.extend_from_slice(chunk);
+        let mut settled = sync.push(b"err_line\n", &mut emit);
+        assert!(!settled);
+        assert!(!sync.is_synced());
+        settled = sync.push(sync_line(NONCE).as_bytes(), &mut emit);
+        assert!(settled);
+        assert!(sync.is_synced());
+        // Bytes after the sync line belong to no call.
+        assert!(!sync.push(b"late_stderr\n", &mut emit));
+        assert_eq!(body, b"err_line\n");
+    }
+
+    #[test]
+    fn a_sync_line_split_across_chunks_is_still_recognized() {
+        let mut sync = StderrSync::new();
+        sync.arm(NONCE);
+        let mut body = Vec::new();
+        let mut settled = false;
+        for byte in sync_line(NONCE).as_bytes() {
+            let mut emit = |chunk: &[u8]| body.extend_from_slice(chunk);
+            settled = sync.push(std::slice::from_ref(byte), &mut emit);
+        }
+        assert!(settled);
+        assert!(body.is_empty(), "{}", String::from_utf8_lossy(&body));
+    }
+
+    #[test]
+    fn stderr_without_a_trailing_newline_keeps_its_body_and_syncs() {
+        let mut sync = StderrSync::new();
+        sync.arm(NONCE);
+        let mut body = Vec::new();
+        let settled = {
+            let mut emit = |chunk: &[u8]| body.extend_from_slice(chunk);
+            assert!(!sync.push(b"err_no_newline", &mut emit));
+            sync.push(sync_line(NONCE).as_bytes(), &mut emit)
+        };
+        assert!(settled);
+        assert!(sync.is_synced());
+        assert_eq!(body, b"err_no_newline");
+    }
+
+    #[test]
+    fn a_traced_or_echoed_sync_line_never_matches() {
+        let mut filter = StderrSync::new();
+        filter.arm(NONCE);
+        let printed = sync_line(NONCE);
+        let printed = printed.trim();
+        // `set -x` traces the printf as `+ printf '\n%s\n' <sync>`; `set -v`
+        // echoes the whole wrapper line, which starts with `printf`.
+        let trace = format!("+ printf '\\n%s\\n' {printed}\n");
+        let verbose = format!("printf '\\n%s\\n' {printed} >&2\n");
+        let mut body = Vec::new();
+        let mut emit = |chunk: &[u8]| body.extend_from_slice(chunk);
+        assert!(!filter.push(trace.as_bytes(), &mut emit));
+        assert!(!filter.is_synced());
+        assert!(!filter.push(verbose.as_bytes(), &mut emit));
+        assert!(!filter.is_synced());
+        // The trailing newline is held back as a possible sync-line opener
+        // until the stream closes.
+        filter.flush(&mut emit);
+        let expected = format!("{trace}{verbose}");
+        assert_eq!(body, expected.as_bytes());
+    }
+
+    #[test]
+    fn another_commands_sync_line_is_residue_and_does_not_sync() {
+        let mut sync = StderrSync::new();
+        sync.arm(NONCE);
+        let mut body = Vec::new();
+        let stale = sync_line("ffffffffffffffffffffffffffffffff");
+        let settled = {
+            let mut emit = |chunk: &[u8]| body.extend_from_slice(chunk);
+            sync.push(stale.as_bytes(), &mut emit)
+        };
+        assert!(!settled);
+        assert!(!sync.is_synced());
+        assert!(body.is_empty());
+        let settled = {
+            let mut emit = |chunk: &[u8]| body.extend_from_slice(chunk);
+            sync.push(sync_line(NONCE).as_bytes(), &mut emit)
+        };
+        assert!(settled);
+        assert!(sync.is_synced());
+    }
+
+    #[test]
+    fn a_partial_sync_prefix_is_flushed_as_output() {
+        let mut sync = StderrSync::new();
+        sync.arm(NONCE);
+        let mut body = Vec::new();
+        let partial = &sync_line(NONCE)[..SYNC_LINE_LEN - 2];
+        {
+            let mut emit = |chunk: &[u8]| body.extend_from_slice(chunk);
+            assert!(!sync.push(partial.as_bytes(), &mut emit));
+            sync.flush(&mut emit);
+        }
+        assert_eq!(body, partial.as_bytes());
     }
 
     #[test]
