@@ -291,4 +291,11 @@ pub enum SessionOutcome {
         /// The configured concurrent active limit.
         limit: usize,
     },
+    /// `handoff`: the session now belongs to the parent Session (spec 52.9
+    /// §3 rule 9). Only the process session id travels back; the parent's
+    /// SessionId is never disclosed.
+    Handoff {
+        /// The handed-off process session id.
+        session_id: ProcessSessionId,
+    },
 }

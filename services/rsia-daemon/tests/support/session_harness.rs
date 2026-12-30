@@ -35,8 +35,9 @@ use rsia_daemon::{
 use rsia_extension::tool::output::{RedactionMode, SourceKind};
 use rsia_extension::{Capability, ToolCall, ToolId, ToolSpec};
 use rsia_protocol::{
-    ApprovalDecidedPayload, ApprovalDecision, ApprovalPolicy, ApprovalRequestedPayload, PromptRole,
-    RootMode, Timestamp, ToolCallId,
+    ApprovalDecidedPayload, ApprovalDecision, ApprovalPolicy, ApprovalRequestedPayload,
+    ContentBlock, PromptRole, RootMode, SessionEvent, SessionId, SessionMessage, Timestamp,
+    ToolCallId,
 };
 use rustix::process::Pid;
 use serde_json::{Value, json};
@@ -612,4 +613,58 @@ pub fn audit_lines(harness: &Harness) -> Vec<String> {
         .filter(|line| line.contains("shell.audit "))
         .map(str::to_owned)
         .collect()
+}
+
+/// Polls `read` on `scope` until the session status is no longer `Running`
+/// (spec 52.9 e2e).
+pub async fn wait_until_terminal(
+    scope: &Arc<rsia_core::tools::shell::session::SessionManager>,
+    id: &str,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (handle, _) = scope.read(id, None, 65_536).expect("read");
+        if !matches!(
+            handle.status,
+            rsia_core::tools::shell::session::SessionStatus::Running
+        ) {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "session never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Every completion notice in `session`'s log, in order (spec 52.7 §3 rule
+/// 3; spec 52.9 §3 rule 8).
+pub fn notice_messages(harness: &Harness, session: SessionId) -> Vec<SessionMessage> {
+    harness
+        .fixture
+        .store
+        .read_from(session, 0, 1_000)
+        .expect("the log reads")
+        .into_iter()
+        .filter_map(|event| match event.event {
+            SessionEvent::Message(message)
+                if message.source.producer
+                    == rsia_core::tools::shell::session::SESSION_NOTICE_PRODUCER =>
+            {
+                Some(message)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The text blocks of one message joined for assertions.
+pub fn message_text(message: &SessionMessage) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
 }

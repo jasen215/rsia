@@ -132,7 +132,9 @@ fn the_shell_session_spec_is_valid_in_the_44_subset_and_has_the_documented_shape
     assert_eq!(schema["additionalProperties"], json!(false));
     assert_eq!(
         schema["properties"]["action"]["enum"],
-        json!(["read", "write", "wait", "kill", "close", "list", "reside"])
+        json!([
+            "read", "write", "wait", "kill", "close", "list", "reside", "handoff"
+        ])
     );
     assert_eq!(SHELL_SESSION_NAME, "shell_session");
 }

@@ -1,7 +1,10 @@
-//! Read-only seams over the `sessions` row for the startup import (spec 27.2).
+//! Read-only seams over the `sessions` row: the startup import (spec 27.2)
+//! and the subagent handoff parent lookup (spec 52.9 §3 rule 2).
 //!
 //! The import needs only two facts: which sessions already have a row, and
-//! whether that row's binding columns are present. It never updates a row here.
+//! whether that row's binding columns are present. The handoff lookup reads
+//! the caller's origin and parent id and the parent's status. Nothing here
+//! updates a row.
 
 use rusqlite::{OptionalExtension, params};
 
@@ -54,10 +57,7 @@ impl SqliteIndex {
         let mut ids = Vec::new();
         for row in rows {
             let text = row.map_err(db_error)?;
-            let id = SessionId::parse(&text).map_err(|_| StorageError::Database {
-                detail: format!("sessions.id is not a session id: {text}"),
-            })?;
-            ids.push(id);
+            ids.push(parse_session_id_column(&text)?);
         }
         Ok(ids)
     }
@@ -84,6 +84,40 @@ impl SqliteIndex {
         .optional()
         .map_err(db_error)
     }
+
+    /// The direct parent of `caller`, when `caller` is a registered subagent
+    /// and its parent Session is still active (spec 52.9 §3 rule 2).
+    ///
+    /// A caller whose row is missing, is not `origin = 'subagent'`, has no
+    /// `parent_session_id`, or whose parent row is missing or archived yields
+    /// `None`, which the handoff path reports as `forbidden`. The parent's
+    /// status is decoded like every other session read: only the exact text
+    /// `archived` counts as archived, so a legacy `NULL` stays active.
+    pub fn handoff_parent(&self, caller: SessionId) -> Result<Option<SessionId>, StorageError> {
+        let conn = self.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT p.id FROM sessions c JOIN sessions p ON p.id = c.parent_session_id \
+                 WHERE c.id = ?1 AND c.origin = 'subagent' \
+                   AND c.parent_session_id IS NOT NULL AND c.parent_session_id != '' \
+                   AND COALESCE(p.status, 'active') != 'archived'",
+                params![caller.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        match raw {
+            None => Ok(None),
+            Some(text) => parse_session_id_column(&text).map(Some),
+        }
+    }
+}
+
+/// Decodes one `sessions.id` column value.
+fn parse_session_id_column(text: &str) -> Result<SessionId, StorageError> {
+    SessionId::parse(text).map_err(|_| StorageError::Database {
+        detail: format!("sessions.id is not a session id: {text}"),
+    })
 }
 
 fn optional_id<T: UlidText>(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<T>> {

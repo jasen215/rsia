@@ -3,6 +3,7 @@
 pub mod ansi;
 pub mod buffer;
 pub mod error;
+pub mod handoff;
 pub mod hook;
 pub mod keys;
 pub mod notice;
@@ -19,6 +20,7 @@ pub mod types;
 pub use ansi::{AnsiState, SessionModes, strip_ansi_bytes};
 pub use buffer::{BufferedWindow, HeadTailBuffer};
 pub use error::SessionError;
+pub use handoff::{HANDOFF_NOTE_LIMIT_CHARS, HandoffParents, handoff_excerpt};
 pub use hook::{ShellSessionPolicyHook, ShellSessionPreExecution};
 pub use keys::{
     BRACKETED_PASTE_END, BRACKETED_PASTE_START, CtrlLetter, KEY_NAMES, KeyName,

@@ -19,6 +19,7 @@ use crate::tools::shell::types::{
 };
 
 use super::error::SessionError;
+use super::handoff::HandoffParents;
 use super::hook::display_text;
 use super::render::render_session_outcome;
 use super::scope::SessionManager;
@@ -35,6 +36,9 @@ pub struct ShellSessionProvider {
     /// (spec 52.14 §3 rule 1). `None` is an unreadable policy and fails the
     /// guard closed.
     policy: Option<Arc<CommandPolicy>>,
+    /// Resolves the direct parent Session a registered subagent may hand a
+    /// session to (spec 52.9 §3 rule 2); `None` refuses every handoff.
+    parents: Option<Arc<dyn HandoffParents>>,
 }
 
 impl ShellSessionProvider {
@@ -47,6 +51,7 @@ impl ShellSessionProvider {
             origin: ShellOrigin::Agent,
             execution: ExecutionBackend::Host,
             policy: None,
+            parents: None,
         }
     }
 
@@ -56,6 +61,14 @@ impl ShellSessionProvider {
     #[must_use]
     pub fn with_policy(mut self, policy: Arc<CommandPolicy>) -> Self {
         self.policy = Some(policy);
+        self
+    }
+
+    /// Attaches the parent Session lookup, so a registered subagent can hand
+    /// its running sessions off (spec 52.9 §3 rule 2).
+    #[must_use]
+    pub fn with_parents(mut self, parents: Arc<dyn HandoffParents>) -> Self {
+        self.parents = Some(parents);
         self
     }
 
@@ -208,6 +221,9 @@ impl ShellSessionProvider {
                     handle: outcome.handle,
                     expires_at_ms: outcome.expires_at_ms,
                 }),
+            ValidatedAction::Handoff { session_id, data } => self
+                .handoff(&session_id, &data)
+                .map(|()| SessionOutcome::Handoff { session_id }),
         };
         match outcome {
             Ok(outcome) => {
@@ -255,6 +271,29 @@ impl ShellSessionProvider {
             &capabilities,
             DenialPath::Session,
         )
+    }
+
+    /// Hands one running session owned by this turn's Session to its parent
+    /// Session (spec 52.9 §3 rules 2, 4, 5 and 6).
+    ///
+    /// The parent is resolved outside the registry lock; a caller that is not
+    /// a registered subagent or has no active parent Session is refused with
+    /// `forbidden`. The handoff neither consults the posture guard nor asks
+    /// for approval: it only moves ownership.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::Forbidden`] when the caller may not hand off,
+    /// [`SessionError::NotFound`] for an unknown, closed, evicted, or other
+    /// owner's id, [`SessionError::InvalidParams`] when the session exited,
+    /// and [`SessionError::ParentSessionLimit`] when the parent is full.
+    fn handoff(&self, session_id: &str, data: &str) -> Result<(), SessionError> {
+        let parent = self
+            .parents
+            .as_ref()
+            .and_then(|parents| parents.handoff_parent(self.manager.owner()))
+            .ok_or(SessionError::Forbidden)?;
+        self.manager.handoff(&parent, session_id, data)
     }
 
     /// Writes one `write` action and records its audit event (spec 52.1 D10,

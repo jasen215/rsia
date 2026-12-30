@@ -22,41 +22,10 @@ use rsia_core::tools::shell::{
 use rsia_extension::tool::output::{RedactionMode, SourceKind};
 use rsia_extension::{CancelToken, ToolCall, ToolError, ToolId};
 use rsia_protocol::{SessionId, ToolCallId};
-use support::session::{Call, spawn, write_call};
-
-/// A registry with the default test limits (8 active, 1 MiB buffer) and a
-/// 30 minute residency TTL.
-fn registry() -> Arc<SessionRegistry> {
-    Arc::new(SessionRegistry::new(
-        SessionLimits {
-            max_active: 8,
-            buffer_bytes: 1_048_576,
-        },
-        default_policy(SourceKind::Terminal, RedactionMode::Mask),
-        None,
-    ))
-}
-
-/// A registry with one active slot.
-fn registry_with_max_active(max_active: usize) -> Arc<SessionRegistry> {
-    Arc::new(SessionRegistry::new(
-        SessionLimits {
-            max_active,
-            buffer_bytes: 1_048_576,
-        },
-        default_policy(SourceKind::Terminal, RedactionMode::Mask),
-        None,
-    ))
-}
-
-async fn open_sleeping(scope: &Arc<SessionManager>, command: &str) -> String {
-    let call = Call::new();
-    scope
-        .open(spawn(command, false), &call.ctx())
-        .await
-        .expect("opens")
-        .id
-}
+use support::session::{
+    Call, RecordingAudit, call_session, open_sleeping, registry, registry_with_audit,
+    registry_with_max_active, spawn, wait_until_terminal, write_call,
+};
 
 #[tokio::test]
 async fn another_owner_cannot_see_or_touch_a_session() {
@@ -159,23 +128,6 @@ async fn shutdown_all_terminates_only_the_owners_running_sessions() {
     assert!(matches!(b_status, SessionStatus::Running), "{b_status:?}");
 
     scope_b.shutdown_all(TerminationReason::Killed).await;
-}
-
-fn spec_id() -> ToolId {
-    ToolId::new("shell.session").expect("the tool id is valid")
-}
-
-async fn call_session(
-    provider: &ShellSessionProvider,
-    args: serde_json::Value,
-) -> Result<rsia_extension::ToolResult, ToolError> {
-    let holder = Call::new();
-    provider
-        .run(
-            ToolCall::new(ToolCallId::new(), spec_id(), args),
-            &holder.ctx(),
-        )
-        .await
 }
 
 #[tokio::test]
@@ -351,18 +303,6 @@ async fn the_provider_renders_reside_and_the_list_row_shows_the_expiry() {
     );
 
     scope.shutdown_all(TerminationReason::Killed).await;
-}
-
-async fn wait_until_terminal(scope: &Arc<SessionManager>, id: &str) -> SessionStatus {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let (handle, _) = scope.read(id, None, 65_536).expect("read");
-        if !matches!(handle.status, SessionStatus::Running) {
-            return handle.status;
-        }
-        assert!(std::time::Instant::now() < deadline, "session never ended");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
 }
 
 #[tokio::test]
@@ -1004,45 +944,6 @@ async fn ending_a_resident_session_wakes_the_notice_subscriber() {
     assert_eq!(due.len(), 1, "{due:?}");
 
     scope.shutdown_all(TerminationReason::Killed).await;
-}
-
-/// A sink that keeps every lifecycle audit event for assertions.
-#[derive(Default)]
-struct RecordingAudit {
-    events: std::sync::Mutex<Vec<ShellAuditEvent>>,
-}
-
-impl ShellAuditSink for RecordingAudit {
-    fn record(&self, event: ShellAuditEvent) {
-        if event.kind == ShellAuditKind::SessionLifecycle {
-            self.events.lock().expect("audit lock").push(event);
-        }
-    }
-}
-
-impl RecordingAudit {
-    fn lifecycle(&self) -> Vec<SessionLifecycleAudit> {
-        self.events
-            .lock()
-            .expect("audit lock")
-            .iter()
-            .filter_map(|event| event.session_lifecycle.clone())
-            .collect()
-    }
-}
-
-fn registry_with_audit(audit: &Arc<RecordingAudit>) -> Arc<SessionRegistry> {
-    Arc::new(
-        SessionRegistry::new(
-            SessionLimits {
-                max_active: 8,
-                buffer_bytes: 1_048_576,
-            },
-            default_policy(SourceKind::Terminal, RedactionMode::Mask),
-            None,
-        )
-        .with_audit(Arc::clone(audit) as Arc<dyn ShellAuditSink>),
-    )
 }
 
 async fn wait_lifecycle(audit: &Arc<RecordingAudit>, count: usize) -> Vec<SessionLifecycleAudit> {

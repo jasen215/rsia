@@ -2,8 +2,9 @@
 //! 52.7 §3 rule 10).
 //!
 //! One registry is shared by every turn, so a session can outlive the turn
-//! that started it. Every record carries the `owner: SessionId` that started
-//! it; a [`super::scope::SessionManager`] view forwards every action with its
+//! that started it. Every record carries the `owner: SessionId` that owns it
+//! (the Session that started it, or the parent Session it was handed to;
+//! spec 52.9 §3 rule 1); a [`super::scope::SessionManager`] view forwards every action with its
 //! owner and can only see that owner's records. Every session is a child whose
 //! output a blocking reader appends to a bounded head-tail buffer and whose
 //! exit a blocking wait observes. Waits wake on a version channel the readers
@@ -42,6 +43,7 @@ use crate::tools::shell::types::{CommandPolicy, SandboxCapabilities};
 use super::ansi::{AnsiState, SessionModes, strip_ansi_bytes};
 use super::buffer::{BufferedWindow, HeadTailBuffer};
 use super::error::SessionError;
+use super::handoff::handoff_excerpt;
 use super::notice::{SessionNotice, tail_excerpt};
 use super::posture;
 use super::types::{
@@ -249,8 +251,14 @@ struct SessionTable {
 /// One session record: its process identity, its stdin, and its state.
 struct SessionSlot {
     id: ProcessSessionId,
-    /// The Session that owns this record (spec 52.7 §3 rule 10).
-    owner: SessionId,
+    /// The Session that owns this record (spec 52.7 §3 rule 10); a subagent
+    /// handoff moves it to the parent Session (spec 52.9 §3 rule 1).
+    ///
+    /// The mutex is a leaf: it is taken alone under the table lock, or while
+    /// one record's `SlotState` lock is held (the handoff write and the audit
+    /// builders), and no other lock is taken while it is held. The order
+    /// table → state → owner therefore has no cycle.
+    owner: Mutex<SessionId>,
     command_summary: String,
     cwd: PathBuf,
     started_at_ms: u64,
@@ -329,6 +337,9 @@ struct SlotState {
     notice: NoticeState,
     /// Whether the termination audit event was already recorded.
     termination_audited: bool,
+    /// The redacted handoff purpose, once a subagent handed the record to its
+    /// parent (spec 52.9 §3 rule 8).
+    handoff_note: Option<String>,
 }
 
 impl SlotState {
@@ -357,6 +368,18 @@ impl SlotState {
 }
 
 impl SessionSlot {
+    /// The Session that currently owns this record (spec 52.7 §3 rule 10;
+    /// spec 52.9 §3 rule 1). Taken only as a short copy under the table lock.
+    fn owner(&self) -> SessionId {
+        *lock(&self.owner)
+    }
+
+    /// Moves the record to `owner` on a handoff (spec 52.9 §3 rule 1). Called
+    /// only under the table lock.
+    fn set_owner(&self, owner: SessionId) {
+        *lock(&self.owner) = owner;
+    }
+
     /// The handle a caller sees right now.
     fn handle(&self, state: &SlotState) -> SessionHandle {
         SessionHandle {
@@ -530,7 +553,7 @@ impl SessionRegistry {
         let (version, _) = watch::channel(0_u64);
         let slot = Arc::new(SessionSlot {
             id: new_session_id(),
-            owner: *owner,
+            owner: Mutex::new(*owner),
             command_summary,
             cwd,
             started_at_ms,
@@ -563,6 +586,7 @@ impl SessionRegistry {
                 terminal_observed: false,
                 readers_open,
                 termination_audited: false,
+                handoff_note: None,
             }),
             version,
             notice_version: self.notice_version.clone(),
@@ -994,13 +1018,16 @@ impl SessionRegistry {
         let handle = slot.handle(&state);
         let audit = SessionLifecycleAudit {
             session: slot.id.clone(),
-            owner: slot.owner.to_string(),
+            owner: slot.owner().to_string(),
             action: SessionLifecycleAction::Resided,
             source: None,
             reason: None,
             ttl_ms: Some(ttl_ms),
             expires_at_ms: Some(expires_at_ms),
             cause: None,
+            from_owner: None,
+            to_owner: None,
+            note: None,
         };
         drop(state);
         record_slot_lifecycle(&slot, audit);
@@ -1008,6 +1035,93 @@ impl SessionRegistry {
             handle,
             expires_at_ms,
         })
+    }
+
+    /// Hands one running session of `caller` to `parent` (spec 52.9 §3 rules
+    /// 4 and 5): the ownership check, the status check, the parent's active
+    /// limit, the owner change, and the stored handoff note all happen under
+    /// one table lock; only a success writes the `HandedOff` audit after the
+    /// lock is released.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::NotFound`] for an unknown, closed, evicted, or
+    /// other owner's id, [`SessionError::InvalidParams`] when the record is
+    /// no longer running, and [`SessionError::ParentSessionLimit`] when the
+    /// parent Session already holds the active limit.
+    pub fn handoff(
+        &self,
+        caller: &SessionId,
+        parent: &SessionId,
+        id: &str,
+        data: &str,
+    ) -> Result<(), SessionError> {
+        // Redaction depends only on `data`, so it stays outside the registry
+        // lock (spec 52.7 §3 rule 3 uses the same rule for the notice tail).
+        let note = self.redacted_handoff_note(data);
+        let (slot, audit) = {
+            let table = lock(&self.table);
+            let slot = table
+                .sessions
+                .iter()
+                .find(|slot| slot.owner() == *caller && slot.id == id)
+                .cloned()
+                .ok_or_else(|| SessionError::NotFound {
+                    session_id: id.to_owned(),
+                })?;
+            // Counted before locking the target record's state, so no two
+            // state locks are held at once.
+            let parent_active = running_slots(&table, parent).count();
+            {
+                let mut state = lock(&slot.state);
+                if !matches!(state.status, SessionStatus::Running) {
+                    return Err(SessionError::InvalidParams {
+                        field: "session_id".to_owned(),
+                        message: "session has exited".to_owned(),
+                    });
+                }
+                if parent_active >= self.limits.max_active {
+                    return Err(SessionError::ParentSessionLimit {
+                        limit: self.limits.max_active,
+                    });
+                }
+                // Owner and note change in one critical section, so the exit
+                // wake never sees a handed-off note under the old owner.
+                slot.set_owner(*parent);
+                state.handoff_note = Some(note.clone());
+            }
+            let audit = SessionLifecycleAudit {
+                session: slot.id.clone(),
+                owner: parent.to_string(),
+                action: SessionLifecycleAction::HandedOff,
+                source: None,
+                reason: None,
+                ttl_ms: None,
+                expires_at_ms: None,
+                cause: None,
+                from_owner: Some(caller.to_string()),
+                to_owner: Some(parent.to_string()),
+                note: Some(note),
+            };
+            (slot, audit)
+        };
+        record_slot_lifecycle(&slot, audit);
+        Ok(())
+    }
+
+    /// The redacted purpose of one handoff, cut to the note limit (spec 52.9
+    /// §3 rule 3). The purpose is trimmed here as well, so a direct registry
+    /// caller stores the same note the tool surface does.
+    fn redacted_handoff_note(&self, data: &str) -> String {
+        handoff_excerpt(&self.redact_text(data.trim()))
+    }
+
+    /// Runs `text` through the redaction policy; a redaction failure yields
+    /// the fixed placeholder instead of leaking the raw text.
+    fn redact_text(&self, text: &str) -> String {
+        crate::tools::output::redact(text, &self.redaction)
+            .map(|redacted| redacted.text)
+            .unwrap_or_else(|_| "[unavailable]".to_owned())
     }
 
     /// Marks the terminal state observed by a `wait` that returned `Exited`
@@ -1207,7 +1321,7 @@ impl SessionRegistry {
         let summaries = table
             .sessions
             .iter()
-            .filter(|slot| slot.owner == *owner)
+            .filter(|slot| slot.owner() == *owner)
             .map(|slot| {
                 let state = lock(&slot.state);
                 if matches!(state.status, SessionStatus::Running) {
@@ -1235,7 +1349,7 @@ impl SessionRegistry {
         let slots: Vec<Arc<SessionSlot>> = lock(&self.table)
             .sessions
             .iter()
-            .filter(|slot| slot.owner == *owner)
+            .filter(|slot| slot.owner() == *owner)
             .cloned()
             .collect();
         // One signal round trip per session is independent of the others, and
@@ -1261,7 +1375,7 @@ impl SessionRegistry {
             let mut table = lock(&self.table);
             let mut removed = Vec::new();
             table.sessions.retain(|slot| {
-                let keep = slot.owner != *owner || lock(&slot.state).resident;
+                let keep = slot.owner() != *owner || lock(&slot.state).resident;
                 if !keep {
                     removed.push(Arc::clone(slot));
                 }
@@ -1293,7 +1407,7 @@ impl SessionRegistry {
         let slots: Vec<Arc<SessionSlot>> = lock(&self.table)
             .sessions
             .iter()
-            .filter(|slot| owners.is_none_or(|set| set.contains(&slot.owner)))
+            .filter(|slot| owners.is_none_or(|set| set.contains(&slot.owner())))
             .filter(|slot| {
                 let state = lock(&slot.state);
                 matches!(state.status, SessionStatus::Running) && state.resident
@@ -1323,8 +1437,9 @@ impl SessionRegistry {
         let mut owners = Vec::new();
         for slot in &table.sessions {
             let state = lock(&slot.state);
-            if state.notice_pending() && !owners.contains(&slot.owner) {
-                owners.push(slot.owner);
+            let owner = slot.owner();
+            if state.notice_pending() && !owners.contains(&owner) {
+                owners.push(owner);
             }
         }
         owners
@@ -1342,7 +1457,7 @@ impl SessionRegistry {
         {
             let table = lock(&self.table);
             for slot in &table.sessions {
-                if slot.owner != *owner {
+                if slot.owner() != *owner {
                     continue;
                 }
                 let mut state = lock(&slot.state);
@@ -1375,18 +1490,19 @@ impl SessionRegistry {
                     slot.command_summary.clone(),
                     state.status.clone(),
                     window,
+                    state.handoff_note.clone(),
                 ));
             }
         }
         claimed
             .into_iter()
             .map(
-                |(session_id, command_summary, status, window)| SessionNotice {
+                |(session_id, command_summary, status, window, handoff_note)| SessionNotice {
                     session_id,
                     status,
                     command_summary,
                     tail: self.notice_tail(window),
-                    handoff_note: None,
+                    handoff_note,
                 },
             )
             .collect()
@@ -1398,10 +1514,7 @@ impl SessionRegistry {
     fn notice_tail(&self, window: Vec<u8>) -> String {
         let raw = trim_partial_utf8_suffix(trim_partial_utf8_prefix(&window));
         let text = String::from_utf8_lossy(raw);
-        let redacted = crate::tools::output::redact(&text, &self.redaction)
-            .map(|redacted| redacted.text)
-            .unwrap_or_else(|_| "[unavailable]".to_owned());
-        tail_excerpt(&redacted)
+        tail_excerpt(&self.redact_text(&text))
     }
 
     /// Terminates due running resident sessions and evicts terminated resident
@@ -1496,7 +1609,7 @@ impl SessionRegistry {
         lock(&self.table)
             .sessions
             .iter()
-            .find(|slot| slot.owner == *owner && slot.id == id)
+            .find(|slot| slot.owner() == *owner && slot.id == id)
             .cloned()
             .ok_or_else(|| SessionError::NotFound {
                 session_id: id.to_owned(),
@@ -1645,7 +1758,7 @@ fn take_terminated_audit(
     };
     Some(SessionLifecycleAudit {
         session: slot.id.clone(),
-        owner: slot.owner.to_string(),
+        owner: slot.owner().to_string(),
         action: SessionLifecycleAction::Terminated,
         source: state
             .termination_source
@@ -1654,6 +1767,9 @@ fn take_terminated_audit(
         ttl_ms: state.resident.then_some(state.ttl_ms),
         expires_at_ms: state.expires_at_ms,
         cause: None,
+        from_owner: None,
+        to_owner: None,
+        note: None,
     })
 }
 
@@ -1666,13 +1782,16 @@ fn eviction_audit(
 ) -> SessionLifecycleAudit {
     SessionLifecycleAudit {
         session: slot.id.clone(),
-        owner: slot.owner.to_string(),
+        owner: slot.owner().to_string(),
         action: SessionLifecycleAction::Evicted,
         source: None,
         reason: None,
         ttl_ms: state.resident.then_some(state.ttl_ms),
         expires_at_ms: state.expires_at_ms,
         cause: Some(cause),
+        from_owner: None,
+        to_owner: None,
+        note: None,
     }
 }
 
@@ -1702,12 +1821,20 @@ fn mark_ended(state: &mut SlotState) {
 
 /// The ids of every running session of `table` owned by `owner`.
 fn running_ids(table: &SessionTable, owner: &SessionId) -> Vec<String> {
+    running_slots(table, owner)
+        .map(|slot| slot.id.clone())
+        .collect()
+}
+
+/// Every running session of `table` owned by `owner`.
+fn running_slots<'a>(
+    table: &'a SessionTable,
+    owner: &'a SessionId,
+) -> impl Iterator<Item = &'a Arc<SessionSlot>> + 'a {
     table
         .sessions
         .iter()
-        .filter(|slot| slot.owner == *owner && slot.is_running())
-        .map(|slot| slot.id.clone())
-        .collect()
+        .filter(move |slot| slot.owner() == *owner && slot.is_running())
 }
 
 /// Sends TERM, waits `grace_ms`, sends KILL, and reports what happened.
