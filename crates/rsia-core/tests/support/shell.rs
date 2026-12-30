@@ -9,8 +9,9 @@ use rsia_core::process::lifecycle::GroupKill;
 use rsia_core::tools::shell::session::{SessionLimits, SessionManager};
 use rsia_core::tools::shell::{
     CapturedStream, CommandCapture, CommandExecutor, CommandPolicy, DenialReason, ExecRequest,
-    ExecutionBackend, SandboxCapabilities, ShellAuditEvent, ShellAuditSink, ShellError,
-    ShellOrigin, ShellRequest, ShellToolConfig, StreamCapture, UnavailableRebinder, execute_shell,
+    ExecutionBackend, Plan, RiskVerdict, SandboxCapabilities, ShellAuditEvent, ShellAuditSink,
+    ShellError, ShellOrigin, ShellRequest, ShellToolConfig, StreamCapture, UnavailableRebinder,
+    evaluate, execute_shell,
 };
 
 use rsia_core::tools::output::default_policy;
@@ -100,6 +101,52 @@ pub fn policy_at(rw: &Path) -> CommandPolicy {
     let mut policy = CommandPolicy::new(vec![rw.to_path_buf()], vec![rw.to_path_buf()], Vec::new());
     policy.capabilities = SandboxCapabilities::files_only_allow();
     policy
+}
+
+/// The standard fixture with host capabilities, for tests that grade the
+/// classifier's levels rather than the sandbox promise.
+#[must_use]
+pub fn host_fixture() -> (Fixture, CommandPolicy) {
+    let fixture = fixture();
+    let mut policy = fixture.policy.clone();
+    policy.capabilities = SandboxCapabilities::host();
+    (fixture, policy)
+}
+
+/// Evaluates one `command` line against `policy`, rooted at `cwd`.
+///
+/// # Errors
+///
+/// Returns the evaluator's error unchanged; a `Deny` verdict arrives as
+/// [`ShellError::Blocked`].
+pub fn plan_for(line: &str, policy: &CommandPolicy, cwd: &Path) -> Result<Plan, ShellError> {
+    evaluate(&command_request(line), policy, cwd, None)
+}
+
+/// The verdict of one `command` line, including a `Blocked` denial.
+#[must_use]
+pub fn verdict_for(line: &str, policy: &CommandPolicy, cwd: &Path) -> RiskVerdict {
+    match plan_for(line, policy, cwd) {
+        Ok(plan) => plan.verdict,
+        Err(ShellError::Blocked { verdict }) => verdict,
+        Err(other) => panic!("unexpected {other:?} for {line}"),
+    }
+}
+
+/// A `$(...)` nest `depth` levels deep around `ls`.
+#[must_use]
+pub fn nested_substitution(depth: usize) -> String {
+    let mut line = "ls".to_owned();
+    for _ in 0..depth {
+        line = format!("echo \"$({line})\"");
+    }
+    line
+}
+
+/// The rule ids of a verdict, in the verdict's order.
+#[must_use]
+pub fn rule_ids(verdict: &RiskVerdict) -> Vec<String> {
+    verdict.rule_ids()
 }
 
 include!(concat!(

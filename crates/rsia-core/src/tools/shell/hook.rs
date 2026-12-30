@@ -24,7 +24,7 @@ use super::safe_set;
 use super::sticky::StickyShells;
 use super::tool::ShellToolConfig;
 use super::types::{
-    Access as ShellAccess, CommandPolicy, Plan, RULESET_V3, RiskLevel, RiskVerdict, SandboxPromise,
+    Access as ShellAccess, CommandPolicy, Plan, RULESET_V4, RiskLevel, RiskVerdict, SandboxPromise,
     ShellRequest,
 };
 
@@ -128,7 +128,7 @@ impl ShellPolicyHook {
             promise: promise.as_str(),
             capabilities: policy.capabilities.label(),
             suppressed,
-            fingerprint: fingerprint(&request, &cwd, RULESET_V3, &policy.writable_fingerprint()),
+            fingerprint: fingerprint(&request, &cwd, RULESET_V4, &policy.writable_fingerprint()),
         });
         Some(HookFacts {
             context: context_for_plan(&plan, &request, &policy, &cwd, true),
@@ -363,6 +363,6 @@ pub fn approval_summary(
         verdict.level.as_str(),
         verdict.ruleset,
         verdict.rule_ids().join(","),
-        fingerprint(request, cwd, RULESET_V3, writable)
+        fingerprint(request, cwd, RULESET_V4, writable)
     )
 }

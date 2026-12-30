@@ -254,7 +254,7 @@ fn executed_events_carry_level_ruleset_and_rule_ids_without_the_command_text() {
     let events = audit.take();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, ShellAuditKind::Executed);
-    assert_eq!(events[0].ruleset, "rsia.shell.risk.v3");
+    assert_eq!(events[0].ruleset, "rsia.shell.risk.v4");
     assert_eq!(events[0].fingerprint.len(), 64);
     let rendered = serde_json::to_string(&events[0]).unwrap();
     assert!(!rendered.contains("secret-name.txt"));
@@ -330,7 +330,7 @@ fn the_fingerprint_binds_arguments_cwd_and_ruleset() {
     let base = fingerprint(
         &first,
         std::path::Path::new("/ws/a"),
-        "rsia.shell.risk.v3",
+        "rsia.shell.risk.v4",
         "writable-a",
     );
     assert_ne!(
@@ -338,7 +338,7 @@ fn the_fingerprint_binds_arguments_cwd_and_ruleset() {
         fingerprint(
             &first,
             std::path::Path::new("/ws/b"),
-            "rsia.shell.risk.v3",
+            "rsia.shell.risk.v4",
             "writable-a"
         )
     );
@@ -366,7 +366,7 @@ fn the_fingerprint_binds_arguments_cwd_and_ruleset() {
         fingerprint(
             &other,
             std::path::Path::new("/ws/a"),
-            "rsia.shell.risk.v3",
+            "rsia.shell.risk.v4",
             "writable-a"
         )
     );
@@ -375,7 +375,7 @@ fn the_fingerprint_binds_arguments_cwd_and_ruleset() {
         fingerprint(
             &first,
             std::path::Path::new("/ws/a"),
-            "rsia.shell.risk.v3",
+            "rsia.shell.risk.v4",
             "writable-b"
         )
     );

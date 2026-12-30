@@ -27,6 +27,10 @@ pub const RULESET_V2: &str = "rsia.shell.risk.v2";
 /// operator grading, opaque scripts, and the parse-independent hardline scan.
 pub const RULESET_V3: &str = "rsia.shell.risk.v3";
 
+/// The fixed rule set identifier for v4 (spec 52.13): keyword stripping,
+/// subshell and substitution recursion, and heredoc body classification.
+pub const RULESET_V4: &str = "rsia.shell.risk.v4";
+
 /// The finding id containment appends when it lowers a `Confirm` verdict.
 pub(crate) const CONTAINED_RULE_ID: &str = "shell.risk.contained";
 
@@ -368,7 +372,7 @@ pub struct RiskVerdict {
     pub level: RiskLevel,
     /// Findings, sorted by rule id and deduplicated.
     pub findings: Vec<RiskFinding>,
-    /// Rule set identifier: [`RULESET_V3`] for new verdicts; an older record
+    /// Rule set identifier: [`RULESET_V4`] for new verdicts; an older record
     /// read from disk keeps its own value.
     pub ruleset: String,
     /// The structured targets behind `shell.path.protected` findings (spec 278
@@ -379,13 +383,13 @@ pub struct RiskVerdict {
 }
 
 impl RiskVerdict {
-    /// A verdict starting at `Safe` for the v2 rule set.
+    /// A verdict starting at `Safe` for the current rule set.
     #[must_use]
     pub fn new(level: RiskLevel) -> Self {
         Self {
             level,
             findings: Vec::new(),
-            ruleset: RULESET_V3.to_owned(),
+            ruleset: RULESET_V4.to_owned(),
             protected_targets: Vec::new(),
         }
     }

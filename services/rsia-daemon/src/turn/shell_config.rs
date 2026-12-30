@@ -379,7 +379,7 @@ mod tests {
     };
     use rsia_core::tools::policy::{ApprovalNotice, ApprovalRouter, ApprovalSender};
     use rsia_core::tools::shell::{
-        ExecutionBackend, PolicyPathSet, RULESET_V3, ShellOrigin, ShellRequest, audit,
+        ExecutionBackend, PolicyPathSet, RULESET_V4, ShellOrigin, ShellRequest, audit,
     };
     use rsia_core::turn::Meter;
     use rsia_extension::{
@@ -725,7 +725,7 @@ mod tests {
         let call_fp = audit::fingerprint(
             &request,
             &ws,
-            RULESET_V3,
+            RULESET_V4,
             &expected_policy
                 .for_call(Some(&call_id))
                 .writable_fingerprint(),

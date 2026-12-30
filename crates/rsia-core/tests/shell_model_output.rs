@@ -22,7 +22,7 @@ fn outcome(output: &str, exit_code: i32) -> ShellOutcome {
         isolation: "process",
         risk: RiskSummary {
             level: "low".to_owned(),
-            ruleset: "rsia.shell.risk.v3".to_owned(),
+            ruleset: "rsia.shell.risk.v4".to_owned(),
             rule_ids: Vec::new(),
         },
         output_spill: None,

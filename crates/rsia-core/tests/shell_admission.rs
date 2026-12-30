@@ -138,12 +138,21 @@ fn a04_a_non_safe_level_is_a_barrier() {
         may_overlap(&plan, &destructive, false),
         OverlapAdmission::Barrier(OverlapReason::NotSafe)
     );
-    let opaque = command_request("echo $(ls)");
+    // `echo $(ls)` is provably read-only since spec 52.13 recurses command
+    // substitutions, so a still-opaque structure stands in for the barrier row.
+    let opaque = command_request("case $x in a) ls; esac");
     let plan = evaluate(&opaque, &fixture.policy, &fixture.rw, None).expect("evaluates");
     assert_ne!(plan.verdict.level, RiskLevel::Safe);
     assert_eq!(
         may_overlap(&plan, &opaque, false),
         OverlapAdmission::Barrier(OverlapReason::NotSafe)
+    );
+    let substitution = command_request("echo \"$(ls)\"");
+    let plan = evaluate(&substitution, &fixture.policy, &fixture.rw, None).expect("evaluates");
+    assert_eq!(plan.verdict.level, RiskLevel::Safe);
+    assert_eq!(
+        may_overlap(&plan, &substitution, false),
+        OverlapAdmission::Allow
     );
     let (mut plan, _fixture) = safe_plan();
     let request = request_argv(&["ls"]);

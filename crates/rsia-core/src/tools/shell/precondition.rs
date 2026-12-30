@@ -22,7 +22,7 @@ use super::error::ShellError;
 use super::policy::evaluate;
 use super::provider::SHELL_EXEC_ID;
 use super::tool::ShellToolConfig;
-use super::types::{RULESET_V3, ShellRequest};
+use super::types::{RULESET_V4, ShellRequest};
 
 /// Refuses a `Deny` verdict before approval is consulted.
 ///
@@ -83,7 +83,7 @@ impl ShellPreExecution {
                     fingerprint: fingerprint(
                         &request,
                         &self.cwd,
-                        RULESET_V3,
+                        RULESET_V4,
                         &policy.writable_fingerprint(),
                     ),
                     spill: None,

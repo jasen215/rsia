@@ -222,7 +222,10 @@ fn scan_fallback_text(
 }
 
 /// Extracts `$(...)` and backtick payloads without assuming parseability.
-fn naive_substitutions(text: &str) -> Vec<String> {
+///
+/// Shared with the classification of an unquoted heredoc body (spec 52.13
+/// §3.2 R2); it does not mask quotes, so it can only over-approximate.
+pub(crate) fn naive_substitutions(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut index = 0;
