@@ -342,13 +342,16 @@ fn an_escalation_is_refused_on_host() {
         panic!("the host refusal is wrapped: {error:?}");
     };
     assert!(
-        matches!(inner.as_ref(), ShellError::Forbidden { message } if message == "there is no sandbox to escalate"),
+        matches!(inner.as_ref(), ShellError::Forbidden { message } if message == "the host backend runs without a sandbox, so escalate has nothing to widen"),
         "{error:?}"
     );
     assert_eq!(error.code(), rsia_protocol::ErrorCode::Forbidden);
     let body = body(&error.into_tool_result(ToolCallId::new()));
     assert_eq!(body["error"]["code"], "forbidden");
-    assert_eq!(body["error"]["message"], "there is no sandbox to escalate");
+    assert_eq!(
+        body["error"]["message"],
+        "the host backend runs without a sandbox, so escalate has nothing to widen"
+    );
     assert_eq!(
         body["error"]["remediation"],
         "This cannot be widened for this call. Use a narrower command inside what is allowed, or stop and tell the user what you need and why."
@@ -385,7 +388,7 @@ fn a_host_shell_escalation_request_renders_the_cannot_widen_remediation() {
     assert_eq!(payload["error"]["code"], "forbidden");
     assert_eq!(
         payload["error"]["message"],
-        "there is no sandbox to escalate"
+        "the host backend runs without a sandbox, so escalate has nothing to widen"
     );
     assert_eq!(
         payload["error"]["remediation"],
@@ -393,7 +396,7 @@ fn a_host_shell_escalation_request_renders_the_cannot_widen_remediation() {
     );
     assert_eq!(
         payload["error"]["details"],
-        serde_json::json!({ "message": "there is no sandbox to escalate", "started": false })
+        serde_json::json!({ "message": "the host backend runs without a sandbox, so escalate has nothing to widen", "started": false })
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

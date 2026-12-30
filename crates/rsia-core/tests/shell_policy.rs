@@ -102,17 +102,20 @@ fn an_escalation_is_refused_on_host() {
     assert!(
         matches!(
             inner.as_ref(),
-            ShellError::Forbidden { message } if message == "there is no sandbox to escalate"
+            ShellError::Forbidden { message } if message == "the host backend runs without a sandbox, so escalate has nothing to widen"
         ),
         "{error:?}"
     );
     assert_eq!(error.code(), ErrorCode::Forbidden);
     let body = error_body(error);
     assert_eq!(body["code"], "forbidden");
-    assert_eq!(body["message"], "there is no sandbox to escalate");
+    assert_eq!(
+        body["message"],
+        "the host backend runs without a sandbox, so escalate has nothing to widen"
+    );
     assert_eq!(
         body["details"],
-        serde_json::json!({ "message": "there is no sandbox to escalate", "started": false })
+        serde_json::json!({ "message": "the host backend runs without a sandbox, so escalate has nothing to widen", "started": false })
     );
     assert_eq!(body["remediation"], CANNOT_WIDEN);
 }

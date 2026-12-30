@@ -429,7 +429,9 @@ pub fn evaluate(
         if policy.execution == ExecutionBackend::Host {
             return Err(ShellError::EscalationUnavailable(Box::new(
                 ShellError::Forbidden {
-                    message: "there is no sandbox to escalate".to_owned(),
+                    message:
+                        "the host backend runs without a sandbox, so escalate has nothing to widen"
+                            .to_owned(),
                 },
             )));
         }
