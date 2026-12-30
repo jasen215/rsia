@@ -593,13 +593,13 @@ async fn the_file_window_keeps_head_and_tail_and_writes_the_cursor_back() {
     let (_, first) = registry
         .read(&owner, &handle.id, Some(0), 512 * 1024)
         .expect("read");
-    assert_eq!(first.output, "01236789");
+    assert_eq!(first.output, "0123\n... 2 bytes omitted ...\n6789");
     assert_eq!(first.omitted_bytes, 2);
     let watermark_before = identity.persist_records().expect("records")[0].watermark;
     let (_, in_gap) = registry
         .read(&owner, &handle.id, Some(4), 512 * 1024)
         .expect("read");
-    assert_eq!(in_gap.output, "6789");
+    assert_eq!(in_gap.output, "... 2 bytes omitted ...\n6789");
     assert_eq!(in_gap.omitted_bytes, 2);
     assert_eq!(
         identity.persist_records().expect("records")[0].watermark,

@@ -11,6 +11,7 @@
 //! and the exit wake bump, so a waiter never polls. `Drop` terminates what is
 //! still running, so a daemon exit cannot leak a process group.
 
+use std::borrow::Cow;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -2915,6 +2916,7 @@ fn read_file_window(path: &Path, offset: u64, capacity: usize) -> (u64, Buffered
             BufferedWindow {
                 bytes: Vec::new(),
                 omitted: 0,
+                gap_at: None,
             },
         );
     }
@@ -2924,13 +2926,16 @@ fn read_file_window(path: &Path, offset: u64, capacity: usize) -> (u64, Buffered
     let tail_len = (total - head_len).min(capacity - head_len);
     let tail_start = total - tail_len;
     if offset < head_len {
+        let kept_head = usize::try_from(head_len - offset).unwrap_or(usize::MAX);
         let mut bytes = read_file_range(path, offset, head_len - offset);
         bytes.extend(read_file_range(path, tail_start, tail_len));
+        let omitted = tail_start - head_len;
         (
             total,
             BufferedWindow {
                 bytes,
-                omitted: tail_start - head_len,
+                omitted,
+                gap_at: (omitted > 0).then_some(kept_head),
             },
         )
     } else if offset < tail_start {
@@ -2939,6 +2944,7 @@ fn read_file_window(path: &Path, offset: u64, capacity: usize) -> (u64, Buffered
             BufferedWindow {
                 bytes: read_file_range(path, tail_start, tail_len),
                 omitted: tail_start - offset,
+                gap_at: Some(0),
             },
         )
     } else {
@@ -2947,6 +2953,7 @@ fn read_file_window(path: &Path, offset: u64, capacity: usize) -> (u64, Buffered
             BufferedWindow {
                 bytes: read_file_range(path, offset, total - offset),
                 omitted: 0,
+                gap_at: None,
             },
         )
     }
@@ -3191,7 +3198,10 @@ fn render_window(
     window: BufferedWindow,
     max_output_bytes: usize,
 ) -> Result<OutputSlice, SessionError> {
-    let trimmed = trim_partial_utf8_suffix(trim_partial_utf8_prefix(&window.bytes));
+    let omitted = window.omitted;
+    let marker = (omitted > 0).then(|| omission_marker(omitted));
+    let raw = with_gap_marker(&window, marker.as_deref());
+    let trimmed = trim_partial_utf8_suffix(trim_partial_utf8_prefix(raw.as_ref()));
     let budget = effective_max_bytes(SHELL_MAX_OUTPUT_BYTES, max_output_bytes).min(trimmed.len());
     let limits = OutputLimits {
         max_bytes: budget,
@@ -3211,15 +3221,56 @@ fn render_window(
         selection: None,
     };
     match process(trimmed, &facts, &limits, redaction) {
-        Ok(processed) => Ok(OutputSlice {
-            output: processed.text,
-            truncated: processed.meta.truncated,
-            omitted_bytes: window.omitted,
-        }),
+        Ok(processed) => {
+            let text = match marker {
+                // Tail retention dropped a head that carried the marker; the gap
+                // is then ahead of the whole visible body (spec 52.1 rule 3).
+                Some(marker) if !processed.text.contains(&marker) => {
+                    if processed.text.is_empty() {
+                        marker
+                    } else {
+                        format!("{marker}\n{}", processed.text)
+                    }
+                }
+                _ => processed.text,
+            };
+            Ok(OutputSlice {
+                output: text,
+                truncated: processed.meta.truncated,
+                omitted_bytes: omitted,
+            })
+        }
         Err(error) => Err(SessionError::Internal {
             detail: format!("session output could not be processed: {error}"),
         }),
     }
+}
+
+/// The fixed buffer-gap marker line (spec 52.1 §3 rule 3, D36).
+fn omission_marker(omitted: u64) -> String {
+    format!("... {omitted} bytes omitted ...")
+}
+
+/// Places the gap marker line into the raw window bytes, on its own line.
+///
+/// Borrows the window unchanged when nothing was dropped, so the common read
+/// path pays no copy.
+fn with_gap_marker<'a>(window: &'a BufferedWindow, marker: Option<&str>) -> Cow<'a, [u8]> {
+    let (Some(at), Some(marker)) = (window.gap_at, marker) else {
+        return Cow::Borrowed(&window.bytes);
+    };
+    let at = at.min(window.bytes.len());
+    let mut bytes = Vec::with_capacity(window.bytes.len() + marker.len() + 2);
+    bytes.extend_from_slice(&window.bytes[..at]);
+    if at > 0 && window.bytes[at - 1] != b'\n' {
+        bytes.push(b'\n');
+    }
+    bytes.extend_from_slice(marker.as_bytes());
+    if at < window.bytes.len() && window.bytes[at] != b'\n' {
+        bytes.push(b'\n');
+    }
+    bytes.extend_from_slice(&window.bytes[at..]);
+    Cow::Owned(bytes)
 }
 
 /// Drops a trailing incomplete multi-byte sequence at the window end.

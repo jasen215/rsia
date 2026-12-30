@@ -194,11 +194,42 @@ async fn overflow_reports_omitted_bytes_in_the_window() {
         .await
         .expect("the session ends");
     let (_, start) = manager.read(&handle.id, Some(0), 65_536).expect("read");
-    assert_eq!(start.output, "01236789");
+    assert_eq!(start.output, "0123\n... 2 bytes omitted ...\n6789");
     assert_eq!(start.omitted_bytes, 2);
     let (_, tail) = manager.read(&handle.id, Some(6), 65_536).expect("read");
     assert_eq!(tail.output, "6789");
     assert_eq!(tail.omitted_bytes, 0);
+    let (_, in_gap) = manager.read(&handle.id, Some(4), 65_536).expect("read");
+    assert_eq!(in_gap.output, "... 2 bytes omitted ...\n6789");
+    assert_eq!(in_gap.omitted_bytes, 2);
+    manager.shutdown_all(TerminationReason::Killed).await;
+}
+
+#[tokio::test]
+async fn a_dropped_middle_is_marked_at_the_gap_and_a_truncated_body_starts_with_it() {
+    let ctx = Ctx::new();
+    let manager = new_manager(SessionLimits {
+        max_active: 8,
+        buffer_bytes: 8,
+    });
+    let handle = manager
+        .open(spawn("printf 0123456789"), &ctx.call())
+        .await
+        .expect("the session opens");
+    let _ = manager
+        .await_exit_or_yield(&handle.id, 5_000, None, ctx.cancel.clone())
+        .await
+        .expect("the session ends");
+    let (_, full) = manager.read(&handle.id, Some(0), 65_536).expect("read");
+    assert_eq!(full.output, "0123\n... 2 bytes omitted ...\n6789");
+    assert!(!full.truncated);
+    let (_, capped) = manager.read(&handle.id, Some(0), 8).expect("read");
+    assert!(capped.truncated);
+    assert!(
+        capped.output.starts_with("... 2 bytes omitted ...\n"),
+        "a body that dropped the marker carries it at the start: {:?}",
+        capped.output
+    );
     manager.shutdown_all(TerminationReason::Killed).await;
 }
 
