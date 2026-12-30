@@ -314,10 +314,11 @@ fn a_hardline_command_is_refused_on_host() {
 }
 
 #[test]
-fn an_escalation_is_refused_on_host() {
+fn a_host_escalation_marks_the_declared_root_as_an_escalated_path_arg() {
     let temp = tempfile::tempdir().expect("a temp directory");
     let root = workspace(&temp);
     let outside = tempfile::tempdir().expect("an external directory");
+    let outside = std::fs::canonicalize(outside.path()).expect("a canonical external directory");
     let mut policy =
         CommandPolicy::new(vec![root.path.clone()], vec![root.path.clone()], Vec::new());
     policy.capabilities = SandboxCapabilities::host();
@@ -331,51 +332,35 @@ fn an_escalation_is_refused_on_host() {
         cwd: None,
         timeout_ms: None,
         escalate: Some(rsia_core::tools::shell::ShellEscalation {
-            root: outside.path().to_string_lossy().into_owned(),
+            root: outside.display().to_string(),
             access: rsia_core::tools::shell::Access::Read,
         }),
         wait_for_previous: false,
     };
-    let error = evaluate(&request, &policy, &root.path, None)
-        .expect_err("the host backend has no roots to escalate");
-    let ShellError::EscalationUnavailable(inner) = &error else {
-        panic!("the host refusal is wrapped: {error:?}");
-    };
-    assert!(
-        matches!(inner.as_ref(), ShellError::Forbidden { message } if message == "the host backend runs without a sandbox, so escalate has nothing to widen"),
-        "{error:?}"
-    );
-    assert_eq!(error.code(), rsia_protocol::ErrorCode::Forbidden);
-    let body = body(&error.into_tool_result(ToolCallId::new()));
-    assert_eq!(body["error"]["code"], "forbidden");
-    assert_eq!(
-        body["error"]["message"],
-        "the host backend runs without a sandbox, so escalate has nothing to widen"
-    );
-    assert_eq!(
-        body["error"]["remediation"],
-        "This cannot be widened for this call. Use a narrower command inside what is allowed, or stop and tell the user what you need and why."
-    );
+    let plan =
+        evaluate(&request, &policy, &root.path, None).expect("the host backend accepts escalate");
+    let declared: Vec<_> = plan.paths.iter().filter(|arg| arg.escalated).collect();
+    assert_eq!(declared.len(), 1, "one declared root: {:?}", plan.paths);
+    assert_eq!(declared[0].access, rsia_core::tools::shell::Access::Read);
+    assert_eq!(declared[0].value, outside.display().to_string());
 }
 
 #[test]
-fn a_host_shell_escalation_request_renders_the_cannot_widen_remediation() {
+fn a_host_shell_escalation_request_executes_on_the_host_without_isolation() {
     let temp = tempfile::tempdir().expect("a temp directory");
     let root = workspace(&temp);
     let outside = tempfile::tempdir().expect("an external directory");
-    let calls = Arc::new(AtomicUsize::new(0));
+    let audit = Arc::new(RecordingAudit::default());
     let provider = ShellToolProvider::new(config(
         &root,
         ExecutionBackend::Host,
-        Arc::new(CountingExecutor {
-            calls: Arc::clone(&calls),
-        }),
-        Arc::new(RecordingAudit::default()),
+        Arc::new(HostExecutor::new(5_000, None)),
+        Arc::clone(&audit) as Arc<dyn ShellAuditSink>,
     ));
     let result = call(
         &provider,
         serde_json::json!({
-            "command": "python3 -c 'print(1)'",
+            "argv": ["printf", "hi"],
             "cwd": root.path.to_string_lossy(),
             "escalate": {
                 "root": outside.path().to_string_lossy(),
@@ -383,22 +368,17 @@ fn a_host_shell_escalation_request_renders_the_cannot_widen_remediation() {
             },
         }),
     );
-    assert!(result.is_error, "{}", result.output);
-    let payload = body(&result);
-    assert_eq!(payload["error"]["code"], "forbidden");
-    assert_eq!(
-        payload["error"]["message"],
-        "the host backend runs without a sandbox, so escalate has nothing to widen"
-    );
-    assert_eq!(
-        payload["error"]["remediation"],
-        "This cannot be widened for this call. Use a narrower command inside what is allowed, or stop and tell the user what you need and why."
-    );
-    assert_eq!(
-        payload["error"]["details"],
-        serde_json::json!({ "message": "the host backend runs without a sandbox, so escalate has nothing to widen", "started": false })
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(!result.is_error, "{}", result.output);
+    assert!(result.output.contains("hi"), "{}", result.output);
+    // The old host refusal text must not come back through this path.
+    assert!(!result.output.contains("there is no sandbox to escalate"));
+    let executed = audit
+        .events()
+        .into_iter()
+        .find(|event| event.kind == ShellAuditKind::Executed)
+        .expect("the host escalation is audited");
+    assert_eq!(executed.backend, ExecutionBackend::Host);
+    assert_eq!(executed.isolation, "none");
 }
 
 #[test]

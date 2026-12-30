@@ -83,41 +83,24 @@ fn an_escalation_needs_bounded_files_and_network() {
 }
 
 #[test]
-fn an_escalation_is_refused_on_host() {
+fn a_host_escalation_marks_the_declared_root_as_an_escalated_path_arg() {
     let fixture = fixture();
     let outside = tempfile::tempdir().expect("an existing external directory");
+    let outside = std::fs::canonicalize(outside.path()).expect("canonical external directory");
     let mut policy = fixture.policy.clone();
     policy.capabilities = rsia_core::tools::shell::SandboxCapabilities::host();
     policy.execution = rsia_core::tools::shell::ExecutionBackend::Host;
-    let error = evaluate(
-        &escalating(outside.path().to_str().expect("utf8"), Access::Read),
+    let plan = evaluate(
+        &escalating(&outside.display().to_string(), Access::Read),
         &policy,
         &fixture.rw,
         None,
     )
-    .expect_err("the host backend has no sandbox roots");
-    let ShellError::EscalationUnavailable(inner) = &error else {
-        panic!("the host refusal is wrapped: {error:?}");
-    };
-    assert!(
-        matches!(
-            inner.as_ref(),
-            ShellError::Forbidden { message } if message == "the host backend runs without a sandbox, so escalate has nothing to widen"
-        ),
-        "{error:?}"
-    );
-    assert_eq!(error.code(), ErrorCode::Forbidden);
-    let body = error_body(error);
-    assert_eq!(body["code"], "forbidden");
-    assert_eq!(
-        body["message"],
-        "the host backend runs without a sandbox, so escalate has nothing to widen"
-    );
-    assert_eq!(
-        body["details"],
-        serde_json::json!({ "message": "the host backend runs without a sandbox, so escalate has nothing to widen", "started": false })
-    );
-    assert_eq!(body["remediation"], CANNOT_WIDEN);
+    .expect("the host backend accepts escalate");
+    let declared: Vec<_> = plan.paths.iter().filter(|arg| arg.escalated).collect();
+    assert_eq!(declared.len(), 1, "one declared root: {:?}", plan.paths);
+    assert_eq!(declared[0].access, Access::Read);
+    assert_eq!(declared[0].value, outside.display().to_string());
 }
 
 #[test]

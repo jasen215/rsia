@@ -159,6 +159,63 @@ fn the_shell_schema_documents_escalate() {
 }
 
 #[test]
+fn s06_the_escalate_description_allows_a_first_call_and_keeps_the_approval_prompt() {
+    let description = shell_exec_spec().description;
+    let paragraph = description
+        .split("\n\n")
+        .find(|paragraph| paragraph.contains("escalate"))
+        .expect("an escalate paragraph");
+    assert!(
+        paragraph.contains(
+            "Pass escalate on the same call when you know the command needs a path outside the workspace: name the narrowest wider root. That call asks the user for approval before it runs, and the approval covers only that call."
+        ),
+        "{paragraph}"
+    );
+    assert!(
+        paragraph.contains(
+            "escalate is offered on a bounded sandbox (files and network) and on the host backend; on the host the approval grants path policy only and adds no isolation. files-only does not offer it."
+        ),
+        "{paragraph}"
+    );
+    assert!(!paragraph.contains("retry"), "{paragraph}");
+    assert!(!paragraph.contains("denied"), "{paragraph}");
+    assert!(
+        description.contains("Prefer fs.* for reading, searching, and editing files."),
+        "{description}"
+    );
+}
+
+#[test]
+fn s07_the_escalate_fields_describe_the_call_not_a_retry() {
+    let spec = shell_exec_spec();
+    let escalate = &spec.schema["properties"]["escalate"];
+    let root = escalate["properties"]["root"]["description"]
+        .as_str()
+        .expect("a root description");
+    assert_eq!(
+        root,
+        "Absolute path, or relative to cwd, that this call needs access to. Use the narrowest directory that covers the needed path."
+    );
+    let access = escalate["properties"]["access"]["description"]
+        .as_str()
+        .expect("an access description");
+    assert_eq!(
+        access,
+        "Whether this call needs read or write access to the root."
+    );
+    for text in [root, access] {
+        assert!(!text.contains("retry"), "{text}");
+        assert!(!text.contains("denied"), "{text}");
+    }
+    assert_eq!(escalate["required"], serde_json::json!(["root", "access"]));
+    assert_eq!(escalate["additionalProperties"], false);
+    assert_eq!(
+        escalate["properties"]["access"]["enum"],
+        serde_json::json!(["read", "write"])
+    );
+}
+
+#[test]
 fn blocked_errors_render_command_blocked_with_every_rule_id() {
     let verdict = RiskVerdict::new(RiskLevel::Deny).with(
         RiskLevel::Deny,
