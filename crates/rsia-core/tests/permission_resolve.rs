@@ -143,6 +143,7 @@ fn facts() -> PermissionFacts<'static> {
         risk_kinds: &[],
         session_grants: &[],
         workspace_roots: &[],
+        require_all_targets: false,
         full_disk_read: false,
     }
 }
@@ -523,6 +524,7 @@ fn a_sensitive_file_name_outside_the_workspace_is_denied_before_any_rule() {
     let facts = PermissionFacts {
         paths,
         workspace_roots: leaked(std::slice::from_ref(&ws)),
+        require_all_targets: false,
         full_disk_read: false,
         ..facts()
     };
@@ -544,6 +546,7 @@ fn a_sensitive_directory_outside_the_workspace_is_denied_by_ancestor() {
         let facts = PermissionFacts {
             paths,
             workspace_roots: leaked(std::slice::from_ref(&ws)),
+            require_all_targets: false,
             full_disk_read: false,
             ..facts()
         };
@@ -564,6 +567,7 @@ fn a_sensitive_file_example_outside_the_workspace_is_not_denied() {
     let facts = PermissionFacts {
         paths,
         workspace_roots: leaked(std::slice::from_ref(&ws)),
+        require_all_targets: false,
         full_disk_read: false,
         ..facts()
     };
@@ -593,6 +597,7 @@ fn a_sensitive_name_inside_a_workspace_root_is_not_denied() {
         let facts = PermissionFacts {
             paths,
             workspace_roots: leaked(std::slice::from_ref(&ws)),
+            require_all_targets: false,
             full_disk_read: false,
             ..facts()
         };
@@ -621,6 +626,7 @@ fn a_session_path_grant_cannot_open_a_sensitive_name_outside_the_workspace() {
     let facts = PermissionFacts {
         paths,
         workspace_roots: leaked(std::slice::from_ref(&ws)),
+        require_all_targets: false,
         session_grants: leaked(&[grant]),
         full_disk_read: false,
         ..facts()
@@ -732,6 +738,7 @@ fn full_disk_keeps_sensitive_name_and_deny_rules() {
     let facts = PermissionFacts {
         paths,
         workspace_roots: leaked(std::slice::from_ref(&ws)),
+        require_all_targets: false,
         full_disk_read: true,
         ..facts()
     };
@@ -763,6 +770,7 @@ fn a_deny_rule_and_a_sensitive_name_keep_their_kind() {
     let facts = PermissionFacts {
         paths,
         workspace_roots: leaked(std::slice::from_ref(&ws)),
+        require_all_targets: false,
         full_disk_read: false,
         ..facts()
     };
@@ -862,4 +870,372 @@ fn scoped_facts_keep_the_external_read_ask() {
         evaluate(&facts, &PermissionSnapshot::default(), defaults()),
         PermissionDecision::Ask(ask) if ask.reason.code == "external_read"
     ));
+}
+
+// --- spec 305: require_all_targets for permission.request ---
+
+fn request_tool() -> &'static ToolId {
+    static REQUEST: OnceLock<ToolId> = OnceLock::new();
+    REQUEST.get_or_init(|| ToolId::new("permission.request").expect("a tool id"))
+}
+
+fn path_rule(
+    effect: PermissionEffect,
+    path: &Path,
+    access: PathAccess,
+    created_at: i64,
+) -> PermissionRule {
+    PermissionRule {
+        id: PermissionRuleId::new(),
+        effect,
+        matcher: PermissionMatcher::Path {
+            path: path.to_path_buf(),
+            access,
+        },
+        scope: PermissionScope::Project,
+        created_at: Timestamp::from_millis(created_at),
+        created_by: RuleAuthor::User,
+        source_session: None,
+        expires_at: None,
+    }
+}
+
+fn grant_for(path: &Path, access: PathAccess) -> SessionGrant {
+    SessionGrant {
+        key: SessionGrantKey {
+            approval_root: SessionId::new(),
+            workspace: WorkspaceId::parse("workspace-a").expect("a workspace id"),
+            cwd: root().to_path_buf(),
+            matcher: PermissionMatcher::Path {
+                path: path.to_path_buf(),
+                access,
+            },
+        },
+        rule_id: PermissionRuleId::new(),
+        created_at: Timestamp::from_millis(1),
+    }
+}
+
+fn two_external_reads() -> (&'static [ClassifiedPath], PathBuf, PathBuf) {
+    let a = external_file("/outside/a.txt", Access::Read, true);
+    let b = external_file("/outside/b.txt", Access::Read, true);
+    let (pa, pb) = (a.canonical.clone(), b.canonical.clone());
+    (leaked(&[a, b]), pa, pb)
+}
+
+fn request_facts(paths: &'static [ClassifiedPath]) -> PermissionFacts<'static> {
+    PermissionFacts {
+        tool_id: request_tool(),
+        paths,
+        require_all_targets: true,
+        ..facts()
+    }
+}
+
+#[test]
+fn r_01_a_single_session_grant_does_not_allow_a_multi_target_request() {
+    let (paths, a, b) = two_external_reads();
+    let snapshot = PermissionSnapshot::default();
+    let one = request_facts(paths);
+    let one = PermissionFacts {
+        session_grants: leaked(&[grant_for(&a, PathAccess::Read)]),
+        ..one
+    };
+    assert!(
+        matches!(
+            evaluate(&one, &snapshot, defaults()),
+            PermissionDecision::Ask(_)
+        ),
+        "one grant must not cover two targets"
+    );
+    let both = request_facts(paths);
+    let both = PermissionFacts {
+        session_grants: leaked(&[
+            grant_for(&a, PathAccess::Read),
+            grant_for(&b, PathAccess::Read),
+        ]),
+        ..both
+    };
+    assert!(matches!(
+        evaluate(&both, &snapshot, defaults()),
+        PermissionDecision::AllowSession(_)
+    ));
+    // The legacy any semantics stays byte-for-byte: one grant still allows.
+    let legacy = PermissionFacts {
+        require_all_targets: false,
+        session_grants: leaked(&[grant_for(&a, PathAccess::Read)]),
+        ..request_facts(paths)
+    };
+    assert!(matches!(
+        evaluate(&legacy, &snapshot, defaults()),
+        PermissionDecision::AllowSession(_)
+    ));
+}
+
+#[test]
+fn r_02_a_single_allow_rule_does_not_allow_a_multi_target_request() {
+    let (paths, a, b) = two_external_reads();
+    let only_a = PermissionSnapshot {
+        project: vec![path_rule(PermissionEffect::Allow, &a, PathAccess::Read, 1)],
+        ..PermissionSnapshot::default()
+    };
+    let facts = request_facts(paths);
+    assert!(
+        matches!(
+            evaluate(&facts, &only_a, defaults()),
+            PermissionDecision::Ask(_)
+        ),
+        "one rule must not cover two targets"
+    );
+    let both_rules = PermissionSnapshot {
+        project: vec![
+            path_rule(PermissionEffect::Allow, &a, PathAccess::Read, 1),
+            path_rule(PermissionEffect::Allow, &b, PathAccess::Read, 1),
+        ],
+        ..PermissionSnapshot::default()
+    };
+    assert!(matches!(
+        evaluate(&facts, &both_rules, defaults()),
+        PermissionDecision::AllowRule(_)
+    ));
+    let parent = PermissionSnapshot {
+        project: vec![path_rule(
+            PermissionEffect::Allow,
+            &ensure_dir(&logical("/outside")),
+            PathAccess::Read,
+            1,
+        )],
+        ..PermissionSnapshot::default()
+    };
+    assert!(matches!(
+        evaluate(&facts, &parent, defaults()),
+        PermissionDecision::AllowRule(_)
+    ));
+    let legacy = PermissionFacts {
+        require_all_targets: false,
+        ..request_facts(paths)
+    };
+    assert!(matches!(
+        evaluate(&legacy, &only_a, defaults()),
+        PermissionDecision::AllowRule(_)
+    ));
+}
+
+#[test]
+fn r_03_an_ask_rule_matching_any_target_keeps_the_request_asking() {
+    let (paths, a, b) = two_external_reads();
+    let ask = path_rule(PermissionEffect::Ask, &a, PathAccess::Read, 2);
+    let ask_id = ask.id;
+    let snapshot = PermissionSnapshot {
+        project: vec![
+            path_rule(PermissionEffect::Allow, &a, PathAccess::Read, 1),
+            path_rule(PermissionEffect::Allow, &b, PathAccess::Read, 1),
+            ask,
+        ],
+        ..PermissionSnapshot::default()
+    };
+    let decision = evaluate(&request_facts(paths), &snapshot, defaults());
+    let PermissionDecision::Ask(approval) = decision else {
+        panic!("expected Ask: {decision:?}");
+    };
+    assert_eq!(approval.rule_id, Some(ask_id));
+}
+
+#[test]
+fn r_04_deny_read_only_and_always_ask_are_unchanged_under_require_all_targets() {
+    let (paths, a, _b) = two_external_reads();
+    let deny = PermissionSnapshot {
+        project: vec![path_rule(PermissionEffect::Deny, &a, PathAccess::Read, 1)],
+        ..PermissionSnapshot::default()
+    };
+    assert!(matches!(
+        evaluate(&request_facts(paths), &deny, defaults()),
+        PermissionDecision::Deny(_)
+    ));
+
+    let ws = ensure_dir(&logical("/ws305"));
+    let paths = leak(vec![
+        classified(
+            "/ws305/a.txt",
+            PathAccess::Read,
+            PathClass::Workspace {
+                root: ws.clone(),
+                mode: RootMode::Rw,
+            },
+        ),
+        classified(
+            "/ws305/b.txt",
+            PathAccess::Write,
+            PathClass::Workspace {
+                root: ws.clone(),
+                mode: RootMode::Ro,
+            },
+        ),
+    ]);
+    assert!(matches!(
+        evaluate(
+            &request_facts(paths),
+            &PermissionSnapshot::default(),
+            defaults()
+        ),
+        PermissionDecision::Deny(_)
+    ));
+
+    let (always_paths, _a, _b) = two_external_reads();
+    let mut always = request_facts(always_paths);
+    always.always_ask = true;
+    let decision = evaluate(&always, &PermissionSnapshot::default(), defaults());
+    let PermissionDecision::Ask(approval) = decision else {
+        panic!("expected Ask: {decision:?}");
+    };
+    assert!(approval.suggestions.is_empty());
+    assert!(!approval.session_grantable);
+}
+
+#[test]
+fn r_05_fully_covered_requests_allow_and_mixed_requests_ask_with_hook_suggestions() {
+    let ws = ensure_dir(&logical("/ws305"));
+    // Both targets workspace-bounded: Allow without any rule or grant.
+    let workspace = leak(vec![
+        classified(
+            "/ws305/a.txt",
+            PathAccess::Read,
+            PathClass::Workspace {
+                root: ws.clone(),
+                mode: RootMode::Rw,
+            },
+        ),
+        classified(
+            "/ws305/b.txt",
+            PathAccess::Read,
+            PathClass::Workspace {
+                root: ws.clone(),
+                mode: RootMode::Rw,
+            },
+        ),
+    ]);
+    assert_eq!(
+        evaluate(
+            &request_facts(workspace),
+            &PermissionSnapshot::default(),
+            defaults()
+        ),
+        PermissionDecision::Allow
+    );
+
+    // Full-disk reads allow every external read target.
+    let (paths, a, _b) = two_external_reads();
+    let mut full_disk = request_facts(paths);
+    full_disk.full_disk_read = true;
+    assert_eq!(
+        evaluate(&full_disk, &PermissionSnapshot::default(), defaults()),
+        PermissionDecision::Allow
+    );
+
+    // One workspace target and one granted external target: the grant covers
+    // the external target, the workspace needs no cover.
+    let mixed = leak(vec![
+        classified(
+            "/ws305/a.txt",
+            PathAccess::Read,
+            PathClass::Workspace {
+                root: ws.clone(),
+                mode: RootMode::Rw,
+            },
+        ),
+        external_file("/outside/b.txt", Access::Read, true),
+    ]);
+    let granted = PermissionFacts {
+        session_grants: leaked(&[grant_for(
+            &ensure_file(&logical("/outside/b.txt")),
+            PathAccess::Read,
+        )]),
+        ..request_facts(mixed)
+    };
+    assert!(matches!(
+        evaluate(&granted, &PermissionSnapshot::default(), defaults()),
+        PermissionDecision::AllowSession(_)
+    ));
+
+    // One granted target and one uncovered target still asks, and the card
+    // keeps the hook's full suggestion list.
+    let partial = PermissionFacts {
+        session_grants: leaked(&[grant_for(&a, PathAccess::Read)]),
+        ..request_facts(paths)
+    };
+    let decision = evaluate(&partial, &PermissionSnapshot::default(), defaults());
+    let PermissionDecision::Ask(approval) = decision else {
+        panic!("expected Ask: {decision:?}");
+    };
+    assert_eq!(approval.suggestions.len(), 1);
+    assert_eq!(approval.suggestions[0].summary, "always allow mcp.x");
+}
+
+#[test]
+fn r_06_rule_resolvable_keeps_the_suggestions_and_the_session_option() {
+    let (paths, a, b) = two_external_reads();
+    let suggestions = leaked(&[
+        ApprovalSuggestion {
+            scope: PermissionScope::Project,
+            matcher: PermissionMatcher::Path {
+                path: a.clone(),
+                access: PathAccess::Read,
+            },
+            summary: format!("read {}", a.display()),
+        },
+        ApprovalSuggestion {
+            scope: PermissionScope::Project,
+            matcher: PermissionMatcher::Path {
+                path: b.clone(),
+                access: PathAccess::Read,
+            },
+            summary: format!("read {}", b.display()),
+        },
+    ]);
+    let hook = leak_hook(ApprovalContext {
+        need: ApprovalNeed::Required {
+            reason: ApprovalReason {
+                code: "permission_request".to_owned(),
+                summary: "2 path(s): read a; read b".to_owned(),
+            },
+            rememberable: false,
+        },
+        meta: ApprovalRequestMeta {
+            rememberable: false,
+            rule_resolvable: true,
+            session_rememberable: false,
+            suggestions: suggestions.to_vec(),
+        },
+        command: None,
+        command_display: None,
+    });
+    let facts = PermissionFacts {
+        hook,
+        ..request_facts(paths)
+    };
+    let decision = evaluate(&facts, &PermissionSnapshot::default(), defaults());
+    let PermissionDecision::Ask(approval) = decision else {
+        panic!("expected Ask: {decision:?}");
+    };
+    assert_eq!(approval.suggestions.len(), 2);
+    assert!(approval.session_grantable);
+    assert!(!approval.rememberable);
+    assert!(approval.rule_resolvable);
+
+    // The gate maps `Required` + rule_resolvable=false to step 4; reproduce
+    // that mapping and confirm it swallows the suggestions and `s`.
+    let step4 = PermissionFacts {
+        risk_kinds: &[RiskKind::Destructive],
+        ..facts
+    };
+    let decision = evaluate(&step4, &PermissionSnapshot::default(), defaults());
+    let PermissionDecision::Ask(approval) = decision else {
+        panic!("expected the step 4 Ask: {decision:?}");
+    };
+    assert!(approval.suggestions.is_empty());
+    assert!(!approval.session_grantable);
+}
+
+fn leak_hook(context: ApprovalContext) -> &'static ApprovalContext {
+    Box::leak(Box::new(context))
 }

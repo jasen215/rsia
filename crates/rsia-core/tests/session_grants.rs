@@ -114,6 +114,7 @@ fn facts_with(
         risk_kinds: &[],
         session_grants: grants,
         workspace_roots: &[],
+        require_all_targets: false,
         full_disk_read: false,
     }
 }
@@ -199,6 +200,7 @@ fn a_path_session_grant_cannot_open_an_outside_sensitive_name() {
     let facts = PermissionFacts {
         paths: path,
         workspace_roots: &[],
+        require_all_targets: false,
         session_grants: leaked_grants(&[grant]),
         full_disk_read: false,
         ..facts_for(&["x"], &[])

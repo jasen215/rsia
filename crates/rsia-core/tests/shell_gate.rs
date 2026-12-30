@@ -1244,6 +1244,7 @@ fn ac2_an_escalated_read_asks_and_the_one_shot_mount_reaches_the_dispatch() {
                 path: outside.clone(),
                 mode: RootMode::Ro,
             }],
+            scope: rsia_protocol::ApprovalGrantScope::Once,
         }),
         None,
     );
@@ -1432,6 +1433,7 @@ fn posix_shell_external_read_requires_one_shot_path_approval() {
                 path: outside_file.clone(),
                 mode: RootMode::Ro,
             }],
+            scope: rsia_protocol::ApprovalGrantScope::Once,
         }),
     );
     {

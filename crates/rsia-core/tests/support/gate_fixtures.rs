@@ -22,7 +22,8 @@ use rsia_extension::{
     CallCtx, Capability, Limits, SeamFuture, ToolCall, ToolError, ToolId, ToolResult, ToolSpec,
 };
 use rsia_protocol::{
-    ApprovalId, ApprovalPolicy, PermissionRuleId, PresetId, SessionId, ToolCallId,
+    ApprovalGrantScope, ApprovalId, ApprovalPolicy, PermissionRuleId, PresetId, SessionId,
+    ToolCallId,
 };
 
 use super::policy::{RecordingSender, spec, turn_context};
@@ -212,6 +213,7 @@ impl PermissionEvaluator for CountingPermissions {
 pub struct FakeDispatch {
     calls: Mutex<usize>,
     roots: Mutex<Vec<EffectiveRoots>>,
+    approvals: Mutex<Vec<Option<ApprovalGrantScope>>>,
     slow: bool,
     partial: String,
 }
@@ -227,12 +229,18 @@ impl FakeDispatch {
         self.roots.lock().unwrap().clone()
     }
 
+    /// The approval scope each invocation carried, in call order.
+    pub fn approvals(&self) -> Vec<Option<ApprovalGrantScope>> {
+        self.approvals.lock().unwrap().clone()
+    }
+
     /// A dispatch whose `invoke` future never resolves and whose
     /// `partial_output` returns `partial`.
     pub fn slow(partial: impl Into<String>) -> Self {
         Self {
             calls: Mutex::new(0),
             roots: Mutex::new(Vec::new()),
+            approvals: Mutex::new(Vec::new()),
             slow: true,
             partial: partial.into(),
         }
@@ -243,11 +251,12 @@ impl ToolDispatch for FakeDispatch {
     fn invoke<'a>(
         &'a self,
         call: ToolCall,
-        _ctx: &'a CallCtx<'_>,
+        ctx: &'a CallCtx<'_>,
         roots: &'a EffectiveRoots,
     ) -> SeamFuture<'a, Result<ToolResult, ToolError>> {
         *self.calls.lock().unwrap() += 1;
         self.roots.lock().unwrap().push(roots.clone());
+        self.approvals.lock().unwrap().push(ctx.approval);
         if self.slow {
             Box::pin(std::future::pending())
         } else {

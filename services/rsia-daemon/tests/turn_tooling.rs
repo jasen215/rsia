@@ -752,6 +752,7 @@ async fn the_turn_tooling_freezes_sixteen_parent_tools_in_id_order() {
             "fs.write",
             "git.fetch",
             "git.push",
+            "permission.request",
             "shell.exec",
             "shell.session",
             "skill.manage",
@@ -772,6 +773,7 @@ async fn the_turn_tooling_freezes_sixteen_parent_tools_in_id_order() {
         "fs_edit",
         "git_fetch",
         "git_push",
+        "permission_request",
         "shell_exec",
         "skill_manage",
         "ssh_exec",
@@ -3487,6 +3489,7 @@ async fn one_shot_approval_lets_the_model_read_the_spill_path_once() {
                 path: turn_dir.clone(),
                 mode: RootMode::Ro,
             }],
+            scope: rsia_protocol::ApprovalGrantScope::Session,
         },
     );
     let first_outcome = tooling.invoke(&first_inv, &abort).await;

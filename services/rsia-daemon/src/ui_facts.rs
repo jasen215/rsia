@@ -218,7 +218,14 @@ fn interaction_view(pending: &PendingApprovalView) -> InteractionViewWire {
         options.push(option("always_allow", label, None));
     }
     if pending.can_remember_session {
-        options.push(option("allow_session", label, None));
+        // A batched card names the count so the choice is not read as a
+        // single-path rule (spec 305 §8.8).
+        let session_label = if pending.suggestions.len() > 1 {
+            format!("Allow {} paths for this session", pending.suggestions.len())
+        } else {
+            label.to_owned()
+        };
+        options.push(option("allow_session", &session_label, None));
     }
     options.push(option("deny", "Deny", Some(InteractionToneWire::Danger)));
     InteractionViewWire {

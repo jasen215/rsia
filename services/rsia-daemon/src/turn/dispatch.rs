@@ -1,5 +1,6 @@
 //! Routes a gate-approved tool call to the provider that owns its id.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rsia_core::context::skill_tool::{
@@ -13,6 +14,9 @@ use rsia_core::permissions::EffectiveRoots;
 use rsia_core::tools::fs::FsToolProvider;
 use rsia_core::tools::git::{GIT_FETCH_ID, GIT_PUSH_ID, GitFetchTool, GitPushTool};
 use rsia_core::tools::goal::{GOAL_CREATE_ID, GOAL_READ_ID, GOAL_UPDATE_ID, GoalToolFacts};
+use rsia_core::tools::permission_request::{
+    PERMISSION_REQUEST_ID, PermissionRequestArgs, PermissionRequestRoot, render_output,
+};
 use rsia_core::tools::policy::ToolDispatch;
 use rsia_core::tools::shell::session::{SHELL_SESSION_ID, ShellSessionProvider};
 use rsia_core::tools::shell::{SHELL_EXEC_ID, ShellToolProvider};
@@ -30,6 +34,7 @@ use crate::goal::{GoalStore, GoalTool};
 use crate::log::DaemonLog;
 use crate::mcp::McpHost;
 use crate::memory::{MemoryStore, MemoryTool};
+use crate::permissions::PermissionService;
 use crate::subagent::{TaskToolContext, complete_tool_call};
 use crate::todo::{TodoTool, TodoWriteStore};
 
@@ -65,6 +70,8 @@ pub(crate) struct BuiltinDispatch {
     pub(crate) cron: Option<Arc<CronService>>,
     pub(crate) session_id: SessionId,
     pub(crate) cron_origin: bool,
+    pub(crate) permissions: Arc<PermissionService>,
+    pub(crate) cwd: PathBuf,
 }
 
 impl BuiltinDispatch {
@@ -92,6 +99,7 @@ impl BuiltinDispatch {
         turn_set: Arc<TurnToolSet>,
         cron_origin: bool,
         cron: Option<Arc<CronService>>,
+        permissions: Arc<PermissionService>,
     ) -> Self {
         let memory = Arc::new(MemoryTool::new(
             memory_store,
@@ -131,7 +139,48 @@ impl BuiltinDispatch {
             cron,
             session_id: context.session_id(),
             cron_origin,
+            permissions,
+            cwd: PathBuf::from(context.cwd()),
         }
+    }
+
+    /// Renders the gate-approved `permission.request` result (spec 305 §3.2.3).
+    ///
+    /// The call has no filesystem effect of its own: it re-resolves every
+    /// entry through the same rule-creation validation the hook used and
+    /// reports the stored-form roots. A refusal here is unreachable after
+    /// `policy_error`, so it fails closed as `InvalidParams` rather than
+    /// panicking.
+    fn permission_request(
+        &self,
+        call: ToolCall,
+        ctx: &CallCtx<'_>,
+    ) -> Result<ToolResult, ToolError> {
+        let args: PermissionRequestArgs = rsia_core::tools::parse_args(call.args)?;
+        let mut roots = Vec::with_capacity(args.entries.len());
+        for (index, entry) in args.entries.iter().enumerate() {
+            let path = Path::new(&entry.path);
+            let resolved = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                self.cwd.join(path)
+            };
+            let root = self
+                .permissions
+                .add_dir_root(&resolved, entry.access.is_write())
+                .map_err(|error| ToolError::InvalidParams {
+                    field: format!("entries[{index}].path"),
+                    message: error.to_string(),
+                })?;
+            roots.push(PermissionRequestRoot {
+                path: resolved.display().to_string(),
+                access: entry.access,
+                mount_root: root.path.display().to_string(),
+            });
+        }
+        let output = render_output(ctx.approval, roots);
+        let json = serde_json::to_string(&output).map_err(|_error| ToolError::InternalError)?;
+        Ok(ToolResult::new(call.id, json, false))
     }
 }
 
@@ -225,6 +274,7 @@ impl ToolDispatch for BuiltinDispatch {
                 SSH_EXEC_ID => self.ssh.invoke(call, ctx).await,
                 GIT_PUSH_ID => self.git_push.execute(call, ctx, roots).await,
                 GIT_FETCH_ID => self.git_fetch.execute(call, ctx, roots).await,
+                PERMISSION_REQUEST_ID => self.permission_request(call, ctx),
                 MEMORY_WRITE_ID => self.memory.execute(call, ctx),
                 TODO_WRITE_ID => self.todo.execute(call, ctx),
                 GOAL_CREATE_ID | GOAL_READ_ID | GOAL_UPDATE_ID => self.goal.execute(call, ctx),

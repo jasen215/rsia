@@ -38,7 +38,7 @@ use super::display::build_display;
 use super::error::{PolicyError, ToolFailure, ToolGateOutcome};
 use super::hook::{Access, Containment, OverlapAdmission, ToolPolicyHook, check_capabilities};
 use super::paths::PathGuard;
-use super::summary::{sanitize_summary, with_fs_model_note};
+use super::summary::{sanitize_summary, with_model_note};
 use super::types::{
     ApprovalContext, ApprovalDenyReason, ApprovalNeed, ApprovalReason, ApprovalRequestMeta,
     ApprovalSuggestion, EffectiveLimits, ToolInvocation, effective_limits,
@@ -370,6 +370,8 @@ impl ToolGate {
                     risk_kinds: &risk_kinds,
                     session_grants: &grants,
                     workspace_roots: &canonical_workspace,
+                    require_all_targets: inv.spec.id.as_str()
+                        == crate::tools::PERMISSION_REQUEST_ID,
                 };
                 match evaluate(&rule_facts, &snapshot, permissions.defaults()) {
                     PermissionDecision::Deny(denied) => {
@@ -635,7 +637,7 @@ impl ToolGate {
         Box::pin(async move {
             match &pre.requirement {
                 ApprovalRequirement::NotRequired { .. } => {
-                    execute(inv, pre, deps, abort, &[]).await
+                    execute(inv, pre, deps, abort, &[], None).await
                 }
                 ApprovalRequirement::Required {
                     reason,
@@ -647,7 +649,7 @@ impl ToolGate {
                         && *cacheable
                         && self.cache.contains(inv.policy.approval_root, key)
                     {
-                        return execute(inv, pre, deps, abort, &[]).await;
+                        return execute(inv, pre, deps, abort, &[], None).await;
                     }
                     // An answer that reached an ended turn serves this call
                     // once, so the approver's decision is not lost (spec 268
@@ -660,7 +662,15 @@ impl ToolGate {
                         match outcome {
                             ApprovalOutcome::Allowed { grant } => {
                                 self.breaker.record_allowed(inv.ctx.session_id());
-                                return execute(inv, pre, deps, abort, &grant.one_shot).await;
+                                return execute(
+                                    inv,
+                                    pre,
+                                    deps,
+                                    abort,
+                                    &grant.one_shot,
+                                    Some(grant.scope),
+                                )
+                                .await;
                             }
                             ApprovalOutcome::Denied(reason) => {
                                 let key = pre.approval_key.as_ref().map(ApprovalKey::hex);
@@ -743,11 +753,7 @@ impl ToolGate {
                         tool_id: Some(inv.spec.id.clone()),
                         tool_call_id: Some(inv.call.id),
                         summary: sanitize_summary(
-                            &with_fs_model_note(
-                                inv.spec.id.as_str(),
-                                &reason.summary,
-                                &inv.call.args,
-                            ),
+                            &with_model_note(inv.spec.id.as_str(), &reason.summary, &inv.call.args),
                             &inv.call.args,
                         ),
                         approval_timeout_ms: inv.policy.approval_timeout_ms,
@@ -783,7 +789,7 @@ impl ToolGate {
                             {
                                 self.cache.insert(inv.policy.approval_root, *key);
                             }
-                            execute(inv, pre, deps, abort, &grant.one_shot).await
+                            execute(inv, pre, deps, abort, &grant.one_shot, Some(grant.scope)).await
                         }
                         ApprovalOutcome::Denied(reason) => {
                             // A user deny is a decision; the respond path owns
@@ -891,6 +897,7 @@ async fn execute(
     deps: &GateDeps<'_>,
     abort: &AbortCell,
     one_shot: &[OneShotRoot],
+    approval: Option<rsia_protocol::ApprovalGrantScope>,
 ) -> ToolGateOutcome {
     if let Some(cause) = abort.cause() {
         return ToolGateOutcome::Aborted(cause);
@@ -907,7 +914,8 @@ async fn execute(
         pre.limits.max_output_bytes.unwrap_or(usize::MAX),
     );
     let token = abort.token();
-    let ctx = CallCtx::new(Some(inv.ctx.turn_id()), Some(inv.call.id), &limits, &token);
+    let ctx = CallCtx::new(Some(inv.ctx.turn_id()), Some(inv.call.id), &limits, &token)
+        .with_approval(approval);
     let roots = pre.effective_roots.with_one_shot(one_shot);
     let dispatch = deps.dispatch.invoke(inv.call.clone(), &ctx, &roots);
 
@@ -1158,5 +1166,27 @@ mod tests {
             command_display: None,
         };
         assert_eq!(unlockable_risk_kinds(&context), vec![RiskKind::Destructive]);
+    }
+
+    #[test]
+    fn a_rule_resolvable_permission_request_does_not_map_to_step_four() {
+        let context = ApprovalContext {
+            need: ApprovalNeed::Required {
+                reason: ApprovalReason {
+                    code: "permission_request".to_owned(),
+                    summary: "2 path(s): read a; read b".to_owned(),
+                },
+                rememberable: false,
+            },
+            meta: ApprovalRequestMeta {
+                rememberable: false,
+                rule_resolvable: true,
+                suggestions: Vec::new(),
+                session_rememberable: false,
+            },
+            command: None,
+            command_display: None,
+        };
+        assert!(unlockable_risk_kinds(&context).is_empty());
     }
 }

@@ -214,6 +214,9 @@ pub struct PermissionFacts<'a> {
     /// Canonicalized workspace roots; sensitive names outside every root are
     /// refused (spec 306 §3.2.2).
     pub workspace_roots: &'a [PathBuf],
+    /// Every target must be covered before a session grant or `Allow` rule
+    /// decides; set only for `permission.request` (spec 305 §3.2.1).
+    pub require_all_targets: bool,
 }
 
 /// The identity of one in-memory session grant (spec 142 §3.5).

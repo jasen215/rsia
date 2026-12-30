@@ -44,7 +44,7 @@ pub use geometry::{FrameGeometry, last_editor_rect, last_frame_geometry};
 pub use help::help_panel_lines;
 pub use list::{FOCUS_PREFIX, FOCUS_PREFIX_WIDTH, UNFOCUSED_PREFIX, focus_row, selection_style};
 pub(crate) use markdown::{CopyTargetKind, render_markdown};
-pub use modal::{MAX_ROWS as MODAL_MAX_ROWS, interaction_modal, modal_rule};
+pub use modal::{MAX_ROWS as MODAL_MAX_ROWS, interaction_modal, modal_lines, modal_rule};
 pub use model_picker::{ModelPickerState, model_picker_lines, model_picker_lines_with_override};
 pub use node::node_lines;
 use node::node_rows;

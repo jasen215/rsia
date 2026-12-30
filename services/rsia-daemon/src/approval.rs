@@ -31,7 +31,7 @@ use crate::approval_history::{self, ApprovalEvent};
 use crate::channel::settings::peer_hash;
 use crate::connection::ConnectionSenders;
 use crate::log::{DaemonLog, DropCounter, DropKey};
-use crate::permissions::PermError;
+use crate::permissions::{PermError, SESSION_GRANT_LIMIT};
 use crate::router::{ConnectionContext, Handler, HandlerFuture, RequestMeta};
 use crate::turn::TurnRuntime;
 use rsia_storage::registry::Registry;
@@ -633,6 +633,11 @@ impl ApprovalRespondHandler {
                 })?;
                 let grant = ApprovalGrant {
                     session: plan == NetworkGrantPlan::Session,
+                    scope: if plan == NetworkGrantPlan::Session {
+                        ApprovalGrantScope::Session
+                    } else {
+                        ApprovalGrantScope::Once
+                    },
                     ..ApprovalGrant::default()
                 };
                 self.respond(self.runtime.approvals.broker().respond_grant(
@@ -717,6 +722,10 @@ impl ApprovalRespondHandler {
                         remember: false,
                         session: false,
                         one_shot: one_shot.clone(),
+                        scope: match scope {
+                            WireScope::Project => ApprovalGrantScope::Project,
+                            WireScope::User => ApprovalGrantScope::User,
+                        },
                     },
                 ))?;
                 // The notice names the rule that was actually stored: a read
@@ -772,6 +781,7 @@ impl ApprovalRespondHandler {
                             remember: false,
                             session: false,
                             one_shot: Vec::new(),
+                            scope: ApprovalGrantScope::Once,
                         },
                     ))?;
                     self.append_notice(
@@ -823,11 +833,23 @@ impl ApprovalRespondHandler {
                 "this approval cannot be granted for the session",
             ));
         }
-        let Some(suggestion) = meta.suggestions.first() else {
+        let Some(first) = meta.suggestions.first() else {
             return Err(ErrorObject::from_code(
                 ErrorCode::Validation_,
                 "this approval offers no session rule",
             ));
+        };
+        // A batched path request records every path entry (spec 305
+        // §3.2.4). A card naming any other matcher keeps its old answer: the
+        // first suggestion is the one session rule it offered.
+        let all_path = meta
+            .suggestions
+            .iter()
+            .all(|suggestion| matches!(suggestion.matcher, PermissionMatcher::Path { .. }));
+        let suggestions: Vec<&ApprovalSuggestion> = if all_path {
+            meta.suggestions.iter().collect()
+        } else {
+            vec![first]
         };
         let Some(cwd) = self
             .runtime
@@ -840,61 +862,96 @@ impl ApprovalRespondHandler {
                 "approval not found",
             ));
         };
-        match self.runtime.permissions.add_session_grant(
-            session,
-            workspace,
-            cwd,
-            suggestion.matcher.clone(),
-            self.runtime.clock.now(),
-        ) {
-            Ok(_) => {
-                // The grant was added after this turn's pre-approval snapshot,
-                // so the asking call still needs the same one-shot roots.
-                let one_shot = one_shot_roots(&self.runtime, meta);
-                self.respond(self.runtime.approvals.broker().respond_grant(
-                    responder.clone(),
-                    approval_id,
-                    rsia_protocol::ApprovalDecision::Allow,
-                    ApprovalGrant {
-                        remember: false,
-                        session: false,
-                        one_shot: one_shot.clone(),
-                    },
-                ))?;
-                self.audit(
-                    approval_id,
-                    history,
-                    "allow",
-                    "session",
-                    "-",
-                    "ok",
-                    &render_one_shot(&one_shot),
-                    "session",
-                );
-                self.record_decision(approval_id, history, ApprovalStatus::Approved, None, meta);
-                Ok(())
-            }
-            Err(_limit) => {
-                // Without the grant the call has no authority to run, so it
-                // fails closed rather than falling back to a prompt.
-                self.respond(self.runtime.approvals.broker().respond_denied(
-                    responder,
-                    approval_id,
-                    ApprovalDenyReason::RouteFailed,
-                ))?;
-                self.audit(
-                    approval_id,
-                    history,
-                    "allow",
-                    "session",
-                    "-",
-                    "session_grant_limit",
-                    "-",
-                    "session",
-                );
-                Ok(())
+        // Batch capacity precheck (spec 305 §3.3.3): only new unique
+        // `(cwd, matcher)` keys take a slot, so an overlapped batch fits the
+        // same limit the store enforces and a refused batch lands nothing.
+        let existing = self.runtime.permissions.session_grants(session);
+        let mut fresh: Vec<&PermissionMatcher> = Vec::new();
+        for suggestion in &suggestions {
+            let known = existing
+                .iter()
+                .any(|grant| grant.key.cwd == cwd && grant.key.matcher == suggestion.matcher)
+                || fresh.contains(&&suggestion.matcher);
+            if !known {
+                fresh.push(&suggestion.matcher);
             }
         }
+        if existing.len() + fresh.len() > SESSION_GRANT_LIMIT {
+            return self.fail_session(responder, approval_id, history);
+        }
+        for suggestion in &suggestions {
+            // The store is idempotent on `(cwd, matcher)`, so a repeated entry
+            // keeps its original rule id and creation time.
+            if self
+                .runtime
+                .permissions
+                .add_session_grant(
+                    session,
+                    workspace.clone(),
+                    cwd.clone(),
+                    suggestion.matcher.clone(),
+                    self.runtime.clock.now(),
+                )
+                .is_err()
+            {
+                // The precheck covers the whole batch; a refusal here still
+                // fails closed, and the grants already written are the subset
+                // the approver chose.
+                return self.fail_session(responder, approval_id, history);
+            }
+        }
+        // The grant was added after this turn's pre-approval snapshot, so the
+        // asking call still needs the same one-shot roots.
+        let one_shot = one_shot_roots(&self.runtime, meta);
+        self.respond(self.runtime.approvals.broker().respond_grant(
+            responder.clone(),
+            approval_id,
+            rsia_protocol::ApprovalDecision::Allow,
+            ApprovalGrant {
+                remember: false,
+                session: false,
+                one_shot: one_shot.clone(),
+                scope: ApprovalGrantScope::Session,
+            },
+        ))?;
+        self.audit(
+            approval_id,
+            history,
+            "allow",
+            "session",
+            "-",
+            "ok",
+            &render_one_shot(&one_shot),
+            "session",
+        );
+        self.record_decision(approval_id, history, ApprovalStatus::Approved, None, meta);
+        Ok(())
+    }
+
+    /// Ends a session grant the store refused: the call has no authority to
+    /// run, so it fails closed rather than falling back to a prompt.
+    fn fail_session(
+        &self,
+        responder: Responder,
+        approval_id: rsia_protocol::ApprovalId,
+        history: &ApprovalHistoryFacts,
+    ) -> Result<(), ErrorObject> {
+        self.respond(self.runtime.approvals.broker().respond_denied(
+            responder,
+            approval_id,
+            ApprovalDenyReason::RouteFailed,
+        ))?;
+        self.audit(
+            approval_id,
+            history,
+            "allow",
+            "session",
+            "-",
+            "session_grant_limit",
+            "-",
+            "session",
+        );
+        Ok(())
     }
 
     /// Legacy `remember=true`: the session exact-argument cache, never a rule.
@@ -923,6 +980,7 @@ impl ApprovalRespondHandler {
                 remember: true,
                 session: false,
                 one_shot: Vec::new(),
+                scope: ApprovalGrantScope::Once,
             },
         ))?;
         self.audit(approval_id, history, "allow", "-", "-", "skipped", "-", "-");
@@ -947,6 +1005,7 @@ impl ApprovalRespondHandler {
                 remember: false,
                 session: false,
                 one_shot: one_shot.clone(),
+                scope: ApprovalGrantScope::Once,
             },
         ))?;
         let rendered = render_one_shot(&one_shot);
@@ -1124,6 +1183,9 @@ pub(crate) fn channel_grant(
         remember,
         session: false,
         one_shot: one_shot_roots(runtime, meta),
+        // A channel answer is once or always; only `permission.request` reads
+        // the scope and its `/always` is rejected (rememberable=false).
+        scope: ApprovalGrantScope::Once,
     }
 }
 
@@ -1191,10 +1253,20 @@ fn one_shot_roots(runtime: &TurnRuntime, meta: &ApprovalRequestMeta) -> Vec<OneS
         .collect()
 }
 
+/// Renders the one-shot roots for the approval audit line.
+///
+/// Every root is listed in suggestion order, `,`-separated. Past eight roots
+/// the line lists the first eight and appends `,+N` for the remainder (spec
+/// 305 §3.3.4).
 fn render_one_shot(roots: &[OneShotRoot]) -> String {
-    roots.first().map_or_else(
-        || "-".to_owned(),
-        |root| {
+    const MAX_RENDERED_ROOTS: usize = 8;
+    if roots.is_empty() {
+        return "-".to_owned();
+    }
+    let mut rendered = roots
+        .iter()
+        .take(MAX_RENDERED_ROOTS)
+        .map(|root| {
             format!(
                 "{}:{}",
                 root.path.display(),
@@ -1203,8 +1275,14 @@ fn render_one_shot(roots: &[OneShotRoot]) -> String {
                     RootMode::Rw => "rw",
                 }
             )
-        },
-    )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let rest = roots.len().saturating_sub(MAX_RENDERED_ROOTS);
+    if rest > 0 {
+        rendered.push_str(&format!(",+{rest}"));
+    }
+    rendered
 }
 
 fn wire_scope(scope: PermissionScope) -> WireScope {
@@ -1453,6 +1531,29 @@ fn permission_changed_envelope(runtime: &TurnRuntime) -> rsia_protocol::Notifica
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_one_shot_lists_every_root_and_elides_the_tail() {
+        assert_eq!(render_one_shot(&[]), "-");
+        let root = |index: usize| OneShotRoot {
+            path: std::path::PathBuf::from(format!("/ext/{index}")),
+            mode: if index.is_multiple_of(2) {
+                RootMode::Ro
+            } else {
+                RootMode::Rw
+            },
+        };
+        assert_eq!(render_one_shot(&[root(0)]), "/ext/0:ro");
+        let two: Vec<_> = (0..2).map(root).collect();
+        assert_eq!(render_one_shot(&two), "/ext/0:ro,/ext/1:rw");
+        let eight: Vec<_> = (0..8).map(root).collect();
+        let rendered = render_one_shot(&eight);
+        assert!(rendered.ends_with("/ext/7:rw"), "{rendered}");
+        assert_eq!(rendered.split(',').count(), 8, "{rendered}");
+        let nine: Vec<_> = (0..9).map(root).collect();
+        let rendered = render_one_shot(&nine);
+        assert!(rendered.ends_with("/ext/7:rw,+1"), "{rendered}");
+    }
 
     #[test]
     fn a_network_approval_accepts_once_and_session_only() {

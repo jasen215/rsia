@@ -634,3 +634,137 @@ fn too_many_pending_uses_the_undecided_message() {
     assert!(body["error"].get("remediation").is_none(), "{body}");
     assert!(!rendered.output.contains("too many pending approvals"));
 }
+
+// --- spec 305: ApprovalGrant.scope and CallCtx.approval ---
+
+use rsia_core::tools::permission_request::render_output;
+use rsia_core::tools::policy::{ApprovalContext, ApprovalRequestMeta};
+use rsia_extension::{CallCtx, CancelToken, Limits};
+use rsia_protocol::ApprovalGrantScope;
+
+#[test]
+fn a_01_grant_scope_defaults_to_once_and_keeps_its_wire_names() {
+    assert_eq!(ApprovalGrantScope::default(), ApprovalGrantScope::Once);
+    assert_eq!(
+        rsia_core::tools::policy::ApprovalGrant::default().scope,
+        ApprovalGrantScope::Once
+    );
+    assert_eq!(
+        serde_json::to_string(&ApprovalGrantScope::Session).unwrap(),
+        "\"session\""
+    );
+    assert!(serde_json::from_str::<ApprovalGrantScope>("\"turn\"").is_err());
+}
+
+#[test]
+fn a_02_call_ctx_defaults_to_no_approval_and_keeps_the_builder() {
+    let limits = Limits::new(1_000, 1024);
+    let cancel = CancelToken::new();
+    let ctx = CallCtx::new(None, None, &limits, &cancel);
+    assert_eq!(ctx.approval, None);
+    assert!(!format!("{ctx:?}").contains("Session"));
+    let ctx = ctx.with_approval(Some(ApprovalGrantScope::Session));
+    assert_eq!(ctx.approval, Some(ApprovalGrantScope::Session));
+}
+
+#[test]
+fn a_03_the_gate_hands_the_grant_scope_to_the_dispatch() {
+    let deps = fake_deps();
+    let abort = AbortCell::new();
+    // NotRequired: the rule layer covered the call, so no scope is attached.
+    let read = invocation_with_caps(
+        "fs.read",
+        vec![Capability::FsRead],
+        vec![Capability::FsRead],
+        ApprovalPolicy::Ask,
+        json!({"path": "/work/a.txt"}),
+    );
+    assert!(matches!(
+        deps.invoke(read, &abort),
+        ToolGateOutcome::Executed(_)
+    ));
+    assert_eq!(deps.dispatch.approvals(), vec![None]);
+
+    // Required + allow once: `grant.scope` is Once.
+    let write = invocation_with_caps(
+        "fs.write",
+        vec![Capability::FsWrite],
+        vec![Capability::FsRead, Capability::FsWrite],
+        ApprovalPolicy::Ask,
+        json!({"force_write": true}),
+    );
+    deps.sender.answer_next_grant(
+        ApprovalDecision::Allow,
+        rsia_core::tools::policy::ApprovalGrant::default(),
+    );
+    assert!(matches!(
+        deps.invoke(write.clone(), &abort),
+        ToolGateOutcome::Executed(_)
+    ));
+    // Required + allow session: `grant.scope` is Session.
+    deps.sender.answer_next_grant(
+        ApprovalDecision::Allow,
+        rsia_core::tools::policy::ApprovalGrant {
+            scope: ApprovalGrantScope::Session,
+            ..rsia_core::tools::policy::ApprovalGrant::default()
+        },
+    );
+    assert!(matches!(
+        deps.invoke(write, &abort),
+        ToolGateOutcome::Executed(_)
+    ));
+    assert_eq!(
+        deps.dispatch.approvals(),
+        vec![
+            None,
+            Some(ApprovalGrantScope::Once),
+            Some(ApprovalGrantScope::Session)
+        ]
+    );
+}
+
+#[test]
+fn a_04_a_cache_hit_passes_no_approval_scope() {
+    let deps = fake_deps();
+    let abort = AbortCell::new();
+    let mut external = spec("wasm_write", 0, vec![Capability::FsWrite]);
+    external.source = ToolSource::Wasm {
+        module: rsia_extension::ModuleId::new("test-module").unwrap(),
+    };
+    let inv = invocation_with_spec(
+        external,
+        vec![Capability::FsRead, Capability::FsWrite],
+        ApprovalPolicy::Ask,
+    );
+    deps.sender.answer_next(ApprovalDecision::Allow, true);
+    assert!(matches!(
+        deps.invoke(inv.clone(), &abort),
+        ToolGateOutcome::Executed(_)
+    ));
+    assert!(matches!(
+        deps.invoke(inv, &abort),
+        ToolGateOutcome::Executed(_)
+    ));
+    assert_eq!(
+        deps.dispatch.approvals(),
+        vec![Some(ApprovalGrantScope::Once), None]
+    );
+}
+
+#[test]
+fn a_05_permission_request_output_is_derived_from_the_supplied_scope() {
+    let roots = vec![rsia_core::tools::PermissionRequestRoot {
+        path: "/ext/a".to_owned(),
+        access: rsia_core::tools::PermissionRequestAccess::Read,
+        mount_root: "/ext/a".to_owned(),
+    }];
+    assert_eq!(render_output(None, roots.clone()).status, "already_granted");
+    assert_eq!(
+        render_output(Some(ApprovalGrantScope::Session), roots.clone()).status,
+        "granted"
+    );
+    assert_eq!(
+        render_output(Some(ApprovalGrantScope::Once), roots).status,
+        "acknowledged"
+    );
+}

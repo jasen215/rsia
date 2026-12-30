@@ -562,9 +562,220 @@ fn the_a_row_is_absent_when_the_daemon_offers_no_project_rule() {
 }
 
 #[test]
-fn the_modal_still_never_exceeds_seven_rows() {
+fn the_modal_still_never_exceeds_fifteen_rows() {
     let lines = interaction_modal(&interaction(), ApprovalFocus::AllowProject, 80);
     assert!(lines.len() <= rsia_tui::view::MODAL_MAX_ROWS);
+}
+
+fn suggestion(summary: &str, path: &str) -> rsia_protocol::ApprovalSuggestionView {
+    rsia_protocol::ApprovalSuggestionView {
+        summary: summary.to_string(),
+        matcher: rsia_protocol::PermissionMatcherView::Path {
+            path: path.to_string(),
+            access: rsia_protocol::PathAccess::Read,
+        },
+        scope: rsia_protocol::PermissionScope::Project,
+    }
+}
+
+fn batch_interaction() -> rsia_ui_model::InteractionView {
+    let mut view = interaction();
+    view.title = "permission.request".into();
+    view.detail = "2 path(s): read /ext/a; read /ext/b".into();
+    view.can_remember = Some(false);
+    view.can_remember_session = Some(true);
+    view.options = vec![
+        rsia_ui_model::InteractionOption {
+            id: "allow_once".into(),
+            label: "allow once".into(),
+            tone: None,
+        },
+        rsia_ui_model::InteractionOption {
+            id: "allow_session".into(),
+            label: "allow this session".into(),
+            tone: None,
+        },
+        rsia_ui_model::InteractionOption {
+            id: "deny".into(),
+            label: "deny".into(),
+            tone: Some(rsia_ui_model::InteractionTone::Danger),
+        },
+    ];
+    view.suggestions = vec![
+        suggestion("read /ext/a", "/ext/a"),
+        suggestion("read /ext/b", "/ext/b"),
+    ];
+    view
+}
+
+#[test]
+fn a_batched_modal_lists_every_suggestion_row() {
+    let lines = interaction_modal(&batch_interaction(), ApprovalFocus::AllowOnce, 80);
+    let texts: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+    assert!(
+        texts.iter().any(|line| line.contains("read /ext/a")),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|line| line.contains("read /ext/b")),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|line| line.contains("[o] allow once")));
+    assert!(
+        texts
+            .iter()
+            .any(|line| line.contains("[s] allow this session"))
+    );
+    assert!(texts.iter().any(|line| line.contains("[d] deny")));
+    assert!(!texts.iter().any(|line| line.contains("[a]")));
+}
+
+#[test]
+fn a_batched_modal_truncates_suggestion_rows_to_width() {
+    let mut view = batch_interaction();
+    view.suggestions[0].summary = format!("read /{}", "x".repeat(120));
+    let lines = interaction_modal(&view, ApprovalFocus::AllowOnce, 20);
+    let row = lines
+        .iter()
+        .map(|line| line.to_string())
+        .find(|line| line.starts_with("read /"))
+        .expect("the suggestion row");
+    assert!(UnicodeWidthStr::width(row.as_str()) <= 20, "row: {row}");
+    assert!(row.ends_with('…'), "row: {row}");
+}
+
+#[test]
+fn a_single_suggestion_adds_no_suggestion_row() {
+    let mut view = batch_interaction();
+    view.detail = "summary".into();
+    view.suggestions.truncate(1);
+    view.can_remember_session = Some(false);
+    view.options.retain(|option| option.id != "allow_session");
+    let lines = interaction_modal(&view, ApprovalFocus::AllowOnce, 80);
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.to_string().contains("read /ext/a"))
+    );
+}
+
+#[test]
+fn a_short_modal_keeps_every_choice_and_drops_entry_rows() {
+    let view = batch_interaction();
+    // Title, three choices, and one entry row.
+    let lines = rsia_tui::view::modal_lines(&view, ApprovalFocus::AllowOnce, 80, 5);
+    let texts: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+    assert_eq!(texts.len(), 5, "{texts:?}");
+    assert!(texts.iter().any(|line| line.contains("[o] allow once")));
+    assert!(
+        texts
+            .iter()
+            .any(|line| line.contains("[s] allow this session"))
+    );
+    assert!(texts.iter().any(|line| line.contains("[d] deny")));
+    assert!(
+        texts.iter().any(|line| line.contains("2 path(s)")),
+        "{texts:?}"
+    );
+    // The detail row lists both entries, so the summary appears once: no
+    // suggestion row fit at five rows.
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|line| line.contains("read /ext/a"))
+            .count(),
+        1,
+        "{texts:?}"
+    );
+    // One more row brings the first suggestion back.
+    let wider = rsia_tui::view::modal_lines(&view, ApprovalFocus::AllowOnce, 80, 6);
+    let wider: Vec<String> = wider.iter().map(|line| line.to_string()).collect();
+    assert_eq!(
+        wider
+            .iter()
+            .filter(|line| line.contains("read /ext/a"))
+            .count(),
+        2,
+        "{wider:?}"
+    );
+}
+
+#[test]
+fn a_batched_modal_fits_eight_suggestions_in_fifteen_rows() {
+    let mut view = batch_interaction();
+    view.suggestions = (0..8)
+        .map(|index| suggestion(&format!("read /ext/{index}"), &format!("/ext/{index}")))
+        .collect();
+    let lines = rsia_tui::view::modal_lines(&view, ApprovalFocus::AllowOnce, 80, 15);
+    assert!(
+        lines.len() <= rsia_tui::view::MODAL_MAX_ROWS,
+        "{}",
+        lines.len()
+    );
+    for index in 0..8 {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.to_string().contains(&format!("read /ext/{index}"))),
+            "suggestion {index} is missing"
+        );
+    }
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.to_string().contains("[d] deny"))
+    );
+}
+
+#[test]
+fn the_modal_orders_title_detail_display_suggestions_then_choices() {
+    let mut view = batch_interaction();
+    view.display = Some(rsia_protocol::ApprovalDisplayView {
+        action: rsia_protocol::ApprovalAction::WriteFile,
+        target: "2 paths (first: /ext/a)".into(),
+    });
+    let lines = interaction_modal(&view, ApprovalFocus::AllowSession, 80);
+    let texts: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+    let position = |needle: &str| {
+        texts
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle}: {texts:?}"))
+    };
+    assert!(position("permission.request") < position("2 path(s)"));
+    let exact = |needle: &str| {
+        texts
+            .iter()
+            .position(|line| line == needle)
+            .unwrap_or_else(|| panic!("missing row {needle}: {texts:?}"))
+    };
+    assert!(position("2 path(s)") < position("write_file 2 paths"));
+    assert!(position("write_file 2 paths") < exact("read /ext/a"));
+    assert!(exact("read /ext/a") < exact("read /ext/b"));
+    assert!(exact("read /ext/b") < position("[o] allow once"));
+    assert!(position("[o] allow once") < position("[d] deny"));
+    for line in &lines {
+        if line.to_string().starts_with("› ") {
+            let text = line.to_string();
+            assert!(
+                text.contains("[o]")
+                    || text.contains("[s]")
+                    || text.contains("[a]")
+                    || text.contains("[d]"),
+                "focus landed on {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_batched_modal_draws_every_choice_on_a_short_terminal() {
+    let mut view = view_with_interaction();
+    view.page.facts.pending_interaction = Some(batch_interaction());
+    let text = headless_text(&view, 40, 10);
+    assert!(text.contains("[o] allow once"), "{text}");
+    assert!(text.contains("[s] allow this session"), "{text}");
+    assert!(text.contains("[d] deny"), "{text}");
 }
 
 #[test]

@@ -37,10 +37,10 @@ pub const MAX_DESCRIBE_BYTES: usize = 32 * 1024;
 /// Hard ceiling on serialized call arguments, in bytes (spec 44 §3).
 pub const MAX_ARGS_BYTES: usize = 64 * 1024;
 /// Hard ceiling on the number of compiled-in tools (spec 44 §3, revised by
-/// spec 144 §3.3, spec 263 §2, spec 258 §3.2, spec 260 §3, and spec 52.1: 18
+/// spec 144 §3.3, spec 263 §2, spec 258 §3.2, spec 260 §3, spec 52.1: 18
 /// builtins plus `goal.create`, `goal.read`, `goal.update`, and
-/// `shell.session`).
-pub const MAX_BUILTIN_TOOLS: usize = 22;
+/// `shell.session`, and spec 305 §3.1: `permission.request`).
+pub const MAX_BUILTIN_TOOLS: usize = 23;
 
 /// Validates a tool wire name against the frozen grammar.
 ///

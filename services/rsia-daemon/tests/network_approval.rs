@@ -244,6 +244,7 @@ async fn a_session_answer_releases_the_host_for_the_session() {
             remember: false,
             session: true,
             one_shot: Vec::new(),
+            scope: rsia_protocol::ApprovalGrantScope::Session,
         },
     )
     .await;

@@ -8,6 +8,7 @@ pub mod git;
 pub mod goal;
 pub mod meta;
 pub mod output;
+pub mod permission_request;
 pub mod policy;
 pub mod registry;
 pub(crate) mod remediation;
@@ -34,6 +35,12 @@ pub use goal::{
     goal_tool_specs, goal_update_spec, rejection_json, validate_create, validate_update,
 };
 pub use meta::meta_tool_specs;
+pub use permission_request::{
+    MAX_PERMISSION_REQUEST_ENTRIES, PERMISSION_REQUEST_ID, PERMISSION_REQUEST_NAME,
+    PermissionRequestAccess, PermissionRequestArgs, PermissionRequestEntry,
+    PermissionRequestOutput, PermissionRequestRoot, entry_suggestion, permission_request_spec,
+    render_output, request_summary,
+};
 pub use registry::{ToolRegistry, ToolView, VisibleTools};
 pub use schema::{
     ArgsViolation, SchemaViolation, validate_args, validate_call_args, validate_tool_schema,

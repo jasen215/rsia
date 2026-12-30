@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use rsia_protocol::{ErrorCode, ToolCallId, TurnId};
+use rsia_protocol::{ApprovalGrantScope, ErrorCode, ToolCallId, TurnId};
 
 use crate::cancel::CancelToken;
 
@@ -102,6 +102,10 @@ pub struct CallCtx<'a> {
     pub cancel: &'a CancelToken,
     /// The per-call retry recorder, when one is attached.
     pub retries: Option<&'a dyn RetryRecorder>,
+    /// The scope this call was approved at, when the gate prompted first
+    /// (spec 305 §2.1 item 5). `None` means the call was covered by the rules
+    /// without a prompt.
+    pub approval: Option<ApprovalGrantScope>,
 }
 
 impl<'a> CallCtx<'a> {
@@ -119,6 +123,7 @@ impl<'a> CallCtx<'a> {
             limits,
             cancel,
             retries: None,
+            approval: None,
         }
     }
 
@@ -126,6 +131,13 @@ impl<'a> CallCtx<'a> {
     #[must_use]
     pub fn with_retry_recorder(mut self, retries: &'a dyn RetryRecorder) -> Self {
         self.retries = Some(retries);
+        self
+    }
+
+    /// Attach the scope this call was approved at.
+    #[must_use]
+    pub fn with_approval(mut self, approval: Option<ApprovalGrantScope>) -> Self {
+        self.approval = approval;
         self
     }
 }
@@ -143,6 +155,7 @@ impl fmt::Debug for CallCtx<'_> {
             .field("limits", &self.limits)
             .field("cancel", &self.cancel)
             .field("retries", &retries)
+            .field("approval", &self.approval)
             .finish()
     }
 }

@@ -290,10 +290,11 @@ impl Params for SecurityResumeParams {
 
 /// The scope an `allow` writes its grant to (spec 70 approval noise
 /// containment).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalGrantScope {
     /// This call only.
+    #[default]
     Once,
     /// Every matching call in this session.
     Session,

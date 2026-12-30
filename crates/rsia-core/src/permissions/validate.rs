@@ -167,7 +167,9 @@ fn validate_rule_with(
 }
 
 /// Whether a tool id names a built-in whose allow rule would be a blanket
-/// grant: `shell.exec`, the `fs.*` family, `git.push`, and `git.fetch`.
+/// grant: `shell.exec`, the `fs.*` family, `git.push`, `git.fetch`, and
+/// `permission.request`, which must never be allowed by a tool rule (spec 305
+/// §3.3.1).
 #[must_use]
 pub(crate) fn is_builtin_sensitive_tool(tool_id: &str) -> bool {
     tool_id == "shell.exec"
@@ -175,6 +177,7 @@ pub(crate) fn is_builtin_sensitive_tool(tool_id: &str) -> bool {
         || tool_id.starts_with("fs.")
         || tool_id == crate::tools::git::GIT_PUSH_ID
         || tool_id == crate::tools::git::GIT_FETCH_ID
+        || tool_id == crate::tools::PERMISSION_REQUEST_ID
 }
 
 /// Whether a command token is free of control bytes and shell metacharacters.
