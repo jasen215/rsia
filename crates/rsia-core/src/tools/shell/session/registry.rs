@@ -40,7 +40,7 @@ use crate::tools::shell::exec::{
     SessionDenialFacts,
 };
 use crate::tools::shell::provider::SHELL_MAX_OUTPUT_BYTES;
-use crate::tools::shell::spill::is_private_dir;
+use crate::tools::shell::spill::is_private_dir_through_ancestors;
 use crate::tools::shell::types::{CommandPolicy, SandboxCapabilities};
 
 use super::ansi::{AnsiState, SessionModes, strip_ansi_bytes};
@@ -644,7 +644,7 @@ impl SessionRegistry {
                     detail: format!("the persist directory could not be created: {error}"),
                 });
             }
-            if !is_private_dir(&dir) {
+            if !is_private_dir_through_ancestors(&dir) {
                 return Err(SessionError::Internal {
                     detail: "the persist directory is not private".to_owned(),
                 });

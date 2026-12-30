@@ -177,6 +177,7 @@ fn persist_spawn(command: &str, persist: bool) -> SessionSpawn {
 }
 
 fn log_text(log: &DaemonLog) -> String {
+    log.flush();
     std::fs::read_to_string(log.path()).expect("the daemon log reads")
 }
 
