@@ -89,6 +89,7 @@ fn a_shell_request_rejects_unknown_and_missing_fields() {
     );
     let both = ShellRequest {
         yield_ms: None,
+        persist: None,
         pty: None,
         argv: Some(vec!["true".into()]),
         command: Some("true".into()),

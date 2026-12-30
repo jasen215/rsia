@@ -45,4 +45,5 @@ pub use spec::{
 pub use types::{
     OutputSlice, ProcessSessionId, ResidentShutdown, SessionHandle, SessionOutcome, SessionStatus,
     SessionSummary, TerminationReason, TerminationSource, WaitStop, new_session_id,
+    session_id_epoch,
 };

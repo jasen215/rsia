@@ -305,6 +305,7 @@ fn the_approval_summary_carries_level_ruleset_and_rule_ids() {
     let (config, _temp) = config();
     let request = ShellRequest {
         yield_ms: None,
+        persist: None,
         pty: None,
         argv: Some(vec!["rm".into(), "-rf".into(), "build".into()]),
         command: None,
@@ -642,6 +643,7 @@ fn a_workspace_read_has_no_outside_finding() {
     let plan = rsia_core::tools::shell::evaluate(
         &ShellRequest {
             yield_ms: None,
+            persist: None,
             pty: None,
             argv: Some(vec!["ls".into(), "src".into()]),
             command: None,
@@ -668,6 +670,7 @@ fn a_deny_still_never_prompts() {
     let (config, _temp) = config();
     let request = ShellRequest {
         yield_ms: None,
+        persist: None,
         pty: None,
         argv: None,
         command: Some("echo x > /dev/sda".into()),
@@ -1388,6 +1391,7 @@ fn posix_shell_external_read_requires_one_shot_path_approval() {
     let plan = rsia_core::tools::shell::evaluate(
         &ShellRequest {
             yield_ms: None,
+            persist: None,
             pty: None,
             argv: Some(vec![
                 "sh".into(),
@@ -1544,6 +1548,7 @@ fn a_bounded_call_records_the_posture_audit_fields() {
         ToolCallId::new(),
         ShellRequest {
             yield_ms: None,
+            persist: None,
             pty: None,
             argv: Some(vec!["rm".into(), "-rf".into(), "build".into()]),
             command: None,
@@ -1584,6 +1589,7 @@ fn a_bounded_call_records_the_posture_audit_fields() {
         ToolCallId::new(),
         ShellRequest {
             yield_ms: None,
+            persist: None,
             pty: None,
             argv: Some(vec!["python3".into(), "-c".into(), "print(1)".into()]),
             command: None,
@@ -1641,6 +1647,7 @@ fn the_audit_roots_fingerprint_matches_the_policy_snapshot() {
         ToolCallId::new(),
         ShellRequest {
             yield_ms: None,
+            persist: None,
             pty: None,
             argv: Some(vec!["ls".into()]),
             command: None,
@@ -1699,6 +1706,7 @@ fn the_audit_roots_fingerprint_matches_the_policy_snapshot() {
         ToolCallId::new(),
         ShellRequest {
             yield_ms: None,
+            persist: None,
             pty: None,
             argv: Some(vec!["ls".into()]),
             command: None,
@@ -1745,6 +1753,7 @@ fn a_host_call_never_reports_the_bounded_isolation() {
         ToolCallId::new(),
         ShellRequest {
             yield_ms: None,
+            persist: None,
             pty: None,
             argv: Some(vec!["ls".into()]),
             command: None,
@@ -1838,6 +1847,7 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
         call_id,
         ShellRequest {
             yield_ms: None,
+            persist: None,
             pty: None,
             argv: Some(vec!["rm".into(), ".git/HEAD".into()]),
             command: None,
@@ -1880,6 +1890,7 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
         ToolCallId::new(),
         ShellRequest {
             yield_ms: None,
+            persist: None,
             pty: None,
             argv: Some(vec!["rm".into(), ".git/HEAD".into()]),
             command: None,
@@ -1909,6 +1920,7 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
         ToolCallId::new(),
         ShellRequest {
             yield_ms: None,
+            persist: None,
             pty: None,
             argv: Some(vec!["rm".into(), ".git/HEAD".into()]),
             command: None,
@@ -1994,6 +2006,7 @@ async fn a_freeze_failure_refuses_before_execution() {
         ToolCallId::new(),
         ShellRequest {
             yield_ms: None,
+            persist: None,
             pty: None,
             argv: Some(vec!["ls".into()]),
             command: None,

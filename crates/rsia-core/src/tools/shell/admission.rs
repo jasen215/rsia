@@ -36,7 +36,9 @@ pub fn may_overlap(plan: &Plan, request: &ShellRequest) -> OverlapAdmission {
     // Explicit session entry: 52.1 §3 rule 6 reads `yield_ms` and `pty: true`
     // as the session window, and `pty: false` is the same as no `pty`
     // (52.4 §3 rule 4).
-    if request.escalate.is_some() || session_window(request.yield_ms, request.pty).is_some() {
+    if request.escalate.is_some()
+        || session_window(request.yield_ms, request.pty, request.persist).is_some()
+    {
         return OverlapAdmission::Barrier(OverlapReason::Session);
     }
     if plan.verdict.level != RiskLevel::Safe {

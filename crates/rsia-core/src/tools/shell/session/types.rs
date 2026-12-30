@@ -14,10 +14,31 @@ use crate::process::lifecycle::GroupKill;
 /// `shell.session` tool, never to an agent conversation.
 pub type ProcessSessionId = String;
 
-/// Generates one process session identifier (spec 52.1 §3).
+/// Generates one process session identifier carrying the daemon epoch (spec
+/// 52.10 §3 rule 5, plan P-6).
 #[must_use]
-pub fn new_session_id() -> ProcessSessionId {
-    format!("ps-{}", ulid::Ulid::new())
+pub fn new_session_id(epoch: &str) -> ProcessSessionId {
+    format!("ps-{epoch}-{}", ulid::Ulid::new())
+}
+
+/// The daemon epoch embedded in `id`, when `id` has the
+/// `ps-<16 lowercase hex>-<non-empty>` shape (spec 52.10 §3 rule 5).
+///
+/// A bare `ps-<ulid>` from an older build and any other shape return `None`
+/// and keep the ordinary `not_found` answer.
+#[must_use]
+pub fn session_id_epoch(id: &str) -> Option<&str> {
+    let rest = id.strip_prefix("ps-")?;
+    let (epoch, tail) = rest.split_once('-')?;
+    if epoch.len() != 16
+        || !epoch
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        || tail.is_empty()
+    {
+        return None;
+    }
+    Some(epoch)
 }
 
 /// The handle returned when a command is handed off as a session (spec 52.1 §3).
@@ -166,6 +187,13 @@ impl ResidentShutdown {
             Self::DaemonExit => "daemon_exit",
         }
     }
+
+    /// Whether this shutdown terminates `persist` sessions (spec 52.10 §3
+    /// rule 4): estop does, an ordered daemon exit leaves them running.
+    #[must_use]
+    pub const fn affects_persist(self) -> bool {
+        matches!(self, Self::Estop)
+    }
 }
 
 /// One row of `shell.session list` (spec 52.1 §3).
@@ -181,7 +209,8 @@ pub struct SessionSummary {
     pub status: SessionStatus,
     /// Wall-clock start time in milliseconds since the Unix epoch.
     pub started_at_ms: u64,
-    /// Bytes appended to the session buffer so far.
+    /// Bytes appended to the session buffer so far, or the output file size
+    /// for a persist session (spec 52.10 §3 rule 2).
     pub watermark: u64,
     /// Whether this session was declared resident across turns (spec 52.7 §3
     /// rule 9). Only resident sessions carry `expires_at_ms`.
@@ -191,7 +220,6 @@ pub struct SessionSummary {
     /// `ended_at_ms + ttl_ms` once terminated.
     pub expires_at_ms: Option<u64>,
     /// Whether the session was declared `persist` (spec 52.10 §3 rule 1).
-    /// This change has no persist sessions, so the value is always `false`.
     pub persist: bool,
 }
 

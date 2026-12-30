@@ -179,6 +179,16 @@ pub enum SessionLifecycleAction {
     /// A subagent handed the session to its parent Session (spec 52.9 §3
     /// rule 10).
     HandedOff,
+    /// The session was declared `persist` at start (spec 52.10 §3 rule 7).
+    PersistDeclared,
+    /// A persist record was recovered after a daemon restart (spec 52.10 §3
+    /// rule 5).
+    Recovered,
+    /// A recovered session was adopted by an action (spec 52.10 §3 rule 6).
+    Adopted,
+    /// A persist record's identity could not be confirmed (spec 52.10 §3 rule
+    /// 5).
+    Unconfirmed,
 }
 
 impl SessionLifecycleAction {
@@ -190,6 +200,10 @@ impl SessionLifecycleAction {
             Self::Terminated => "terminated",
             Self::Evicted => "evicted",
             Self::HandedOff => "handed_off",
+            Self::PersistDeclared => "persist_declared",
+            Self::Recovered => "recovered",
+            Self::Adopted => "adopted",
+            Self::Unconfirmed => "unconfirmed",
         }
     }
 }
@@ -203,6 +217,8 @@ pub enum SessionEvictionCause {
     /// The owner closed the session or its turn ended without residency (spec
     /// 52.7 §3 rule 8).
     Closed,
+    /// The recorded pid no longer exists (spec 52.10 §3 rule 5).
+    PidGone,
 }
 
 impl SessionEvictionCause {
@@ -212,6 +228,7 @@ impl SessionEvictionCause {
         match self {
             Self::Expired => "expired",
             Self::Closed => "closed",
+            Self::PidGone => "pid_gone",
         }
     }
 }

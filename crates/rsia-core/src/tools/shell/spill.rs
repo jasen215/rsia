@@ -84,6 +84,29 @@ pub(crate) fn is_private_dir(dir: &Path) -> bool {
     is_private_metadata(&metadata)
 }
 
+/// [`is_private_dir`] for a path whose ancestors may be symlinks.
+///
+/// `/var` is a symlink to `/private/var` on macOS, so a directory under the
+/// platform temp root is never canonical even when it is a real owner-only
+/// directory. The last component must still be a real directory, so a planted
+/// symlink is refused.
+#[must_use]
+pub(crate) fn is_private_dir_through_ancestors(dir: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !metadata.file_type().is_dir() {
+        return false;
+    }
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return false;
+    };
+    let Ok(real_parent) = std::fs::canonicalize(parent) else {
+        return false;
+    };
+    is_private_dir(&real_parent.join(name))
+}
+
 /// Whether an already-lstat'ed directory has this user as owner and no group
 /// or other permissions.
 pub(crate) fn is_private_metadata(metadata: &std::fs::Metadata) -> bool {

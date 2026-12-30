@@ -257,6 +257,25 @@ pub(crate) fn spawn_child(
     command.spawn()
 }
 
+/// The child setup a std spawn applies between fork and exec (spec 52.10
+/// §3 rule 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StdChildSetup {
+    /// Whether the child receives the Linux parent-death signal.
+    pub(crate) parent_death_signal: bool,
+    /// Whether the child calls `setsid` instead of joining a process group.
+    pub(crate) new_session: bool,
+}
+
+impl StdChildSetup {
+    /// The setup every existing std spawn keeps: own process group and the
+    /// parent-death signal.
+    pub(crate) const DEFAULT: Self = Self {
+        parent_death_signal: true,
+        new_session: false,
+    };
+}
+
 /// Applies the same mechanics to a [`std::process::Command`] and starts the
 /// child (spec 52.1 §3 rule 5).
 ///
@@ -270,19 +289,40 @@ pub(crate) fn spawn_child(
 pub(crate) fn spawn_std_command(
     command: &mut std::process::Command,
 ) -> std::io::Result<std::process::Child> {
+    spawn_std_command_with(command, StdChildSetup::DEFAULT)
+}
+
+/// Applies `setup` to a [`std::process::Command`] and starts the child.
+///
+/// A persist session asks for `parent_death_signal: false` and
+/// `new_session: true` so the child survives the daemon and leaves its
+/// controlling terminal (spec 52.10 §3 rule 4).
+///
+/// # Errors
+///
+/// Returns the OS error when the child cannot start.
+pub(crate) fn spawn_std_command_with(
+    command: &mut std::process::Command,
+    setup: StdChildSetup,
+) -> std::io::Result<std::process::Child> {
     #[cfg(unix)]
-    install_std_child_hardening(command);
+    install_std_child_hardening(command, setup);
+    #[cfg(not(unix))]
+    let _ = setup;
     command.spawn()
 }
 
 #[cfg(unix)]
 #[allow(unsafe_code)] // pre_exec is the only place to set async-signal-safe child state.
-fn install_std_child_hardening(command: &mut std::process::Command) {
+fn install_std_child_hardening(command: &mut std::process::Command, setup: StdChildSetup) {
     use std::os::unix::process::CommandExt as _;
     // SAFETY: the closure only calls [`child_setup`], which makes
     // async-signal-safe syscalls.
     unsafe {
-        command.pre_exec(child_hardening(None));
+        command.pre_exec(child_hardening(
+            Some(setup.parent_death_signal),
+            setup.new_session,
+        ));
     }
 }
 
@@ -292,7 +332,7 @@ fn install_child_hardening(command: &mut Command, parent_death_signal: bool) {
     // SAFETY: the closure only calls [`child_setup`], which makes
     // async-signal-safe syscalls.
     unsafe {
-        command.pre_exec(child_hardening(Some(parent_death_signal)));
+        command.pre_exec(child_hardening(Some(parent_death_signal), false));
     }
 }
 
@@ -305,11 +345,12 @@ fn install_child_hardening(command: &mut Command, parent_death_signal: bool) {
 #[allow(unsafe_code)] // the returned closure is only ever called between fork and exec.
 fn child_hardening(
     parent_death_signal: Option<bool>,
+    new_session: bool,
 ) -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
     let max_fd = lifecycle::open_max();
     move || {
         // SAFETY: `pre_exec` runs between fork and exec, as `child_setup` requires.
-        unsafe { child_setup(max_fd, parent_death_signal) }
+        unsafe { child_setup(max_fd, parent_death_signal, new_session) }
     }
 }
 
@@ -318,14 +359,30 @@ fn child_hardening(
 /// # Safety
 ///
 /// Runs between `fork` and `exec`, so it must stay async-signal-safe: it only
-/// calls `setpgid`, `prctl`, `close_range`, and `fcntl`, and performs no
+/// calls `setpgid` or `setsid`, `prctl`, `close_range`, and `fcntl`, and performs no
 /// allocation and takes no lock.
 #[cfg(unix)]
 #[allow(unsafe_code)]
-unsafe fn child_setup(max_fd: i32, parent_death_signal: Option<bool>) -> std::io::Result<()> {
-    // SAFETY: setpgid only changes the calling child's process group.
-    if unsafe { libc::setpgid(0, 0) } != 0 {
-        return Err(std::io::Error::last_os_error());
+unsafe fn child_setup(
+    max_fd: i32,
+    parent_death_signal: Option<bool>,
+    new_session: bool,
+) -> std::io::Result<()> {
+    if new_session {
+        // SAFETY: setsid only changes the calling child's session.
+        if unsafe { libc::setsid() } == -1 {
+            let error = std::io::Error::last_os_error();
+            // EPERM means the child already leads a process group (jcode's
+            // reading, spec 52.10 §3 rule 4): the requirement is satisfied.
+            if error.raw_os_error() != Some(libc::EPERM) {
+                return Err(error);
+            }
+        }
+    } else {
+        // SAFETY: setpgid only changes the calling child's process group.
+        if unsafe { libc::setpgid(0, 0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
     }
     // SAFETY: the child runs between fork and exec.
     unsafe { close_fds_and_parent_death(max_fd, parent_death_signal.unwrap_or(true)) }
@@ -446,7 +503,7 @@ fn elapsed_ms(started: Instant) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::join_capture;
+    use super::{StdChildSetup, join_capture, spawn_std_command_with};
     use crate::process::capture::CapturedStream;
     use std::io;
 
@@ -467,5 +524,49 @@ mod tests {
         let capture = join_capture(Err(error));
         assert!(!capture.bytes_seen_exact);
         assert_eq!(capture, CapturedStream::unobserved());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(unsafe_code)] // getsid/getpgid are safe read-only probes of our own child.
+    fn a_new_session_child_leads_its_own_session_and_process_group() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg("-c").arg("sleep 30");
+        let mut child = spawn_std_command_with(
+            &mut command,
+            StdChildSetup {
+                parent_death_signal: false,
+                new_session: true,
+            },
+        )
+        .expect("starts");
+        let pid = i32::try_from(child.id()).expect("pid fits i32");
+        // SAFETY: getsid/getpgid only read kernel process state for our child.
+        let session = unsafe { libc::getsid(pid) };
+        // SAFETY: same as above.
+        let group = unsafe { libc::getpgid(pid) };
+        assert_eq!(session, pid, "setsid makes the child a session leader");
+        assert_eq!(
+            group, pid,
+            "the session leader also leads its process group"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(unsafe_code)] // getpgid is a safe read-only probe of our own child.
+    fn the_default_child_setup_keeps_the_existing_process_group_shape() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg("-c").arg("sleep 30");
+        let mut child =
+            spawn_std_command_with(&mut command, StdChildSetup::DEFAULT).expect("starts");
+        let pid = i32::try_from(child.id()).expect("pid fits i32");
+        // SAFETY: getpgid only reads kernel process state for our child.
+        let group = unsafe { libc::getpgid(pid) };
+        assert_eq!(group, pid, "setpgid(0, 0) keeps the group leader shape");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

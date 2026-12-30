@@ -148,6 +148,13 @@ impl ShellSessionPolicyHook {
         else {
             return ApprovalContext::not_required();
         };
+        if self
+            .sessions
+            .as_ref()
+            .is_some_and(|sessions| sessions.is_persist(&session_id))
+        {
+            return ApprovalContext::not_required();
+        }
         let summary = write_approval_summary(
             &session_id,
             &self.command_summary(&session_id),
@@ -216,6 +223,9 @@ impl ShellSessionPreExecution {
         let Some(sessions) = self.sessions.as_ref() else {
             return Ok(());
         };
+        if sessions.is_persist(session_id) {
+            return Ok(());
+        }
         let surface = sessions
             .write_surface(session_id)
             .map_err(Self::policy_error)?;

@@ -96,6 +96,7 @@ pub async fn execute_user_shell(
 ) -> UserShellOutcome {
     let request = ShellRequest {
         yield_ms: None,
+        persist: None,
         pty: None,
         argv: None,
         command: Some(command.to_owned()),

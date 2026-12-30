@@ -28,6 +28,7 @@ fn error_body(error: ShellError) -> serde_json::Value {
 fn escalating(root: &str, access: Access) -> ShellRequest {
     ShellRequest {
         yield_ms: None,
+        persist: None,
         pty: None,
         argv: Some(vec!["python3".into(), "-c".into(), "print(1)".into()]),
         command: None,
@@ -369,6 +370,7 @@ fn both_argv_and_command_is_invalid() {
     let (_temp, rw, _ro, policy) = setup();
     let request = ShellRequest {
         yield_ms: None,
+        persist: None,
         pty: None,
         argv: Some(vec!["true".into()]),
         command: Some("true".into()),
@@ -732,6 +734,7 @@ fn the_timeout_is_the_smaller_of_the_request_and_the_call_deadline() {
     let (_temp, rw, _ro, policy) = setup();
     let request = ShellRequest {
         yield_ms: None,
+        persist: None,
         pty: None,
         argv: Some(vec!["sleep".into(), "5".into()]),
         command: None,
@@ -1355,6 +1358,7 @@ fn an_assignment_word_in_argv_is_not_stripped() {
     let plan = evaluate(
         &ShellRequest {
             yield_ms: None,
+            persist: None,
             pty: None,
             argv: Some(vec!["FOO=1".to_owned(), "echo".to_owned(), "hi".to_owned()]),
             command: None,
@@ -1383,6 +1387,7 @@ fn a_hardline_anchor_anywhere_in_argv_is_denied() {
     let error = evaluate(
         &ShellRequest {
             yield_ms: None,
+            persist: None,
             pty: None,
             argv: Some(vec![
                 "FOO=1".to_owned(),

@@ -69,6 +69,7 @@ pub fn spawn(command: &str, pty: bool) -> SessionSpawn {
             protected_write: None,
         },
         pty,
+        persist: false,
         settle_ms: 200,
         policy: Some(policy()),
     }

@@ -17,6 +17,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::lifecycle;
+use crate::tools::shell::types::{ExecutionBackend, NetworkBoundary};
+use rsia_protocol::SandboxMode;
 
 /// How long a reap waits between the TERM and KILL rounds.
 const REAP_GRACE: Duration = Duration::from_secs(2);
@@ -114,6 +116,72 @@ pub struct IdentityRegistry {
 struct RegistryFile {
     #[serde(default)]
     processes: Vec<ProcessIdentity>,
+    /// Persist sessions that outlive the daemon (spec 52.10 §3 rule 7).
+    ///
+    /// The first array stays the daemon's orphan-reap list; a persist record
+    /// is never reaped by `reap_recorded` and is scanned only by the startup
+    /// recovery path and estop (spec 52.10 §3 rule 5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    persist: Vec<PersistRecord>,
+}
+
+/// The start-boundary snapshot a persist record carries (spec 52.10 §3 rules
+/// 7 and 9, spec 52.14 §3 rule 2).
+///
+/// It holds the boundary fields the posture guard compares and nothing that
+/// changes per turn (the private temp root, the temp roots) or sits outside
+/// the guard (command rules, `read_allow`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistPosture {
+    /// The sandbox mode grade at start.
+    pub sandbox_mode: SandboxMode,
+    /// The execution backend at start.
+    pub execution: ExecutionBackend,
+    /// Whether the file boundary was enforced at start.
+    pub files: bool,
+    /// How far network egress was bounded at start.
+    pub network: NetworkBoundary,
+    /// The read roots at start.
+    pub read_roots: Vec<PathBuf>,
+    /// The writable roots at start (`writable.write_roots()`).
+    pub write_roots: Vec<PathBuf>,
+    /// The write-mask roots at start.
+    pub read_only_roots: Vec<PathBuf>,
+}
+
+/// One persist session record (spec 52.10 §3 rule 7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistRecord {
+    /// The process session id.
+    pub session_id: String,
+    /// The owner Session that declared the session.
+    pub owner: String,
+    /// The child process id.
+    pub pid: u32,
+    /// The platform start time that makes `pid` unique.
+    pub start_time: String,
+    /// The launch command, truncated for display.
+    pub command_summary: String,
+    /// The working directory the command runs in.
+    pub cwd: PathBuf,
+    /// Wall-clock start time in milliseconds since the Unix epoch.
+    pub started_at_ms: u64,
+    /// The wall-clock residency or retention deadline in milliseconds.
+    pub expires_at_ms: u64,
+    /// The session's residency TTL in milliseconds (spec 52.10 §3 rules 3 and
+    /// 7).
+    #[serde(default)]
+    pub ttl_ms: u64,
+    /// Whether this is a persist session; always `true`.
+    pub persist: bool,
+    /// The start-boundary snapshot the posture guard judges against.
+    pub posture: PersistPosture,
+    /// The merged stdout and stderr file.
+    pub output_path: PathBuf,
+    /// The companion exit-code file.
+    pub exit_path: PathBuf,
+    /// The default read cursor watermark in bytes.
+    pub watermark: u64,
 }
 
 impl IdentityRegistry {
@@ -181,6 +249,83 @@ impl IdentityRegistry {
     pub fn live(&self) -> io::Result<Vec<ProcessIdentity>> {
         let _guard = self.lock();
         Ok(self.read()?.processes)
+    }
+
+    /// Record one persist session, replacing a record with the same session id
+    /// (spec 52.10 §3 rule 7).
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O or serialization error that prevented the write.
+    pub fn record_persist(&self, record: &PersistRecord) -> io::Result<()> {
+        let _guard = self.lock();
+        let mut file = self.read()?;
+        if let Some(existing) = file
+            .persist
+            .iter_mut()
+            .find(|entry| entry.session_id == record.session_id)
+        {
+            *existing = record.clone();
+        } else {
+            file.persist.push(record.clone());
+        }
+        self.write(&file)
+    }
+
+    /// Every recorded persist session (spec 52.10 §3 rule 7).
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O or decode error that prevented the read.
+    pub fn persist_records(&self) -> io::Result<Vec<PersistRecord>> {
+        let _guard = self.lock();
+        Ok(self.read()?.persist)
+    }
+
+    /// Update one persist record in place (spec 52.10 §3 rule 7).
+    ///
+    /// Returns whether a record with `session_id` existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O or serialization error that prevented the write.
+    pub fn update_persist(
+        &self,
+        session_id: &str,
+        update: impl FnOnce(&mut PersistRecord),
+    ) -> io::Result<bool> {
+        let _guard = self.lock();
+        let mut file = self.read()?;
+        let Some(record) = file
+            .persist
+            .iter_mut()
+            .find(|entry| entry.session_id == session_id)
+        else {
+            return Ok(false);
+        };
+        let before = record.clone();
+        update(record);
+        if *record == before {
+            return Ok(true);
+        }
+        self.write(&file)?;
+        Ok(true)
+    }
+
+    /// Forget one persist session record (spec 52.10 §3 rule 7).
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error that prevented the write.
+    pub fn remove_persist(&self, session_id: &str) -> io::Result<()> {
+        let _guard = self.lock();
+        let mut file = self.read()?;
+        let before = file.persist.len();
+        file.persist.retain(|entry| entry.session_id != session_id);
+        if file.persist.len() == before {
+            return Ok(());
+        }
+        self.write(&file)
     }
 
     /// Reap one recorded identity.
@@ -285,6 +430,15 @@ impl IdentityRegistry {
             }
         }
     }
+}
+
+/// Whether this platform can read a process start time (spec 52.10 §3 rule 7).
+///
+/// Only Linux and macOS implement it; a persist declaration refuses on any
+/// platform where the probe fails.
+#[must_use]
+pub fn process_start_time_supported() -> bool {
+    start_time(std::process::id()).is_some()
 }
 
 /// Linux reads field 22 of `/proc/<pid>/stat`; other platforms return `None`.

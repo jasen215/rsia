@@ -128,7 +128,15 @@ fn the_continuation_codes_are_appended_in_order() {
         ErrorClass::Sandbox
     );
     assert!(!ErrorCode::SessionPostureNarrowed.retryable());
-    assert_eq!(ErrorCode::ALL.len(), 62);
+    assert_eq!(ErrorCode::WriteUnavailable.number(), 1057);
+    assert_eq!(ErrorCode::WriteUnavailable.as_str(), "write_unavailable");
+    assert_eq!(ErrorCode::WriteUnavailable.class(), ErrorClass::Validation);
+    assert!(!ErrorCode::WriteUnavailable.retryable());
+    assert_eq!(ErrorCode::StaleSession.number(), 1058);
+    assert_eq!(ErrorCode::StaleSession.as_str(), "stale_session");
+    assert_eq!(ErrorCode::StaleSession.class(), ErrorClass::NotFound);
+    assert!(!ErrorCode::StaleSession.retryable());
+    assert_eq!(ErrorCode::ALL.len(), 64);
 }
 
 #[test]
@@ -204,9 +212,11 @@ fn appended_codes_keep_the_catalog_tail_in_order() {
     // p171 appended `provider_quota_exceeded` at index 57 (code 1052), and
     // 52.1 appended `session_limit`, `pty_unavailable`, and `kill_unconfirmed`
     // at indices 58..60 (codes 1053 to 1055), and 52.14 appended
-    // `session_posture_narrowed` at index 61 (code 1056), for 62 in total.
+    // `session_posture_narrowed` at index 61 (code 1056), and 52.10 appended
+    // `write_unavailable` and `stale_session` at indices 62 and 63 (codes 1057
+    // and 1058), for 64 in total.
     // The indices are checked here so the frozen table cannot drift silently.
-    assert_eq!(ErrorCode::ALL.len(), 62);
+    assert_eq!(ErrorCode::ALL.len(), 64);
     let expected = [
         (
             ErrorCode::ContextBudgetTooSmall,
@@ -261,4 +271,6 @@ fn appended_codes_keep_the_catalog_tail_in_order() {
     assert_eq!(ErrorCode::ALL[59], ErrorCode::PtyUnavailable);
     assert_eq!(ErrorCode::ALL[60], ErrorCode::KillUnconfirmed);
     assert_eq!(ErrorCode::ALL[61], ErrorCode::SessionPostureNarrowed);
+    assert_eq!(ErrorCode::ALL[62], ErrorCode::WriteUnavailable);
+    assert_eq!(ErrorCode::ALL[63], ErrorCode::StaleSession);
 }

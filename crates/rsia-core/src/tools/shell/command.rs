@@ -16,15 +16,27 @@ use super::types::{Launch, Plan};
 /// [`ShellError::Internal`] when a shell launch names a shell the host
 /// executor does not accept.
 pub(crate) fn launch_command(plan: &Plan) -> Result<Command, ShellError> {
+    let argv = launch_argv(plan)?;
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]);
+    Ok(command)
+}
+
+/// The program and arguments for `plan` as one argv vector (spec 52.10 §3
+/// rule 2).
+///
+/// A persist session hands this vector to its fixed wrapper, which runs it as
+/// `"$@"` without `exec`, so the wrapper always writes the exit-code file.
+///
+/// # Errors
+///
+/// Same as [`launch_command`].
+pub(crate) fn launch_argv(plan: &Plan) -> Result<Vec<String>, ShellError> {
     match &plan.launch {
         Launch::Argv(argv) if argv.is_empty() => Err(ShellError::Spawn {
             detail: "argv is empty".to_owned(),
         }),
-        Launch::Argv(argv) => {
-            let mut command = Command::new(&argv[0]);
-            command.args(&argv[1..]);
-            Ok(command)
-        }
+        Launch::Argv(argv) => Ok(argv.clone()),
         Launch::Shell {
             shell,
             command: line,
@@ -37,9 +49,9 @@ pub(crate) fn launch_command(plan: &Plan) -> Result<Command, ShellError> {
                     ),
                 });
             }
-            let mut command = Command::new(shell);
-            command.args(super::shell_path::shell_args(shell, line));
-            Ok(command)
+            let mut argv = vec![shell.to_string_lossy().into_owned()];
+            argv.extend(super::shell_path::shell_args(shell, line));
+            Ok(argv)
         }
     }
 }

@@ -727,10 +727,38 @@ pub async fn prepare_with_secrets(
                     Some(Arc::clone(&host_processes)),
                 )
                 .with_residency_ttl(shell_ttl_ms)
+                .with_persist_dir(config.paths.run.join("sessions"))
                 .with_audit(Arc::new(
                     crate::turn::DaemonSessionLifecycleAudit::new(Arc::clone(&log)),
                 )),
             );
+            let recovery = shell_registry
+                .recover_persist(&|owner| index.session_is_active(*owner).unwrap_or(false));
+            if let Some(detail) = &recovery.error {
+                log.warn(&format!("shell.persist_recover_failed detail={detail}"));
+            } else {
+                log.info(&format!(
+                    "shell.persist.recovered running={} terminal={} removed={} evicted_now={} unconfirmed={}",
+                    recovery.recovered_running.len(),
+                    recovery.recovered_terminal.len(),
+                    recovery.removed.len(),
+                    recovery.evicted_now.len(),
+                    recovery.unconfirmed.len(),
+                ));
+                let records = host_processes.persist_records().unwrap_or_default();
+                for id in &recovery.unconfirmed {
+                    if let Some(record) = records.iter().find(|record| record.session_id == *id) {
+                        log.warn(&format!(
+                            "shell.persist_unverified session={} pid={} command={} cwd={} started_at_ms={}",
+                            record.session_id,
+                            record.pid,
+                            record.command_summary,
+                            record.cwd.display(),
+                            record.started_at_ms,
+                        ));
+                    }
+                }
+            }
             let shell_notices = Arc::new(crate::turn::DaemonSessionNotices::new(
                 Arc::clone(&shell_registry),
                 Arc::clone(&writer),
@@ -1151,6 +1179,7 @@ async fn probe_host(cwd: &std::path::Path) -> String {
     policy.env_model = EnvModel::Inherit;
     let request = ShellRequest {
         yield_ms: None,
+        persist: None,
         pty: None,
         argv: Some(vec![
             "/bin/sh".to_owned(),

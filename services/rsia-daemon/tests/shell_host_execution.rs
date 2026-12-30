@@ -323,6 +323,7 @@ fn an_escalation_is_refused_on_host() {
     policy.execution = ExecutionBackend::Host;
     let request = ShellRequest {
         yield_ms: None,
+        persist: None,
         pty: None,
         argv: Some(vec!["python3".into(), "-c".into(), "print(1)".into()]),
         command: None,
@@ -549,6 +550,7 @@ fn a_safe_posix_shell_payload_executes_on_host_without_approval() {
 
     let argv_request = ShellRequest {
         yield_ms: None,
+        persist: None,
         pty: None,
         argv: Some(vec!["sh".into(), "-c".into(), "wc notes.txt".into()]),
         command: None,
@@ -567,6 +569,7 @@ fn a_safe_posix_shell_payload_executes_on_host_without_approval() {
 
     let command_request = ShellRequest {
         yield_ms: None,
+        persist: None,
         pty: None,
         argv: None,
         command: Some("sh -lc 'cat notes.txt'".into()),
@@ -731,6 +734,7 @@ fn d01_a_host_operator_command_runs_through_bash() {
     );
     let request = ShellRequest {
         yield_ms: None,
+        persist: None,
         pty: None,
         argv: None,
         command: Some("echo a | tr a b".into()),

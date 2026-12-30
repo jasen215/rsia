@@ -86,6 +86,7 @@ fn spawn(command: &str) -> SessionSpawn {
         executor: Arc::new(HostExecutor::new(SIGTERM_GRACE_MS, None)),
         request: request(command),
         pty: false,
+        persist: false,
         settle_ms: SETTLE_WINDOW_MS,
         policy: None,
     }
@@ -296,6 +297,7 @@ async fn the_probe_facts_reach_the_view() {
         executor: executor.clone(),
         request: request("exit 1"),
         pty: false,
+        persist: false,
         settle_ms: SETTLE_WINDOW_MS,
         policy: None,
     };

@@ -153,15 +153,20 @@ impl ShellSessionProvider {
                 keys,
                 paste,
                 submit,
-            } => self
-                .guard(&session_id)
-                .and_then(|()| {
-                    self.write(&call_id, &session_id, text.as_deref(), &keys, paste, submit)
-                })
-                .map(|(handle, written_bytes)| SessionOutcome::Write {
-                    handle,
-                    written_bytes,
-                }),
+            } => {
+                if self.manager.is_persist(&session_id) {
+                    Err(SessionError::WriteUnavailable { session_id })
+                } else {
+                    self.guard(&session_id)
+                        .and_then(|()| {
+                            self.write(&call_id, &session_id, text.as_deref(), &keys, paste, submit)
+                        })
+                        .map(|(handle, written_bytes)| SessionOutcome::Write {
+                            handle,
+                            written_bytes,
+                        })
+                }
+            }
             ValidatedAction::Wait {
                 session_id,
                 timeout_ms,

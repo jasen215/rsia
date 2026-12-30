@@ -16,6 +16,7 @@ fn a_profile_basename_without_its_install_path_is_diagnosed() {
     let plan = evaluate(
         &ShellRequest {
             yield_ms: None,
+            persist: None,
             pty: None,
             argv: Some(vec![
                 copied.to_string_lossy().into_owned(),

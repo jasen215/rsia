@@ -110,6 +110,7 @@ fn spawn(command: &str) -> SessionSpawn {
             protected_write: None,
         },
         pty: false,
+        persist: false,
         settle_ms: rsia_core::tools::shell::session::SETTLE_WINDOW_MS,
     }
 }
@@ -262,7 +263,7 @@ fn the_three_new_error_codes_are_in_the_catalog() {
     assert_eq!(ErrorCode::KillUnconfirmed.number(), 1055);
     assert_eq!(ErrorCode::KillUnconfirmed.class(), ErrorClass::Conflict);
     assert!(ErrorCode::KillUnconfirmed.retryable());
-    assert_eq!(ErrorCode::ALL.len(), 62);
+    assert_eq!(ErrorCode::ALL.len(), 64);
 }
 
 #[tokio::test]

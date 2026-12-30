@@ -701,6 +701,7 @@ mod tests {
         );
         let request = ShellRequest {
             yield_ms: None,
+            persist: None,
             pty: None,
             argv: Some(vec!["touch".to_owned(), "ok.txt".to_owned()]),
             command: None,

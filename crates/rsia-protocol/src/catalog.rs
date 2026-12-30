@@ -177,6 +177,20 @@ error_codes! {
         Sandbox,
         "process session boundary is wider than the current policy allows"
     ),
+    (
+        WriteUnavailable,
+        "write_unavailable",
+        1057,
+        Validation,
+        "process session has no stdin"
+    ),
+    (
+        StaleSession,
+        "stale_session",
+        1058,
+        NotFound,
+        "process session is from a previous daemon run"
+    ),
 }
 
 impl ErrorCode {
@@ -237,12 +251,12 @@ mod tests {
         numbers.sort_unstable();
         numbers.dedup();
         assert_eq!(numbers.len(), total, "integer codes must be unique");
-        assert_eq!(total, 62);
+        assert_eq!(total, 64);
         for code in ErrorCode::ALL {
             let number = code.number();
             let protocol = matches!(number, -32700 | -32600 | -32601 | -32602 | -32001 | -32002);
             assert!(
-                protocol || (1001..=1056).contains(&number),
+                protocol || (1001..=1058).contains(&number),
                 "{code} has {number}"
             );
         }

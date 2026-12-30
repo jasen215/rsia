@@ -45,6 +45,12 @@ const SHELL_YIELD_DESCRIPTION: &str = "Wait window in milliseconds before a runn
 
 const SHELL_PTY_DESCRIPTION: &str = "Run the process session behind a pseudo-terminal (local host turns only). pty: true enters session mode; pty: false without yield_ms stays a one-shot call.";
 
+const SHELL_PERSIST_DESCRIPTION: &str = "Keep the session alive across daemon restarts. The output and exit code are written to files, the session has no stdin (write returns write_unavailable), and it cannot be combined with pty; defaults to false.";
+
+/// The persist sentence appended to the `shell.exec` description (spec 52.10
+/// §3 rule 1).
+const SHELL_PERSIST_SENTENCE: &str = "persist: true enters session mode and keeps the session alive across daemon restarts: the output and exit code are written to files, the session has no stdin (write returns write_unavailable), and persist cannot be combined with pty.";
+
 const SHELL_WAIT_FOR_PREVIOUS_DESCRIPTION: &str = "Set true when this command depends on the output or side effects of an earlier call in the same step. Independent shell_exec calls in one step run in parallel by default. Defaults to false.";
 
 /// The `shell.exec` description for the operator's default foreground budget
@@ -55,7 +61,9 @@ fn shell_exec_description(foreground_budget_ms: Option<u64>) -> String {
             format!("\n\n{SHELL_DEFAULT_HANDOFF_HEAD}{budget}{SHELL_DEFAULT_HANDOFF_TAIL}")
         })
         .unwrap_or_default();
-    format!("{SHELL_EXEC_DESCRIPTION_BASE}{handoff}\n\n{SHELL_EXEC_DESCRIPTION_EXAMPLES}")
+    format!(
+        "{SHELL_EXEC_DESCRIPTION_BASE}{handoff}\n\n{SHELL_PERSIST_SENTENCE}\n\n{SHELL_EXEC_DESCRIPTION_EXAMPLES}"
+    )
 }
 
 fn build_shell_exec_spec(foreground_budget_ms: Option<u64>) -> ToolSpec {
@@ -91,6 +99,10 @@ fn build_shell_exec_spec(foreground_budget_ms: Option<u64>) -> ToolSpec {
                 "pty": {
                     "type": "boolean",
                     "description": SHELL_PTY_DESCRIPTION
+                },
+                "persist": {
+                    "type": "boolean",
+                    "description": SHELL_PERSIST_DESCRIPTION
                 },
                 "wait_for_previous": {
                     "type": "boolean",
