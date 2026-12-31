@@ -294,14 +294,36 @@ async fn a_call_without_an_approver_is_logged_with_the_session_and_tool() {
     );
     assert!(text.contains("tool=fs.write"), "{text}");
     assert!(text.contains("reason=no_approver"), "{text}");
+    let events = fixture.events();
+    let turn = events
+        .iter()
+        .find_map(|event| match &event.event {
+            SessionEvent::TurnStart { turn_id, .. } => Some(*turn_id),
+            _ => None,
+        })
+        .expect("the turn started");
+    let no_approver = text
+        .lines()
+        .find(|line| line.contains("approval.no_approver"))
+        .expect("the no approver line");
+    assert!(
+        no_approver.ends_with(&format!(" turn={turn}")),
+        "{no_approver}"
+    );
+    let denied = text
+        .lines()
+        .find(|line| {
+            line.contains("approval.audit event=denied") && line.contains("reason=no_approver")
+        })
+        .expect("the denied audit line");
+    assert!(denied.ends_with(&format!(" turn={turn}")), "{denied}");
     assert_eq!(
         fixture.approvals.broker().pending_count(fixture.session),
         0,
         "a refused call never enters the pending table"
     );
 
-    let tool = fixture
-        .events()
+    let tool = events
         .into_iter()
         .find_map(|event| match event.event {
             SessionEvent::Message(message) if message.role == MessageRole::Tool => Some(message),

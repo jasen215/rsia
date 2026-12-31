@@ -102,11 +102,13 @@ pub(crate) fn audit_line_named(
     line
 }
 
-/// Reports a tool result the gate dropped after its deadline.
+/// Writes the gate's approval audit lines and late-result drops for one turn.
 pub(crate) struct DaemonPolicyObserver {
     pub(crate) log: Arc<DaemonLog>,
     pub(crate) metrics: Arc<ApprovalMetrics>,
     pub(crate) writer: Arc<SessionEventWriter>,
+    /// The turn whose approval audit lines this observer writes.
+    pub(crate) turn_id: TurnId,
 }
 
 impl PolicyObserver for DaemonPolicyObserver {
@@ -127,11 +129,12 @@ impl PolicyObserver for DaemonPolicyObserver {
         let suggestion = facts.suggestion.unwrap_or("-");
         let containment = facts.containment.unwrap_or("-");
         let capabilities = facts.capabilities.unwrap_or("-");
+        let turn_field = turn_fields(Some(self.turn_id), None);
         self.log.line(&format!(
             "approval.audit event=request session={session_id} approval={} key={key} rule={rule} \
              rule_ids={rule_ids} suggestion={suggestion} suggestions={} \
              can_remember={} can_remember_session={} reason={} containment={containment} \
-             capabilities={capabilities}",
+             capabilities={capabilities} {turn_field}",
             facts.approval_id,
             facts.suggestions,
             facts.can_remember,
@@ -162,10 +165,11 @@ impl PolicyObserver for DaemonPolicyObserver {
         let rule_ids = render_rule_ids(facts.rule_ids);
         let containment = facts.containment.unwrap_or("-");
         let capabilities = facts.capabilities.unwrap_or("-");
+        let turn_field = turn_fields(Some(self.turn_id), None);
         self.log.line(&format!(
             "approval.audit event=allowed session={session_id} reason={} \
              rule_ids={rule_ids} containment={containment} grant={} fingerprint={} \
-             capabilities={capabilities}",
+             capabilities={capabilities} {turn_field}",
             facts.reason, facts.grant, facts.fingerprint
         ));
         if facts.reason == "contained" {
@@ -193,8 +197,9 @@ impl PolicyObserver for DaemonPolicyObserver {
         } else {
             ""
         };
+        let turn_field = turn_fields(Some(self.turn_id), None);
         self.log.line(&format!(
-            "approval.audit event={event_word} session={session_id} reason={} approval={} key={key}{timed_out}",
+            "approval.audit event={event_word} session={session_id} reason={} approval={} key={key}{timed_out} {turn_field}",
             facts.reason, facts.approval_id
         ));
         approval_history::append(
@@ -738,8 +743,8 @@ mod tests {
     };
     use rsia_core::tools::fs::{ExternalReadEvent, ExternalReadSink};
     use rsia_core::tools::policy::{
-        ApprovalDeniedFacts, ApprovalRepeatGuardFacts, ApprovalRequestFacts, PolicyObserver,
-        RepeatGuardOutcome,
+        ApprovalAllowedFacts, ApprovalDeniedFacts, ApprovalRepeatGuardFacts, ApprovalRequestFacts,
+        PolicyObserver, RepeatGuardOutcome,
     };
     use rsia_core::turn::Clock;
     use rsia_core::{EventStore, StorageError};
@@ -809,10 +814,12 @@ mod tests {
             store.clone(),
             std::sync::Arc::new(FixedClock),
         ));
+        let turn = TurnId::new();
         let observer = DaemonPolicyObserver {
             log: log.clone(),
             metrics: std::sync::Arc::new(ApprovalMetrics::default()),
             writer,
+            turn_id: turn,
         };
         (dir, log, store, observer)
     }
@@ -820,6 +827,7 @@ mod tests {
     #[test]
     fn the_observer_writes_pending_and_expired_lines_and_events() {
         let (_dir, log, store, observer) = observer_with_log();
+        let turn = observer.turn_id;
         let session = SessionId::new();
         let approval_id = ApprovalId::new();
         let rule_ids = vec!["rule.a".to_owned()];
@@ -867,6 +875,13 @@ mod tests {
             )),
             "{text}"
         );
+        for event in ["request", "expired"] {
+            let line = text
+                .lines()
+                .find(|line| line.contains(&format!("approval.audit event={event}")))
+                .unwrap_or_else(|| panic!("the {event} audit line"));
+            assert!(line.ends_with(&format!(" turn={turn}")), "{line}");
+        }
 
         let events = store.events();
         assert_eq!(events.len(), 2);
@@ -953,6 +968,7 @@ mod tests {
     #[test]
     fn a_cancelled_no_decision_still_writes_denied() {
         let (_dir, log, store, observer) = observer_with_log();
+        let turn = observer.turn_id;
         let session = SessionId::new();
         let approval_id = ApprovalId::new();
         observer.approval_denied(
@@ -970,6 +986,11 @@ mod tests {
         assert!(text.contains(&format!(
             "approval.audit event=denied session={session} reason=cancelled approval={approval_id} key=-"
         )));
+        let line = text
+            .lines()
+            .find(|line| line.contains("approval.audit event=denied"))
+            .expect("the denied audit line");
+        assert!(line.ends_with(&format!(" turn={turn}")), "{line}");
         let SessionEvent::Approval {
             status: ApprovalStatus::Denied,
             reason,
@@ -979,6 +1000,110 @@ mod tests {
             panic!("a denied approval event");
         };
         assert_eq!(reason.as_deref(), Some("cancelled"));
+    }
+
+    #[test]
+    fn the_observer_appends_the_turn_to_every_approval_audit_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = std::sync::Arc::new(DaemonLog::open(dir.path()).unwrap());
+        let store = std::sync::Arc::new(CaptureStore::default());
+        let writer = std::sync::Arc::new(SessionEventWriter::new(
+            store,
+            std::sync::Arc::new(FixedClock),
+        ));
+        let turn = TurnId::new();
+        let observer = DaemonPolicyObserver {
+            log: log.clone(),
+            metrics: std::sync::Arc::new(ApprovalMetrics::default()),
+            writer,
+            turn_id: turn,
+        };
+        let session = SessionId::new();
+        let approval_id = ApprovalId::new();
+        let rule_ids = vec!["rule.a".to_owned()];
+        let targets = vec!["/outside".to_owned()];
+
+        observer.approval_requested(
+            session,
+            &ApprovalRequestFacts {
+                approval_id,
+                key: None,
+                rule_id: None,
+                rule_ids: &rule_ids,
+                targets: &targets,
+                suggestion: None,
+                suggestions: 0,
+                can_remember: false,
+                can_remember_session: false,
+                reason: "shell_risk",
+                containment: None,
+                capabilities: None,
+            },
+        );
+        observer.approval_allowed(
+            session,
+            &ApprovalAllowedFacts {
+                reason: "rule",
+                rule_ids: &rule_ids,
+                containment: None,
+                capabilities: None,
+                grant: "-",
+                fingerprint: "-",
+            },
+        );
+        observer.approval_denied(
+            session,
+            &ApprovalDeniedFacts {
+                approval_id,
+                reason: "timeout",
+                key: Some("ab"),
+                rule_ids: &rule_ids,
+                targets: &targets,
+            },
+        );
+        observer.approval_denied(
+            session,
+            &ApprovalDeniedFacts {
+                approval_id,
+                reason: "cancelled",
+                key: None,
+                rule_ids: &[],
+                targets: &[],
+            },
+        );
+        log.flush();
+
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        // The four audit lines are pinned after their log prefix: every existing
+        // field and its order stays byte for byte, and the turn is appended at
+        // the end of the line.
+        let expected = [
+            format!(
+                "approval.audit event=request session={session} approval={approval_id} key=- rule=- rule_ids=rule.a suggestion=- suggestions=0 can_remember=false can_remember_session=false reason=shell_risk containment=- capabilities=- turn={turn}"
+            ),
+            format!(
+                "approval.audit event=allowed session={session} reason=rule rule_ids=rule.a containment=- grant=- fingerprint=- capabilities=- turn={turn}"
+            ),
+            format!(
+                "approval.audit event=expired session={session} reason=timeout approval={approval_id} key=ab decision=timed_out approver=none turn={turn}"
+            ),
+            format!(
+                "approval.audit event=denied session={session} reason=cancelled approval={approval_id} key=- turn={turn}"
+            ),
+        ];
+        for body in &expected {
+            assert!(
+                text.lines().any(|line| line.ends_with(body.as_str())),
+                "missing audit line `{body}` in:\n{text}"
+            );
+        }
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.contains("approval.audit event="))
+                .count(),
+            4,
+            "{text}"
+        );
     }
 
     #[test]
