@@ -2144,8 +2144,8 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
     let fixture = fixture();
     let data_root = fixture.rw.parent().expect("parent").join("data");
     let home = fixture.rw.parent().expect("parent").join("home");
-    std::fs::create_dir_all(fixture.rw.join(".git")).expect(".git dir");
-    std::fs::write(fixture.rw.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    std::fs::create_dir_all(fixture.rw.join(".git/hooks")).expect(".git dir");
+    std::fs::write(fixture.rw.join(".git/hooks/pre-commit"), "#!/bin/sh\n").expect("hook");
     std::fs::create_dir_all(&data_root).expect("data root");
     std::fs::create_dir_all(&home).expect("home");
 
@@ -2202,7 +2202,7 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
             yield_ms: None,
             persist: None,
             pty: None,
-            argv: Some(vec!["rm".into(), ".git/HEAD".into()]),
+            argv: Some(vec!["rm".into(), ".git/hooks/pre-commit".into()]),
             command: None,
             cwd: None,
             timeout_ms: None,
@@ -2245,7 +2245,7 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
             yield_ms: None,
             persist: None,
             pty: None,
-            argv: Some(vec!["rm".into(), ".git/HEAD".into()]),
+            argv: Some(vec!["rm".into(), ".git/hooks/pre-commit".into()]),
             command: None,
             cwd: None,
             timeout_ms: None,
@@ -2275,7 +2275,7 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
             yield_ms: None,
             persist: None,
             pty: None,
-            argv: Some(vec!["rm".into(), ".git/HEAD".into()]),
+            argv: Some(vec!["rm".into(), ".git/hooks/pre-commit".into()]),
             command: None,
             cwd: None,
             timeout_ms: None,

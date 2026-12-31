@@ -53,6 +53,7 @@ fn the_frozen_view_covers_git_rsia_top_files_data_and_home() {
     let ws = mkdir_canonical(&temp.path().join("workspace"));
     let data = mkdir_canonical(&temp.path().join("data"));
     let home = mkdir_canonical(&temp.path().join("home"));
+    std::fs::create_dir_all(ws.join(".git/hooks")).expect(".git");
     std::fs::create_dir_all(home.join(".ssh")).expect("ssh");
 
     let posture = make_posture(&data, &home, 7);
@@ -71,8 +72,27 @@ fn the_frozen_view_covers_git_rsia_top_files_data_and_home() {
 
     assert_eq!(
         entry_for(&plan, &ws.join(".git")).map(|e| e.kind),
+        Some(ProtectedKind::Node)
+    );
+    // The git floor is enumerated under a real git directory (spec 337 C1).
+    assert_eq!(
+        entry_for(&plan, &ws.join(".git/hooks")).map(|e| e.kind),
         Some(ProtectedKind::Subtree)
     );
+    assert_eq!(
+        entry_for(&plan, &ws.join(".git/info")).map(|e| e.kind),
+        Some(ProtectedKind::Subtree)
+    );
+    assert_eq!(
+        entry_for(&plan, &ws.join(".git/config")).map(|e| e.kind),
+        Some(ProtectedKind::File)
+    );
+    assert_eq!(
+        entry_for(&plan, &ws.join(".git/config.worktree")).map(|e| e.kind),
+        Some(ProtectedKind::File)
+    );
+    // Git data entries are ordinary workspace data, not protected entries.
+    assert!(entry_for(&plan, &ws.join(".git/HEAD")).is_none());
     assert_eq!(
         entry_for(&plan, &ws.join(".rsia")).map(|e| e.kind),
         Some(ProtectedKind::Subtree)
@@ -204,13 +224,13 @@ fn approved_targets_subtract_only_the_exact_file_or_declared_subtree() {
 
     let posture = make_posture(&data, &home, 1);
     let writable = make_writable(std::slice::from_ref(&ws));
-    let git_head = ws.join(".git/HEAD");
+    let git_hook = ws.join(".git/hooks/pre-commit");
     let rsia_dir = ws.join(".rsia");
     let agents = ws.join("AGENTS.md");
 
     let approved = vec![
         ApprovedPath {
-            path: git_head.to_string_lossy().into_owned(),
+            path: git_hook.to_string_lossy().into_owned(),
             subtree: false,
         },
         ApprovedPath {
@@ -225,13 +245,18 @@ fn approved_targets_subtract_only_the_exact_file_or_declared_subtree() {
 
     let plan = freeze(&posture, &writable, &ToolCallId::new(), &approved).expect("freeze");
 
-    // .git stays masked as Subtree, and .git/HEAD is carried in approved (AC-6).
+    // .git stays masked as Node and the floor entries stay masked; the
+    // approved child inside .git/hooks is carried in approved (AC-6).
     assert_eq!(
         entry_for(&plan, &ws.join(".git")).map(|e| e.kind),
+        Some(ProtectedKind::Node)
+    );
+    assert_eq!(
+        entry_for(&plan, &ws.join(".git/hooks")).map(|e| e.kind),
         Some(ProtectedKind::Subtree)
     );
     assert_eq!(plan.approved.len(), 1);
-    assert_eq!(plan.approved[0].path, git_head.to_string_lossy());
+    assert_eq!(plan.approved[0].path, git_hook.to_string_lossy());
     assert!(!plan.approved[0].subtree);
 
     // Declared subtree .rsia and exact file AGENTS.md disappear from entries.
@@ -283,7 +308,7 @@ fn nested_writable_roots_keep_the_outer_protection() {
 
     assert_eq!(
         entry_for(&plan, &outer.join(".git")).map(|e| e.kind),
-        Some(ProtectedKind::Subtree)
+        Some(ProtectedKind::Node)
     );
     assert_eq!(
         entry_for(&plan, &outer.join("AGENTS.md")).map(|e| e.kind),
@@ -291,7 +316,7 @@ fn nested_writable_roots_keep_the_outer_protection() {
     );
     assert_eq!(
         entry_for(&plan, &nested.join(".git")).map(|e| e.kind),
-        Some(ProtectedKind::Subtree)
+        Some(ProtectedKind::Node)
     );
     assert_eq!(
         entry_for(&plan, &nested.join("AGENTS.md")).map(|e| e.kind),
@@ -300,11 +325,11 @@ fn nested_writable_roots_keep_the_outer_protection() {
 }
 
 #[test]
-fn the_daemon_flow_reaches_the_reopen_argv_for_an_approved_git_head() {
+fn the_daemon_flow_reaches_the_reopen_argv_for_an_approved_git_hook() {
     // Replicates the daemon turn: a real git workspace, the real
-    // PolicyPathSet, an approved `.git/HEAD` target, then freeze + build.
-    // The argv must carry the read-only `.git` mask AND the writable reopen
-    // of exactly `.git/HEAD` (spec 278 §4.2).
+    // PolicyPathSet, an approved `.git/hooks/pre-commit` target, then freeze +
+    // build. The argv must pin `.git` as a node, mask the git floor AND
+    // reopen exactly the approved hook file (spec 278 §4.2, spec 337 C1).
     let ws = tempfile::tempdir().expect("temp");
     let data = tempfile::tempdir().expect("temp");
     let home = tempfile::tempdir().expect("temp");
@@ -331,24 +356,32 @@ fn the_daemon_flow_reaches_the_reopen_argv_for_an_approved_git_head() {
         &[],
         None,
     );
-    let head = std::fs::canonicalize(ws.path().join(".git/HEAD")).expect("canonical HEAD");
+    let hook = ws.path().join(".git/hooks/pre-commit");
+    std::fs::write(&hook, b"#!/bin/sh\n").expect("hook");
+    let hook = std::fs::canonicalize(&hook).expect("canonical hook");
     let approved = vec![rsia_extension::ApprovedPath {
-        path: head.to_string_lossy().into_owned(),
+        path: hook.to_string_lossy().into_owned(),
         subtree: false,
     }];
     let call_id = ToolCallId::new();
     let carrier = freeze(&posture, &writable, &call_id, &approved).expect("freeze");
     assert_eq!(carrier.approved.len(), 1, "{:?}", carrier.approved);
-    assert_eq!(carrier.approved[0].path, head.to_string_lossy());
+    assert_eq!(carrier.approved[0].path, hook.to_string_lossy());
     assert!(!carrier.approved[0].subtree);
 
     let plan =
         rsia_core::sandbox::protected_fs::mount_plan::build(&carrier, &writable.write_roots())
             .expect("build");
-    let head_str = head.to_string_lossy().into_owned();
-    let git_str = head
+    let hook_str = hook.to_string_lossy().into_owned();
+    let hooks_str = hook
         .parent()
-        .expect("HEAD parent")
+        .expect("hooks parent")
+        .to_string_lossy()
+        .into_owned();
+    let git_str = hook
+        .parent()
+        .and_then(|hooks| hooks.parent())
+        .expect(".git parent")
         .to_string_lossy()
         .into_owned();
     let window_index = |needle: &[&str]| {
@@ -357,26 +390,32 @@ fn the_daemon_flow_reaches_the_reopen_argv_for_an_approved_git_head() {
             .position(|window| window == needle)
     };
 
-    // The protected directory is expanded: its non-approved children are
-    // individually ro-bound, and the approved child (HEAD) is left unmasked
-    // so it inherits the workspace's writable bind.
+    // .git is pinned by a self-bind so its data entries stay writable.
     assert!(
-        window_index(&["--ro-bind", &head_str, &head_str]).is_none(),
-        "the approved HEAD must not be ro-bound: {:?}",
+        window_index(&["--bind", &git_str, &git_str]).is_some(),
+        "the .git node must be pinned by a self-bind: {:?}",
+        plan.args
+    );
+    // .git/hooks is expanded: its non-approved children are individually
+    // ro-bound, and the approved child (pre-commit) is left unmasked so it
+    // inherits the workspace's writable bind.
+    assert!(
+        window_index(&["--ro-bind", &hook_str, &hook_str]).is_none(),
+        "the approved hook must not be ro-bound: {:?}",
         plan.args
     );
     assert!(
-        window_index(&["--ro-bind", &git_str, &git_str]).is_none(),
-        "the protected directory must not be ro-bound as a whole: {:?}",
+        window_index(&["--ro-bind", &hooks_str, &hooks_str]).is_none(),
+        "the protected hooks directory must not be ro-bound as a whole: {:?}",
         plan.args
     );
-    // At least one sibling of HEAD must be ro-bound (git init creates objects, refs, etc.).
+    // At least one sibling hook must be ro-bound (git init writes *.sample).
     let has_sibling_mask = plan.args.windows(3).any(|w| {
-        w[0] == "--ro-bind" && w[1].starts_with(&git_str) && w[1] != head_str && w[1] == w[2]
+        w[0] == "--ro-bind" && w[1].starts_with(&hooks_str) && w[1] != hook_str && w[1] == w[2]
     });
     assert!(
         has_sibling_mask,
-        "at least one non-approved child of .git must be ro-bound: {:?}",
+        "at least one non-approved child of .git/hooks must be ro-bound: {:?}",
         plan.args
     );
 }
@@ -398,7 +437,7 @@ fn write_worktree_layout(main: &Path, wt: &Path) -> (PathBuf, PathBuf) {
 }
 
 #[test]
-fn worktree_metadata_inside_a_writable_root_is_a_protected_subtree() {
+fn worktree_metadata_inside_a_writable_root_is_a_protected_node() {
     let temp = TempDir::new().expect("temp");
     let main = mkdir_canonical(&temp.path().join("main"));
     let wt = main.join("wt");
@@ -412,11 +451,19 @@ fn worktree_metadata_inside_a_writable_root_is_a_protected_subtree() {
     let plan = freeze(&posture, &writable, &ToolCallId::new(), &[]).expect("freeze");
     assert_eq!(
         entry_for(&plan, &gitdir).map(|entry| entry.kind),
-        Some(ProtectedKind::Subtree)
+        Some(ProtectedKind::Node)
     );
     assert_eq!(
         entry_for(&plan, &common).map(|entry| entry.kind),
+        Some(ProtectedKind::Node)
+    );
+    assert_eq!(
+        entry_for(&plan, &gitdir.join("hooks")).map(|entry| entry.kind),
         Some(ProtectedKind::Subtree)
+    );
+    assert_eq!(
+        entry_for(&plan, &common.join("config")).map(|entry| entry.kind),
+        Some(ProtectedKind::File)
     );
     let duplicates = plan
         .entries
@@ -446,7 +493,7 @@ fn a_forged_worktree_layout_adds_no_plan_entry() {
     );
     assert_eq!(
         entry_for(&plan, &wt.join(".git")).map(|entry| entry.kind),
-        Some(ProtectedKind::Subtree)
+        Some(ProtectedKind::Node)
     );
 }
 
@@ -466,6 +513,6 @@ fn worktree_metadata_outside_every_write_root_is_not_added_to_the_plan() {
     assert!(entry_for(&plan, &common).is_none());
     assert_eq!(
         entry_for(&plan, &wt.join(".git")).map(|entry| entry.kind),
-        Some(ProtectedKind::Subtree)
+        Some(ProtectedKind::Node)
     );
 }

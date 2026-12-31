@@ -16,7 +16,7 @@ use rsia_protocol::ToolCallId;
 use crate::sandbox::ruleset::git_worktree_layout;
 use crate::sandbox::writable::EffectiveWritableRoots;
 use crate::tools::shell::policy_paths::{
-    HOME_POLICY_PATHS, PROJECT_PROTECTED_DIRS, PROJECT_PROTECTED_FILES,
+    GIT_DIR_PROTECTED_ENTRIES, HOME_POLICY_PATHS, PROJECT_PROTECTED_DIRS, PROJECT_PROTECTED_FILES,
 };
 use crate::tools::shell::posture::WorkspaceBoundExecution;
 
@@ -41,12 +41,14 @@ pub const MAX_PROTECTED_ENTRIES: usize = 512;
 
 /// Freeze one call's protected view (spec 278 §4.1).
 ///
-/// Enumerates, per writable root: the four top-level policy files (`File`)
-/// and the `.git`/`.rsia` subtrees (`Subtree`); then every `PolicyPathSet`
-/// root (`Subtree`, covering the data root and existing HOME policy paths)
-/// and every expected HOME policy path that does not exist (`Dir`).
-/// Approved targets subtract exact entries; unresolvable or symlink-crossing
-/// targets refuse the whole call.
+/// Enumerates, per writable root: the four top-level policy files (`File`),
+/// the `.git` node (`Node`) and the `.rsia` subtree (`Subtree`), then the
+/// git floor entries (`hooks/`, `info/`, `config`, `config.worktree`) under
+/// `.git` and every nested submodule or linked worktree git directory
+/// (spec 337 C1); then every `PolicyPathSet` root (`Subtree`, covering the
+/// data root and existing HOME policy paths) and every expected HOME policy
+/// path that does not exist (`Dir`). Approved targets subtract exact entries;
+/// unresolvable or symlink-crossing targets refuse the whole call.
 ///
 /// # Errors
 ///
@@ -68,7 +70,12 @@ pub fn freeze(
 
     let mut entries_map: BTreeMap<String, ProtectedKind> = BTreeMap::new();
 
-    // 1. Per writable root: 4 top-level File entries + 2 Subtree entries.
+    // 1. Per writable root: 4 top-level File entries, the `.rsia` subtree,
+    //    the `.git` node and its floor entries (spec 337 C1: git data entries
+    //    are ordinary workspace data; only the node and the floor entries are
+    //    protected). The floor covers hooks/, info/, config and config.worktree
+    //    plus the same entries of every nested submodule git directory
+    //    (`modules/`) and linked worktree git directory (`worktrees/`).
     for root in &write_roots {
         for file in PROJECT_PROTECTED_FILES {
             record_entry(
@@ -86,11 +93,17 @@ pub fn freeze(
                 ProtectedKind::Subtree,
             )?;
         }
+        let dotgit = root.join(".git");
+        record_entry(&mut entries_map, &dotgit, &write_roots, ProtectedKind::Node)?;
+        if dotgit.is_dir() {
+            record_git_floor(&mut entries_map, &dotgit, &write_roots)?;
+        }
     }
 
-    // 1b. Worktree metadata named by a writable root's `.git` pointer file is
-    // read-only even when it falls inside some write root (spec 303 §3.1
-    // rule 7). Invalid or forged layouts return `None` and add nothing.
+    // 2. Worktree metadata named by a writable root's `.git` pointer file is
+    // pinned and its floor entries masked even when it falls inside some
+    // write root (spec 303 §3.1 rule 7, spec 337 C1). Invalid or forged
+    // layouts return `None` and add nothing.
     for root in &write_roots {
         let Some(layout) = git_worktree_layout(root) else {
             continue;
@@ -98,22 +111,20 @@ pub fn freeze(
         let targets = std::iter::once(&layout.gitdir).chain(layout.common_dir.iter());
         for target in targets {
             if write_roots.iter().any(|write| target.starts_with(write)) {
-                record_entry(
-                    &mut entries_map,
-                    target,
-                    &write_roots,
-                    ProtectedKind::Subtree,
-                )?;
+                record_entry(&mut entries_map, target, &write_roots, ProtectedKind::Node)?;
+                if target.is_dir() {
+                    record_git_floor(&mut entries_map, target, &write_roots)?;
+                }
             }
         }
     }
 
-    // 2. Every PolicyPathSet root (data root and existing HOME policy paths).
+    // 3. Every PolicyPathSet root (data root and existing HOME policy paths).
     for root in posture.protected.roots() {
         record_entry(&mut entries_map, root, &write_roots, ProtectedKind::Subtree)?;
     }
 
-    // 3. Every expected HOME policy path missing from PolicyPathSet::roots().
+    // 4. Every expected HOME policy path missing from PolicyPathSet::roots().
     for home in infer_home_roots(posture.protected.roots()) {
         for relative in HOME_POLICY_PATHS {
             let candidate = home.join(relative);
@@ -126,18 +137,37 @@ pub fn freeze(
         }
     }
 
-    // 5. Target-level approvals subtract exact matching entries; remaining
+    // 5. Target-level approvals subtract the approved entry and, for a
+    //    declared subtree, every protected entry beneath it; remaining
     //    approvals (such as a file inside a masked subtree) travel in
     //    `plan.approved` for writable re-binding after masks.
     let mut subtracted_paths = BTreeSet::new();
     for approval in approved {
-        if let Some(kind) = entries_map.get(&approval.path)
-            && approval.subtree == (*kind == ProtectedKind::Subtree)
-        {
-            subtracted_paths.insert(approval.path.as_str());
+        let approved_path = Path::new(&approval.path);
+        if let Some(kind) = entries_map.get(&approval.path) {
+            let exact = match kind {
+                ProtectedKind::Subtree => approval.subtree,
+                ProtectedKind::File | ProtectedKind::Dir => !approval.subtree,
+                // A Node is a directory node unless the path is not a directory
+                // (a `.git` pointer file): a non-subtree approval unlocks a
+                // pointer file, never a directory node.
+                ProtectedKind::Node => !approval.subtree && !approved_path.is_dir(),
+            };
+            if exact {
+                subtracted_paths.insert(approval.path.clone());
+            }
+        }
+        if approval.subtree {
+            for path in entries_map.keys() {
+                if Path::new(path).starts_with(approved_path) {
+                    subtracted_paths.insert(path.clone());
+                }
+            }
         }
     }
-    entries_map.retain(|path, _| !subtracted_paths.contains(path.as_str()));
+    for path in &subtracted_paths {
+        entries_map.remove(path);
+    }
 
     let approved_reopens: Vec<ApprovedPath> = approved
         .iter()
@@ -207,6 +237,69 @@ fn record_entry(
     let key = resolved.to_string_lossy().into_owned();
     entries.entry(key).or_insert(kind);
     Ok(())
+}
+
+/// Record the git floor entries under `git_dir` and the node and floor
+/// entries of every nested submodule or linked worktree git directory.
+fn record_git_floor(
+    entries_map: &mut BTreeMap<String, ProtectedKind>,
+    git_dir: &Path,
+    write_roots: &[PathBuf],
+) -> Result<(), PlanError> {
+    record_git_floor_entries(entries_map, git_dir, write_roots)?;
+    for (nested, is_dir) in nested_git_dirs(git_dir) {
+        record_entry(entries_map, &nested, write_roots, ProtectedKind::Node)?;
+        if is_dir {
+            record_git_floor_entries(entries_map, &nested, write_roots)?;
+        }
+    }
+    Ok(())
+}
+
+fn record_git_floor_entries(
+    entries_map: &mut BTreeMap<String, ProtectedKind>,
+    git_dir: &Path,
+    write_roots: &[PathBuf],
+) -> Result<(), PlanError> {
+    for name in GIT_DIR_PROTECTED_ENTRIES {
+        let kind = if *name == "config" || *name == "config.worktree" {
+            ProtectedKind::File
+        } else {
+            ProtectedKind::Subtree
+        };
+        record_entry(entries_map, &git_dir.join(name), write_roots, kind)?;
+    }
+    Ok(())
+}
+
+/// Submodule git directories under `modules/<name>` (recursively through
+/// nested `modules/`) and linked worktree git directories under
+/// `worktrees/<name>`, each paired with whether it is a real directory. A
+/// symlink or non-directory entry is reported too so `record_entry` can
+/// refuse it (spec 337 C1).
+fn nested_git_dirs(git_dir: &Path) -> Vec<(PathBuf, bool)> {
+    let mut out = Vec::new();
+    collect_nested_git_dirs(git_dir, 0, &mut out);
+    out
+}
+
+fn collect_nested_git_dirs(git_dir: &Path, depth: usize, out: &mut Vec<(PathBuf, bool)>) {
+    if depth >= 8 {
+        return;
+    }
+    for container in ["modules", "worktrees"] {
+        let Ok(entries) = std::fs::read_dir(git_dir.join(container)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+            if is_dir {
+                collect_nested_git_dirs(&path, depth + 1, out);
+            }
+            out.push((path, is_dir));
+        }
+    }
 }
 
 /// Resolves `path` to its canonical path when it exists, or canonicalizes its

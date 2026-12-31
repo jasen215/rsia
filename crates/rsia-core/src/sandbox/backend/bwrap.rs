@@ -292,10 +292,12 @@ pub fn masked_workspace_parents(ruleset: &RuleSet) -> Vec<PathBuf> {
 ///
 /// A directory `.git` and a `.git` pointer file are both overlaid at the top
 /// level of each write root. Validated external `gitdir` and `common_dir`
-/// targets are ordinary `ruleset.read` roots: the mount pass emits their
-/// `--ro-bind` after any covering write bind, and a target inside a write
-/// root is also masked by the protected-write plan. The repository-controlled
-/// `gitdir:` text is never parsed here.
+/// targets are ordinary `ruleset.read` roots when they fall outside every
+/// write root: the mount pass emits their `--ro-bind` after any covering
+/// write bind. A target inside a write root is not added to `read`; the
+/// protected-write plan governs it instead (spec 337: node pin plus the git
+/// floor, data entries writable). The repository-controlled `gitdir:` text
+/// is never parsed here.
 #[must_use]
 pub fn git_read_only_overlays(ruleset: &RuleSet) -> Vec<PathBuf> {
     let mut overlays: Vec<PathBuf> = Vec::new();

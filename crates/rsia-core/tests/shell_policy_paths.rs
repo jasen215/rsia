@@ -4,7 +4,8 @@
 use std::path::PathBuf;
 
 use rsia_core::tools::shell::{
-    Access, PROJECT_PROTECTED_DIRS, PROJECT_PROTECTED_FILES, PolicyPathKind, PolicyPathSet,
+    Access, GIT_DIR_PROTECTED_ENTRIES, PROJECT_PROTECTED_DIRS, PROJECT_PROTECTED_FILES,
+    PolicyPathKind, PolicyPathSet,
 };
 
 fn set(temp: &tempfile::TempDir) -> PolicyPathSet {
@@ -173,13 +174,29 @@ fn git_data_root_and_project_policy_paths_are_protected() {
     let root = temp.path().join("repo");
     std::fs::create_dir_all(&data).expect("data");
     std::fs::create_dir_all(home.join(".ssh")).expect("ssh");
-    std::fs::create_dir_all(&root).expect("repo");
+    std::fs::create_dir_all(root.join(".git/hooks")).expect("hooks");
+    std::fs::create_dir_all(root.join(".git/info")).expect("info");
+    std::fs::create_dir_all(root.join(".git/objects")).expect("objects");
+    std::fs::create_dir_all(root.join(".git/refs/heads")).expect("refs");
+    std::fs::create_dir_all(root.join(".git/modules/sub/hooks")).expect("submodule git dir");
+    std::fs::create_dir_all(root.join(".git/worktrees/wt/hooks")).expect("worktree git dir");
+    std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    std::fs::write(root.join(".git/config"), "[core]\n").expect("config");
     let set = set(&temp);
     let write_roots = vec![root.clone()];
 
     for protected in [
-        root.join(".git/HEAD"),
         root.join(".git"),
+        root.join(".git/hooks/pre-commit"),
+        root.join(".git/info/exclude"),
+        root.join(".git/config"),
+        root.join(".git/config.worktree"),
+        root.join(".git/modules"),
+        root.join(".git/modules/sub/config"),
+        root.join(".git/modules/sub/hooks/pre-commit"),
+        root.join(".git/worktrees"),
+        root.join(".git/worktrees/wt/config"),
+        root.join(".git/worktrees/wt/hooks/post-checkout"),
         root.join(".rsia/x"),
         root.join("AGENTS.md"),
         root.join("AGENTS_zh.md"),
@@ -195,7 +212,12 @@ fn git_data_root_and_project_policy_paths_are_protected() {
         );
     }
     assert!(PROJECT_PROTECTED_FILES.contains(&"AGENTS.md"));
-    assert!(PROJECT_PROTECTED_DIRS.contains(&".git"));
+    assert!(!PROJECT_PROTECTED_DIRS.contains(&".git"));
+    assert!(PROJECT_PROTECTED_DIRS.contains(&".rsia"));
+    assert!(GIT_DIR_PROTECTED_ENTRIES.contains(&"hooks"));
+    assert!(GIT_DIR_PROTECTED_ENTRIES.contains(&"info"));
+    assert!(GIT_DIR_PROTECTED_ENTRIES.contains(&"config"));
+    assert!(GIT_DIR_PROTECTED_ENTRIES.contains(&"config.worktree"));
 }
 
 #[test]
@@ -205,6 +227,21 @@ fn ordinary_workspace_paths_are_not_protected() {
     std::fs::create_dir_all(root.join("src")).expect("src");
     std::fs::create_dir_all(root.join("target/debug")).expect("target/debug");
     std::fs::create_dir_all(root.join("docs")).expect("docs");
+    std::fs::create_dir_all(root.join(".git/objects/ab")).expect("objects");
+    std::fs::create_dir_all(root.join(".git/refs/heads")).expect("refs");
+    std::fs::create_dir_all(root.join(".git/logs")).expect("logs");
+    std::fs::create_dir_all(root.join(".git/worktrees/wt")).expect("worktrees");
+    std::fs::create_dir_all(root.join(".git/modules/sub")).expect("submodule git dir");
+    std::fs::create_dir_all(root.join(".git/hooksx")).expect("hooksx");
+    std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    std::fs::write(root.join(".git/index"), b"").expect("index");
+    std::fs::write(root.join(".git/objects/ab/cd"), b"").expect("object");
+    std::fs::write(root.join(".git/refs/heads/main"), "abc\n").expect("ref");
+    std::fs::write(root.join(".git/logs/HEAD"), b"").expect("reflog");
+    std::fs::write(root.join(".git/worktrees/wt/HEAD"), "ref: refs/heads/wt\n").expect("wt HEAD");
+    std::fs::write(root.join(".git/modules/sub/HEAD"), "ref: refs/heads/sub\n")
+        .expect("submodule HEAD");
+    std::fs::write(root.join(".git/config.bak"), b"").expect("config backup");
     let set = set(&temp);
     let write_roots = vec![root.clone()];
 
@@ -214,6 +251,16 @@ fn ordinary_workspace_paths_are_not_protected() {
         root.join("AGENTS.md.bak"),
         root.join("docs/AGENTS.md"),
         root.join("x.git"),
+        // Git data entries are ordinary workspace data (spec 337 C1).
+        root.join(".git/HEAD"),
+        root.join(".git/index"),
+        root.join(".git/objects/ab/cd"),
+        root.join(".git/refs/heads/main"),
+        root.join(".git/logs/HEAD"),
+        root.join(".git/worktrees/wt/HEAD"),
+        root.join(".git/modules/sub/HEAD"),
+        root.join(".git/hooksx"),
+        root.join(".git/config.bak"),
     ] {
         assert!(
             !set.protects(&ordinary, &write_roots),
@@ -221,6 +268,39 @@ fn ordinary_workspace_paths_are_not_protected() {
             ordinary.display()
         );
     }
+}
+
+#[test]
+fn the_protected_fingerprint_covers_the_git_floor_constants() {
+    let temp = tempfile::tempdir().expect("temp");
+    let set = set(&temp);
+    let roots: Vec<String> = set
+        .roots()
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    let digest = |material: serde_json::Value| {
+        rsia_core::context::blob_of(rsia_core::context::canonical_json(&material).as_bytes())
+            .as_str()
+            .to_owned()
+    };
+    let with_floor = digest(serde_json::json!({
+        "roots": roots,
+        "project_protected_files": PROJECT_PROTECTED_FILES,
+        "project_protected_dirs": PROJECT_PROTECTED_DIRS,
+        "git_dir_protected_entries": GIT_DIR_PROTECTED_ENTRIES,
+    }));
+    let without_floor = digest(serde_json::json!({
+        "roots": roots,
+        "project_protected_files": PROJECT_PROTECTED_FILES,
+        "project_protected_dirs": PROJECT_PROTECTED_DIRS,
+    }));
+    assert_eq!(set.protected_fingerprint(), with_floor);
+    assert_ne!(
+        set.protected_fingerprint(),
+        without_floor,
+        "the git floor list must take part in the protected fingerprint"
+    );
 }
 
 #[test]

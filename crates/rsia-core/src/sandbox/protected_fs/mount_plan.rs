@@ -138,6 +138,7 @@ pub fn build(
     // writable-root containment, and enforce the budget before any host
     // file is created.
     let mut existing: Vec<PathBuf> = Vec::new();
+    let mut node_dirs: Vec<PathBuf> = Vec::new();
     let mut planned_placeholders: Vec<(PathBuf, PlaceholderKind)> = Vec::new();
     let mut seen_placeholders: HashSet<PathBuf> = HashSet::new();
     let mut canonical_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
@@ -145,7 +146,13 @@ pub fn build(
     for entry in &plan.entries {
         let path = PathBuf::from(&entry.path);
         if path.exists() {
-            existing.push(path);
+            // A protected directory node is pinned by a self-bind before any
+            // child mount, so its children stay writable (spec 337 §4.3).
+            if entry.kind == ProtectedKind::Node && path.is_dir() {
+                node_dirs.push(path);
+            } else {
+                existing.push(path);
+            }
             continue;
         }
         let first_missing = find_first_missing(&path)
@@ -177,7 +184,9 @@ pub fn build(
         }
         let kind = match entry.kind {
             ProtectedKind::File => PlaceholderKind::EmptyFile,
-            ProtectedKind::Dir | ProtectedKind::Subtree => PlaceholderKind::EmptyDir,
+            ProtectedKind::Dir | ProtectedKind::Subtree | ProtectedKind::Node => {
+                PlaceholderKind::EmptyDir
+            }
         };
         if seen_placeholders.insert(first_missing.clone()) {
             if planned_placeholders.len() >= MAX_SYNTHETIC_PLACEHOLDERS {
@@ -208,6 +217,14 @@ pub fn build(
     // itself the first missing component is masked once (by its placeholder)
     // rather than shadowed by a duplicate self-bind.
     let mut args = Vec::new();
+
+    // Pinned directory nodes come first: the floor placeholders and read-only
+    // masks below then mount on top of the bind, so the node itself cannot be
+    // renamed or removed while its data entries stay writable (spec 337 §4.3).
+    for path in &node_dirs {
+        let path_str = path.to_string_lossy().into_owned();
+        args.extend(["--bind".to_owned(), path_str.clone(), path_str]);
+    }
 
     // Approved paths that are not under any existing entry get a direct
     // `--bind <path> <path>` after all masks. Existing directories that have

@@ -304,6 +304,12 @@ impl RuleSet {
             layout_roots.extend(expected_extra.iter().cloned());
         }
         dedupe(&mut layout_roots);
+        let write = writable.write_roots();
+        // A git directory already inside a writable root keeps its write
+        // access: the protected view masks its floor entries, so a read bind
+        // here would only undo the write bind (spec 337 §4.5).
+        let inside_write =
+            |target: &std::path::Path| write.iter().any(|root| target.starts_with(root));
         for root in &layout_roots {
             let Some(layout) = git_worktree_layout(root) else {
                 continue;
@@ -320,14 +326,17 @@ impl RuleSet {
                 );
                 continue;
             }
-            read.push(layout.gitdir);
-            if let Some(common) = layout.common_dir {
+            if !inside_write(&layout.gitdir) {
+                read.push(layout.gitdir);
+            }
+            if let Some(common) = layout.common_dir
+                && !inside_write(&common)
+            {
                 read.push(common);
             }
         }
 
         dedupe(&mut read);
-        let write = writable.write_roots();
 
         Ok(Self {
             read,
