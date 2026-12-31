@@ -70,7 +70,17 @@ async fn next_method(fixture: &mut Fixture, method: &str) -> Notification {
 }
 
 async fn recv_method(fixture: &mut Fixture, method: &str) -> Notification {
-    timeout(Duration::from_secs(120), async {
+    recv_method_within(fixture, method, Duration::from_secs(120)).await
+}
+
+/// Waits for `method` within `limit` of (paused) test time.
+///
+/// Under `start_paused` the runtime jumps to the earliest pending timer, so a
+/// limit that is too close to the approval timeouts it has to outlast fires
+/// first; pass a generous limit when several approvals expire before the
+/// awaited notification.
+async fn recv_method_within(fixture: &mut Fixture, method: &str, limit: Duration) -> Notification {
+    timeout(limit, async {
         loop {
             let notice = fixture
                 .inbound
@@ -83,7 +93,7 @@ async fn recv_method(fixture: &mut Fixture, method: &str) -> Notification {
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("no {method} notification within 120s"))
+    .unwrap_or_else(|_| panic!("no {method} notification within {limit:?}"))
 }
 
 async fn respond(
@@ -342,6 +352,76 @@ async fn timeout_is_expired_not_denied() {
         "{log}"
     );
     assert!(!log.contains("approval.audit event=denied"), "{log}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repeated_unanswered_call_fast_fails_without_another_approval() {
+    let (_outside, call) = external_read_call();
+    let mut fixture = Fixture::new(vec![
+        ScriptedTurn::ToolCalls(vec![call.clone()]),
+        ScriptedTurn::ToolCalls(vec![call.clone()]),
+        ScriptedTurn::ToolCalls(vec![call]),
+        text_turn(),
+    ]);
+    let conn = accepting_conn(&fixture).await;
+    let (params, _) = user_message("read outside");
+    fixture
+        .handler()
+        .handle(params, &RequestMeta::default(), &conn)
+        .await
+        .expect("the turn starts");
+
+    // Two 60s approval timeouts expire before the turn finishes, so the
+    // paused-clock wait must outlast both of them.
+    let _ = recv_method_within(&mut fixture, "turn.finished", Duration::from_secs(600)).await;
+
+    let events = approval_events(&fixture);
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert_eq!(events[0].1, ApprovalStatus::Pending);
+    assert_eq!(events[1].1, ApprovalStatus::Expired);
+    assert_eq!(events[2].1, ApprovalStatus::Pending);
+    assert_eq!(events[3].1, ApprovalStatus::Expired);
+    for (_, status, reason) in &events {
+        if *status == ApprovalStatus::Expired {
+            assert_eq!(reason.as_deref(), Some("timeout"));
+        }
+    }
+
+    let log = log_text(&fixture);
+    let requests = log
+        .lines()
+        .filter(|line| line.contains("approval.audit event=request"))
+        .count();
+    let expired = log
+        .lines()
+        .filter(|line| line.contains("approval.audit event=expired"))
+        .count();
+    assert_eq!(requests, 2, "the third call never prompts: {log}");
+    assert_eq!(expired, 2, "{log}");
+    assert!(!log.contains("approval.audit event=denied"), "{log}");
+
+    let guard_lines: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("approval.repeat_guard "))
+        .collect();
+    assert_eq!(guard_lines.len(), 1, "{log}");
+    let line = guard_lines[0];
+    assert_eq!(field(line, "result="), Some("fast_fail"), "{line}");
+    assert_eq!(field(line, "count="), Some("2"), "{line}");
+    assert_eq!(field(line, "tool="), Some("fs.read"), "{line}");
+    let session = fixture.session.to_string();
+    assert_eq!(field(line, "session="), Some(session.as_str()), "{line}");
+    assert!(
+        field(line, "turn=").is_some_and(|turn| !turn.is_empty() && turn != "-"),
+        "{line}"
+    );
+    let key = field(line, "key=").expect("a key digest");
+    assert_eq!(key.len(), 16, "{line}");
+    assert!(key.chars().all(|c| c.is_ascii_hexdigit()), "{line}");
+    assert!(
+        !line.contains("note.txt") && !line.contains("top-secret-content"),
+        "the line is secret-free: {line}"
+    );
 }
 
 fn approval_suggestions(fixture: &Fixture) -> Vec<(ApprovalStatus, Vec<PermissionMatcherView>)> {

@@ -2,7 +2,7 @@
 //! §5).
 
 use rsia_extension::{CallCtx, SeamFuture, ToolCall, ToolError, ToolId, ToolResult};
-use rsia_protocol::ToolCallId;
+use rsia_protocol::{ToolCallId, TurnId};
 
 use crate::permissions::EffectiveRoots;
 
@@ -75,6 +75,37 @@ pub struct ApprovalDeniedFacts<'a> {
     pub targets: &'a [String],
 }
 
+/// What the repeat guard did for one call that needed approval (spec 335
+/// §2.1 #6, §6).
+///
+/// The line is secret-free: the key is only ever reported as its digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatGuardOutcome<'a> {
+    /// The key reached the threshold: the request was refused without
+    /// prompting, so no approval id or history entry was created (spec 335
+    /// §3 C4, C5).
+    FastFail {
+        /// The digest of the repeat key.
+        key_digest: &'a str,
+        /// The unanswered-terminal count the guard saw.
+        count: u32,
+    },
+    /// The call could not be keyed, so the guard stayed out of the way.
+    Unkeyed,
+}
+
+/// Facts for one repeat-guard line on a call that needs approval (spec 335
+/// §2.1 #6, §6; nothing was pending, per §3 C4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApprovalRepeatGuardFacts<'a> {
+    /// The turn the call belongs to.
+    pub turn_id: TurnId,
+    /// The tool id the call runs under.
+    pub tool_id: &'a str,
+    /// What the guard did.
+    pub outcome: RepeatGuardOutcome<'a>,
+}
+
 /// The seam the gate invokes a tool through once pre-approval passes.
 ///
 /// Every method is defaulted so a minimal dispatch only implements
@@ -134,6 +165,17 @@ pub trait PolicyObserver: Send + Sync {
         &self,
         _session_id: rsia_protocol::SessionId,
         _facts: &ApprovalDeniedFacts<'_>,
+    ) {
+    }
+
+    /// Called when the repeat guard refuses a repeated approval request
+    /// without prompting, or when a call needing approval could not be keyed
+    /// (spec 335 §2.1 #6, §6). Nothing was pending, so no approval history is
+    /// written for this line (spec 335 §3 C4, C5).
+    fn approval_repeat_guard(
+        &self,
+        _session_id: rsia_protocol::SessionId,
+        _facts: &ApprovalRepeatGuardFacts<'_>,
     ) {
     }
 }

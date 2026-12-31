@@ -17,6 +17,7 @@ pub mod gate;
 pub mod group;
 pub mod hook;
 pub mod paths;
+pub mod repeat_guard;
 pub mod summary;
 pub mod types;
 
@@ -31,5 +32,6 @@ pub use gate::*;
 pub use group::*;
 pub use hook::*;
 pub use paths::*;
+pub use repeat_guard::*;
 pub use summary::*;
 pub use types::*;

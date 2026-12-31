@@ -14,8 +14,8 @@ use rsia_core::permissions::{
 };
 use rsia_core::tools::policy::{
     ApprovalDenyReason, ApprovalRequirement, DENIAL_MESSAGE, EXPIRED_MESSAGE,
-    MAX_PENDING_APPROVALS_PER_SESSION, PolicyError, RouteError, ToolGateOutcome, UNDECIDED_MESSAGE,
-    denial_message, normalize_always_ask,
+    MAX_PENDING_APPROVALS_PER_SESSION, PolicyError, REPEAT_GUARD_MESSAGE, RouteError,
+    ToolGateOutcome, UNDECIDED_MESSAGE, denial_message, normalize_always_ask,
 };
 use rsia_core::turn::{AbortCause, AbortCell};
 use rsia_extension::{Capability, ToolSource, ToolSpec};
@@ -424,7 +424,7 @@ fn a_cancelled_turn_calls_approval_denied_with_cancelled() {
 fn an_expired_approval_is_not_a_denial() {
     let deps = fake_deps();
     let mut messages = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..2 {
         let abort = AbortCell::new();
         let mut future = Box::pin(deps.call(force_write_invocation(), &abort));
         assert!(poll_once(&mut future).is_pending());
@@ -440,10 +440,34 @@ fn an_expired_approval_is_not_a_denial() {
         assert_eq!(message, EXPIRED_MESSAGE);
         assert!(!message.contains("Three tool approvals in a row were denied"));
     }
+    assert_eq!(
+        deps.observer.denied_facts().len(),
+        2,
+        "each expired approval is one no-decision terminal"
+    );
 
-    deps.sender.answer_next(ApprovalDecision::Deny, false);
+    // After two unanswered terminals the same call fast-fails without
+    // prompting, and the fast fail is not a new approval terminal.
     let ToolGateOutcome::Failed(failure) = deps.invoke(force_write_invocation(), &AbortCell::new())
     else {
+        panic!("the repeated unanswered call must fail")
+    };
+    assert_eq!(failure.message, REPEAT_GUARD_MESSAGE);
+    assert_eq!(failure.details["reason"], "timeout");
+    assert_eq!(deps.observer.denied_facts().len(), 2);
+    assert_eq!(deps.observer.requested_facts().len(), 2);
+
+    // A different call key still prompts, so a real user denial keeps the
+    // denial message; the unanswered key stays at its threshold.
+    deps.sender.answer_next(ApprovalDecision::Deny, false);
+    let other_key = invocation_with_caps(
+        "fs.write",
+        vec![Capability::FsWrite],
+        vec![Capability::FsRead, Capability::FsWrite],
+        ApprovalPolicy::Ask,
+        json!({"path": "/b", "force_write": true}),
+    );
+    let ToolGateOutcome::Failed(failure) = deps.invoke(other_key, &AbortCell::new()) else {
         panic!("a user denial must fail the call")
     };
     assert_eq!(failure.message, DENIAL_MESSAGE);

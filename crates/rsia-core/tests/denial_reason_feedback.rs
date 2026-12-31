@@ -5,8 +5,8 @@
 mod support;
 
 use rsia_core::tools::policy::{
-    ApprovalDenyReason, BREAKER_MESSAGE, DENIAL_MESSAGE, EXPIRED_MESSAGE, Responder,
-    ToolGateOutcome, ToolInvocation, UNDECIDED_MESSAGE, approval_key, denial_message,
+    ApprovalDenyReason, BREAKER_MESSAGE, DENIAL_MESSAGE, EXPIRED_MESSAGE, REPEAT_GUARD_MESSAGE,
+    Responder, ToolGateOutcome, ToolInvocation, UNDECIDED_MESSAGE, approval_key, denial_message,
 };
 use rsia_core::turn::AbortCell;
 use rsia_extension::{Capability, ToolSource};
@@ -380,7 +380,12 @@ fn the_two_approval_states_use_different_messages() {
     assert_ne!(DENIAL_MESSAGE, UNDECIDED_MESSAGE);
     assert_ne!(EXPIRED_MESSAGE, UNDECIDED_MESSAGE);
     assert_ne!(DENIAL_MESSAGE, EXPIRED_MESSAGE);
-    for text in [DENIAL_MESSAGE, EXPIRED_MESSAGE, UNDECIDED_MESSAGE] {
+    for text in [
+        DENIAL_MESSAGE,
+        EXPIRED_MESSAGE,
+        UNDECIDED_MESSAGE,
+        REPEAT_GUARD_MESSAGE,
+    ] {
         for forbidden in [
             "cannot be widened",
             "escalate",
@@ -391,11 +396,15 @@ fn the_two_approval_states_use_different_messages() {
             assert!(!text.contains(forbidden), "{forbidden} in {text}");
         }
     }
-    for text in [EXPIRED_MESSAGE, UNDECIDED_MESSAGE] {
+    for text in [EXPIRED_MESSAGE, UNDECIDED_MESSAGE, REPEAT_GUARD_MESSAGE] {
+        for forbidden in ["retry", "ask whether to retry", "The user did not approve"] {
+            assert!(!text.contains(forbidden), "{forbidden} in {text}");
+        }
         assert!(
-            !text.contains("The user did not approve"),
-            "only a real denial says the user did not approve: {text}"
+            text.contains("Stop, or ask the user how to proceed"),
+            "every unanswered state carries stop guidance: {text}"
         );
     }
     assert!(DENIAL_MESSAGE.contains("Do not retry with a different command or tool"));
+    assert!(REPEAT_GUARD_MESSAGE.contains("stopped waiting"));
 }
