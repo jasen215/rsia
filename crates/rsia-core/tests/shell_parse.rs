@@ -122,6 +122,21 @@ fn a_trailing_separator_is_not_an_empty_segment() {
     let script = parse_command("ls;", 4096).unwrap();
     assert_eq!(script.segments.len(), 1);
     assert!(script.operators.is_empty());
+    assert!(!script.has_background());
+}
+
+#[test]
+fn a_trailing_background_operator_stays_visible() {
+    let script = parse_command("echo x &", 4096).unwrap();
+    assert_eq!(script.segments.len(), 1);
+    assert!(script.operators.is_empty());
+    assert!(script.trailing_background);
+    assert!(script.has_background());
+    assert!(script.had_operator);
+    let inner = parse_command("echo x & pwd", 4096).unwrap();
+    assert_eq!(inner.segments.len(), 2);
+    assert!(inner.has_background());
+    assert!(!inner.trailing_background);
 }
 
 #[test]

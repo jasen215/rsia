@@ -14,15 +14,16 @@ use super::containment::{
 use super::env::build_env;
 use super::error::ShellError;
 use super::parse::{
-    ParseError, ParsedScript, Segment, has_unquoted_heredoc, literal_argv, parse_command,
+    Operator, ParseError, ParsedScript, Segment, has_unquoted_heredoc, literal_argv, parse_command,
     split_heredocs, split_pipeline_ranges,
 };
 use super::paths::{PathChecker, canonical_roots, resolve_candidate, under_any_root};
 use super::policy_paths::PolicyPathKind;
 use super::rules::{
-    KeywordDisposition, OPAQUE_RULE_ID, OPAQUE_SCRIPT_RULE_ID, POSIX_SHELLS, PathArg,
-    classify_program_at, classify_redirect, hardline_script_with, is_recursive_destructive,
-    is_shell_c_flag, keyword_disposition, path_args, pipeline_findings_with,
+    KeywordDisposition, OPAQUE_RULE_ID, OPAQUE_SCRIPT_RULE_ID, POSIX_SHELLS, PathArg, changes_cwd,
+    classify_program_at, classify_redirect, hardline_script_with, is_anchored_path,
+    is_recursive_destructive, is_shell_c_flag, keyword_disposition, navigation_target, path_args,
+    pipeline_findings_with,
 };
 use super::safe_set;
 use super::types::{
@@ -148,7 +149,7 @@ pub fn evaluate(
     let mut verdict = RiskVerdict::new(RiskLevel::Safe);
     let mut paths = Vec::new();
     let mut destructive = Vec::new();
-    let mut unwrapped = Vec::new();
+    let mut classified = ClassifiedScript::default();
     let mut opaque = false;
     if let Some(error) = &parse_failure {
         // An unparseable command is no longer an absolute refusal: it is an
@@ -176,10 +177,12 @@ pub fn evaluate(
                     cwd: &cwd,
                     env: &unwrap_env,
                 };
-                unwrapped = classify_script(
+                classified = classify_script(
                     script,
                     &prepared,
                     context,
+                    true,
+                    command_text.is_some(),
                     &mut verdict,
                     &mut paths,
                     &mut destructive,
@@ -189,18 +192,19 @@ pub fn evaluate(
                     classify_payload(
                         std::slice::from_ref(payload),
                         context,
+                        true,
                         &mut verdict,
                         &mut paths,
                         &mut destructive,
                         0,
                     );
                 }
-                if has_risk_operator(script) {
+                if has_background_operator(script) {
                     verdict.add_kind(
                         RiskLevel::Confirm,
                         RiskKind::Operator,
                         "shell.risk.shell_operator",
-                        "shell syntax was used",
+                        "background operator",
                     );
                 }
             }
@@ -402,17 +406,17 @@ pub fn evaluate(
     };
     let expanded_argv = match &launch {
         // The grant projection for a shell-launched command (spec 52.2 §3.4
-        // R18): a single segment keeps the first segment's grant; multi-segment
-        // commands, a subshell head, and a dynamically expanded head publish
-        // no projection so a stored prefix rule cannot match them.
+        // R18, spec 338 C4): a script with exactly one program segment publishes
+        // that segment's grant; a second program segment, a background `&`, or
+        // an opaque script publishes none, so a stored prefix rule cannot match.
         Launch::Shell { .. } => {
             if opaque {
                 None
             } else {
-                shell_grant_projection(script.as_ref(), &unwrapped)
+                shell_grant_projection(script.as_ref(), &classified)
             }
         }
-        Launch::Argv(_) => first_grant(&unwrapped),
+        Launch::Argv(_) => first_grant(&classified.unwrapped),
     };
     let timeout_ms = request
         .timeout_ms
@@ -502,7 +506,7 @@ pub fn evaluate(
         timeout_ms,
         verdict,
         expanded_argv,
-        unwrapped: unwrapped.first().cloned(),
+        unwrapped: classified.unwrapped.first().cloned(),
         paths,
         destructive_targets: destructive_names,
         policy_writes,
@@ -510,23 +514,20 @@ pub fn evaluate(
 }
 
 /// The grant projection for a `command` launched through the shell
-/// (spec 52.2 §3.4 R18). Reuses the unwrapped first-segment grant; an opaque
-/// script, a multi-segment command, a keyword, subshell, or dynamically
-/// expanded head publishes no projection (spec 52.13 §2.2 keeps the criteria).
+/// (spec 52.2 §3.4 R18, revised by spec 338 C4). A script with exactly one
+/// program segment publishes that segment's grant; navigation segments and
+/// `NoClassify` segments do not count, so `cd repo && gh pr list` publishes
+/// `gh pr list`. A script with more than one program segment, a background
+/// `&`, or no grant publishes no projection.
 fn shell_grant_projection(
     script: Option<&ParsedScript>,
-    unwrapped: &[Unwrapped],
+    classified: &ClassifiedScript,
 ) -> Option<Vec<String>> {
     let script = script?;
-    if script.segments.len() != 1 || !script.operators.is_empty() {
+    if classified.program.len() != 1 || script.has_background() {
         return None;
     }
-    let head = script.segments.first()?.words.first()?;
-    if keyword_disposition(head).is_some() || dynamic_head(head, script) || is_isolated_paren(head)
-    {
-        return None;
-    }
-    first_grant(unwrapped)
+    first_grant(&classified.program)
 }
 
 /// The prefixes that open a command substitution, which the lexer lifts out of
@@ -768,19 +769,43 @@ fn body_reaches_executor(unwrapped: &Unwrapped) -> bool {
         )
 }
 
+/// What one classification pass hands back to the caller (spec 338 C4).
+#[derive(Debug, Default)]
+struct ClassifiedScript {
+    /// Every segment except a pinned navigation segment, in order:
+    /// `plan.unwrapped` reads the first entry.
+    unwrapped: Vec<Unwrapped>,
+    /// The program segments: `Classify` segments with words that are not
+    /// navigation segments.
+    program: Vec<Unwrapped>,
+}
+
 /// Classifies one prepared script: builds the stripped view the script-wide
-/// findings read, classifies every segment, recurses command substitutions, and
-/// returns the unwrapped list for the caller's grant projection (spec 52.13
-/// §3.1 R1, §3.3 R3).
+/// findings read, classifies every segment, tracks the effective working
+/// directory across literal `cd` navigation segments (spec 338 C3), recurses
+/// command substitutions, and returns the segments the caller's grant
+/// projection and `plan.unwrapped` read (spec 52.13 §3.1 R1, §3.3 R3).
+///
+/// `shell_text` says whether the text is shell syntax the classifier may read
+/// navigation segments out of: an `argv` launch and a literal payload are not.
+/// `cwd_pinned` is the caller's working-directory state; a navigation segment
+/// that meets the C3 pinning predicate updates it for the following segments,
+/// and one that does not leaves it unpinned.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one classification pass threads the verdict, paths, and recursion depth"
+)]
 fn classify_script(
     script: &ParsedScript,
     prepared: &[StrippedSegment],
     context: ClassifyContext<'_>,
+    cwd_pinned: bool,
+    shell_text: bool,
     verdict: &mut RiskVerdict,
     paths: &mut Vec<PathArg>,
     destructive: &mut Vec<(String, bool)>,
     depth: usize,
-) -> Vec<Unwrapped> {
+) -> ClassifiedScript {
     let ClassifyContext { policy, env, .. } = context;
     // The script-wide findings read the stripped words: a keyword head must not
     // hide `eval "$(curl x)"` from the remote-eval check or a fork bomb from
@@ -793,41 +818,132 @@ fn classify_script(
         operators: script.operators.clone(),
         substitutions: script.substitutions.clone(),
         had_operator: script.had_operator,
+        trailing_background: script.trailing_background,
     };
-    let unwrapped: Vec<Unwrapped> = view
+    let view_unwrapped: Vec<Unwrapped> = view
         .segments
         .iter()
         .map(|segment| unwrap_segment_in(segment, policy, env))
         .collect();
-    add_script_findings(verdict, &view, &unwrapped, policy, env);
-    for (segment, (stripped, unwrapped_segment)) in
-        view.segments.iter().zip(prepared.iter().zip(&unwrapped))
+    add_script_findings(verdict, &view, &view_unwrapped, policy, env);
+    let pipeline_groups = split_pipeline_ranges(script);
+    let mut effective_cwd: PathBuf = context.cwd.to_path_buf();
+    let mut pinned = cwd_pinned;
+    let mut classified = ClassifiedScript::default();
+    for (index, (segment, (stripped, unwrapped_segment))) in view
+        .segments
+        .iter()
+        .zip(prepared.iter().zip(&view_unwrapped))
+        .enumerate()
     {
         if stripped.action == SegmentAction::NoClassify || segment.words.is_empty() {
-            check_redirects(segment, context.checker, context.cwd, verdict, paths);
+            check_redirects(
+                segment,
+                context.checker,
+                &effective_cwd,
+                pinned,
+                verdict,
+                paths,
+            );
+            classified.unwrapped.push(unwrapped_segment.clone());
             continue;
         }
+        if shell_text
+            && segment.redirects.is_empty()
+            && let Some(target) = navigation_target(&segment.words)
+            && let Some(expanded) = expand_home(target, env.home)
+            && let Ok(canonical) = context.checker.check_read(&expanded, &effective_cwd)
+        {
+            // The target is a read path like any other (spec 338 §4.3 rule 3).
+            paths.push(PathArg {
+                value: canonical.to_string_lossy().into_owned(),
+                access: Access::Read,
+                escalated: false,
+            });
+            if position_pins_cwd(script, &pipeline_groups, index)
+                && canonical.is_dir()
+                && context.checker.within_read_roots(&canonical)
+            {
+                effective_cwd = canonical;
+                continue;
+            }
+            pinned = false;
+        } else if strip_assignment_prefix(&segment.words)
+            .first()
+            .is_some_and(|head| changes_cwd(head))
+        {
+            pinned = false;
+        }
+        classified.program.push(unwrapped_segment.clone());
+        classified.unwrapped.push(unwrapped_segment.clone());
+        let segment_context = ClassifyContext {
+            cwd: &effective_cwd,
+            ..context
+        };
         classify_unwrapped_with(
             unwrapped_segment,
             segment,
-            context,
+            segment_context,
+            pinned,
             verdict,
             paths,
             destructive,
             depth,
         );
     }
+    // Command substitutions keep the context the pass started with
+    // (spec 338 §4.3 rule 1).
     for substitution in &script.substitutions {
         classify_payload(
             std::slice::from_ref(substitution),
             context,
+            cwd_pinned,
             verdict,
             paths,
             destructive,
             depth,
         );
     }
-    unwrapped
+    classified
+}
+
+/// The C3 position predicate: the segment sits alone in its pipeline group,
+/// neither adjacent operator is `|` or `||`, and the script carries no
+/// background `&` (spec 338 C3 pinning conditions 3 to 5 and 6).
+fn position_pins_cwd(
+    script: &ParsedScript,
+    pipeline_groups: &[(usize, usize)],
+    index: usize,
+) -> bool {
+    let alone = pipeline_groups
+        .iter()
+        .any(|(start, end)| *start == index && *end == index);
+    let previous = index
+        .checked_sub(1)
+        .and_then(|previous| script.operators.get(previous));
+    let next = script.operators.get(index);
+    alone && keeps_cwd_pinned(previous) && keeps_cwd_pinned(next) && !script.has_background()
+}
+
+/// Whether an adjacent operator lets the pinned working directory carry across
+/// a navigation segment: absent, `&&`, and `;` do, while `|` and `||` do not
+/// (spec 338 C3 pinning conditions 4 and 5). The pipeline-group check already
+/// excludes `|`, so the two conditions agree.
+fn keeps_cwd_pinned(operator: Option<&Operator>) -> bool {
+    !matches!(operator, Some(Operator::Pipe | Operator::Or))
+}
+
+/// Expands a leading `~` or `~/...` with `home` (spec 338 C3). Any other
+/// target is returned unchanged; `None` means the target needs `home` and the
+/// environment has none, so the segment is not a navigation segment.
+fn expand_home(target: &str, home: Option<&Path>) -> Option<String> {
+    if target == "~" {
+        return home.map(|home| home.to_string_lossy().into_owned());
+    }
+    if let Some(rest) = target.strip_prefix("~/") {
+        return home.map(|home| home.join(rest).to_string_lossy().into_owned());
+    }
+    Some(target.to_owned())
 }
 
 /// The frozen inputs one classification pass shares.
@@ -859,6 +975,7 @@ pub fn classify_unwrapped(
         unwrapped,
         segment,
         context,
+        true,
         verdict,
         &mut paths,
         &mut Vec::new(),
@@ -868,10 +985,15 @@ pub fn classify_unwrapped(
 
 /// Classifies one already-unwrapped segment and records every path target
 /// whose check succeeds.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one segment pass threads the verdict, paths, and recursion depth"
+)]
 fn classify_unwrapped_with(
     unwrapped: &Unwrapped,
     segment: &Segment,
     context: ClassifyContext<'_>,
+    cwd_pinned: bool,
     verdict: &mut RiskVerdict,
     paths: &mut Vec<PathArg>,
     destructive: &mut Vec<(String, bool)>,
@@ -911,7 +1033,7 @@ fn classify_unwrapped_with(
     }
 
     apply_command_policy(unwrapped, policy, verdict);
-    check_redirects(segment, checker, cwd, verdict, paths);
+    check_redirects(segment, checker, cwd, cwd_pinned, verdict, paths);
 
     if unwrapped.kind == UnwrappedKind::Unknown
         && crate::command_profile::profile_for_basename(&unwrapped.program).is_some()
@@ -943,6 +1065,8 @@ fn classify_unwrapped_with(
             &inner_script,
             &inner_prepared,
             inner_context,
+            cwd_pinned,
+            true,
             &mut inner_verdict,
             &mut inner_paths,
             &mut inner_destructive,
@@ -978,7 +1102,15 @@ fn classify_unwrapped_with(
             );
             let payload = unwrapped.payload();
             if !payload.is_empty() {
-                classify_payload(payload, context, verdict, paths, destructive, depth);
+                classify_payload(
+                    payload,
+                    context,
+                    cwd_pinned,
+                    verdict,
+                    paths,
+                    destructive,
+                    depth,
+                );
             }
             return;
         }
@@ -1038,6 +1170,13 @@ fn classify_unwrapped_with(
         if destructive_segment && path.access == Access::Write {
             destructive.push((path.value.clone(), recursive));
         }
+        if !cwd_pinned && !is_anchored_path(&path.value) {
+            // The working directory is no longer known: a relative operand
+            // cannot be resolved against it (spec 338 C3).
+            let (rule_id, reason) = unpinned_finding(path.access);
+            verdict.add(RiskLevel::Confirm, rule_id, reason);
+            continue;
+        }
         match path.access {
             Access::Read | Access::Both => match checker.check_read(&path.value, cwd) {
                 Ok(canonical) => paths.push(PathArg {
@@ -1064,12 +1203,29 @@ fn classify_unwrapped_with(
     }
 }
 
+/// The Confirm finding for a relative operand or redirect target whose working
+/// directory is no longer pinned (spec 338 C3). The rule ids are the existing
+/// `shell.path.unresolvable_*` ones (plan P-5), reused with this reason.
+fn unpinned_finding(access: Access) -> (&'static str, &'static str) {
+    match access {
+        Access::Write => (
+            "shell.path.unresolvable_write",
+            "the working directory is not pinned",
+        ),
+        Access::Read | Access::Both => (
+            "shell.path.unresolvable_read",
+            "the working directory is not pinned",
+        ),
+    }
+}
+
 /// Classifies every redirection on a segment, including one whose program
 /// returns early as an exec vehicle, opaque, or probe.
 fn check_redirects(
     segment: &Segment,
     checker: &PathChecker<'_>,
     cwd: &Path,
+    cwd_pinned: bool,
     verdict: &mut RiskVerdict,
     paths: &mut Vec<PathArg>,
 ) {
@@ -1077,6 +1233,18 @@ fn check_redirects(
         let (level, findings) = classify_redirect(redirect);
         for finding in findings {
             verdict.add_kind(level, finding.kind, finding.rule_id, finding.reason);
+        }
+        if !cwd_pinned && !is_anchored_path(&redirect.target) {
+            let access = match redirect.kind {
+                super::parse::RedirectKind::Write | super::parse::RedirectKind::Append => {
+                    Access::Write
+                }
+                super::parse::RedirectKind::Read => Access::Read,
+                super::parse::RedirectKind::Duplicate => continue,
+            };
+            let (rule_id, reason) = unpinned_finding(access);
+            verdict.add(RiskLevel::Confirm, rule_id, reason);
+            continue;
         }
         match redirect.kind {
             super::parse::RedirectKind::Write | super::parse::RedirectKind::Append => {
@@ -1149,6 +1317,7 @@ fn apply_command_policy(unwrapped: &Unwrapped, policy: &CommandPolicy, verdict: 
 fn classify_payload(
     payload: &[String],
     context: ClassifyContext<'_>,
+    cwd_pinned: bool,
     verdict: &mut RiskVerdict,
     paths: &mut Vec<PathArg>,
     destructive: &mut Vec<(String, bool)>,
@@ -1168,17 +1337,18 @@ fn classify_payload(
         );
         return;
     }
-    let scan_findings = if payload.len() == 1 {
+    // A single-word payload is the `sh -c` form: shell text, with `NAME=value`
+    // prefixes as assignments. The argv form is literal (spec 138 §4.4).
+    let shell_text = payload.len() == 1;
+    let scan_findings = if shell_text {
         super::hardline_scan::scan_text(&payload[0], policy, env, depth)
     } else {
         super::hardline_scan::scan_words(payload, policy, env, depth)
     };
     verdict.extend_findings(scan_findings);
-    let payload_text = (payload.len() == 1).then(|| payload[0].as_str());
-    // A single-word payload is the `sh -c` form, so `NAME=value` prefixes are
-    // assignments. The argv form keeps them literal (spec 138 §4.4).
+    let payload_text = shell_text.then(|| payload[0].as_str());
     let payload_env = UnwrapEnv {
-        strip_assignments: payload.len() == 1,
+        strip_assignments: shell_text,
         ..*env
     };
     // A heredoc body is data for classification unless an executor owns it
@@ -1199,7 +1369,7 @@ fn classify_payload(
     }
     let parsed = match lifted_script {
         Some(script) => Ok(script),
-        None if payload.len() == 1 => parse_command(&payload[0], policy.max_command_bytes),
+        None if shell_text => parse_command(&payload[0], policy.max_command_bytes),
         None => literal_argv(payload, policy.max_command_bytes),
     };
     let Ok(script) = parsed else {
@@ -1227,6 +1397,8 @@ fn classify_payload(
         &script,
         &prepared,
         context,
+        cwd_pinned,
+        shell_text,
         verdict,
         paths,
         destructive,
@@ -1236,6 +1408,7 @@ fn classify_payload(
         classify_payload(
             std::slice::from_ref(payload),
             context,
+            cwd_pinned,
             verdict,
             paths,
             destructive,
@@ -1283,8 +1456,12 @@ fn add_opaque_script_findings(
     add_script_findings(verdict, script, &segments, policy, env);
 }
 
-fn has_risk_operator(script: &super::parse::ParsedScript) -> bool {
-    !script.operators.is_empty()
+/// Whether the script contains an operator that still carries its own finding
+/// (spec 338 C1): a background `&` escapes the call and can hide a second
+/// segment, so it keeps `shell.risk.shell_operator`. The modeled operators
+/// (`&&`, `||`, `;`, newline, `|`) compose from the per-segment findings.
+fn has_background_operator(script: &super::parse::ParsedScript) -> bool {
+    script.has_background()
 }
 
 fn basename_matches(program: &str, expected: &str) -> bool {

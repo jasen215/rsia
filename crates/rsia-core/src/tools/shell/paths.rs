@@ -48,7 +48,7 @@ impl<'a> PathChecker<'a> {
                 "working directory is not a directory",
             ));
         }
-        if self.policy.workspace_only && !self.under_any(&canonical, &self.read_roots) {
+        if self.policy.workspace_only && !self.within_read_roots(&canonical) {
             return Err(finding(
                 "shell.path.cwd_outside_roots",
                 "working directory is outside the workspace roots",
@@ -113,6 +113,13 @@ impl<'a> PathChecker<'a> {
             )
         })?;
         Ok(canonical)
+    }
+
+    /// Whether `canonical` is inside one of the configured read roots
+    /// (spec 338 C3 pinning condition 2).
+    #[must_use]
+    pub(super) fn within_read_roots(&self, canonical: &Path) -> bool {
+        self.under_any(canonical, &self.read_roots)
     }
 
     /// Whether `path` is one of the four safe device sinks.

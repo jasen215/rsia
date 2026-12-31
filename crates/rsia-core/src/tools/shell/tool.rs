@@ -37,7 +37,7 @@ use super::session::{
 use super::sticky::{BindingView, StickyExec, StickyOutcome, StickyShells, sticky_eligible};
 use super::types::{
     CommandPolicy, ExecutionBackend, MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES,
-    OutputSpill, Plan, RULESET_V4, RiskLevel, SandboxCapabilities, ShellOrigin, ShellRequest,
+    OutputSpill, Plan, RULESET_CURRENT, RiskLevel, SandboxCapabilities, ShellOrigin, ShellRequest,
 };
 
 /// Everything one `shell.exec` call needs.
@@ -350,9 +350,9 @@ pub fn execute_shell<'a>(
                 roots_fingerprint: roots_fingerprint.clone(),
                 generation,
                 level: RiskLevel::Deny,
-                ruleset: RULESET_V4.to_owned(),
+                ruleset: RULESET_CURRENT.to_owned(),
                 rule_ids: vec!["shell.policy.changed".to_owned()],
-                fingerprint: fingerprint(&args, &base_cwd, RULESET_V4, &writable),
+                fingerprint: fingerprint(&args, &base_cwd, RULESET_CURRENT, &writable),
                 spill: None,
                 session_write: None,
                 session_lifecycle: None,
@@ -412,7 +412,7 @@ pub fn execute_shell<'a>(
                     level: verdict.level,
                     ruleset: verdict.ruleset.clone(),
                     rule_ids: verdict.rule_ids(),
-                    fingerprint: fingerprint(&args, &base_cwd, RULESET_V4, &writable),
+                    fingerprint: fingerprint(&args, &base_cwd, RULESET_CURRENT, &writable),
                     spill: None,
                     session_write: None,
                     session_lifecycle: None,
@@ -471,9 +471,9 @@ pub fn execute_shell<'a>(
                         roots_fingerprint: roots_fingerprint.clone(),
                         generation,
                         level: RiskLevel::Deny,
-                        ruleset: RULESET_V4.to_owned(),
+                        ruleset: RULESET_CURRENT.to_owned(),
                         rule_ids: vec!["shell.protected.freeze".to_owned()],
-                        fingerprint: fingerprint(&args, &base_cwd, RULESET_V4, &writable),
+                        fingerprint: fingerprint(&args, &base_cwd, RULESET_CURRENT, &writable),
                         spill: None,
                         session_write: None,
                         session_lifecycle: None,
@@ -519,7 +519,7 @@ pub fn execute_shell<'a>(
             level: plan.verdict.level,
             ruleset: plan.verdict.ruleset.clone(),
             rule_ids: plan.verdict.rule_ids(),
-            fingerprint: fingerprint(&args, &base_cwd, RULESET_V4, &writable),
+            fingerprint: fingerprint(&args, &base_cwd, RULESET_CURRENT, &writable),
             spill: None,
             session_write: None,
             session_lifecycle: None,

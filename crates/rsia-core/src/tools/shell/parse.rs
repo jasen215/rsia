@@ -18,6 +18,20 @@ pub struct ParsedScript {
     pub substitutions: Vec<String>,
     /// Whether any operator, redirect, or substitution appeared.
     pub had_operator: bool,
+    /// Whether the line ends with a background `&` that closes no segment
+    /// (spec 338 C1). A trailing `;` is only a separator and is dropped; a
+    /// trailing `&` backgrounds the last segment, so the classifier still
+    /// grades it as a background operator.
+    pub trailing_background: bool,
+}
+
+impl ParsedScript {
+    /// Whether the script backgrounds a command: a `&` between two segments,
+    /// or a trailing `&` (spec 338 C1).
+    #[must_use]
+    pub fn has_background(&self) -> bool {
+        self.trailing_background || self.operators.contains(&Operator::Background)
+    }
 }
 
 /// One command segment.
@@ -108,6 +122,7 @@ pub fn parse_command(input: &str, max_bytes: usize) -> Result<ParsedScript, Pars
         operators: Vec::new(),
         substitutions: Vec::new(),
         had_operator: false,
+        trailing_background: false,
     };
     let mut segment = Segment {
         words: Vec::new(),
@@ -347,6 +362,7 @@ pub fn parse_command(input: &str, max_bytes: usize) -> Result<ParsedScript, Pars
             Some(Operator::Seq | Operator::Background)
         )
     {
+        script.trailing_background = script.operators.last() == Some(&Operator::Background);
         script.operators.pop();
     }
     if !segment.words.is_empty() || !segment.redirects.is_empty() {
@@ -388,6 +404,7 @@ pub fn literal_argv(argv: &[String], max_bytes: usize) -> Result<ParsedScript, P
         operators: Vec::new(),
         substitutions: Vec::new(),
         had_operator: false,
+        trailing_background: false,
     })
 }
 

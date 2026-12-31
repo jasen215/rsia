@@ -138,13 +138,13 @@ fn destructive_operator_and_network_verdicts_are_not_rememberable_and_not_rule_r
     assert!(!rememberable);
     assert_fail_closed(&destructive.meta);
 
-    let operator = context(&hook, json!({"command": "curl https://example.test | cat"}));
+    let operator = context(&hook, json!({"command": "definitely-unknown &"}));
     let ApprovalNeed::Required {
         rememberable: operator_rememberable,
         ..
     } = operator.need
     else {
-        panic!("a pipeline must ask")
+        panic!("a background unknown command must ask")
     };
     assert!(!operator_rememberable);
     assert_fail_closed(&operator.meta);
@@ -384,6 +384,44 @@ fn a_multi_segment_command_launch_publishes_no_expanded_argv() {
     let hook = ShellPolicyHook::from_config(&config);
     let context = context(&hook, json!({"command": "printf x | cat"}));
     assert!(context.command.is_none());
+}
+
+#[test]
+fn projection_and_suggestion_follow_the_single_program_segment() {
+    let (config, _temp) = config();
+    std::fs::create_dir_all(config.cwd.join("repo")).expect("a repo directory");
+    let hook = ShellPolicyHook::from_config(&config);
+
+    let multi = context(&hook, json!({"command": "gh pr list && gh pr view"}));
+    assert!(multi.command.is_none());
+    assert!(multi.meta.suggestions.is_empty());
+    assert!(matches!(multi.need, ApprovalNeed::Required { .. }));
+    assert_eq!(
+        (multi.meta.rememberable, multi.meta.rule_resolvable),
+        (false, true)
+    );
+
+    let background = context(&hook, json!({"command": "echo x &"}));
+    assert!(background.command.is_none());
+    assert_fail_closed(&background.meta);
+
+    let opaque = context(&hook, json!({"command": "case $x in a) ls; esac"}));
+    assert!(opaque.command.is_none());
+    assert_fail_closed(&opaque.meta);
+
+    let single = context(&hook, json!({"command": "cd repo && gh pr list"}));
+    assert_eq!(
+        single.command,
+        Some(vec!["gh".to_owned(), "pr".to_owned(), "list".to_owned()])
+    );
+    assert_eq!(
+        suggested_argv(&single.meta),
+        vec!["gh".to_owned(), "pr".to_owned(), "list".to_owned()]
+    );
+    assert_eq!(
+        (single.meta.rememberable, single.meta.rule_resolvable),
+        (false, true)
+    );
 }
 
 #[test]

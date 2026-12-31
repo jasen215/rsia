@@ -31,6 +31,15 @@ pub const RULESET_V3: &str = "rsia.shell.risk.v3";
 /// subshell and substitution recursion, and heredoc body classification.
 pub const RULESET_V4: &str = "rsia.shell.risk.v4";
 
+/// The fixed rule set identifier for v5 (spec 338): modeled operators compose
+/// per-segment verdicts, literal `cd` segments pin the working directory, and a
+/// single program segment publishes its grant projection.
+pub const RULESET_V5: &str = "rsia.shell.risk.v5";
+
+/// The rule set identifier new verdicts, fingerprints, and approval summaries
+/// carry.
+pub const RULESET_CURRENT: &str = RULESET_V5;
+
 /// The finding id containment appends when it lowers a `Confirm` verdict.
 pub(crate) const CONTAINED_RULE_ID: &str = "shell.risk.contained";
 
@@ -372,7 +381,7 @@ pub struct RiskVerdict {
     pub level: RiskLevel,
     /// Findings, sorted by rule id and deduplicated.
     pub findings: Vec<RiskFinding>,
-    /// Rule set identifier: [`RULESET_V4`] for new verdicts; an older record
+    /// Rule set identifier: [`RULESET_CURRENT`] for new verdicts; an older record
     /// read from disk keeps its own value.
     pub ruleset: String,
     /// The structured targets behind `shell.path.protected` findings (spec 278
@@ -389,7 +398,7 @@ impl RiskVerdict {
         Self {
             level,
             findings: Vec::new(),
-            ruleset: RULESET_V4.to_owned(),
+            ruleset: RULESET_CURRENT.to_owned(),
             protected_targets: Vec::new(),
         }
     }
@@ -874,12 +883,16 @@ pub struct Plan {
     pub timeout_ms: u64,
     /// The frozen verdict.
     pub verdict: RiskVerdict,
-    /// The grant projection for the first segment: transparent wrappers are
-    /// stripped, a profile program and its subcommand are kept. Rule matching,
-    /// suggestions, and the approval display use this form; risk and path
-    /// checks use the effective program instead (spec 138 §3.3).
+    /// The grant projection for a script with exactly one program segment:
+    /// transparent wrappers are stripped, a profile program and its subcommand
+    /// are kept, and navigation (`cd`) and no-classify segments do not count.
+    /// `None` for a multi-program-segment script, a background `&`, an opaque
+    /// script, or a program segment without a grant (spec 138 §3.3, spec 338
+    /// C4). Rule matching and the approval display use this form; suggestions
+    /// require it.
     pub expanded_argv: Option<Vec<String>>,
-    /// The first segment after wrapper expansion; `None` when nothing resolved.
+    /// The first non-navigation segment after wrapper expansion; `None` when
+    /// nothing resolved.
     pub unwrapped: Option<Unwrapped>,
     /// Every static path target, absolute and canonicalized by the shell checker.
     pub paths: Vec<PathArg>,
