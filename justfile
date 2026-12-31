@@ -84,6 +84,7 @@ net-negative:
 bound:
     @echo "==> bound"
     cargo xtask check-boundaries
+    cargo xtask check-workflow
 
 audit:
     @echo "==> audit"
