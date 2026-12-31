@@ -14,8 +14,9 @@ use rsia_core::tools::policy::{
     Access, ApprovalBroker, ApprovalCache, ApprovalNeed, ApprovalNotice, ApprovalReason,
     ApprovalRoute, ApprovalRouter, DenialBreaker, DispatchBudget, GateDeps, HookFacts,
     OverlapAdmission, PathCheck, PathDenySet, PermissionEvaluator, PolicyError, PolicyObserver,
-    PreApproval, PreExecutionPolicy, Responder, RootsGuard, ToolDispatch, ToolFailure, ToolGate,
-    ToolGateOutcome, ToolInvocation, ToolPolicy, ToolPolicyHook, WorkspaceRoots,
+    PreApproval, PreExecutionPolicy, RepeatGuardOutcome, Responder, RootsGuard, ToolDispatch,
+    ToolFailure, ToolGate, ToolGateOutcome, ToolInvocation, ToolPolicy, ToolPolicyHook,
+    WorkspaceRoots,
 };
 use rsia_core::turn::AbortCell;
 use rsia_extension::{
@@ -23,7 +24,7 @@ use rsia_extension::{
 };
 use rsia_protocol::{
     ApprovalGrantScope, ApprovalId, ApprovalPolicy, PermissionRuleId, PresetId, SessionId,
-    ToolCallId,
+    ToolCallId, TurnId,
 };
 
 use super::policy::{RecordingSender, spec, turn_context};
@@ -272,6 +273,31 @@ impl ToolDispatch for FakeDispatch {
 /// `(approval_id, reason, key, rule_ids, targets)` for one denied callback.
 type DeniedFacts = (ApprovalId, String, Option<String>, Vec<String>, Vec<String>);
 
+/// The owned form of [`RepeatGuardOutcome`] that the observer records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordedRepeatGuardOutcome {
+    /// The guard refused without prompting.
+    FastFail {
+        /// The digest of the repeat key.
+        key_digest: String,
+        /// The count the guard saw.
+        count: u32,
+    },
+    /// The call could not be keyed.
+    Unkeyed,
+}
+
+/// One recorded `approval_repeat_guard` callback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepeatGuardFacts {
+    /// The turn the call belonged to.
+    pub turn_id: TurnId,
+    /// The tool id the call ran under.
+    pub tool_id: String,
+    /// What the guard did.
+    pub outcome: RecordedRepeatGuardOutcome,
+}
+
 /// An observer that counts every `late_result_dropped` notification.
 #[derive(Default)]
 pub struct RecordingObserver {
@@ -280,6 +306,7 @@ pub struct RecordingObserver {
     requested: Mutex<Vec<(ApprovalId, Vec<String>)>>,
     allowed: Mutex<Vec<(String, String, Vec<String>)>>,
     denied: Mutex<Vec<DeniedFacts>>,
+    repeat_guard: Mutex<Vec<RepeatGuardFacts>>,
 }
 
 impl RecordingObserver {
@@ -307,6 +334,11 @@ impl RecordingObserver {
     /// `(approval_id, reason, key, rule_ids, targets)`.
     pub fn denied_facts(&self) -> Vec<DeniedFacts> {
         self.denied.lock().unwrap().clone()
+    }
+
+    /// Every repeat-guard callback in order.
+    pub fn repeat_guard_facts(&self) -> Vec<RepeatGuardFacts> {
+        self.repeat_guard.lock().unwrap().clone()
     }
 }
 
@@ -351,6 +383,27 @@ impl PolicyObserver for RecordingObserver {
             facts.rule_ids.to_vec(),
             facts.targets.to_vec(),
         ));
+    }
+
+    fn approval_repeat_guard(
+        &self,
+        _session_id: rsia_protocol::SessionId,
+        facts: &rsia_core::tools::policy::ApprovalRepeatGuardFacts<'_>,
+    ) {
+        let outcome = match facts.outcome {
+            RepeatGuardOutcome::FastFail { key_digest, count } => {
+                RecordedRepeatGuardOutcome::FastFail {
+                    key_digest: key_digest.to_owned(),
+                    count,
+                }
+            }
+            RepeatGuardOutcome::Unkeyed => RecordedRepeatGuardOutcome::Unkeyed,
+        };
+        self.repeat_guard.lock().unwrap().push(RepeatGuardFacts {
+            turn_id: facts.turn_id,
+            tool_id: facts.tool_id.to_owned(),
+            outcome,
+        });
     }
 }
 

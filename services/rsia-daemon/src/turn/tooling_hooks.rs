@@ -17,8 +17,8 @@ use rsia_core::tools::fs::{
 };
 use rsia_core::tools::git::{GIT_FETCH_ID, GitFetchPreExecution};
 use rsia_core::tools::policy::{
-    Access, ApprovalAllowedFacts, ApprovalRequestFacts, DispatchBudget, PathCheck, PolicyClock,
-    PolicyError, PolicyObserver, PreExecutionPolicy,
+    Access, ApprovalAllowedFacts, ApprovalRepeatGuardFacts, ApprovalRequestFacts, DispatchBudget,
+    PathCheck, PolicyClock, PolicyError, PolicyObserver, PreExecutionPolicy, RepeatGuardOutcome,
 };
 use rsia_core::tools::shell::{
     CommandCapture, CommandExecutor, ExecRequest, SHELL_EXEC_ID, SessionLifecycleAction,
@@ -212,6 +212,17 @@ impl PolicyObserver for DaemonPolicyObserver {
                 suggestions: &[],
             },
         );
+    }
+
+    fn approval_repeat_guard(&self, session_id: SessionId, facts: &ApprovalRepeatGuardFacts<'_>) {
+        let (key, count, result) = match facts.outcome {
+            RepeatGuardOutcome::FastFail { key_digest, count } => (key_digest, count, "fast_fail"),
+            RepeatGuardOutcome::Unkeyed => ("-", 0, "unkeyed"),
+        };
+        self.log.line(&format!(
+            "approval.repeat_guard session={session_id} turn={} tool={} key={key} count={count} result={result}",
+            facts.turn_id, facts.tool_id
+        ));
     }
 }
 
@@ -726,7 +737,10 @@ mod tests {
         BackendPreference, SandboxAuditEvent, SandboxAuditKind, SandboxBackend,
     };
     use rsia_core::tools::fs::{ExternalReadEvent, ExternalReadSink};
-    use rsia_core::tools::policy::{ApprovalDeniedFacts, ApprovalRequestFacts, PolicyObserver};
+    use rsia_core::tools::policy::{
+        ApprovalDeniedFacts, ApprovalRepeatGuardFacts, ApprovalRequestFacts, PolicyObserver,
+        RepeatGuardOutcome,
+    };
     use rsia_core::turn::Clock;
     use rsia_core::{EventStore, StorageError};
     use rsia_protocol::security::{
@@ -780,8 +794,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_observer_writes_pending_and_expired_lines_and_events() {
+    /// An observer over a fresh log and event store; the tempdir keeps the log
+    /// file alive.
+    fn observer_with_log() -> (
+        tempfile::TempDir,
+        std::sync::Arc<DaemonLog>,
+        std::sync::Arc<CaptureStore>,
+        DaemonPolicyObserver,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let log = std::sync::Arc::new(DaemonLog::open(dir.path()).unwrap());
         let store = std::sync::Arc::new(CaptureStore::default());
@@ -794,6 +814,12 @@ mod tests {
             metrics: std::sync::Arc::new(ApprovalMetrics::default()),
             writer,
         };
+        (dir, log, store, observer)
+    }
+
+    #[test]
+    fn the_observer_writes_pending_and_expired_lines_and_events() {
+        let (_dir, log, store, observer) = observer_with_log();
         let session = SessionId::new();
         let approval_id = ApprovalId::new();
         let rule_ids = vec!["rule.a".to_owned()];
@@ -876,19 +902,57 @@ mod tests {
     }
 
     #[test]
+    fn the_repeat_guard_line_names_the_turn_tool_count_and_result() {
+        let (_dir, log, store, observer) = observer_with_log();
+        let session = SessionId::new();
+        let turn = TurnId::new();
+        observer.approval_repeat_guard(
+            session,
+            &ApprovalRepeatGuardFacts {
+                turn_id: turn,
+                tool_id: "shell.exec",
+                outcome: RepeatGuardOutcome::FastFail {
+                    key_digest: "0123456789abcdef",
+                    count: 2,
+                },
+            },
+        );
+        observer.approval_repeat_guard(
+            session,
+            &ApprovalRepeatGuardFacts {
+                turn_id: turn,
+                tool_id: "shell.exec",
+                outcome: RepeatGuardOutcome::Unkeyed,
+            },
+        );
+        log.flush();
+
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert!(
+            text.contains(&format!(
+                "approval.repeat_guard session={session} turn={turn} tool=shell.exec key=0123456789abcdef count=2 result=fast_fail"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "approval.repeat_guard session={session} turn={turn} tool=shell.exec key=- count=0 result=unkeyed"
+            )),
+            "{text}"
+        );
+        assert!(
+            store.events().is_empty(),
+            "a repeat-guard line writes no approval history"
+        );
+        assert!(
+            !text.contains("approval.audit"),
+            "a repeat-guard line is not an audit line: {text}"
+        );
+    }
+
+    #[test]
     fn a_cancelled_no_decision_still_writes_denied() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = std::sync::Arc::new(DaemonLog::open(dir.path()).unwrap());
-        let store = std::sync::Arc::new(CaptureStore::default());
-        let writer = std::sync::Arc::new(SessionEventWriter::new(
-            store.clone(),
-            std::sync::Arc::new(FixedClock),
-        ));
-        let observer = DaemonPolicyObserver {
-            log: log.clone(),
-            metrics: std::sync::Arc::new(ApprovalMetrics::default()),
-            writer,
-        };
+        let (_dir, log, store, observer) = observer_with_log();
         let session = SessionId::new();
         let approval_id = ApprovalId::new();
         observer.approval_denied(

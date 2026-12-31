@@ -13,7 +13,19 @@ use super::types::{ApprovalNeed, ApprovalReason, ToolPolicy};
 pub const DENIAL_MESSAGE: &str = "The user did not approve this tool call. Do not retry with a different command or tool; ask the user what to do next.";
 
 /// The message handed back when an approval expired without an answer.
-pub const EXPIRED_MESSAGE: &str = "The approval expired before anyone answered, so the tool did not run. Tell the user it expired and ask whether to retry.";
+///
+/// Static stop guidance from the first unanswered request (spec 335 §3 C6):
+/// it never suggests a retry.
+pub const EXPIRED_MESSAGE: &str = "The approval expired before anyone answered, so the tool did not run; this was not a decision by the user. Stop, or ask the user how to proceed.";
+
+/// The message handed back when the repeat guard stops waiting for approval
+/// (spec 335 §3 C6).
+///
+/// The same call key already ended without an approval decision
+/// [`REPEAT_FAST_FAIL_THRESHOLD`](super::REPEAT_FAST_FAIL_THRESHOLD) times
+/// this turn, so the runtime refuses without prompting again. Static text: the
+/// count lives in the `approval.repeat_guard` diagnostic line.
+pub const REPEAT_GUARD_MESSAGE: &str = "This tool call was not approved on earlier attempts this turn, so the runtime stopped waiting and the tool did not run; this was not a decision by the user. Stop, or ask the user how to proceed.";
 
 /// The message handed back when an approval ended without a decision
 /// (spec 52.12 §2.1 sentence H): nobody decided, so this is not a user denial.
@@ -236,7 +248,22 @@ pub fn denial_message(streak: u32, user_reason: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DENIAL_MESSAGE, EXPIRED_MESSAGE, UNDECIDED_MESSAGE};
+    use super::{DENIAL_MESSAGE, EXPIRED_MESSAGE, REPEAT_GUARD_MESSAGE, UNDECIDED_MESSAGE};
+
+    /// The stop guidance every unanswered-approval message must carry.
+    const STOP_GUIDANCE: &str = "Stop, or ask the user how to proceed";
+
+    /// Wording that must never appear in an unanswered-approval message.
+    const FORBIDDEN: &[&str] = &[
+        "retry",
+        "ask whether to retry",
+        "The user did not approve",
+        "cannot be widened",
+        "escalate",
+        "permission.request",
+        "resend this exact command",
+        "retry this exact call",
+    ];
 
     #[test]
     fn undecided_message_is_the_no_decision_sentence() {
@@ -264,9 +291,32 @@ mod tests {
             assert!(!UNDECIDED_MESSAGE.contains(forbidden), "{forbidden}");
         }
         assert!(DENIAL_MESSAGE.contains("Do not retry with a different command or tool"));
+    }
+
+    #[test]
+    fn the_unanswered_messages_carry_stop_guidance_without_retry_wording() {
         assert_eq!(
             EXPIRED_MESSAGE,
-            "The approval expired before anyone answered, so the tool did not run. Tell the user it expired and ask whether to retry."
+            "The approval expired before anyone answered, so the tool did not run; this was not a decision by the user. Stop, or ask the user how to proceed."
         );
+        assert_eq!(
+            REPEAT_GUARD_MESSAGE,
+            "This tool call was not approved on earlier attempts this turn, so the runtime stopped waiting and the tool did not run; this was not a decision by the user. Stop, or ask the user how to proceed."
+        );
+        for text in [EXPIRED_MESSAGE, REPEAT_GUARD_MESSAGE] {
+            assert!(text.contains(STOP_GUIDANCE), "{text}");
+            assert!(text.contains("not a decision by the user"), "{text}");
+            for forbidden in FORBIDDEN {
+                assert!(!text.contains(forbidden), "{forbidden} in {text}");
+            }
+        }
+        assert!(REPEAT_GUARD_MESSAGE.contains("stopped waiting"));
+        assert!(!EXPIRED_MESSAGE.contains("stopped waiting"));
+        assert_ne!(DENIAL_MESSAGE, UNDECIDED_MESSAGE);
+        assert_ne!(EXPIRED_MESSAGE, UNDECIDED_MESSAGE);
+        assert_ne!(DENIAL_MESSAGE, EXPIRED_MESSAGE);
+        assert_ne!(REPEAT_GUARD_MESSAGE, EXPIRED_MESSAGE);
+        assert_ne!(REPEAT_GUARD_MESSAGE, UNDECIDED_MESSAGE);
+        assert_ne!(REPEAT_GUARD_MESSAGE, DENIAL_MESSAGE);
     }
 }

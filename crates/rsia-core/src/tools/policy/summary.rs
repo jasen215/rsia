@@ -233,7 +233,10 @@ fn declared_cwd(args: &Value, cwd: &str) -> String {
 
 /// The command text behind `cmd=`: the raw `command`, or the quoted `argv`
 /// (spec 305.1 §3.2, the shape of `Launch::display_command`).
-fn shell_command_text(args: &Value) -> Option<String> {
+///
+/// The approval repeat key reuses this text as the `shell_exec` identity
+/// (spec 335 §3 C1), so a change to the quoting changes both.
+pub(crate) fn shell_command_text(args: &Value) -> Option<String> {
     if let Some(command) = args.get("command").and_then(Value::as_str) {
         return Some(command.to_owned());
     }

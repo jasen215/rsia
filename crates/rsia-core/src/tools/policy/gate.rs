@@ -27,17 +27,18 @@ use super::approval::{ApprovalBroker, ApprovalHistoryFacts, ApprovalOutcome, App
 use super::cache::{ApprovalCache, ApprovalKey, approval_key};
 use super::clock::{PolicyClock, add_millis_saturating};
 use super::decision::{
-    ApprovalRequirement, DenialBreaker, EXPIRED_MESSAGE, UNDECIDED_MESSAGE, approval_requirement,
-    denial_message, is_mcp_source,
+    ApprovalRequirement, DenialBreaker, EXPIRED_MESSAGE, REPEAT_GUARD_MESSAGE, UNDECIDED_MESSAGE,
+    approval_requirement, denial_message, is_mcp_source,
 };
 use super::dispatch::{
-    ApprovalAllowedFacts, ApprovalDeniedFacts, ApprovalRequestFacts, DispatchBudget,
-    PolicyObserver, ToolDispatch,
+    ApprovalAllowedFacts, ApprovalDeniedFacts, ApprovalRepeatGuardFacts, ApprovalRequestFacts,
+    DispatchBudget, PolicyObserver, RepeatGuardOutcome, ToolDispatch,
 };
 use super::display::build_display;
 use super::error::{PolicyError, ToolFailure, ToolGateOutcome};
 use super::hook::{Access, Containment, OverlapAdmission, ToolPolicyHook, check_capabilities};
 use super::paths::PathGuard;
+use super::repeat_guard::{Decision, RepeatGuard, RepeatKey, repeat_key};
 use super::summary::{sanitize_summary, with_model_note, with_shell_escalation_detail};
 use super::types::{
     ApprovalContext, ApprovalDenyReason, ApprovalNeed, ApprovalReason, ApprovalRequestMeta,
@@ -202,10 +203,14 @@ pub struct ToolGate {
     cache: Arc<ApprovalCache>,
     broker: Arc<ApprovalBroker>,
     breaker: Arc<DenialBreaker>,
+    repeat_guard: RepeatGuard,
 }
 
 impl ToolGate {
     /// A gate over the given approval cache, broker, and denial breaker.
+    ///
+    /// The repeat guard is per gate (spec 335 §3 C2): the gate is built once
+    /// per turn, so a new turn starts with an empty repeat table.
     #[must_use]
     pub fn with_parts(
         cache: Arc<ApprovalCache>,
@@ -216,6 +221,7 @@ impl ToolGate {
             cache,
             broker,
             breaker,
+            repeat_guard: RepeatGuard::default(),
         }
     }
 
@@ -651,6 +657,9 @@ impl ToolGate {
                     {
                         return execute(inv, pre, deps, abort, &[], None).await;
                     }
+                    // The repeat key is independent of the approval key and is
+                    // computed even when the call is not cacheable (spec 335 §3 C1).
+                    let repeat = repeat_key(inv.spec.id.as_str(), &inv.call.args);
                     // An answer that reached an ended turn serves this call
                     // once, so the approver's decision is not lost (spec 268
                     // §6.3).
@@ -662,6 +671,7 @@ impl ToolGate {
                         match outcome {
                             ApprovalOutcome::Allowed { grant } => {
                                 self.breaker.record_allowed(inv.ctx.session_id());
+                                release_repeat(&self.repeat_guard, repeat.as_ref());
                                 return execute(
                                     inv,
                                     pre,
@@ -690,6 +700,7 @@ impl ToolGate {
                                     reason,
                                     user_reason.as_deref(),
                                 );
+                                note_repeat_terminal(&self.repeat_guard, repeat.as_ref(), reason);
                                 return ToolGateOutcome::Failed(
                                     PolicyError::ApprovalDenied { reason, message }.into_failure(),
                                 );
@@ -700,6 +711,47 @@ impl ToolGate {
                                 );
                             }
                             ApprovalOutcome::Conflict => {}
+                        }
+                    }
+
+                    // The cache and followup checks missed, so the repeat guard
+                    // decides whether this request may prompt at all (spec 335
+                    // §4). A fast fail mints no approval id and writes no
+                    // approval history: nothing was ever pending.
+                    match repeat.as_ref() {
+                        Some(key) => {
+                            let entered = self.repeat_guard.enter(key);
+                            if entered.decision == Decision::FastFail {
+                                let digest = key.digest();
+                                deps.observer.approval_repeat_guard(
+                                    inv.ctx.session_id(),
+                                    &ApprovalRepeatGuardFacts {
+                                        turn_id: inv.ctx.turn_id(),
+                                        tool_id: inv.spec.id.as_str(),
+                                        outcome: RepeatGuardOutcome::FastFail {
+                                            key_digest: &digest,
+                                            count: entered.count,
+                                        },
+                                    },
+                                );
+                                return ToolGateOutcome::Failed(
+                                    PolicyError::ApprovalDenied {
+                                        reason: ApprovalDenyReason::Timeout,
+                                        message: REPEAT_GUARD_MESSAGE.to_string(),
+                                    }
+                                    .into_failure(),
+                                );
+                            }
+                        }
+                        None => {
+                            deps.observer.approval_repeat_guard(
+                                inv.ctx.session_id(),
+                                &ApprovalRepeatGuardFacts {
+                                    turn_id: inv.ctx.turn_id(),
+                                    tool_id: inv.spec.id.as_str(),
+                                    outcome: RepeatGuardOutcome::Unkeyed,
+                                },
+                            );
                         }
                     }
 
@@ -790,6 +842,7 @@ impl ToolGate {
                     match outcome {
                         ApprovalOutcome::Allowed { grant } => {
                             self.breaker.record_allowed(inv.ctx.session_id());
+                            release_repeat(&self.repeat_guard, repeat.as_ref());
                             if grant.remember
                                 && *rememberable
                                 && *cacheable
@@ -822,6 +875,7 @@ impl ToolGate {
                                 reason,
                                 user_reason.as_deref(),
                             );
+                            note_repeat_terminal(&self.repeat_guard, repeat.as_ref(), reason);
                             ToolGateOutcome::Failed(
                                 PolicyError::ApprovalDenied { reason, message }.into_failure(),
                             )
@@ -830,6 +884,9 @@ impl ToolGate {
                             ToolGateOutcome::Failed(PolicyError::EstopActive.into_failure())
                         }
                         ApprovalOutcome::Conflict => {
+                            // `too_many_pending` leaves the repeat table
+                            // unchanged: it is neither counted nor cleared
+                            // (spec 335 §5).
                             let message = record_refusal(
                                 &self.breaker,
                                 inv.ctx.session_id(),
@@ -866,6 +923,21 @@ fn record_refusal(
         ApprovalDenyReason::Timeout => EXPIRED_MESSAGE.to_string(),
         _ => UNDECIDED_MESSAGE.to_string(),
     }
+}
+
+/// Updates the repeat guard table after one approval terminal (spec 335 §3 C2).
+///
+/// A call without a repeat key stays out of the table.
+fn note_repeat_terminal(guard: &RepeatGuard, key: Option<&RepeatKey>, reason: ApprovalDenyReason) {
+    if let Some(key) = key {
+        guard.observe_terminal(key, reason);
+    }
+}
+
+/// Drops the repeat key after a real approval (spec 335 §3 C2): a real
+/// approval clears the key exactly like a real denial does.
+fn release_repeat(guard: &RepeatGuard, key: Option<&RepeatKey>) {
+    note_repeat_terminal(guard, key, ApprovalDenyReason::Denied);
 }
 
 /// Which arm of the execution race resolved first.
