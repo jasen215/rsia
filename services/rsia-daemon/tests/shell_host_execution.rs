@@ -706,7 +706,7 @@ fn test_turn_context() -> Arc<TurnContext> {
 }
 
 #[test]
-fn d01_a_host_operator_command_runs_through_bash() {
+fn d01_a_host_compound_command_runs_through_bash() {
     let temp = tempfile::tempdir().expect("a temp directory");
     let root = workspace(&temp);
     let audit = Arc::new(RecordingAudit::default());
@@ -727,8 +727,8 @@ fn d01_a_host_operator_command_runs_through_bash() {
         escalate: None,
         wait_for_previous: false,
     };
-    let plan = evaluate(&request, &cfg.policy, &root.path, None).expect("the operator evaluates");
-    assert_eq!(plan.verdict.level, RiskLevel::Confirm);
+    let plan = evaluate(&request, &cfg.policy, &root.path, None).expect("the command evaluates");
+    assert_eq!(plan.verdict.level, RiskLevel::Safe);
     let provider = ShellToolProvider::new(cfg);
     let piped = call(
         &provider,
@@ -906,7 +906,10 @@ fn d04_a_stored_command_prefix_rule_matches_single_segment_shell_launches() {
     let multi_call = ToolCall::new(
         ToolCallId::new(),
         tool.clone(),
-        serde_json::json!({"command": "echo hi; pwd", "cwd": root.path.to_string_lossy()}),
+        serde_json::json!({
+            "command": "echo hi; definitely-unknown",
+            "cwd": root.path.to_string_lossy()
+        }),
     );
     let multi = hook.approval_context(&multi_call, &context);
     assert!(multi.command.is_none());

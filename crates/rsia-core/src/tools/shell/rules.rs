@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use crate::command_profile::basename;
+use crate::command_profile::{basename, strip_assignment_prefix};
 use crate::permissions::RiskKind;
 
 use super::args::{
@@ -165,6 +165,51 @@ pub fn keyword_disposition(word: &str) -> Option<KeywordDisposition> {
         .iter()
         .find(|(keyword, _)| *keyword == word)
         .map(|(_, disposition)| *disposition)
+}
+
+/// The literal single-argument target of a `cd` segment, or `None` when the
+/// segment is not a navigation candidate (spec 338 C3).
+///
+/// A candidate is `cd` (after any `NAME=value` prefixes) with exactly one
+/// remaining word once an optional `--` is dropped. The word must be literal:
+/// `cd -` (the previous directory), a dynamic expansion (`$`, backtick, glob),
+/// or a `~user` form is not a candidate. The caller also requires the segment
+/// to carry no redirection.
+#[must_use]
+pub(crate) fn navigation_target(words: &[String]) -> Option<&str> {
+    let stripped = strip_assignment_prefix(words);
+    if stripped.first().map(String::as_str) != Some("cd") {
+        return None;
+    }
+    let rest = match stripped.get(1).map(String::as_str) {
+        Some("--") => stripped.get(2..)?,
+        _ => stripped.get(1..)?,
+    };
+    let [target] = rest else {
+        return None;
+    };
+    if target.is_empty()
+        || target == "-"
+        || target.contains(['$', '`', '*', '?', '['])
+        || (target.starts_with('~') && !is_anchored_path(target))
+    {
+        return None;
+    }
+    Some(target.as_str())
+}
+
+/// Whether a path operand does not depend on the working directory
+/// (spec 338 C3, D7): absolute, `~`, or `~/...`.
+#[must_use]
+pub(crate) fn is_anchored_path(value: &str) -> bool {
+    Path::new(value).is_absolute() || value == "~" || value.starts_with("~/")
+}
+
+/// Whether a segment's leading program word changes the working directory
+/// (spec 338 C3): a `cd` that did not pin, and every `pushd` / `popd`.
+#[must_use]
+pub(crate) fn changes_cwd(head: &str) -> bool {
+    matches!(head, "cd" | "pushd" | "popd")
 }
 
 /// The coarse family a program belongs to.
@@ -792,12 +837,6 @@ pub fn pipeline_findings_with(
                     "shell.risk.destructive_pipe",
                     "pipe into a destructive command",
                 ),
-            ));
-        }
-        if group.len() > 1 {
-            findings.push((
-                RiskLevel::Confirm,
-                finding_kind(RiskKind::Operator, "shell.risk.pipeline", "pipeline"),
             ));
         }
     }

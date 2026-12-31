@@ -24,9 +24,10 @@ use super::safe_set;
 use super::sticky::StickyShells;
 use super::tool::ShellToolConfig;
 use super::types::{
-    Access as ShellAccess, CommandPolicy, Plan, RULESET_V4, RiskLevel, RiskVerdict, SandboxPromise,
-    ShellRequest,
+    Access as ShellAccess, CommandPolicy, Plan, RULESET_CURRENT, RiskLevel, RiskVerdict,
+    SandboxPromise, ShellRequest,
 };
+use super::unwrap::Unwrapped;
 
 /// Asks for approval when the verdict is `Confirm`.
 pub struct ShellPolicyHook {
@@ -128,7 +129,12 @@ impl ShellPolicyHook {
             promise: promise.as_str(),
             capabilities: policy.capabilities.label(),
             suppressed,
-            fingerprint: fingerprint(&request, &cwd, RULESET_V4, &policy.writable_fingerprint()),
+            fingerprint: fingerprint(
+                &request,
+                &cwd,
+                RULESET_CURRENT,
+                &policy.writable_fingerprint(),
+            ),
         });
         Some(HookFacts {
             context: context_for_plan(&plan, &request, &policy, &cwd, true),
@@ -315,7 +321,7 @@ fn rule_row(plan: &Plan, kind: RiskKind) -> Option<ApprovalRequestMeta> {
 /// passthrough profile prefix (`rtk gh pr list`) fails closed (spec 302.1
 /// AC-6), and the known-CLI branch needs no policy roots.
 fn known_cli_suggestion(plan: &Plan) -> Option<ApprovalSuggestion> {
-    let unwrapped = plan.unwrapped.as_ref()?;
+    let unwrapped = suggestion_segment(plan)?;
     let input = SuggestInput {
         kind: unwrapped.kind,
         class: class_of(&unwrapped.program),
@@ -328,7 +334,7 @@ fn known_cli_suggestion(plan: &Plan) -> Option<ApprovalSuggestion> {
 
 /// The command suggestion for one frozen plan, from the current policy roots.
 fn suggest_for_plan(plan: &Plan, policy: &CommandPolicy) -> Option<ApprovalSuggestion> {
-    let unwrapped = plan.unwrapped.as_ref()?;
+    let unwrapped = suggestion_segment(plan)?;
     let mut roots = policy.read_roots.clone();
     roots.extend(policy.write_roots.iter().cloned());
     roots.extend(policy.read_allow.iter().cloned());
@@ -340,6 +346,14 @@ fn suggest_for_plan(plan: &Plan, policy: &CommandPolicy) -> Option<ApprovalSugge
         grant: &unwrapped.grant,
     };
     suggest_command_from(&input, &roots, &plan.cwd)
+}
+
+/// The unwrapped segment a suggestion reads, or `None` when the plan publishes
+/// no projection: without one no `CommandPrefix` rule or session grant could
+/// ever match the suggestion (spec 338 C4).
+fn suggestion_segment(plan: &Plan) -> Option<&Unwrapped> {
+    plan.expanded_argv.as_ref()?;
+    plan.unwrapped.as_ref()
 }
 
 /// Whether the verdict carries one exact rule id.
@@ -363,6 +377,6 @@ pub fn approval_summary(
         verdict.level.as_str(),
         verdict.ruleset,
         verdict.rule_ids().join(","),
-        fingerprint(request, cwd, RULESET_V4, writable)
+        fingerprint(request, cwd, RULESET_CURRENT, writable)
     )
 }

@@ -326,7 +326,7 @@ fn the_approval_summary_carries_level_ruleset_and_rule_ids() {
         &config.policy.writable_fingerprint(),
     );
     assert!(summary.contains("level=confirm"));
-    assert!(summary.contains("rsia.shell.risk.v4"));
+    assert!(summary.contains("rsia.shell.risk.v5"));
     assert!(summary.contains("shell.risk.destructive"));
 }
 
@@ -2506,13 +2506,9 @@ fn a_host_git_ssh_remote_names_the_host_key_in_the_approval_summary() {
 }
 
 #[test]
-fn a_host_operator_and_opaque_script_command_prompts_once() {
+fn a_host_background_and_opaque_script_command_prompts_once() {
     let (host, _temp) = host_shell_config();
-    for command in [
-        "echo a | cat",
-        "if true; then echo x; fi",
-        "case $x in a) ls; esac",
-    ] {
+    for command in ["echo x &", "case $x in a) ls; esac"] {
         let (summary, meta) = summary_of(&host, command);
         assert!(summary.contains("backend=host"), "{command}: {summary}");
         assert_eq!(
@@ -2555,11 +2551,53 @@ fn a_command_prefix_rule_matches_a_single_segment_shell_launch_through_the_gate(
 }
 
 #[test]
+fn single_program_segment_publishes_projection() {
+    let run = run_gate_with_command_prefix_rule(
+        &["gh", "pr", "list"],
+        Vec::new(),
+        json!({"command": "cd . && gh pr list"}),
+        true,
+    );
+    assert!(
+        matches!(run.outcome, ToolGateOutcome::Executed(_)),
+        "{:?}",
+        run.outcome
+    );
+    let allowed = run.observer.allowed_lines();
+    assert_eq!(allowed.len(), 1, "{allowed:?}");
+    assert_eq!(allowed[0].0, "rule");
+    assert_eq!(allowed[0].2, vec![run.rule.id.to_string()]);
+    assert!(
+        run.sender.requests.lock().unwrap().is_empty(),
+        "the rule-decided call must not prompt"
+    );
+
+    let (mut config, _temp) = config();
+    std::fs::create_dir_all(config.cwd.join("repo")).expect("a repo directory");
+    config.policy.capabilities = SandboxCapabilities::host();
+    let hook = ShellPolicyHook::from_config(&config);
+    let context = hook.approval_context(
+        &call(json!({"command": "cd repo && gh pr list"})),
+        &turn_context(),
+    );
+    assert_eq!(
+        context.command,
+        Some(vec!["gh".to_owned(), "pr".to_owned(), "list".to_owned()])
+    );
+    assert!(matches!(context.need, ApprovalNeed::Required { .. }));
+    assert_eq!(
+        context.meta.suggestions.len(),
+        1,
+        "the suggestion and the projection share one program segment"
+    );
+}
+
+#[test]
 fn a_multi_segment_command_publishes_no_projection_and_does_not_match_a_prefix_rule() {
     let run = run_gate_with_command_prefix_rule(
         &["ls", "-la"],
         Vec::new(),
-        json!({"command": "ls -la | wc -l"}),
+        json!({"command": "ls -la | definitely-unknown"}),
         false,
     );
     assert!(
@@ -2584,16 +2622,16 @@ fn an_opaque_command_matches_neither_a_prefix_rule_nor_a_session_grant() {
             workspace: WorkspaceId::parse("workspace-a").expect("a workspace id"),
             cwd: fixture.rw.clone(),
             matcher: PermissionMatcher::CommandPrefix {
-                argv: vec!["if".to_owned(), "true".to_owned()],
+                argv: vec!["case".to_owned(), "$x".to_owned()],
             },
         },
         rule_id: PermissionRuleId::new(),
         created_at: Timestamp::from_millis(1),
     };
     let run = run_gate_with_command_prefix_rule(
-        &["if", "true"],
+        &["case", "$x"],
         vec![grant],
-        json!({"command": "if true; then ls; fi"}),
+        json!({"command": "case $x in a) ls; esac"}),
         true,
     );
     assert!(
@@ -2617,13 +2655,13 @@ fn an_opaque_command_matches_neither_a_prefix_rule_nor_a_session_grant() {
     config.policy.capabilities = SandboxCapabilities::host();
     let hook = ShellPolicyHook::from_config(&config);
     let context = hook.approval_context(
-        &call(json!({"command": "if true; then ls; fi"})),
+        &call(json!({"command": "case $x in a) ls; esac"})),
         &turn_context(),
     );
     assert!(context.command.is_none());
     assert_eq!(
         context.command_display.as_deref(),
-        Some("if true; then ls; fi")
+        Some("case $x in a) ls; esac")
     );
     assert!(matches!(context.need, ApprovalNeed::Required { .. }));
 }

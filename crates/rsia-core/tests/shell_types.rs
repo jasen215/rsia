@@ -5,8 +5,8 @@ mod support;
 
 use rsia_core::permissions::RiskKind;
 use rsia_core::tools::shell::{
-    RULESET_V2, RULESET_V3, RULESET_V4, RiskFinding, RiskLevel, RiskVerdict, ShellError,
-    ShellRequest, shell_exec_spec,
+    RULESET_CURRENT, RULESET_V2, RULESET_V3, RULESET_V4, RULESET_V5, RiskFinding, RiskLevel,
+    RiskVerdict, ShellError, ShellRequest, shell_exec_spec,
 };
 use rsia_core::tools::{validate_tool_schema, validate_wire_name};
 use rsia_extension::Capability;
@@ -22,11 +22,13 @@ fn risk_levels_order_from_safe_to_deny() {
 }
 
 #[test]
-fn a_new_verdict_uses_the_v4_ruleset() {
+fn a_new_verdict_uses_the_v5_ruleset() {
     assert_eq!(RULESET_V2, "rsia.shell.risk.v2");
     assert_eq!(RULESET_V3, "rsia.shell.risk.v3");
     assert_eq!(RULESET_V4, "rsia.shell.risk.v4");
-    assert_eq!(RiskVerdict::new(RiskLevel::Safe).ruleset, RULESET_V4);
+    assert_eq!(RULESET_V5, "rsia.shell.risk.v5");
+    assert_eq!(RULESET_CURRENT, RULESET_V5);
+    assert_eq!(RiskVerdict::new(RiskLevel::Safe).ruleset, RULESET_CURRENT);
 }
 
 #[test]
@@ -83,7 +85,7 @@ fn a_verdict_sorts_and_deduplicates_its_findings() {
     verdict.add(RiskLevel::Low, "shell.risk.redirect", "write redirect");
     let verdict = verdict.finish();
     assert_eq!(verdict.level, RiskLevel::Confirm);
-    assert_eq!(verdict.ruleset, RULESET_V4);
+    assert_eq!(verdict.ruleset, RULESET_CURRENT);
     assert_eq!(
         verdict.rule_ids(),
         vec![
@@ -226,7 +228,7 @@ fn blocked_errors_render_command_blocked_with_every_rule_id() {
     let value: serde_json::Value = serde_json::from_str(&result.output).unwrap();
     assert!(result.is_error);
     assert_eq!(value["error"]["code"], "command_blocked");
-    assert_eq!(value["error"]["details"]["ruleset"], "rsia.shell.risk.v4");
+    assert_eq!(value["error"]["details"]["ruleset"], "rsia.shell.risk.v5");
     assert_eq!(value["error"]["details"]["level"], "deny");
     assert_eq!(
         value["error"]["details"]["rule_ids"],

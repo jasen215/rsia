@@ -60,9 +60,9 @@ fn h02_recognized_delimiters_and_tab_stripping() {
         );
     }
     let plan = plan_for("cat <<EOF\nhi\nEOF\necho after", &policy, &fixture.rw).expect("evaluates");
-    assert_eq!(plan.verdict.level, RiskLevel::Confirm);
+    assert_eq!(plan.verdict.level, RiskLevel::Safe);
     assert!(has(&plan.verdict, "shell.risk.read_only"));
-    assert!(has(&plan.verdict, "shell.risk.shell_operator"));
+    assert!(!has(&plan.verdict, "shell.risk.shell_operator"));
     assert!(!has(&plan.verdict, "shell.risk.opaque_script"));
 }
 
@@ -110,14 +110,14 @@ fn h04_remote_pipe_in_a_fallback_body_stays_deny() {
 fn h05_non_executor_owners_and_downstreams_keep_the_body_as_data() {
     let (fixture, policy) = host_fixture();
     let plan = plan_for("cat <<'EOF' | head\nhi\nEOF", &policy, &fixture.rw).expect("evaluates");
-    assert_eq!(plan.verdict.level, RiskLevel::Confirm);
+    assert_eq!(plan.verdict.level, RiskLevel::Safe);
     assert!(
         !has(&plan.verdict, "shell.risk.opaque_script"),
         "{:?}",
         ids(&plan.verdict)
     );
     assert!(
-        has(&plan.verdict, "shell.risk.pipeline"),
+        !has(&plan.verdict, "shell.risk.pipeline"),
         "{:?}",
         ids(&plan.verdict)
     );

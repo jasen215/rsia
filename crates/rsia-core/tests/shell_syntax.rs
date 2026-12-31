@@ -66,7 +66,15 @@ fn k02_prefix_and_closing_keywords_are_stripped_until_the_program() {
         "{:?}",
         plan.paths
     );
-    assert_eq!(plan.expanded_argv, None);
+    assert_eq!(
+        plan.expanded_argv,
+        Some(vec![
+            "grep".to_owned(),
+            "-q".to_owned(),
+            "x".to_owned(),
+            "f".to_owned()
+        ])
+    );
 
     for line in ["then cat x", "! ls"] {
         let plan = plan_for(line, &policy, &fixture.rw).expect("evaluates");
@@ -176,15 +184,8 @@ fn k05_if_conditionals_are_classified_segment_by_segment() {
     std::fs::write(fixture.rw.join("x"), "line\n").expect("in-workspace file");
     let plan = plan_for("if [ -f x ]; then cat x; fi", &policy, &fixture.rw).expect("evaluates");
     let found = ids(&plan.verdict);
-    assert_eq!(plan.verdict.level, RiskLevel::Confirm);
-    assert!(
-        found.contains(&"shell.risk.read_only".to_owned()),
-        "{found:?}"
-    );
-    assert!(
-        found.contains(&"shell.risk.shell_operator".to_owned()),
-        "{found:?}"
-    );
+    assert_eq!(plan.verdict.level, RiskLevel::Safe);
+    assert_eq!(found, vec!["shell.risk.read_only".to_owned()]);
     assert!(
         found
             .iter()
@@ -196,7 +197,10 @@ fn k05_if_conditionals_are_classified_segment_by_segment() {
         "{:?}",
         plan.paths
     );
-    assert_eq!(plan.expanded_argv, None);
+    assert_eq!(
+        plan.expanded_argv,
+        Some(vec!["cat".to_owned(), "x".to_owned()])
+    );
 }
 
 #[test]
@@ -204,20 +208,17 @@ fn k06_for_loops_are_classified_without_unknown_findings() {
     let (fixture, policy) = host_fixture();
     let plan = plan_for("for f in a b; do echo $f; done", &policy, &fixture.rw).expect("evaluates");
     let found = ids(&plan.verdict);
-    assert_eq!(plan.verdict.level, RiskLevel::Confirm);
-    assert!(
-        found.contains(&"shell.risk.read_only".to_owned()),
-        "{found:?}"
-    );
-    assert!(
-        found.contains(&"shell.risk.shell_operator".to_owned()),
-        "{found:?}"
-    );
+    assert_eq!(plan.verdict.level, RiskLevel::Safe);
+    assert_eq!(found, vec!["shell.risk.read_only".to_owned()]);
     assert!(
         found
             .iter()
             .all(|id| id != "shell.risk.opaque_script" && id != "shell.risk.unknown"),
         "{found:?}"
+    );
+    assert_eq!(
+        plan.expanded_argv,
+        Some(vec!["echo".to_owned(), "$f".to_owned()])
     );
 }
 
@@ -240,26 +241,27 @@ fn k07_case_double_semicolons_stay_unparsed() {
 }
 
 #[test]
-fn k08_keyword_heads_publish_no_projection() {
+fn k08_keyword_heads_count_program_segments() {
     let (fixture, policy) = host_fixture();
     std::fs::write(fixture.rw.join("x"), "line\n").expect("in-workspace file");
-    for line in [
-        "if cat x",
-        "then cat x",
-        "! ls",
-        "[ -f x ]",
-        "test -f x",
-        "true",
-        "{ cat x; }",
-    ] {
+    for line in ["[ -f x ]", "test -f x", "true"] {
         let plan = plan_for(line, &policy, &fixture.rw).expect("evaluates");
         assert_eq!(plan.expanded_argv, None, "{line}");
     }
-    let plan = plan_for("cat x", &policy, &fixture.rw).expect("evaluates");
-    assert_eq!(
-        plan.expanded_argv,
-        Some(vec!["cat".to_owned(), "x".to_owned()])
-    );
+    for (line, expected) in [
+        ("if cat x", vec!["cat", "x"]),
+        ("then cat x", vec!["cat", "x"]),
+        ("! ls", vec!["ls"]),
+        ("{ cat x; }", vec!["cat", "x"]),
+        ("cat x", vec!["cat", "x"]),
+    ] {
+        let plan = plan_for(line, &policy, &fixture.rw).expect("evaluates");
+        assert_eq!(
+            plan.expanded_argv,
+            Some(expected.iter().map(|word| (*word).to_owned()).collect()),
+            "{line}"
+        );
+    }
 }
 
 #[test]
@@ -286,7 +288,7 @@ fn r01_subshell_parentheses_are_stripped_word_by_word() {
     let plan = plan_for("( ls )", &policy, &fixture.rw).expect("evaluates");
     assert_eq!(plan.verdict.level, RiskLevel::Safe);
     assert_eq!(ids(&plan.verdict), vec!["shell.risk.read_only".to_owned()]);
-    assert_eq!(plan.expanded_argv, None);
+    assert_eq!(plan.expanded_argv, Some(vec!["ls".to_owned()]));
 
     let verdict = verdict_for("( rm -rf ~ )", &policy, &fixture.rw);
     assert_eq!(verdict.level, RiskLevel::Confirm);
@@ -302,16 +304,8 @@ fn r01_subshell_parentheses_are_stripped_word_by_word() {
     );
 
     let plan = plan_for("( echo a; echo b )", &policy, &fixture.rw).expect("evaluates");
-    assert_eq!(plan.verdict.level, RiskLevel::Confirm);
-    let found = ids(&plan.verdict);
-    assert!(
-        found.contains(&"shell.risk.read_only".to_owned()),
-        "{found:?}"
-    );
-    assert!(
-        found.contains(&"shell.risk.shell_operator".to_owned()),
-        "{found:?}"
-    );
+    assert_eq!(plan.verdict.level, RiskLevel::Safe);
+    assert_eq!(ids(&plan.verdict), vec!["shell.risk.read_only".to_owned()]);
 
     let plan = plan_for("( echo $(ls) )", &policy, &fixture.rw).expect("evaluates");
     assert_eq!(plan.verdict.level, RiskLevel::Safe);
