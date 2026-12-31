@@ -1276,7 +1276,7 @@ async fn ac_6_files_only_contains_the_interpreter_without_an_approval() {
     assert!(allowed.contains("containment=files_only"), "{allowed}");
     assert!(allowed.contains("reason=contained"), "{allowed}");
     assert!(
-        allowed.ends_with("capabilities=files:full,network:open"),
+        allowed.contains(" capabilities=files:full,network:open turn="),
         "{allowed}"
     );
     let executed = log
@@ -1430,7 +1430,7 @@ async fn ac2_a_proxy_bounded_pipeline_is_contained_and_logged() {
     assert!(allowed.contains("containment=files_only"), "{allowed}");
     assert!(allowed.contains("reason=contained"), "{allowed}");
     assert!(
-        allowed.ends_with("capabilities=files:full,network:allowlisted"),
+        allowed.contains(" capabilities=files:full,network:allowlisted turn="),
         "{allowed}"
     );
     // AC-12: the execution audit names the decided level.

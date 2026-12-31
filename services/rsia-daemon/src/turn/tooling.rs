@@ -518,9 +518,10 @@ impl TurnTooling {
                 == Some(ApprovalDenyReason::NoApprover.as_str());
             if failure.code == ErrorCode::ApprovalDenied && no_approver {
                 self.log.warn(&format!(
-                    "approval.no_approver session={} tool={} reason=no_approver hint=declare_the_approval_capability_on_the_attached_connection",
+                    "approval.no_approver session={} tool={} reason=no_approver hint=declare_the_approval_capability_on_the_attached_connection turn={}",
                     self.session_id,
-                    invocation.spec.id.as_str()
+                    invocation.spec.id.as_str(),
+                    self.turn_id
                 ));
                 if let Some(sink) = &self.approval_denied {
                     sink.denied(self.session_id);
@@ -826,6 +827,7 @@ pub async fn build_turn_tooling(
         log: Arc::clone(deps.log),
         metrics: deps.permissions.metrics(),
         writer: Arc::clone(deps.writer),
+        turn_id: context.turn_id(),
     });
     let permissions = Arc::new(TurnPermissionEvaluator::new(
         Arc::clone(deps.permissions),
