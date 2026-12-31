@@ -40,4 +40,17 @@ impl WorkspaceBoundExecution {
         self.protected
             .protects_canonical(target, canonical_write_roots)
     }
+
+    /// Whether an already-canonicalized write `target` is protected under
+    /// this posture (spec 337: git data entries are writable; the git floor
+    /// and the git node are not).
+    #[must_use]
+    pub(crate) fn protects_write_canonical(
+        &self,
+        target: &Path,
+        canonical_write_roots: &[PathBuf],
+    ) -> bool {
+        self.protected
+            .protects_write_canonical(target, canonical_write_roots)
+    }
 }

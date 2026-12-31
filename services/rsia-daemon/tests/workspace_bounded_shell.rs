@@ -420,7 +420,7 @@ async fn private_temp_write_and_delete_are_contained() {
 
 #[tokio::test]
 async fn a_protected_delete_still_prompts() {
-    let call = tool_call("shell_exec", json!({ "argv": ["rm", ".git/HEAD"] }));
+    let call = tool_call("shell_exec", json!({ "argv": ["rm", ".git/config"] }));
     let mut fixture =
         Fixture::new_with_sandbox_config(tool_turn(call), native_files_only_sandbox());
     fixture.set_workspace_trust(WorkspaceTrust::Untrusted);
@@ -433,7 +433,7 @@ async fn a_protected_delete_still_prompts() {
     assert!(init.success(), "git init succeeds");
     let conn = accepting_conn(&fixture).await;
 
-    let (params, _) = user_message("remove git head");
+    let (params, _) = user_message("remove git config");
     fixture
         .handler()
         .handle(params, &local_meta(), &conn)
@@ -1123,8 +1123,8 @@ async fn a_protected_write_prompts_and_the_approved_target_runs() {
 #[tokio::test]
 async fn an_unapproved_protected_target_stays_kernel_denied_on_linux() {
     let python = sandbox_python3();
-    let second_script = format!("open({:?}, 'w').write('pwned')", ".git/objects/x");
-    let call1 = tool_call("shell_exec", json!({ "argv": ["rm", ".git/HEAD"] }));
+    let second_script = format!("open({:?}, 'w').write('pwned')", ".git/info/exclude");
+    let call1 = tool_call("shell_exec", json!({ "argv": ["rm", ".git/config"] }));
     let call2 = tool_call(
         "shell_exec",
         json!({ "argv": [python, "-c", second_script] }),
@@ -1139,12 +1139,12 @@ async fn an_unapproved_protected_target_stays_kernel_denied_on_linux() {
         .status()
         .expect("git init runs");
     assert!(init.success(), "git init succeeds");
-    let object_file = cwd.join(".git/objects/x");
-    std::fs::create_dir_all(cwd.join(".git/objects")).expect("objects dir");
-    std::fs::write(&object_file, "keep\n").expect("seed object");
+    let exclude_file = cwd.join(".git/info/exclude");
+    std::fs::create_dir_all(cwd.join(".git/info")).expect("info dir");
+    std::fs::write(&exclude_file, "keep\n").expect("seed exclude");
     let conn = accepting_conn(&fixture).await;
 
-    let (params, _) = user_message("remove git head then try object");
+    let (params, _) = user_message("remove git config then try exclude");
     fixture
         .handler()
         .handle(params, &local_meta(), &conn)
@@ -1173,15 +1173,15 @@ async fn an_unapproved_protected_target_stays_kernel_denied_on_linux() {
         log.contains("shell.audit kind=Executed") && log.contains("isolation=workspace_bounded"),
         "the bounded posture must be active; log:\n{log}"
     );
-    // With directory expansion, `.git` is writable (not ro-bound as a whole),
-    // so the approved `rm .git/HEAD` succeeds. Non-approved children like
-    // `.git/objects` are individually ro-bound and stay kernel-denied.
+    // `.git` is a pinned writable node (spec 337), so the approved
+    // `rm .git/config` succeeds while the unapproved floor entry
+    // `.git/info/exclude` stays masked read-only (kernel-denied).
     assert!(
-        !cwd.join(".git/HEAD").exists(),
-        "the approved rm .git/HEAD must succeed (directory is writable); log:\n{log}\nnotices:\n{notices:?}"
+        !cwd.join(".git/config").exists(),
+        "the approved rm .git/config must succeed (the .git node is writable); log:\n{log}\nnotices:\n{notices:?}"
     );
     assert_eq!(
-        std::fs::read_to_string(&object_file).expect("read object"),
+        std::fs::read_to_string(&exclude_file).expect("read exclude"),
         "keep\n",
         "an unapproved protected target stays kernel-denied on Linux; log:\n{log}"
     );

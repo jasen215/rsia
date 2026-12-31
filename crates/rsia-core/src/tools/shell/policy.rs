@@ -258,7 +258,7 @@ pub fn evaluate(
                     .is_some_and(|path| under_any_root(path, &temp_roots))
                 && resolved
                     .as_deref()
-                    .is_none_or(|path| posture.protects_canonical(path, write_roots_slice))
+                    .is_none_or(|path| posture.protects_write_canonical(path, write_roots_slice))
             {
                 protected_write = true;
                 if let Some(path) = resolved

@@ -252,10 +252,10 @@ fn a_protected_target_is_never_exempt_under_the_posture() {
     let workspace = temp.path().join("workspace");
     let data_root = temp.path().join("data");
     let home = temp.path().join("home");
-    std::fs::create_dir_all(workspace.join(".git")).expect("create .git");
+    std::fs::create_dir_all(workspace.join(".git/hooks")).expect("create .git");
     std::fs::create_dir_all(&data_root).expect("create data_root");
     std::fs::create_dir_all(&home).expect("create home");
-    std::fs::write(workspace.join(".git/HEAD"), "ref: refs/heads/main\n").expect("create HEAD");
+    std::fs::write(workspace.join(".git/hooks/pre-commit"), "#!/bin/sh\n").expect("create hook");
     std::fs::write(workspace.join("AGENTS.md"), "# rules\n").expect("create AGENTS.md");
     std::fs::write(data_root.join("x"), "secret").expect("create data_root/x");
 
@@ -270,7 +270,7 @@ fn a_protected_target_is_never_exempt_under_the_posture() {
         private_temp: None,
     };
     for target in [
-        vec![".git/HEAD".to_owned()],
+        vec![".git/hooks/pre-commit".to_owned()],
         vec!["AGENTS.md".to_owned()],
         vec![data_root.join("x").display().to_string()],
     ] {
@@ -314,10 +314,10 @@ fn a_workspace_under_a_temp_root_does_not_exempt_protected_paths_under_the_postu
     let workspace = temp.path().join("workspace");
     let data_root = temp.path().join("data");
     let home = temp.path().join("home");
-    std::fs::create_dir_all(workspace.join(".git")).expect("create .git");
+    std::fs::create_dir_all(workspace.join(".git/hooks")).expect("create .git");
     std::fs::create_dir_all(&data_root).expect("create data_root");
     std::fs::create_dir_all(&home).expect("create home");
-    std::fs::write(workspace.join(".git/HEAD"), "ref: refs/heads/main\n").expect("create HEAD");
+    std::fs::write(workspace.join(".git/hooks/pre-commit"), "#!/bin/sh\n").expect("create hook");
     std::fs::write(workspace.join("AGENTS.md"), "# rules\n").expect("create AGENTS.md");
     std::fs::write(workspace.join("src.rs"), "fn main() {}\n").expect("create src.rs");
 
@@ -333,7 +333,7 @@ fn a_workspace_under_a_temp_root_does_not_exempt_protected_paths_under_the_postu
         private_temp: None,
     };
     for target in [
-        vec![".git/HEAD".to_owned()],
+        vec![".git/hooks/pre-commit".to_owned()],
         vec!["AGENTS.md".to_owned()],
         vec![workspace.display().to_string()],
     ] {

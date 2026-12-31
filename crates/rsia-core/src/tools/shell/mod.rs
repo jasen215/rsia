@@ -72,8 +72,8 @@ pub use parse::{
 pub use paths::{PathChecker, normalize_lexical, resolve_candidate};
 pub use policy::{ClassifyContext, classify_request, classify_unwrapped, evaluate};
 pub use policy_paths::{
-    PROJECT_PROTECTED_DIRS, PROJECT_PROTECTED_FILES, PolicyFingerprint, PolicyIntegrity,
-    PolicyIntegrityState, PolicyPathKind, PolicyPathSet, changed_fingerprints,
+    GIT_DIR_PROTECTED_ENTRIES, PROJECT_PROTECTED_DIRS, PROJECT_PROTECTED_FILES, PolicyFingerprint,
+    PolicyIntegrity, PolicyIntegrityState, PolicyPathKind, PolicyPathSet, changed_fingerprints,
 };
 pub use posture::WorkspaceBoundExecution;
 pub use precondition::ShellPreExecution;

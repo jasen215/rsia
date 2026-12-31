@@ -211,6 +211,10 @@ pub enum ProtectedKind {
     Dir,
     /// A protected directory whose entire subtree is masked.
     Subtree,
+    /// A path node whose entry is pinned but whose children stay writable:
+    /// the directory entry cannot be renamed, removed or created; an existing
+    /// file is masked read-only (spec 337 C3).
+    Node,
 }
 
 /// One target-level approval (spec 278 §4.2).

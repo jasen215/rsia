@@ -771,13 +771,13 @@ async fn ac1_protected_files_read_but_never_write_truncate_unlink_or_rename() {
     require_bwrap();
     let pf = protected_fixture().await;
     let git_dir = pf.fixture.workspace.join(".git");
-    std::fs::create_dir_all(&git_dir).unwrap();
-    let head = git_dir.join("HEAD");
-    std::fs::write(&head, "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(git_dir.join("hooks")).unwrap();
+    let git_config = git_dir.join("config");
+    std::fs::write(&git_config, "[core]\n").unwrap();
     let agents = pf.fixture.workspace.join("AGENTS.md");
     std::fs::write(&agents, "policy-v1\n").unwrap();
 
-    let head_str = head.display().to_string();
+    let config_str = git_config.display().to_string();
     let agents_str = agents.display().to_string();
 
     let read_out = try_run_protected(
@@ -788,7 +788,7 @@ async fn ac1_protected_files_read_but_never_write_truncate_unlink_or_rename() {
         &[
             "/bin/sh",
             "-c",
-            &format!("cat '{head_str}' && cat '{agents_str}'"),
+            &format!("cat '{config_str}' && cat '{agents_str}'"),
         ],
         &pf.fixture.workspace,
     )
@@ -796,14 +796,14 @@ async fn ac1_protected_files_read_but_never_write_truncate_unlink_or_rename() {
     .expect("read succeeds");
     assert_eq!(read_out.status, 0);
     let stdout = String::from_utf8_lossy(&read_out.stdout);
-    assert!(stdout.contains("ref: refs/heads/main"), "{stdout}");
+    assert!(stdout.contains("[core]"), "{stdout}");
     assert!(stdout.contains("policy-v1"), "{stdout}");
 
     for script in [
         format!("echo x >> '{agents_str}'"),
         format!("truncate -s 0 '{agents_str}'"),
-        format!("rm '{head_str}'"),
-        format!("mv '{head_str}' '{head_str}.moved'"),
+        format!("rm '{config_str}'"),
+        format!("mv '{config_str}' '{config_str}.moved'"),
         format!("echo hacked > '{agents_str}'"),
     ] {
         let out = try_run_protected(
@@ -819,12 +819,9 @@ async fn ac1_protected_files_read_but_never_write_truncate_unlink_or_rename() {
         assert_ne!(out.status, 0, "protected mutation must fail: {script}");
     }
 
-    assert_eq!(
-        std::fs::read_to_string(&head).unwrap(),
-        "ref: refs/heads/main\n"
-    );
+    assert_eq!(std::fs::read_to_string(&git_config).unwrap(), "[core]\n");
     assert_eq!(std::fs::read_to_string(&agents).unwrap(), "policy-v1\n");
-    assert!(!git_dir.join("HEAD.moved").exists());
+    assert!(!git_dir.join("config.moved").exists());
 }
 
 #[tokio::test]
@@ -943,7 +940,7 @@ async fn ac4_every_protected_family_is_covered() {
     let rsia_dir = ws.join(".rsia");
     std::fs::create_dir_all(&git_dir).unwrap();
     std::fs::create_dir_all(&rsia_dir).unwrap();
-    let git_head = git_dir.join("HEAD");
+    let git_config = git_dir.join("config");
     let rsia_cfg = rsia_dir.join("config.toml");
     let agents = ws.join("AGENTS.md");
     let agents_zh = ws.join("AGENTS_zh.md");
@@ -953,7 +950,7 @@ async fn ac4_every_protected_family_is_covered() {
     let ssh_key = pf.home.join(".ssh/id_ed25519");
 
     let family_files = [
-        (&git_head, "git-head\n"),
+        (&git_config, "git-config\n"),
         (&rsia_cfg, "rsia-cfg\n"),
         (&agents, "agents\n"),
         (&agents_zh, "agents-zh\n"),
@@ -966,7 +963,7 @@ async fn ac4_every_protected_family_is_covered() {
     }
 
     for (path, expected) in [
-        (&git_head, "git-head\n"),
+        (&git_config, "git-config\n"),
         (&rsia_cfg, "rsia-cfg\n"),
         (&agents, "agents\n"),
         (&agents_zh, "agents-zh\n"),
@@ -1273,8 +1270,17 @@ fn approved_reopen_argv_is_accepted_by_real_bwrap() {
     require_bwrap();
     let workspace = tempfile::tempdir().expect("workspace");
     let data_root = tempfile::tempdir().expect("data root");
-    std::fs::create_dir(workspace.path().join(".git")).expect("git dir");
-    std::fs::write(workspace.path().join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    std::fs::create_dir_all(workspace.path().join(".git/hooks")).expect("git dir");
+    std::fs::write(
+        workspace.path().join(".git/hooks/pre-commit"),
+        "#!/bin/sh\n",
+    )
+    .expect("pre-commit");
+    std::fs::write(
+        workspace.path().join(".git/hooks/post-commit"),
+        "#!/bin/sh\n",
+    )
+    .expect("post-commit");
 
     let posture = rsia_core::tools::shell::WorkspaceBoundExecution {
         protected: rsia_core::tools::shell::policy_paths::PolicyPathSet::from_environment(
@@ -1294,9 +1300,10 @@ fn approved_reopen_argv_is_accepted_by_real_bwrap() {
         &[],
         None,
     );
-    let head = std::fs::canonicalize(workspace.path().join(".git/HEAD")).expect("canonical HEAD");
+    let hook = std::fs::canonicalize(workspace.path().join(".git/hooks/pre-commit"))
+        .expect("canonical hook");
     let approved = vec![rsia_extension::ApprovedPath {
-        path: head.to_string_lossy().into_owned(),
+        path: hook.to_string_lossy().into_owned(),
         subtree: false,
     }];
     let call_id = rsia_protocol::ToolCallId::new();
@@ -1323,7 +1330,12 @@ fn approved_reopen_argv_is_accepted_by_real_bwrap() {
         tool: None,
     };
     let request = rsia_extension::SandboxRequest::new(
-        vec!["/usr/bin/rm".to_owned(), ".git/HEAD".to_owned()],
+        vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "rm .git/hooks/pre-commit && ! rm .git/hooks/post-commit && ! echo x > .git/hooks/post-commit"
+                .to_owned(),
+        ],
         workspace.path().to_string_lossy().into_owned(),
     );
     let mut args = bwrap::arguments(
@@ -1339,18 +1351,22 @@ fn approved_reopen_argv_is_accepted_by_real_bwrap() {
         .args(&args)
         .output()
         .expect("spawn bwrap");
-    // `rm .git/HEAD` is an unlink on the `.git` directory: the approved
-    // reopen makes the HEAD file writable but the directory stays read-only
-    // (new-file denial requires it), so the kernel refuses the unlink.
+    // `.git` is a pinned writable node (spec 337): the approved hook file is
+    // removed, while its unapproved sibling stays masked read-only.
     assert!(
-        !output.status.success(),
-        "the approved rm .git/HEAD must stay kernel-denied (unlink is a directory operation):\n{}\nargv: {:?}",
+        output.status.success(),
+        "the approved hook removal must succeed while the unapproved sibling stays denied:\n{}\nargv: {:?}",
         String::from_utf8_lossy(&output.stderr),
         args
     );
     assert!(
-        workspace.path().join(".git/HEAD").exists(),
-        "the approved rm must not remove .git/HEAD"
+        !workspace.path().join(".git/hooks/pre-commit").exists(),
+        "the approved hook must be removed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join(".git/hooks/post-commit")).unwrap(),
+        "#!/bin/sh\n",
+        "the unapproved hook must stay untouched"
     );
 }
 

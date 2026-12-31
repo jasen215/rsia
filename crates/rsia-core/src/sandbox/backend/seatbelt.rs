@@ -534,7 +534,16 @@ fn project_protected_write_rules(
             .entries
             .iter()
             .find(|entry| Path::new(&entry.path) == path);
-        if !approved.subtree && exact.is_some_and(|entry| entry.kind != ProtectedKind::File) {
+        if !approved.subtree
+            && exact.is_some_and(|entry| match entry.kind {
+                // A file approval unlocks an exact `File` entry and a `.git`
+                // pointer file (a `Node` that is not a directory); a directory
+                // node needs a subtree approval (spec 337 C3).
+                ProtectedKind::File => false,
+                ProtectedKind::Node => path.is_dir(),
+                ProtectedKind::Dir | ProtectedKind::Subtree => true,
+            })
+        {
             continue;
         }
         rules.push(ProtectedWriteRule {
@@ -554,7 +563,9 @@ fn project_protected_write_rules(
         } else {
             "deny file-write*"
         };
-        if rule.kind != ProtectedKind::File {
+        // A `Node` entry pins the path itself without masking its children
+        // (spec 337 §4.4): only the literal rule is emitted.
+        if !matches!(rule.kind, ProtectedKind::File | ProtectedKind::Node) {
             push_line(
                 out,
                 &format!("({permission} (subpath \"{}\"))", quoted(&rule.path)),

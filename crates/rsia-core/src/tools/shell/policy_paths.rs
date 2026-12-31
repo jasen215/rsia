@@ -26,7 +26,20 @@ pub const PROJECT_PROTECTED_FILES: &[&str] = &[
 ];
 
 /// Directory components protected in full below a writable root.
-pub const PROJECT_PROTECTED_DIRS: &[&str] = &[".git", ".rsia"];
+///
+/// `.git` is not here: only its code-executing entries
+/// ([`GIT_DIR_PROTECTED_ENTRIES`]) and the directory node itself are
+/// protected; its data entries (index, objects, refs, logs) are ordinary
+/// workspace data (spec 337 C1).
+pub const PROJECT_PROTECTED_DIRS: &[&str] = &[".rsia"];
+
+/// The entries inside a git directory that run or reconfigure code on the
+/// next git action (spec 337 C1): hooks and info are subtrees, config and
+/// config.worktree are exact files. They apply to a repository's `.git`
+/// directory, its submodule git directories (`modules/<name>`), linked
+/// worktree git directories (`worktrees/<name>`), and a worktree's `gitdir`
+/// and `common_dir`.
+pub const GIT_DIR_PROTECTED_ENTRIES: &[&str] = &["hooks", "config", "config.worktree", "info"];
 
 /// Home-relative paths that decide authorization.
 pub const HOME_POLICY_PATHS: &[&str] = &[
@@ -126,6 +139,7 @@ impl PolicyPathSet {
             "roots": roots,
             "project_protected_files": PROJECT_PROTECTED_FILES,
             "project_protected_dirs": PROJECT_PROTECTED_DIRS,
+            "git_dir_protected_entries": GIT_DIR_PROTECTED_ENTRIES,
         });
         crate::context::blob_of(crate::context::canonical_json(&material).as_bytes())
             .as_str()
@@ -221,13 +235,40 @@ impl PolicyPathSet {
         self.protects_canonical(&target, &canonical_roots)
     }
 
-    /// Whether an already-canonicalized `target` is protected, given already
-    /// canonicalized `canonical_write_roots`.
+    /// Whether an already-canonicalized write `target` is protected, given
+    /// already canonicalized `canonical_write_roots`.
+    ///
+    /// A git directory's data entries are writable; its code-executing
+    /// entries and the git node itself are not (spec 337 C2).
+    #[must_use]
+    pub(crate) fn protects_write_canonical(
+        &self,
+        target: &Path,
+        canonical_write_roots: &[PathBuf],
+    ) -> bool {
+        self.protects_canonical_with(target, canonical_write_roots, is_git_floor_entry)
+    }
+
+    /// Whether an already-canonicalized delete `target` is protected, given
+    /// already canonicalized `canonical_write_roots`.
+    ///
+    /// This is the write predicate plus the git directory roots and the
+    /// containers above the floor entries, so removing `.git`, `.git/modules`
+    /// or a submodule git directory is refused (spec 337 C2).
     #[must_use]
     pub(crate) fn protects_canonical(
         &self,
         target: &Path,
         canonical_write_roots: &[PathBuf],
+    ) -> bool {
+        self.protects_canonical_with(target, canonical_write_roots, is_git_floor_or_ancestor)
+    }
+
+    fn protects_canonical_with(
+        &self,
+        target: &Path,
+        canonical_write_roots: &[PathBuf],
+        git_predicate: fn(&[&std::ffi::OsStr]) -> bool,
     ) -> bool {
         if self.roots.iter().any(|root| target.starts_with(root)) {
             return true;
@@ -249,9 +290,95 @@ impl PolicyPathSet {
             {
                 return true;
             }
+            if protects_git_target(canonical_root, target, git_predicate) {
+                return true;
+            }
         }
         false
     }
+}
+
+/// Whether `target` is a protected git entry under `write_root` (spec 337
+/// C2). The root's `.git` node is covered, as is a validated worktree
+/// layout's `gitdir` and `common_dir`; an invalid pointer adds nothing.
+fn protects_git_target(
+    write_root: &Path,
+    target: &Path,
+    git_predicate: fn(&[&std::ffi::OsStr]) -> bool,
+) -> bool {
+    let dotgit = write_root.join(".git");
+    if let Ok(relative) = target.strip_prefix(&dotgit) {
+        let parts = path_parts(relative);
+        // A `.git` pointer file (or a missing `.git`) cannot be written or
+        // created; an existing `.git` directory itself can (navigation like
+        // `git -C .git` must not turn into a protected-path prompt).
+        if parts.is_empty() && !dotgit.is_dir() {
+            return true;
+        }
+        if git_predicate(&parts) {
+            return true;
+        }
+    }
+    if let Some(layout) = crate::sandbox::ruleset::git_worktree_layout(write_root) {
+        let targets = std::iter::once(layout.gitdir).chain(layout.common_dir);
+        for git_root in targets {
+            if let Ok(relative) = target.strip_prefix(&git_root) {
+                let parts = path_parts(relative);
+                if parts.is_empty() && !git_root.is_dir() {
+                    return true;
+                }
+                if git_predicate(&parts) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn path_parts(relative: &Path) -> Vec<&std::ffi::OsStr> {
+    relative.components().map(|c| c.as_os_str()).collect()
+}
+
+/// A write target inside a git directory's protected entry: `hooks/**`,
+/// `info/**`, exact `config` / `config.worktree`, and the same entries under
+/// `modules/<name>` and `worktrees/<name>`.
+fn is_git_floor_entry(parts: &[&std::ffi::OsStr]) -> bool {
+    let Some((first, rest)) = parts.split_first() else {
+        return false;
+    };
+    if *first == "hooks" || *first == "info" {
+        return true;
+    }
+    if *first == "config" || *first == "config.worktree" {
+        return rest.is_empty();
+    }
+    if *first == "modules" || *first == "worktrees" {
+        return matches!(rest, [_name, tail @ ..] if !tail.is_empty() && is_git_floor_entry(tail));
+    }
+    false
+}
+
+/// The delete predicate: like [`is_git_floor_entry`], plus the git directory
+/// root itself and the containers above a floor entry (`modules`,
+/// `modules/<name>`, `worktrees`, `worktrees/<name>`).
+fn is_git_floor_or_ancestor(parts: &[&std::ffi::OsStr]) -> bool {
+    let Some((first, rest)) = parts.split_first() else {
+        return true;
+    };
+    if *first == "hooks" || *first == "info" {
+        return true;
+    }
+    if *first == "config" || *first == "config.worktree" {
+        return rest.is_empty();
+    }
+    if *first == "modules" || *first == "worktrees" {
+        return match rest {
+            [] => true,
+            [_name, tail @ ..] => is_git_floor_or_ancestor(tail),
+        };
+    }
+    false
 }
 
 fn push_canonical(roots: &mut Vec<PathBuf>, path: &Path) {

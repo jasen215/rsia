@@ -1569,10 +1569,10 @@ fn a_protected_write_or_delete_is_never_contained() {
     let fixture = fixture();
     let data_root = fixture.rw.parent().expect("parent").join("data");
     let home = fixture.rw.parent().expect("parent").join("home");
-    std::fs::create_dir_all(fixture.rw.join(".git")).expect("create .git");
+    std::fs::create_dir_all(fixture.rw.join(".git/hooks")).expect("create .git");
     std::fs::create_dir_all(&data_root).expect("create data_root");
     std::fs::create_dir_all(&home).expect("create home");
-    std::fs::write(fixture.rw.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    std::fs::write(fixture.rw.join(".git/hooks/pre-commit"), "#!/bin/sh\n").expect("hook");
     std::fs::write(fixture.rw.join("AGENTS.md"), "# rules\n").expect("AGENTS.md");
 
     let policy = bounded_policy(&fixture, &data_root, &home);
@@ -1587,12 +1587,12 @@ fn a_protected_write_or_delete_is_never_contained() {
     assert_eq!(py.verdict.level, RiskLevel::Contained);
 
     let del = evaluate(
-        &request_argv(&["rm", ".git/HEAD"]),
+        &request_argv(&["rm", ".git/hooks/pre-commit"]),
         &policy,
         &fixture.rw,
         None,
     )
-    .expect("rm .git/HEAD evaluates");
+    .expect("rm .git/hooks/pre-commit evaluates");
     assert_eq!(del.verdict.level, RiskLevel::Confirm);
     assert!(
         del.verdict
@@ -1757,13 +1757,13 @@ fn a_protected_scratch_delete_is_never_contained_with_enforced_sandbox() {
     let fixture = fixture();
     let data_root = fixture.rw.parent().expect("parent").join("data");
     let home = fixture.rw.parent().expect("parent").join("home");
-    std::fs::create_dir_all(fixture.rw.join(".git")).expect("git dir");
+    std::fs::create_dir_all(fixture.rw.join(".git/hooks")).expect("git hooks");
     std::fs::create_dir_all(fixture.rw.join(".rsia")).expect("rsia dir");
     std::fs::create_dir_all(&data_root).expect("data root");
     std::fs::create_dir_all(&home).expect("home");
     let mut policy = bounded_policy(&fixture, &data_root, &home);
     policy.capabilities = SandboxCapabilities::enforced();
-    for target in [".git/foo.tmp", ".git/tmp-a", ".rsia/foo.tmp"] {
+    for target in [".git/hooks/pre-commit", ".rsia/foo.tmp"] {
         let plan = evaluate(&request_argv(&["rm", target]), &policy, &fixture.rw, None)
             .expect("protected delete evaluates");
         assert_eq!(plan.verdict.level, RiskLevel::Confirm, "{target}");
@@ -1772,6 +1772,60 @@ fn a_protected_scratch_delete_is_never_contained_with_enforced_sandbox() {
                 .rule_ids()
                 .iter()
                 .any(|id| id == "shell.path.protected")
+        );
+    }
+}
+
+#[test]
+fn git_data_entries_are_ordinary_workspace_data_under_the_posture() {
+    let fixture = fixture();
+    let data_root = fixture.rw.parent().expect("parent").join("data");
+    let home = fixture.rw.parent().expect("parent").join("home");
+    std::fs::create_dir_all(fixture.rw.join(".git/hooks")).expect("git hooks");
+    std::fs::create_dir_all(fixture.rw.join(".git/objects")).expect("git objects");
+    std::fs::create_dir_all(&data_root).expect("data root");
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::write(fixture.rw.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    std::fs::write(fixture.rw.join(".git/config"), "[core]\n").expect("config");
+    std::fs::write(fixture.rw.join(".git/objects/ab"), "x").expect("object");
+    std::fs::write(fixture.rw.join(".git/hooks/pre-commit"), "#!/bin/sh\n").expect("hook");
+
+    let policy = bounded_policy(&fixture, &data_root, &home);
+
+    for argv in [
+        &["rm", ".git/HEAD"][..],
+        &["rm", ".git/objects/ab"][..],
+        &["rm", ".git/index"][..],
+        &["python3", "-c", "open('.git/refs/heads/main','w')"][..],
+    ] {
+        let plan = evaluate(&request_argv(argv), &policy, &fixture.rw, None).expect("evaluates");
+        assert_eq!(plan.verdict.level, RiskLevel::Contained, "{argv:?}");
+        assert!(
+            !plan
+                .verdict
+                .rule_ids()
+                .iter()
+                .any(|id| id == "shell.path.protected"),
+            "{argv:?}: {:?}",
+            plan.verdict.rule_ids()
+        );
+    }
+
+    for argv in [
+        &["rm", ".git/config"][..],
+        &["rm", ".git/hooks/pre-commit"][..],
+        &["rm", "-r", ".git"][..],
+        &["rm", "-r", ".git/hooks/.."][..],
+    ] {
+        let plan = evaluate(&request_argv(argv), &policy, &fixture.rw, None).expect("evaluates");
+        assert_eq!(plan.verdict.level, RiskLevel::Confirm, "{argv:?}");
+        assert!(
+            plan.verdict
+                .rule_ids()
+                .iter()
+                .any(|id| id == "shell.path.protected"),
+            "{argv:?}: {:?}",
+            plan.verdict.rule_ids()
         );
     }
 }
@@ -1832,8 +1886,8 @@ fn a_confirm_verdict_names_the_protected_targets_it_asks_about() {
     let fixture = fixture();
     let data_root = fixture.rw.parent().expect("parent").join("data");
     let home = fixture.rw.parent().expect("parent").join("home");
-    std::fs::create_dir_all(fixture.rw.join(".git")).expect(".git dir");
-    std::fs::write(fixture.rw.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    std::fs::create_dir_all(fixture.rw.join(".git/hooks")).expect(".git dir");
+    std::fs::write(fixture.rw.join(".git/hooks/pre-commit"), "#!/bin/sh\n").expect("hook");
     std::fs::write(fixture.rw.join("AGENTS.md"), "# rules\n").expect("AGENTS.md");
     std::fs::create_dir_all(&data_root).expect("data root");
     std::fs::create_dir_all(&home).expect("home");
@@ -1842,18 +1896,18 @@ fn a_confirm_verdict_names_the_protected_targets_it_asks_about() {
 
     let canonical_rw = std::fs::canonicalize(&fixture.rw).expect("canonical rw");
 
-    let rm_head = evaluate(
-        &request_argv(&["rm", ".git/HEAD"]),
+    let rm_hook = evaluate(
+        &request_argv(&["rm", ".git/hooks/pre-commit"]),
         &policy,
         &fixture.rw,
         None,
     )
-    .expect("rm .git/HEAD evaluates");
-    assert_eq!(rm_head.verdict.level, RiskLevel::Confirm);
+    .expect("rm .git/hooks/pre-commit evaluates");
+    assert_eq!(rm_hook.verdict.level, RiskLevel::Confirm);
     assert_eq!(
-        rm_head.verdict.protected_targets,
+        rm_hook.verdict.protected_targets,
         vec![rsia_core::tools::shell::ProtectedTarget {
-            path: canonical_rw.join(".git/HEAD"),
+            path: canonical_rw.join(".git/hooks/pre-commit"),
             subtree: false,
         }]
     );
@@ -2479,10 +2533,10 @@ fn inner_paths_and_policy_targets_are_preserved() {
     // Protected target write/delete on the unwrapped form must not downgrade to Safe.
     let data_root = canonical_cwd.parent().expect("parent").join("data");
     let home = canonical_cwd.parent().expect("parent").join("home");
-    std::fs::create_dir_all(canonical_cwd.join(".git")).expect("create .git");
+    std::fs::create_dir_all(canonical_cwd.join(".git/hooks")).expect("create .git");
     std::fs::create_dir_all(&data_root).expect("create data_root");
     std::fs::create_dir_all(&home).expect("create home");
-    std::fs::write(canonical_cwd.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    std::fs::write(canonical_cwd.join(".git/hooks/pre-commit"), "#!/bin/sh\n").expect("hook");
     std::fs::write(canonical_cwd.join("AGENTS.md"), "# rules\n").expect("AGENTS.md");
 
     let mut protected_policy = bounded_policy(&fixture(), &data_root, &home);
@@ -2491,7 +2545,7 @@ fn inner_paths_and_policy_targets_are_preserved() {
     protected_policy.write_roots = vec![canonical_cwd.clone()];
     protected_policy.capabilities = SandboxCapabilities::host();
 
-    for payload in ["rm .git/HEAD", "touch AGENTS.md"] {
+    for payload in ["rm .git/hooks/pre-commit", "touch AGENTS.md"] {
         let plan = shell_argv_for(&["sh", "-c", payload], &protected_policy, &canonical_cwd)
             .expect("protected write evaluates");
         assert_eq!(
