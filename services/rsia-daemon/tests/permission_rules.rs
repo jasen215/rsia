@@ -22,6 +22,7 @@ use rsia_core::permissions::{
     ClassifiedPath, OneShotRoot, PathAccess, PathClass, PermissionDecision, PermissionFacts,
     PermissionMatcher, PermissionScope, evaluate,
 };
+use rsia_core::sandbox::proxy::NetworkTarget;
 use rsia_core::tools::policy::{
     ApprovalContext, ApprovalDenyReason, ApprovalNeed, ApprovalOutcome, ApprovalRequest,
     ApprovalRequestMeta, ApprovalSuggestion, PathCheck, PathDenySet, PermissionEvaluator,
@@ -1985,6 +1986,124 @@ fn re_adding_an_equal_session_grant_returns_the_same_id() {
     service.clear_session_grants(Some(root));
     assert!(service.session_grants(root).is_empty());
     assert_eq!(service.status(None, &[]).session_grants, 0);
+}
+
+/// One network target of the network session-grant bucket.
+fn network_target(host: &str, port: u16) -> NetworkTarget {
+    NetworkTarget {
+        host: host.to_owned(),
+        port,
+    }
+}
+
+/// The network bucket has no cap and consumes no share of the grant limit
+/// (spec 342 §3.2 C2, D8; AC-2).
+#[test]
+fn network_session_grants_are_unlimited_and_take_no_quota() {
+    let data = tempfile::tempdir().expect("a data root");
+    let service =
+        PermissionService::for_test(data.path().join("data"), data.path().join("projects"));
+    let root = SessionId::new();
+    for index in 0..300u16 {
+        service.add_network_session_grant(root, &network_target("example.com", 1000 + index));
+    }
+    for index in 0..300u16 {
+        assert!(
+            service.has_network_session_grant(root, &network_target("example.com", 1000 + index)),
+            "target {index} is a member past the session grant limit"
+        );
+    }
+    assert_eq!(
+        service.status(None, &[]).session_grants,
+        0,
+        "network targets are not counted in the session grant gauge"
+    );
+    assert!(service.session_grants(root).is_empty());
+    assert!(
+        service.session_grant_has_capacity(root),
+        "300 network targets leave the 256 entry grant limit untouched"
+    );
+
+    let workspace = WorkspaceId::parse("workspace-a").unwrap();
+    service
+        .add_session_grant(
+            root,
+            workspace,
+            PathBuf::from("/work"),
+            session_matcher(&["rtk", "grep"]),
+            Timestamp::from_millis(1),
+        )
+        .expect("the grant limit is still free");
+    assert_eq!(service.status(None, &[]).session_grants, 1);
+}
+
+/// Network grants are bucketed by approval root and both clear shapes drop
+/// them (spec 342 §3.2 C2, C4; AC-2, AC-4).
+#[test]
+fn network_session_grants_are_bucketed_and_cleared_by_root() {
+    let data = tempfile::tempdir().expect("a data root");
+    let service =
+        PermissionService::for_test(data.path().join("data"), data.path().join("projects"));
+    let first = SessionId::new();
+    let second = SessionId::new();
+    let target = network_target("example.com", 443);
+    service.add_network_session_grant(first, &target);
+    service.add_network_session_grant(second, &target);
+    service.add_network_session_grant(first, &target);
+    assert!(service.has_network_session_grant(first, &target));
+    assert!(service.has_network_session_grant(second, &target));
+
+    service.clear_session_grants(Some(first));
+    assert!(
+        !service.has_network_session_grant(first, &target),
+        "clearing one root drops its own network grants"
+    );
+    assert!(
+        service.has_network_session_grant(second, &target),
+        "another root keeps its network grant"
+    );
+
+    service.add_network_session_grant(first, &target);
+    service.clear_session_grants(None);
+    assert!(!service.has_network_session_grant(first, &target));
+    assert!(!service.has_network_session_grant(second, &target));
+}
+
+/// A network grant is invisible on both observability surfaces: it is not in
+/// the grants `approval.rules.list` renders and not in the status gauge
+/// (spec 342 §3.2, D3; AC-3).
+#[test]
+fn a_network_session_grant_stays_out_of_the_session_grant_listing() {
+    let data = tempfile::tempdir().expect("a data root");
+    let service =
+        PermissionService::for_test(data.path().join("data"), data.path().join("projects"));
+    let root = SessionId::new();
+    let workspace = WorkspaceId::parse("workspace-a").unwrap();
+    service.add_network_session_grant(root, &network_target("example.com", 443));
+    service.add_network_session_grant(root, &network_target("::1", 8443));
+    assert!(service.session_grants(root).is_empty());
+    assert!(
+        service
+            .session_grants_for_workspace(workspace.clone())
+            .is_empty()
+    );
+    assert_eq!(service.status(None, &[]).session_grants, 0);
+
+    service
+        .add_session_grant(
+            root,
+            workspace,
+            PathBuf::from("/work"),
+            session_matcher(&["rtk", "grep"]),
+            Timestamp::from_millis(1),
+        )
+        .expect("the grant fits");
+    assert_eq!(
+        service.session_grants(root).len(),
+        1,
+        "only the path and tool grants are listed"
+    );
+    assert_eq!(service.status(None, &[]).session_grants, 1);
 }
 
 /// A network answer names the same id in the decided line and the terminal

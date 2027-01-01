@@ -7,7 +7,7 @@
 //! sandbox's behalf: `CONNECT` is tunnelled, plain HTTP is rewritten to origin
 //! form.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -29,6 +29,7 @@ use tokio::net::{TcpListener, TcpStream, lookup_host};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
+use crate::permissions::PermissionService;
 use crate::sync::lock;
 
 use super::approval::{NetworkApproval, NetworkApprover};
@@ -71,24 +72,53 @@ enum Begin {
 
 #[derive(Default)]
 struct HostState {
-    allowed: HashSet<NetworkTarget>,
     denied: HashMap<NetworkTarget, ProxyDenialReason>,
     pending: HashMap<NetworkTarget, watch::Sender<Option<HostOutcome>>>,
+}
+
+/// The session grant ledger one session proxy reads and writes (spec 342 C3).
+///
+/// The handle lives as long as the proxy, never for one turn: a proxy serves
+/// background processes that outlive their turn, and an approval that leaked a
+/// turn's lifetime would turn those connections from allowed into 403. A cron
+/// proxy has no session and no approval root, so it carries no handle and
+/// never allows a target by grant.
+#[derive(Clone)]
+pub struct NetworkGrantLedger {
+    service: Arc<PermissionService>,
+    root: SessionId,
+}
+
+impl NetworkGrantLedger {
+    /// Bind the network session grants of `root` to `service`.
+    #[must_use]
+    pub fn new(service: Arc<PermissionService>, root: SessionId) -> Self {
+        Self { service, root }
+    }
+
+    fn is_allowed(&self, target: &NetworkTarget) -> bool {
+        self.service.has_network_session_grant(self.root, target)
+    }
+
+    fn remember(&self, target: &NetworkTarget) {
+        self.service.add_network_session_grant(self.root, target);
+    }
 }
 
 /// The per-session decision state every connection shares.
 ///
 /// Every table is keyed by `(host, port)` (spec 309.3 §3.2): a target in
-/// `allowed` skips the allowlist check for the rest of the proxy's life; a
-/// target in `denied` is refused without asking; concurrent requests for one
-/// target share one ask. All three die with the proxy, which is the session
-/// grant's whole lifecycle (spec 45.5 §3.3).
+/// `denied` is refused without asking, and concurrent requests for one target
+/// share one ask. Both die with the proxy, which is the denial's whole
+/// lifecycle (spec 45.5 §3.3). An approved target is not kept here at all:
+/// the session grant lives in the ledger the gate holds (spec 342 C3).
 struct EgressGate {
     matcher: ProxyMatcher,
     on_denied: NetworkOnDenied,
     state: Mutex<HostState>,
     approver: RwLock<Option<Arc<dyn NetworkApprover>>>,
     env: Arc<dyn ProxyEnv>,
+    ledger: Option<NetworkGrantLedger>,
 }
 
 impl fmt::Debug for EgressGate {
@@ -102,13 +132,19 @@ impl fmt::Debug for EgressGate {
 }
 
 impl EgressGate {
-    fn new(matcher: ProxyMatcher, on_denied: NetworkOnDenied, env: Arc<dyn ProxyEnv>) -> Self {
+    fn new(
+        matcher: ProxyMatcher,
+        on_denied: NetworkOnDenied,
+        env: Arc<dyn ProxyEnv>,
+        ledger: Option<NetworkGrantLedger>,
+    ) -> Self {
         Self {
             matcher,
             on_denied,
             state: Mutex::new(HostState::default()),
             approver: RwLock::new(None),
             env,
+            ledger,
         }
     }
 
@@ -121,7 +157,9 @@ impl EgressGate {
     }
 
     fn is_allowed(&self, target: &NetworkTarget) -> bool {
-        lock(&self.state).allowed.contains(target)
+        self.ledger
+            .as_ref()
+            .is_some_and(|ledger| ledger.is_allowed(target))
     }
 
     fn set_approver(&self, approver: Arc<dyn NetworkApprover>) {
@@ -179,7 +217,9 @@ impl EgressGate {
         let mut state = lock(&self.state);
         match decision {
             NetworkApproval::Session => {
-                state.allowed.insert(target.clone());
+                if let Some(ledger) = self.ledger.as_ref() {
+                    ledger.remember(target);
+                }
             }
             NetworkApproval::Denied => {
                 state.denied.insert(target.clone(), reason);
@@ -278,7 +318,7 @@ impl ProxyServer {
     /// the loopback socket cannot be bound. Both mean the proxy cannot serve,
     /// and the caller must fail the tool call closed.
     pub fn start(policy: &NetworkPolicy) -> Result<Self, ProxyStartError> {
-        Self::start_with_socket(policy, None)
+        Self::start_with_socket(policy, None, None)
     }
 
     /// Bind loopback, and optionally a unix socket, then spawn both accept
@@ -298,8 +338,9 @@ impl ProxyServer {
     pub fn start_with_socket(
         policy: &NetworkPolicy,
         socket_path: Option<&Path>,
+        ledger: Option<NetworkGrantLedger>,
     ) -> Result<Self, ProxyStartError> {
-        Self::start_with_env(policy, socket_path, Arc::new(SystemProxyEnv))
+        Self::start_with_ledger(policy, socket_path, Arc::new(SystemProxyEnv), ledger)
     }
 
     /// Bind loopback (and optionally a unix socket) with an injected
@@ -316,6 +357,25 @@ impl ProxyServer {
         policy: &NetworkPolicy,
         socket_path: Option<&Path>,
         env: Arc<dyn ProxyEnv>,
+    ) -> Result<Self, ProxyStartError> {
+        Self::start_with_ledger(policy, socket_path, env, None)
+    }
+
+    /// Bind loopback (and optionally a unix socket) with an injected
+    /// environment and the session grant ledger the proxy reads and writes.
+    ///
+    /// A proxy started without a ledger never remembers an `s` answer and never
+    /// allows a target by grant (spec 342 C3): that is the cron proxy, which
+    /// has no approval root, and the standalone proxy a test drives.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::start_with_socket`].
+    pub fn start_with_ledger(
+        policy: &NetworkPolicy,
+        socket_path: Option<&Path>,
+        env: Arc<dyn ProxyEnv>,
+        ledger: Option<NetworkGrantLedger>,
     ) -> Result<Self, ProxyStartError> {
         let matcher = ProxyMatcher::new(policy).map_err(|detail| ProxyStartError { detail })?;
         let listener =
@@ -337,7 +397,7 @@ impl ProxyServer {
         let shutdown = Arc::new(Notify::new());
         let listening = Arc::new(AtomicBool::new(true));
         let denials = Arc::new(Mutex::new(VecDeque::new()));
-        let gate = Arc::new(EgressGate::new(matcher, policy.on_denied, env));
+        let gate = Arc::new(EgressGate::new(matcher, policy.on_denied, env, ledger));
         let task = tokio::spawn(accept_loop(
             listener,
             Arc::clone(&gate),

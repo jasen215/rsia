@@ -423,6 +423,10 @@ impl Harness {
             host_probe: "unavailable: test".to_owned(),
             sandbox_proxy: Arc::new(rsia_daemon::sandbox_proxy::SandboxProxyRegistry::new(
                 Arc::new(rsia_core::sandbox::NoopAudit),
+                Arc::new(rsia_daemon::PermissionService::for_test(
+                    self.paths.root.join("permissions"),
+                    self.paths.root.join("workspaces"),
+                )),
             )),
             secrets: Arc::new(rsia_provider::secret::InMemorySecretStore::new()),
             oauth: Arc::new(rsia_provider::oauth::OAuthTokenManager::disabled()),

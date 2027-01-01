@@ -210,6 +210,10 @@ pub(crate) fn test_shared_with_hub(
         env: Arc::new(std::collections::BTreeMap::new()),
         writer: Arc::new(rsia_storage::paths::PlatformFs),
     }));
+    let registry_permissions = Arc::new(crate::permissions::PermissionService::for_test(
+        paths.root.join("permissions"),
+        paths.root.join("workspaces"),
+    ));
     DaemonShared {
         paths,
         started_at: Instant::now(),
@@ -226,9 +230,10 @@ pub(crate) fn test_shared_with_hub(
         estop,
         sandbox,
         host_probe: "unavailable: not probed".to_owned(),
-        sandbox_proxy: Arc::new(crate::sandbox_proxy::SandboxProxyRegistry::new(Arc::new(
-            rsia_core::sandbox::NoopAudit,
-        ))),
+        sandbox_proxy: Arc::new(crate::sandbox_proxy::SandboxProxyRegistry::new(
+            Arc::new(rsia_core::sandbox::NoopAudit),
+            registry_permissions,
+        )),
         secrets: Arc::new(rsia_provider::secret::InMemorySecretStore::new()),
         oauth: Arc::new(OAuthTokenManager::disabled()),
         connections: Arc::new(ConnectionSenders::new()),

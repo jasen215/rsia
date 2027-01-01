@@ -120,6 +120,10 @@ impl Env {
             host_probe: "test".into(),
             sandbox_proxy: Arc::new(rsia_daemon::sandbox_proxy::SandboxProxyRegistry::new(
                 Arc::new(rsia_core::sandbox::NoopAudit),
+                Arc::new(rsia_daemon::PermissionService::for_test(
+                    paths.root.join("permissions"),
+                    paths.root.join("workspaces"),
+                )),
             )),
             secrets: Arc::new(rsia_provider::secret::InMemorySecretStore::new()),
             oauth: Arc::new(rsia_provider::oauth::OAuthTokenManager::disabled()),

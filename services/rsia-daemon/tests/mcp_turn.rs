@@ -225,6 +225,7 @@ impl Harness {
             sandbox,
             sandbox_proxy: Arc::new(rsia_daemon::sandbox_proxy::SandboxProxyRegistry::new(
                 Arc::new(rsia_core::sandbox::NoopAudit),
+                Arc::clone(&permissions),
             )),
             approvals,
             approval_payloads,

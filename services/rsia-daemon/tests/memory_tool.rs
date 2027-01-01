@@ -203,6 +203,10 @@ impl Harness {
             DaemonLog::open(&fixture.temp.root().join("logs")).expect("the daemon log opens"),
         );
         let mcp = McpHost::inactive(Arc::clone(&log));
+        let registry_permissions = Arc::new(PermissionService::for_test(
+            fixture.temp.root().join("permissions"),
+            fixture.temp.root().join("workspaces"),
+        ));
 
         Self {
             fixture,
@@ -211,6 +215,7 @@ impl Harness {
             sandbox,
             sandbox_proxy: Arc::new(rsia_daemon::sandbox_proxy::SandboxProxyRegistry::new(
                 Arc::new(rsia_core::sandbox::NoopAudit),
+                registry_permissions,
             )),
             approvals,
             approval_payloads,

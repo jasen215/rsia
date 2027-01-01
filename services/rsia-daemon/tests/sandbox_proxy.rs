@@ -10,11 +10,13 @@ use rsia_core::sandbox::{
     BackendPreference, NetworkOnDenied, NetworkPolicy, NoopAudit, SandboxAuditEvent,
     SandboxAuditKind, SandboxAuditSink, SandboxBackend,
 };
+use rsia_daemon::PermissionService;
 use rsia_daemon::sandbox_proxy::{
-    NetworkApproval, NetworkApprover, ProxyEnv, ProxyServer, ProxyStartError, SandboxProxyRegistry,
+    NetworkApproval, NetworkApprover, NetworkGrantLedger, ProxyEnv, ProxyHandle, ProxyServer,
+    ProxyStartError, SandboxProxyRegistry,
 };
 use rsia_extension::SeamFuture;
-use rsia_protocol::{SessionId, Timestamp};
+use rsia_protocol::{CronJobId, SessionId, Timestamp};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn proxy_policy(allow: &[&str], deny: &[&str]) -> NetworkPolicy {
@@ -51,6 +53,58 @@ fn start_without_upstream_on_socket(
     socket: Option<&std::path::Path>,
 ) -> Result<ProxyServer, ProxyStartError> {
     ProxyServer::start_with_env(policy, socket, Arc::new(NoUpstream))
+}
+
+/// One network target of a session grant.
+fn target(host: &str, port: u16) -> NetworkTarget {
+    NetworkTarget {
+        host: host.to_owned(),
+        port,
+    }
+}
+
+/// A session grant ledger over a fresh service, with the approval root it
+/// belongs to (spec 342 C3).
+fn ledger_fixture() -> (tempfile::TempDir, Arc<PermissionService>, SessionId) {
+    let data = tempfile::tempdir().expect("a data root");
+    let service = Arc::new(PermissionService::for_test(
+        data.path().join("data"),
+        data.path().join("projects"),
+    ));
+    let root = SessionId::new();
+    (data, service, root)
+}
+
+/// A standalone proxy that reads and writes the session grant ledger.
+fn start_with_ledger(
+    policy: &NetworkPolicy,
+    ledger: NetworkGrantLedger,
+) -> Result<ProxyServer, ProxyStartError> {
+    ProxyServer::start_with_ledger(policy, None, Arc::new(NoUpstream), Some(ledger))
+}
+
+/// A permission service for a registry test that never reads or writes a
+/// network grant.
+fn no_grant_permissions() -> Arc<PermissionService> {
+    Arc::new(PermissionService::for_test(
+        std::env::temp_dir().join("rsia-test-permissions"),
+        std::env::temp_dir().join("rsia-test-projects"),
+    ))
+}
+
+/// Read the whole reply one proxy handle gives for `authority`.
+async fn connect_and_read_handle(handle: &ProxyHandle, authority: &str) -> String {
+    let mut client =
+        tokio::net::TcpStream::connect((handle.endpoint().host, handle.endpoint().port))
+            .await
+            .unwrap();
+    client
+        .write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut body = Vec::new();
+    client.read_to_end(&mut body).await.unwrap();
+    String::from_utf8_lossy(&body).into_owned()
 }
 
 #[derive(Default)]
@@ -320,13 +374,13 @@ async fn the_endpoint_binds_loopback_only() {
 #[tokio::test]
 async fn ensure_is_idempotent_and_stop_removes_the_session_proxy() {
     let audit = Arc::new(RecordingAudit::default());
-    let registry = SandboxProxyRegistry::new(audit.clone());
+    let registry = SandboxProxyRegistry::new(audit.clone(), no_grant_permissions());
     let session = SessionId::new();
     let first = registry
-        .ensure(session, &proxy_policy(&["github.com"], &[]))
+        .ensure(session, session, &proxy_policy(&["github.com"], &[]))
         .unwrap();
     let second = registry
-        .ensure(session, &proxy_policy(&["github.com"], &[]))
+        .ensure(session, session, &proxy_policy(&["github.com"], &[]))
         .unwrap();
     assert_eq!(first.endpoint(), second.endpoint());
     assert!(registry.any_listening());
@@ -341,12 +395,14 @@ async fn ensure_is_idempotent_and_stop_removes_the_session_proxy() {
 
 #[tokio::test]
 async fn two_sessions_get_different_ports() {
-    let registry = SandboxProxyRegistry::new(Arc::new(NoopAudit));
+    let registry = SandboxProxyRegistry::new(Arc::new(NoopAudit), no_grant_permissions());
+    let first_session = SessionId::new();
+    let second_session = SessionId::new();
     let a = registry
-        .ensure(SessionId::new(), &NetworkPolicy::default())
+        .ensure(first_session, first_session, &NetworkPolicy::default())
         .unwrap();
     let b = registry
-        .ensure(SessionId::new(), &NetworkPolicy::default())
+        .ensure(second_session, second_session, &NetworkPolicy::default())
         .unwrap();
     assert_ne!(a.endpoint().port, b.endpoint().port);
     assert_eq!(a.endpoint().host, "127.0.0.1".parse::<IpAddr>().unwrap());
@@ -355,11 +411,15 @@ async fn two_sessions_get_different_ports() {
 #[tokio::test]
 async fn stop_all_stops_every_session_once() {
     let audit = Arc::new(RecordingAudit::default());
-    let registry = SandboxProxyRegistry::new(audit.clone());
+    let registry = SandboxProxyRegistry::new(audit.clone(), no_grant_permissions());
     let first = SessionId::new();
     let second = SessionId::new();
-    registry.ensure(first, &NetworkPolicy::default()).unwrap();
-    registry.ensure(second, &NetworkPolicy::default()).unwrap();
+    registry
+        .ensure(first, first, &NetworkPolicy::default())
+        .unwrap();
+    registry
+        .ensure(second, second, &NetworkPolicy::default())
+        .unwrap();
     registry.stop(first);
     registry.stop_all();
     assert!(!registry.any_listening());
@@ -377,9 +437,11 @@ async fn stop_all_stops_every_session_once() {
 #[tokio::test]
 async fn the_lifecycle_audit_carries_the_session() {
     let audit = Arc::new(RecordingAudit::default());
-    let registry = SandboxProxyRegistry::new(audit.clone());
+    let registry = SandboxProxyRegistry::new(audit.clone(), no_grant_permissions());
     let session = SessionId::new();
-    registry.ensure(session, &NetworkPolicy::default()).unwrap();
+    registry
+        .ensure(session, session, &NetworkPolicy::default())
+        .unwrap();
     registry.stop(session);
     let events = audit.events.lock().unwrap();
     assert_eq!(events[0].session_id, Some(session));
@@ -552,7 +614,12 @@ async fn an_approved_connection_is_dialed_once_and_does_not_retry() {
 
 #[tokio::test]
 async fn a_session_grant_is_not_asked_twice() {
-    let proxy = start_without_upstream(&asking_policy(&[], &[])).unwrap();
+    let (_data, service, root) = ledger_fixture();
+    let proxy = start_with_ledger(
+        &asking_policy(&[], &[]),
+        NetworkGrantLedger::new(service, root),
+    )
+    .unwrap();
     let approver = Arc::new(FakeApprover::with([NetworkApproval::Session]));
     proxy.install_approver(approver.clone());
     let _first = write_connect(&proxy, "192.0.2.1:9").await;
@@ -563,18 +630,242 @@ async fn a_session_grant_is_not_asked_twice() {
 }
 
 #[tokio::test]
-async fn a_new_proxy_for_the_same_session_asks_again() {
-    let registry = SandboxProxyRegistry::new(Arc::new(NoopAudit));
+async fn a_session_grant_lands_in_the_ledger_and_clears_with_it() {
+    let (_data, service, root) = ledger_fixture();
+    let proxy = start_with_ledger(
+        &asking_policy(&[], &[]),
+        NetworkGrantLedger::new(Arc::clone(&service), root),
+    )
+    .unwrap();
+    let approver = Arc::new(FakeApprover::with([NetworkApproval::Session]));
+    proxy.install_approver(approver.clone());
+    let granted = target("192.0.2.1", 9);
+
+    let _first = write_connect(&proxy, "192.0.2.1:9").await;
+    wait_for_asks(&approver, 1).await;
+    assert!(
+        service.has_network_session_grant(root, &granted),
+        "the s answer lands in the ledger (spec 342 AC-4)"
+    );
+
+    let _second = write_connect(&proxy, "192.0.2.1:9").await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        approver.ask_count(),
+        1,
+        "the ledger entry serves the next connection"
+    );
+
+    service.clear_session_grants(Some(root));
+    assert!(!service.has_network_session_grant(root, &granted));
+    let _third = write_connect(&proxy, "192.0.2.1:9").await;
+    wait_for_asks(&approver, 2).await;
+}
+
+#[tokio::test]
+async fn clearing_one_root_keeps_another_roots_network_grant() {
+    let (_data, service, root) = ledger_fixture();
+    let peer_root = SessionId::new();
+    let granted = target("192.0.2.12", 9);
+    service.add_network_session_grant(peer_root, &granted);
+    let proxy = start_with_ledger(
+        &asking_policy(&[], &[]),
+        NetworkGrantLedger::new(Arc::clone(&service), root),
+    )
+    .unwrap();
+    let approver = Arc::new(FakeApprover::with([NetworkApproval::Session]));
+    proxy.install_approver(approver.clone());
+    let _first = write_connect(&proxy, "192.0.2.12:9").await;
+    wait_for_asks(&approver, 1).await;
+
+    service.clear_session_grants(Some(root));
+    assert!(
+        service.has_network_session_grant(peer_root, &granted),
+        "another root keeps its network grant (spec 342 AC-4)"
+    );
+    let _second = write_connect(&proxy, "192.0.2.12:9").await;
+    wait_for_asks(&approver, 2).await;
+
+    let peer = start_with_ledger(
+        &asking_policy(&[], &[]),
+        NetworkGrantLedger::new(Arc::clone(&service), peer_root),
+    )
+    .unwrap();
+    let peer_approver = Arc::new(FakeApprover::default());
+    peer.install_approver(peer_approver.clone());
+    let _peer = write_connect(&peer, "192.0.2.12:9").await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        peer_approver.ask_count(),
+        0,
+        "the peer root's grant still serves"
+    );
+}
+
+#[tokio::test]
+async fn clearing_every_grant_revokes_a_network_grant() {
+    let (_data, service, root) = ledger_fixture();
+    let other_root = SessionId::new();
+    let granted = target("192.0.2.13", 9);
+    let proxy = start_with_ledger(
+        &asking_policy(&[], &[]),
+        NetworkGrantLedger::new(Arc::clone(&service), root),
+    )
+    .unwrap();
+    let approver = Arc::new(FakeApprover::with([NetworkApproval::Session]));
+    proxy.install_approver(approver.clone());
+    let _first = write_connect(&proxy, "192.0.2.13:9").await;
+    wait_for_asks(&approver, 1).await;
+    service.add_network_session_grant(other_root, &granted);
+
+    service.clear_session_grants(None);
+    assert!(!service.has_network_session_grant(root, &granted));
+    assert!(!service.has_network_session_grant(other_root, &granted));
+    let _second = write_connect(&proxy, "192.0.2.13:9").await;
+    wait_for_asks(&approver, 2).await;
+}
+
+#[tokio::test]
+async fn a_denied_target_stays_denied_after_the_ledger_is_cleared() {
+    let (_data, service, root) = ledger_fixture();
+    let proxy = start_with_ledger(
+        &asking_policy(&[], &[]),
+        NetworkGrantLedger::new(Arc::clone(&service), root),
+    )
+    .unwrap();
+    let approver = Arc::new(FakeApprover::with([NetworkApproval::Denied]));
+    proxy.install_approver(approver.clone());
+    let first = connect_and_read(&proxy, "192.0.2.7:22").await;
+    assert!(first.contains("blocked-by-allowlist"), "{first}");
+    assert_eq!(approver.ask_count(), 1);
+
+    service.clear_session_grants(Some(root));
+    let second = connect_and_read(&proxy, "192.0.2.7:22").await;
+    assert!(
+        second.contains("blocked-by-allowlist"),
+        "the denial memory is not in the ledger (spec 342 AC-5): {second}"
+    );
+    assert_eq!(
+        approver.ask_count(),
+        1,
+        "clearing the ledger does not ask again"
+    );
+}
+
+#[tokio::test]
+async fn the_denial_memory_wins_over_a_ledger_entry() {
+    let (_data, service, root) = ledger_fixture();
+    let proxy = start_with_ledger(
+        &asking_policy(&[], &[]),
+        NetworkGrantLedger::new(Arc::clone(&service), root),
+    )
+    .unwrap();
+    let approver = Arc::new(FakeApprover::with([NetworkApproval::Denied]));
+    proxy.install_approver(approver.clone());
+    let first = connect_and_read(&proxy, "192.0.2.7:22").await;
+    assert!(first.contains("blocked-by-allowlist"), "{first}");
+
+    let denied = target("192.0.2.7", 22);
+    service.add_network_session_grant(root, &denied);
+    assert!(service.has_network_session_grant(root, &denied));
+    let second = connect_and_read(&proxy, "192.0.2.7:22").await;
+    assert!(
+        second.contains("blocked-by-allowlist"),
+        "the denial memory is checked before the ledger (spec 342 AC-5): {second}"
+    );
+    assert_eq!(approver.ask_count(), 1);
+}
+
+#[tokio::test]
+async fn a_ledger_entry_does_not_skip_a_static_deny_or_a_private_target() {
+    let (_data, service, root) = ledger_fixture();
+    let proxy = start_with_ledger(
+        &asking_policy(&[], &["denied.example.com"]),
+        NetworkGrantLedger::new(Arc::clone(&service), root),
+    )
+    .unwrap();
+    let approver = Arc::new(FakeApprover::default());
+    proxy.install_approver(approver.clone());
+    service.add_network_session_grant(root, &target("denied.example.com", 443));
+    service.add_network_session_grant(root, &target("169.254.169.254", 80));
+
+    let denied = connect_and_read(&proxy, "denied.example.com:443").await;
+    assert!(denied.contains("blocked-by-denylist"), "{denied}");
+    let metadata = connect_and_read(&proxy, "169.254.169.254:80").await;
+    assert!(metadata.contains("blocked-by-private-target"), "{metadata}");
+    assert_eq!(
+        approver.ask_count(),
+        0,
+        "a ledger hit skips no decision (spec 342 AC-5)"
+    );
+}
+
+#[tokio::test]
+async fn a_ledger_entry_survives_a_missing_approver() {
+    let (_data, service, root) = ledger_fixture();
+    let proxy = start_with_ledger(
+        &asking_policy(&[], &[]),
+        NetworkGrantLedger::new(Arc::clone(&service), root),
+    )
+    .unwrap();
+    let fake = Arc::new(FakeApprover::with([NetworkApproval::Session]));
+    let approver: Arc<dyn NetworkApprover> = fake.clone();
+    proxy.install_approver(Arc::clone(&approver));
+    let first = connect_and_read(&proxy, "localhost:9").await;
+    assert!(!first.contains("403"), "{first}");
+    assert_eq!(fake.asked(), ["localhost:9"]);
+
+    // The turn is over, or it was a `Never` turn: no approver is installed and
+    // the handle lives on with the proxy (spec 342 AC-6).
+    proxy.clear_approver(&approver);
+    assert!(!proxy.has_approver());
+    let second = connect_and_read(&proxy, "localhost:9").await;
+    assert!(
+        !second.contains("403"),
+        "the ledger entry outlives the turn's approver: {second}"
+    );
+}
+
+#[tokio::test]
+async fn a_proxy_without_a_ledger_never_hits_a_grant() {
+    let proxy = start_without_upstream(&asking_policy(&[], &[])).unwrap();
+    let approver = Arc::new(FakeApprover::with([
+        NetworkApproval::Session,
+        NetworkApproval::Once,
+    ]));
+    proxy.install_approver(approver.clone());
+    let _first = write_connect(&proxy, "192.0.2.9:9").await;
+    wait_for_asks(&approver, 1).await;
+    let _second = write_connect(&proxy, "192.0.2.9:9").await;
+    wait_for_asks(&approver, 2).await;
+    assert_eq!(
+        approver.asked(),
+        ["192.0.2.9:9", "192.0.2.9:9"],
+        "a handle-less proxy remembers nothing (spec 342 C3)"
+    );
+}
+
+#[tokio::test]
+async fn a_new_proxy_for_the_same_session_reuses_the_session_grant() {
+    let (_data, service, root) = ledger_fixture();
+    let registry = SandboxProxyRegistry::new(Arc::new(NoopAudit), Arc::clone(&service));
     let session = SessionId::new();
-    let first = registry.ensure(session, &asking_policy(&[], &[])).unwrap();
+    let first = registry
+        .ensure(session, root, &asking_policy(&[], &[]))
+        .unwrap();
     let grant = Arc::new(FakeApprover::with([NetworkApproval::Session]));
     let _first_guard = first.install_approver(grant.clone());
     let _client =
         write_connect_to(first.endpoint().host, first.endpoint().port, "192.0.2.6:9").await;
     wait_for_asks(&grant, 1).await;
+    assert!(service.has_network_session_grant(root, &target("192.0.2.6", 9)));
 
+    // The grant lives in the session grant ledger, not in the proxy: a new
+    // proxy for the same approval root still finds it (spec 342 §4 item 3).
     registry.stop(session);
-    let second = registry.ensure(session, &asking_policy(&[], &[])).unwrap();
+    let second = registry
+        .ensure(session, root, &asking_policy(&[], &[]))
+        .unwrap();
     let fresh = Arc::new(FakeApprover::default());
     let _second_guard = second.install_approver(fresh.clone());
     let _client = write_connect_to(
@@ -583,7 +874,128 @@ async fn a_new_proxy_for_the_same_session_asks_again() {
         "192.0.2.6:9",
     )
     .await;
-    wait_for_asks(&fresh, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        fresh.ask_count(),
+        0,
+        "a restarted proxy reads the session grant from the ledger"
+    );
+}
+
+#[tokio::test]
+async fn a_session_grant_from_one_session_serves_its_root_peer() {
+    let (_data, service, root) = ledger_fixture();
+    let registry = SandboxProxyRegistry::new(Arc::new(NoopAudit), Arc::clone(&service));
+    let first_session = SessionId::new();
+    let peer_session = SessionId::new();
+    let first = registry
+        .ensure(first_session, root, &asking_policy(&[], &[]))
+        .unwrap();
+    let peer = registry
+        .ensure(peer_session, root, &asking_policy(&[], &[]))
+        .unwrap();
+    let grant = Arc::new(FakeApprover::with([NetworkApproval::Session]));
+    let _grant_guard = first.install_approver(grant.clone());
+    let _client =
+        write_connect_to(first.endpoint().host, first.endpoint().port, "192.0.2.30:9").await;
+    wait_for_asks(&grant, 1).await;
+
+    let peer_approver = Arc::new(FakeApprover::default());
+    let _peer_guard = peer.install_approver(peer_approver.clone());
+    let _peer_client =
+        write_connect_to(peer.endpoint().host, peer.endpoint().port, "192.0.2.30:9").await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        peer_approver.ask_count(),
+        0,
+        "the approval root shares its network grant (spec 342 AC-7, D7)"
+    );
+}
+
+#[tokio::test]
+async fn a_session_grant_does_not_cross_roots() {
+    let (_data, service, root) = ledger_fixture();
+    let other_root = SessionId::new();
+    let registry = SandboxProxyRegistry::new(Arc::new(NoopAudit), Arc::clone(&service));
+    let first = registry
+        .ensure(SessionId::new(), root, &asking_policy(&[], &[]))
+        .unwrap();
+    let other = registry
+        .ensure(SessionId::new(), other_root, &asking_policy(&[], &[]))
+        .unwrap();
+    let grant = Arc::new(FakeApprover::with([NetworkApproval::Session]));
+    let _grant_guard = first.install_approver(grant.clone());
+    let _client =
+        write_connect_to(first.endpoint().host, first.endpoint().port, "192.0.2.31:9").await;
+    wait_for_asks(&grant, 1).await;
+    assert!(service.has_network_session_grant(root, &target("192.0.2.31", 9)));
+
+    let other_approver = Arc::new(FakeApprover::default());
+    let _other_guard = other.install_approver(other_approver.clone());
+    let _other_client =
+        write_connect_to(other.endpoint().host, other.endpoint().port, "192.0.2.31:9").await;
+    wait_for_asks(&other_approver, 1).await;
+    assert_eq!(other_approver.asked(), ["192.0.2.31:9"]);
+}
+
+#[tokio::test]
+async fn another_sessions_denial_does_not_stop_the_grant() {
+    let (_data, service, root) = ledger_fixture();
+    let registry = SandboxProxyRegistry::new(Arc::new(NoopAudit), Arc::clone(&service));
+    let first = registry
+        .ensure(SessionId::new(), root, &asking_policy(&[], &[]))
+        .unwrap();
+    let peer = registry
+        .ensure(SessionId::new(), root, &asking_policy(&[], &[]))
+        .unwrap();
+    let denial = Arc::new(FakeApprover::with([NetworkApproval::Denied]));
+    let _denial_guard = first.install_approver(denial.clone());
+    let refused = connect_and_read_handle(&first, "192.0.2.32:9").await;
+    assert!(refused.contains("blocked-by-allowlist"), "{refused}");
+    assert_eq!(denial.ask_count(), 1);
+
+    let grant = Arc::new(FakeApprover::with([NetworkApproval::Session]));
+    let _grant_guard = peer.install_approver(grant.clone());
+    let _client =
+        write_connect_to(peer.endpoint().host, peer.endpoint().port, "192.0.2.32:9").await;
+    wait_for_asks(&grant, 1).await;
+    assert!(
+        service.has_network_session_grant(root, &target("192.0.2.32", 9)),
+        "one proxy's denial does not block another session's s (spec 342 AC-7)"
+    );
+
+    let still_refused = connect_and_read_handle(&first, "192.0.2.32:9").await;
+    assert!(
+        still_refused.contains("blocked-by-allowlist"),
+        "{still_refused}"
+    );
+    assert_eq!(
+        denial.ask_count(),
+        1,
+        "the denial memory is per proxy and wins over the ledger"
+    );
+}
+
+#[tokio::test]
+async fn the_cron_proxy_never_hits_a_network_grant() {
+    let (_data, service, root) = ledger_fixture();
+    let registry = SandboxProxyRegistry::new(Arc::new(NoopAudit), Arc::clone(&service));
+    service.add_network_session_grant(root, &target("192.0.2.33", 9));
+    let cron = registry
+        .ensure_cron(CronJobId::new(), &asking_policy(&[], &[]))
+        .unwrap();
+    let approver = Arc::new(FakeApprover::default());
+    let _guard = cron.install_approver(approver.clone());
+    let body = connect_and_read_handle(&cron, "192.0.2.33:9").await;
+    assert!(
+        body.contains("403"),
+        "a cron proxy carries no ledger handle (spec 342 AC-6): {body}"
+    );
+    assert_eq!(
+        approver.ask_count(),
+        1,
+        "the cron proxy still asks its own question"
+    );
 }
 
 #[tokio::test]
@@ -671,7 +1083,12 @@ async fn the_ninth_pending_target_is_refused_by_host_and_port() {
 
 #[tokio::test]
 async fn a_session_grant_covers_only_its_own_port() {
-    let proxy = start_without_upstream(&asking_policy(&[], &[])).unwrap();
+    let (_data, service, root) = ledger_fixture();
+    let proxy = start_with_ledger(
+        &asking_policy(&[], &[]),
+        NetworkGrantLedger::new(service, root),
+    )
+    .unwrap();
     let approver = Arc::new(FakeApprover::with([
         NetworkApproval::Session,
         NetworkApproval::Once,
@@ -717,9 +1134,11 @@ async fn a_denied_target_is_remembered_by_host_and_port() {
 
 #[tokio::test]
 async fn an_approver_guard_clears_only_its_own_approver() {
-    let registry = SandboxProxyRegistry::new(Arc::new(RecordingAudit::default()));
+    let registry =
+        SandboxProxyRegistry::new(Arc::new(RecordingAudit::default()), no_grant_permissions());
+    let session = SessionId::new();
     let handle = registry
-        .ensure(SessionId::new(), &NetworkPolicy::default())
+        .ensure(session, session, &NetworkPolicy::default())
         .unwrap();
     assert!(!handle.has_approver());
     let guard = handle.install_approver(Arc::new(FakeApprover::default()));
@@ -730,10 +1149,12 @@ async fn an_approver_guard_clears_only_its_own_approver() {
 
 #[tokio::test]
 async fn stopping_a_session_proxy_drops_its_approver() {
-    let registry = SandboxProxyRegistry::new(Arc::new(RecordingAudit::default()));
+    let registry =
+        SandboxProxyRegistry::new(Arc::new(RecordingAudit::default()), no_grant_permissions());
     let session = SessionId::new();
     let first = registry
         .ensure(
+            session,
             session,
             &NetworkPolicy {
                 on_denied: NetworkOnDenied::Ask,
@@ -745,6 +1166,7 @@ async fn stopping_a_session_proxy_drops_its_approver() {
     registry.stop(session);
     let second = registry
         .ensure(
+            session,
             session,
             &NetworkPolicy {
                 on_denied: NetworkOnDenied::Ask,
@@ -802,9 +1224,11 @@ async fn the_registry_exposes_the_session_socket() {
         .tempdir_in("/tmp")
         .unwrap();
     let session = SessionId::new();
-    let registry =
-        SandboxProxyRegistry::new(Arc::new(NoopAudit)).with_socket_root(dir.path().join("proxy"));
-    let handle = registry.ensure(session, &proxy_policy(&[], &[])).unwrap();
+    let registry = SandboxProxyRegistry::new(Arc::new(NoopAudit), no_grant_permissions())
+        .with_socket_root(dir.path().join("proxy"));
+    let handle = registry
+        .ensure(session, session, &proxy_policy(&[], &[]))
+        .unwrap();
     let socket = handle.bridge_socket().expect("the session socket is bound");
     assert!(socket.exists());
     registry.stop(session);
@@ -878,7 +1302,12 @@ async fn an_approved_rfc1918_literal_is_released_to_dial() {
 
 #[tokio::test]
 async fn localhost_is_asked_once_and_dialed_after_a_session_grant() {
-    let proxy = start_without_upstream(&asking_policy(&[], &[])).unwrap();
+    let (_data, service, root) = ledger_fixture();
+    let proxy = start_with_ledger(
+        &asking_policy(&[], &[]),
+        NetworkGrantLedger::new(service, root),
+    )
+    .unwrap();
     let approver = Arc::new(FakeApprover::with([NetworkApproval::Session]));
     proxy.install_approver(approver.clone());
     let first = connect_and_read(&proxy, "localhost:9").await;
@@ -916,18 +1345,26 @@ async fn a_once_private_grant_is_not_remembered() {
 }
 
 #[tokio::test]
-async fn a_restarted_proxy_forgets_a_private_session_grant() {
-    let registry = SandboxProxyRegistry::new(Arc::new(NoopAudit));
+async fn a_restarted_proxy_keeps_a_private_session_grant() {
+    let (_data, service, root) = ledger_fixture();
+    let registry = SandboxProxyRegistry::new(Arc::new(NoopAudit), Arc::clone(&service));
     let session = SessionId::new();
-    let first = registry.ensure(session, &asking_policy(&[], &[])).unwrap();
+    let first = registry
+        .ensure(session, root, &asking_policy(&[], &[]))
+        .unwrap();
     let grant = Arc::new(FakeApprover::with([NetworkApproval::Session]));
     let _first_guard = first.install_approver(grant.clone());
     let _client =
         write_connect_to(first.endpoint().host, first.endpoint().port, "127.0.0.1:9").await;
     wait_for_asks(&grant, 1).await;
+    assert!(service.has_network_session_grant(root, &target("127.0.0.1", 9)));
 
+    // A private target is released by the grant alone, so the restarted proxy
+    // must find the ledger entry (spec 342 AC-6).
     registry.stop(session);
-    let second = registry.ensure(session, &asking_policy(&[], &[])).unwrap();
+    let second = registry
+        .ensure(session, root, &asking_policy(&[], &[]))
+        .unwrap();
     let fresh = Arc::new(FakeApprover::default());
     let _second_guard = second.install_approver(fresh.clone());
     let _client = write_connect_to(
@@ -936,5 +1373,10 @@ async fn a_restarted_proxy_forgets_a_private_session_grant() {
         "127.0.0.1:9",
     )
     .await;
-    wait_for_asks(&fresh, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        fresh.ask_count(),
+        0,
+        "the ledger entry survives a proxy restart"
+    );
 }

@@ -10,6 +10,7 @@ use rsia_core::sandbox::proxy::SessionProxy;
 use rsia_core::sandbox::{
     NetworkOnDenied, NetworkPolicy, SandboxAuditEvent, SandboxAuditKind, SandboxAuditSink,
 };
+use rsia_daemon::PermissionService;
 use rsia_daemon::sandbox_proxy::SandboxProxyRegistry;
 use rsia_protocol::{SessionId, Timestamp};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -81,7 +82,13 @@ async fn two_sessions_keep_their_own_proxy_policy() {
 
     let sink = Recording::default();
     let events = Arc::clone(&sink.0);
-    let registry = SandboxProxyRegistry::new(Arc::new(sink));
+    let registry = SandboxProxyRegistry::new(
+        Arc::new(sink),
+        Arc::new(PermissionService::for_test(
+            std::env::temp_dir().join("rsia-test-permissions"),
+            std::env::temp_dir().join("rsia-test-projects"),
+        )),
+    );
 
     let session_a = SessionId::new();
     let session_b = SessionId::new();
@@ -92,8 +99,8 @@ async fn two_sessions_keep_their_own_proxy_policy() {
     };
     let policy_b = NetworkPolicy::default();
 
-    let a = registry.ensure(session_a, &policy_a).unwrap();
-    let b = registry.ensure(session_b, &policy_b).unwrap();
+    let a = registry.ensure(session_a, session_a, &policy_a).unwrap();
+    let b = registry.ensure(session_b, session_b, &policy_b).unwrap();
 
     let authority = format!("127.0.0.1:{echo_port}");
     let allowed = tunnel_through(&a, &authority).await;

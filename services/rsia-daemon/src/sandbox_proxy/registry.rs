@@ -15,7 +15,10 @@ use rsia_extension::ProxyEndpoint;
 use rsia_protocol::{CronJobId, SessionId, Timestamp};
 
 use super::approval::NetworkApprover;
-use super::engine::{ProxyServer, ProxyStartError, cron_socket_path, session_socket_path};
+use super::engine::{
+    NetworkGrantLedger, ProxyServer, ProxyStartError, cron_socket_path, session_socket_path,
+};
+use crate::permissions::PermissionService;
 use crate::sync::lock;
 
 /// Every proxy, keyed by the principal that owns it.
@@ -41,16 +44,21 @@ impl ProxyOwner {
 
 pub struct SandboxProxyRegistry {
     audit: Arc<dyn SandboxAuditSink>,
+    /// The session grant ledger every session proxy reads and writes
+    /// (spec 342 C3).
+    permissions: Arc<PermissionService>,
     servers: Mutex<HashMap<ProxyOwner, Arc<ProxyHandle>>>,
     socket_root: Option<PathBuf>,
 }
 
 impl SandboxProxyRegistry {
-    /// An empty registry that writes lifecycle events to `audit`.
+    /// An empty registry that writes lifecycle events to `audit` and hands
+    /// each session proxy a handle on `permissions`.
     #[must_use]
-    pub fn new(audit: Arc<dyn SandboxAuditSink>) -> Self {
+    pub fn new(audit: Arc<dyn SandboxAuditSink>, permissions: Arc<PermissionService>) -> Self {
         Self {
             audit,
+            permissions,
             servers: Mutex::new(HashMap::new()),
             socket_root: None,
         }
@@ -68,6 +76,10 @@ impl SandboxProxyRegistry {
 
     /// Return the session's proxy, starting it the first time.
     ///
+    /// The proxy reads and writes the network session grants of
+    /// `approval_root`, which is the session itself on a root turn and the
+    /// delegation root on a subagent job (spec 342 C3, D7).
+    ///
     /// The policy snapshot is the one the proxy started with; a later call
     /// does not replace it. That is deliberate: a policy change is a cold
     /// path, so the daemon restarts and rebuilds the registry rather than
@@ -81,17 +93,21 @@ impl SandboxProxyRegistry {
     pub fn ensure(
         &self,
         session: SessionId,
+        approval_root: SessionId,
         policy: &NetworkPolicy,
     ) -> Result<Arc<ProxyHandle>, ProxyStartError> {
-        self.ensure_owner(ProxyOwner::Session(session), policy)
+        let ledger = NetworkGrantLedger::new(Arc::clone(&self.permissions), approval_root);
+        self.ensure_owner(ProxyOwner::Session(session), Some(ledger), policy)
     }
 
     /// Return the cron proxy, starting it the first time.
     ///
     /// A cron proxy has no approver: an unattended tick cannot answer a
     /// prompt, so an `ask` policy has to be pre-authorised in the global
-    /// table. Its lifecycle is shared by every shell run, because the policy
-    /// itself is a cold path.
+    /// table. It also carries no grant ledger handle, because a cron job has
+    /// no session and no approval root, so a network grant never releases a
+    /// cron connection (spec 342 C3). Its lifecycle is shared by every shell
+    /// run, because the policy itself is a cold path.
     ///
     /// # Errors
     ///
@@ -101,12 +117,13 @@ impl SandboxProxyRegistry {
         job: CronJobId,
         policy: &NetworkPolicy,
     ) -> Result<Arc<ProxyHandle>, ProxyStartError> {
-        self.ensure_owner(ProxyOwner::Cron(job), policy)
+        self.ensure_owner(ProxyOwner::Cron(job), None, policy)
     }
 
     fn ensure_owner(
         &self,
         owner: ProxyOwner,
+        ledger: Option<NetworkGrantLedger>,
         policy: &NetworkPolicy,
     ) -> Result<Arc<ProxyHandle>, ProxyStartError> {
         let mut servers = lock(&self.servers);
@@ -114,11 +131,12 @@ impl SandboxProxyRegistry {
             return Ok(Arc::clone(handle));
         }
         let socket = self.owner_socket(owner);
-        let server = ProxyServer::start_with_socket(policy, socket.as_deref()).map_err(|_| {
-            ProxyStartError {
-                detail: "proxy_unavailable".to_owned(),
-            }
-        })?;
+        let server =
+            ProxyServer::start_with_socket(policy, socket.as_deref(), ledger).map_err(|_| {
+                ProxyStartError {
+                    detail: "proxy_unavailable".to_owned(),
+                }
+            })?;
         let handle = Arc::new(ProxyHandle {
             owner,
             server,
@@ -303,13 +321,21 @@ mod tests {
     use rsia_protocol::SessionId;
 
     use super::SandboxProxyRegistry;
+    use crate::permissions::PermissionService;
 
     #[tokio::test]
     async fn a_second_ensure_returns_the_running_proxy() {
-        let registry = SandboxProxyRegistry::new(Arc::new(NoopAudit));
+        let registry = SandboxProxyRegistry::new(
+            Arc::new(NoopAudit),
+            Arc::new(PermissionService::for_test(
+                std::env::temp_dir().join("rsia-test-permissions"),
+                std::env::temp_dir().join("rsia-test-projects"),
+            )),
+        );
         let session = SessionId::new();
         let first = registry
             .ensure(
+                session,
                 session,
                 &NetworkPolicy {
                     allow: vec!["first.example.com".to_owned()],
@@ -319,6 +345,7 @@ mod tests {
             .unwrap();
         let second = registry
             .ensure(
+                session,
                 session,
                 &NetworkPolicy {
                     allow: vec!["second.example.com".to_owned()],

@@ -248,11 +248,14 @@ impl SocketIdentity {
 fn proxy_registry(
     log: &Arc<DaemonLog>,
     socket_root: Option<PathBuf>,
+    permissions: Arc<crate::permissions::PermissionService>,
 ) -> crate::sandbox_proxy::SandboxProxyRegistry {
-    let registry =
-        crate::sandbox_proxy::SandboxProxyRegistry::new(Arc::new(crate::turn::ProxyAuditLog {
+    let registry = crate::sandbox_proxy::SandboxProxyRegistry::new(
+        Arc::new(crate::turn::ProxyAuditLog {
             log: Arc::clone(log),
-        }));
+        }),
+        permissions,
+    );
     match socket_root {
         Some(root) => registry.with_socket_root(root),
         None => registry,
@@ -568,7 +571,11 @@ pub async fn prepare_with_secrets(
     // Only the Linux bridge needs a unix socket, and only it pays for one: a
     // Seatbelt sandbox reaches the proxy over loopback, so macOS binds nothing
     // under the data root and reports no socket.
-    let sandbox_proxy = Arc::new(proxy_registry(&log, bridge_socket_root(&config.paths.root)));
+    let sandbox_proxy = Arc::new(proxy_registry(
+        &log,
+        bridge_socket_root(&config.paths.root),
+        Arc::clone(&permissions),
+    ));
     log.line(&format!(
         "sandbox startup probe selected={} enforcement={} (full probe on the first sandboxed turn)",
         sandbox.selected_str(),

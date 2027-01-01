@@ -916,6 +916,7 @@ impl Fixture {
         };
         let sandbox_proxy = Arc::new(rsia_daemon::sandbox_proxy::SandboxProxyRegistry::new(
             Arc::new(rsia_core::sandbox::NoopAudit),
+            Arc::clone(&permissions),
         ));
         let session_models = Arc::new(rsia_daemon::session_model::SessionModelOverrides::new(
             Arc::clone(&events),

@@ -30,6 +30,10 @@ pub(super) struct SandboxPrep<'a> {
     pub(super) log: Arc<DaemonLog>,
     pub(super) context: ExecutorAudit,
     pub(super) registry: &'a SandboxProxyRegistry,
+    /// The approval root whose network session grants the proxy reads and
+    /// writes (spec 342 C3): the session itself on a root turn, the delegation
+    /// root on a subagent job.
+    pub(super) approval_root: SessionId,
     /// The deployment whose provider, MCP, and channel URLs feed the derived
     /// allowlist.
     pub(super) deployment: &'a DeploymentConfig,
@@ -81,7 +85,10 @@ pub(super) async fn prepare_sandbox(
             );
         };
         let effective = effective_policy(policy, prep.deployment);
-        match prep.registry.ensure(prep.context.session_id, &effective) {
+        match prep
+            .registry
+            .ensure(prep.context.session_id, prep.approval_root, &effective)
+        {
             Ok(handle) => Some(handle),
             Err(error) => {
                 sandbox_unavailable(

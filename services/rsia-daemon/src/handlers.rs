@@ -677,7 +677,7 @@ mod tests {
         let other = rsia_protocol::SessionId::new();
         shared
             .sandbox_proxy
-            .ensure(other, &rsia_core::sandbox::NetworkPolicy::default())
+            .ensure(other, other, &rsia_core::sandbox::NetworkPolicy::default())
             .expect("the other session's proxy starts");
         let conn = context();
         conn.attach_session(session).expect("attach");

@@ -846,7 +846,7 @@ async fn delete_stops_the_sessions_proxy() {
     let shared = fixture.shared(true);
     let proxy = Arc::clone(&shared.sandbox_proxy);
     proxy
-        .ensure(fixture.session, &NetworkPolicy::default())
+        .ensure(fixture.session, fixture.session, &NetworkPolicy::default())
         .expect("the session proxy starts");
     assert!(proxy.any_listening());
 
