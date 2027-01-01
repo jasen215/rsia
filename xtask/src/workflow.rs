@@ -13,12 +13,10 @@ const USAGE: &str = "usage: cargo xtask check-workflow [--workflow <path>]";
 
 /// Cache inputs the workflow must not pass: the default `target/` path of the
 /// build is what `rust-cache` caches, and a directory input would bring back
-/// the mismatch between the cached and the built directory.
-const FORBIDDEN_CACHE_INPUTS: &[&str] = &[
-    "cache-directories",
-    "cache-all-crates",
-    "cache-workspace-crates",
-];
+/// the mismatch between the cached and the built directory. `cache-all-crates`
+/// is allowed: it keeps `~/.cargo/registry/src` intact so restored target
+/// artifacts stay valid (spec 334 §3.1.4).
+const FORBIDDEN_CACHE_INPUTS: &[&str] = &["cache-directories", "cache-workspace-crates"];
 
 /// One top-level job, its body and the steps inside it.
 struct Job {
