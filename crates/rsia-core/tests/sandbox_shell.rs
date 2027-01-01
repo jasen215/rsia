@@ -601,7 +601,7 @@ impl FakeProxy {
         }
     }
 
-    fn deny(&self, hosts: &[&str]) {
+    fn deny(&self, targets: &[(&str, u16)]) {
         // The executor asks for denials recorded since the run started, so the
         // pre-seeded fake denial must land after that window opens.
         let at = std::time::SystemTime::now()
@@ -614,10 +614,11 @@ impl FakeProxy {
                 )
             });
         let mut denials = self.denials.lock().unwrap();
-        for host in hosts {
+        for (host, port) in targets {
             denials.push(rsia_core::sandbox::proxy::ProxyDenial {
                 at,
                 host: (*host).to_owned(),
+                port: *port,
                 reason: "blocked-by-allowlist",
             });
         }
@@ -757,16 +758,16 @@ async fn a_seatbelt_proxy_execution_never_carries_the_bridge_socket() {
 async fn proxy_denials_mark_the_capture_with_at_most_eight_deduped_hosts() {
     let proxy = Arc::new(FakeProxy::new(41000));
     proxy.deny(&[
-        "a.example",
-        "b.example",
-        "a.example",
-        "c.example",
-        "d.example",
-        "e.example",
-        "f.example",
-        "g.example",
-        "h.example",
-        "i.example",
+        ("a.example", 443),
+        ("b.example", 443),
+        ("a.example", 443),
+        ("c.example", 443),
+        ("d.example", 443),
+        ("e.example", 443),
+        ("f.example", 443),
+        ("g.example", 443),
+        ("h.example", 443),
+        ("i.example", 443),
     ]);
     let executor = executor_with(
         Arc::new(RecordingSandbox::default()),
@@ -780,8 +781,61 @@ async fn proxy_denials_mark_the_capture_with_at_most_eight_deduped_hosts() {
         Some(rsia_core::tools::shell::DenialReason::ProxyDenied)
     );
     assert_eq!(capture.denied_hosts.len(), 8);
-    assert_eq!(capture.denied_hosts[0], "a.example");
-    assert_eq!(capture.denied_hosts[1], "b.example");
+    assert_eq!(capture.denied_hosts[0], "a.example:443");
+    assert_eq!(capture.denied_hosts[1], "b.example:443");
+}
+
+#[tokio::test]
+async fn proxy_denials_dedupe_and_render_by_host_and_port() {
+    let proxy = Arc::new(FakeProxy::new(41000));
+    proxy.deny(&[
+        ("a.example", 443),
+        ("a.example", 22),
+        ("a.example", 443),
+        ("b.example", 443),
+        ("::1", 443),
+    ]);
+    let executor = executor_with(
+        Arc::new(RecordingSandbox::default()),
+        proxy.clone(),
+        executor_audit(),
+    );
+    let capture = run(&executor).await.unwrap();
+    assert!(capture.denied);
+    assert_eq!(
+        capture.denied_hosts,
+        vec![
+            "a.example:443".to_owned(),
+            "a.example:22".to_owned(),
+            "b.example:443".to_owned(),
+            "[::1]:443".to_owned(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn proxy_denials_limit_counts_distinct_host_port_pairs() {
+    let proxy = Arc::new(FakeProxy::new(41000));
+    proxy.deny(&[
+        ("a.example", 80),
+        ("a.example", 443),
+        ("a.example", 8080),
+        ("a.example", 22),
+        ("a.example", 21),
+        ("a.example", 25),
+        ("a.example", 53),
+        ("a.example", 110),
+        ("a.example", 143),
+    ]);
+    let executor = executor_with(
+        Arc::new(RecordingSandbox::default()),
+        proxy.clone(),
+        executor_audit(),
+    );
+    let capture = run(&executor).await.unwrap();
+    assert_eq!(capture.denied_hosts.len(), 8);
+    assert_eq!(capture.denied_hosts[0], "a.example:80");
+    assert_eq!(capture.denied_hosts[7], "a.example:110");
 }
 
 #[tokio::test]
@@ -813,7 +867,7 @@ async fn proxy_denials_audit_once_per_turn() {
         proxy_denied_notified: Arc::clone(&notified_denials),
     };
     let proxy = Arc::new(FakeProxy::new(41000));
-    proxy.deny(&["a.example"]);
+    proxy.deny(&[("a.example", 443)]);
     let config = proxy_config();
     let run_once = |_| {
         let proxy = Arc::clone(&proxy);
@@ -837,12 +891,15 @@ async fn proxy_denials_audit_once_per_turn() {
     run_once(()).await;
     run_once(()).await;
     let events = audit.events();
+    let denied: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == SandboxAuditKind::NetworkProxyDenied)
+        .collect();
+    assert_eq!(denied.len(), 1);
     assert_eq!(
-        events
-            .iter()
-            .filter(|event| event.kind == SandboxAuditKind::NetworkProxyDenied)
-            .count(),
-        1
+        denied[0].reasons,
+        ["count=1".to_owned(), "a.example:443".to_owned()],
+        "the audit names the target as host:port (spec 309.3 §3.2)"
     );
 }
 

@@ -150,7 +150,8 @@ pub struct ShellOutcome {
     /// The frozen denial reason; absent when the command was not denied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub denial_reason: Option<String>,
-    /// The hosts the proxy refused, deduplicated and capped at eight.
+    /// The proxy-refused targets as `host:port`, deduplicated and capped at
+    /// eight (spec 309.3 §3.2).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub denied_hosts: Vec<String>,
     /// The processed merged output.

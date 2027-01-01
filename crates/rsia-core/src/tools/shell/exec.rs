@@ -35,7 +35,7 @@ use crate::sandbox::classify::{Classified, classify};
 use crate::sandbox::clock::{Clock, SystemClock};
 use crate::sandbox::config::{NetworkEgress, SandboxConfig};
 use crate::sandbox::env::validate_passthrough;
-use crate::sandbox::proxy::{ProxyDenial, SessionProxy};
+use crate::sandbox::proxy::{ProxyDenial, SessionProxy, format_authority};
 use crate::sandbox::types::{BackendPreference, ProbeReport, SandboxBackend};
 use crate::sandbox::writable::EffectiveWritableRoots;
 use crate::sandbox::{GateOutcome, SandboxUnavailableDiagnosis, diagnose, gate};
@@ -82,7 +82,8 @@ pub struct CommandCapture {
     pub denied: bool,
     /// Why the command was denied, when it was.
     pub denial_reason: Option<DenialReason>,
-    /// The deduplicated hosts the proxy refused, capped by the executor.
+    /// The deduplicated targets as `host:port` the proxy refused, capped by the
+    /// executor (spec 309.3 §3.2).
     pub denied_hosts: Vec<String>,
     /// Which backend ran the command.
     pub backend: ExecutionBackend,
@@ -124,7 +125,8 @@ pub struct SessionDenialFacts {
     pub denied: bool,
     /// Why the process was denied, when it was.
     pub denial_reason: Option<DenialReason>,
-    /// The deduplicated hosts the proxy refused, capped at eight.
+    /// The deduplicated targets as `host:port` the proxy refused, capped at
+    /// eight (spec 309.3 §3.2).
     pub denied_hosts: Vec<String>,
 }
 
@@ -722,24 +724,28 @@ fn emit_network_egress_audit(
     });
 }
 
-/// The most proxy-refused hosts reported in one audit line or denial result.
+/// The most proxy-refused targets reported in one audit line or denial result.
 const MAX_DENIED_HOSTS: usize = 8;
 
-/// The first `limit` distinct hosts, in denial order.
+/// The first `limit` distinct `(host, port)` targets, in denial order, each
+/// rendered as `host:port` (spec 309.3 §3.2).
 fn unique_hosts(denials: &[ProxyDenial], limit: usize) -> Vec<String> {
-    let mut hosts: Vec<String> = Vec::new();
+    let mut seen: Vec<(&str, u16)> = Vec::new();
+    let mut targets: Vec<String> = Vec::new();
     for denial in denials {
-        if !hosts.iter().any(|host| host == &denial.host) {
-            hosts.push(denial.host.clone());
-            if hosts.len() == limit {
+        let key = (denial.host.as_str(), denial.port);
+        if !seen.contains(&key) {
+            seen.push(key);
+            targets.push(format_authority(&denial.host, denial.port));
+            if targets.len() == limit {
                 break;
             }
         }
     }
-    hosts
+    targets
 }
 
-/// Record one `NetworkProxyDenied` per turn, with the count and first hosts.
+/// Record one `NetworkProxyDenied` per turn, with the count and first targets.
 fn emit_proxy_denied_audit(
     denials: &[ProxyDenial],
     audit: &dyn SandboxAuditSink,

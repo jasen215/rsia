@@ -468,6 +468,7 @@ pub fn network_request(
             key: None,
             rule_ids: Vec::new(),
             host: Some(host.to_owned()),
+            port: None,
             targets: Vec::new(),
         },
         session_id: session,

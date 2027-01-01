@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use rsia_core::sandbox::proxy::{NetworkTarget, format_authority};
 use rsia_core::tools::policy::{
     ApprovalBroker, ApprovalHistoryFacts, ApprovalNotice, ApprovalOutcome, ApprovalRequest,
     ApprovalRequestMeta, ApprovalRoute,
@@ -19,27 +20,29 @@ use crate::log::DaemonLog;
 use crate::session_events::SessionEventWriter;
 use crate::turn::DaemonPolicyClock;
 
-/// The answer the proxy acts on for one pending host.
+/// The answer the proxy acts on for one pending target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkApproval {
     /// Release this connection only; the next one asks again.
     Once,
-    /// Release this connection and every later one for the host this session.
+    /// Release this connection and every later one for this `(host, port)`
+    /// this session (spec 309.3 §3.2).
     Session,
-    /// A human refused; remember the refusal until the proxy is destroyed.
+    /// A human refused; remember the refusal for this target until the proxy
+    /// is destroyed.
     Denied,
     /// No answer is possible or the wait ended without a decision.
     Unavailable,
 }
 
-/// Asks an approver about one host and waits for the decision.
+/// Asks an approver about one target and waits for the decision.
 ///
 /// The proxy awaits this future while holding the connection. Implementations
 /// must fail closed: a missing approver, a timeout, a cancelled turn, or an
 /// emergency stop resolves to [`NetworkApproval::Unavailable`].
 pub trait NetworkApprover: Send + Sync {
-    /// Wait for the decision about `host`.
-    fn approve<'a>(&'a self, host: &'a str) -> SeamFuture<'a, NetworkApproval>;
+    /// Wait for the decision about `target`.
+    fn approve<'a>(&'a self, target: &'a NetworkTarget) -> SeamFuture<'a, NetworkApproval>;
 }
 
 /// The frozen turn facts one proxy's approvals are routed with.
@@ -106,13 +109,15 @@ impl DaemonNetworkApprover {
 }
 
 impl NetworkApprover for DaemonNetworkApprover {
-    fn approve<'a>(&'a self, host: &'a str) -> SeamFuture<'a, NetworkApproval> {
+    fn approve<'a>(&'a self, target: &'a NetworkTarget) -> SeamFuture<'a, NetworkApproval> {
         Box::pin(async move {
+            let host = target.host.as_str();
+            let port = target.port;
             let approval_id = ApprovalId::new();
             self.log.line(&format!(
-                "approval.audit event=request session={} approval={approval_id} host={host} key=- \
-                 rule=- rule_ids=- suggestion=- suggestions=0 can_remember=false \
-                 can_remember_session=true reason=network containment=-",
+                "approval.audit event=request session={} approval={approval_id} host={host} \
+                 port={port} key=- rule=- rule_ids=- suggestion=- suggestions=0 \
+                 can_remember=false can_remember_session=true reason=network containment=-",
                 self.facts.session_id
             ));
             approval_history::append(
@@ -124,6 +129,7 @@ impl NetworkApprover for DaemonNetworkApprover {
                     status: ApprovalStatus::Pending,
                     key: None,
                     host: Some(host),
+                    port: Some(port),
                     rule_ids: &[],
                     reason: None,
                     targets: &[],
@@ -132,13 +138,7 @@ impl NetworkApprover for DaemonNetworkApprover {
             );
             let request = ApprovalRequest {
                 approval_id,
-                history: ApprovalHistoryFacts {
-                    session_id: self.facts.session_id,
-                    key: None,
-                    rule_ids: Vec::new(),
-                    host: Some(host.to_owned()),
-                    targets: Vec::new(),
-                },
+                history: ApprovalHistoryFacts::network(self.facts.session_id, host, port),
                 session_id: self.facts.session_id,
                 root_session: self.facts.root_session,
                 agent_id: self.facts.agent_id.clone(),
@@ -163,7 +163,7 @@ impl NetworkApprover for DaemonNetworkApprover {
                 },
                 display: Some(ApprovalDisplayView {
                     action: ApprovalAction::Network,
-                    target: host.to_owned(),
+                    target: format_authority(host, port),
                 }),
                 cwd: PathBuf::new(),
                 session_key: None,
@@ -195,6 +195,7 @@ impl NetworkApprover for DaemonNetworkApprover {
                         status,
                         key: None,
                         host: Some(host),
+                        port: Some(port),
                         rule_ids: &[],
                         reason,
                         targets: &[],

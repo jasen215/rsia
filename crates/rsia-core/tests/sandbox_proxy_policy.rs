@@ -2,7 +2,7 @@
 use std::net::IpAddr;
 
 use rsia_core::sandbox::proxy::{
-    ProxyDecision, ProxyDenialReason, ProxyMatcher, is_askable_private_target,
+    ProxyDecision, ProxyDenialReason, ProxyMatcher, format_authority, is_askable_private_target,
 };
 use rsia_core::sandbox::{NetworkOnDenied, NetworkPolicy};
 
@@ -370,4 +370,11 @@ fn a_wildcard_or_invalid_extra_is_ignored() {
         "ok.example.org".to_owned(),
     ]);
     assert_eq!(merged.allow, vec!["ok.example.org".to_owned()]);
+}
+
+#[test]
+fn format_authority_brackets_ipv6_and_keeps_host_port_shape() {
+    assert_eq!(format_authority("::1", 443), "[::1]:443");
+    assert_eq!(format_authority("github.com", 443), "github.com:443");
+    assert_eq!(format_authority("127.0.0.1", 8080), "127.0.0.1:8080");
 }

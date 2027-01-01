@@ -89,6 +89,9 @@ pub struct ApprovalHistoryFacts {
     pub rule_ids: Vec<String>,
     /// The network host this approval asks about (spec 45.5).
     pub host: Option<String>,
+    /// The authority port of the network target; `Some` exactly when `host`
+    /// is (spec 309.3 §3.1).
+    pub port: Option<u16>,
     /// The model-declared escalation roots (spec 45.7).
     pub targets: Vec<String>,
 }
@@ -102,7 +105,21 @@ impl ApprovalHistoryFacts {
             key: None,
             rule_ids: Vec::new(),
             host: None,
+            port: None,
             targets: Vec::new(),
+        }
+    }
+
+    /// One network target's host and port, and nothing else (spec 309.3
+    /// §3.1): the only constructor a network approval uses, so the audit line,
+    /// the terminal event, and the channel answer all carry the same
+    /// `(host, port)`.
+    #[must_use]
+    pub fn network(session_id: SessionId, host: &str, port: u16) -> Self {
+        Self {
+            host: Some(host.to_owned()),
+            port: Some(port),
+            ..Self::new(session_id)
         }
     }
 }

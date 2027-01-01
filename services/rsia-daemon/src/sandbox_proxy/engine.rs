@@ -10,14 +10,14 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use rsia_core::sandbox::proxy::{
-    ProxyDecision, ProxyDenial, ProxyDenialReason, ProxyEntry, ProxyMatcher, SessionProxy,
-    is_askable_private_target,
+    NetworkTarget, ProxyDecision, ProxyDenial, ProxyDenialReason, ProxyEntry, ProxyMatcher,
+    SessionProxy, format_authority, is_askable_private_target,
 };
 use rsia_core::sandbox::{Clock, NetworkOnDenied, NetworkPolicy, SystemClock};
 use rsia_extension::ProxyEndpoint;
@@ -44,7 +44,7 @@ const MAX_HEADERS: usize = 64 * 1024;
 const DENIAL_RING: usize = 256;
 /// A forward read buffer; one connection never buffers more than this.
 const READ_CHUNK: usize = 8 * 1024;
-/// How many distinct hosts one session may have waiting for an approval.
+/// How many distinct targets one session may have waiting for an approval.
 pub const MAX_PENDING_NETWORK_APPROVALS: usize = 8;
 /// The longest socket path this proxy binds. `sockaddr_un` allows 104 bytes on
 /// macOS and 108 on Linux; the smaller bound keeps one value honest on both.
@@ -71,16 +71,18 @@ enum Begin {
 
 #[derive(Default)]
 struct HostState {
-    allowed: HashSet<String>,
-    denied: HashMap<String, ProxyDenialReason>,
-    pending: HashMap<String, watch::Sender<Option<HostOutcome>>>,
+    allowed: HashSet<NetworkTarget>,
+    denied: HashMap<NetworkTarget, ProxyDenialReason>,
+    pending: HashMap<NetworkTarget, watch::Sender<Option<HostOutcome>>>,
 }
 
 /// The per-session decision state every connection shares.
 ///
-/// A host in `allowed` skips the allowlist check for the rest of the proxy's
-/// life; a host in `denied` is refused without asking. Both sets die with the
-/// proxy, which is the session grant's whole lifecycle (spec 45.5 §3.3).
+/// Every table is keyed by `(host, port)` (spec 309.3 §3.2): a target in
+/// `allowed` skips the allowlist check for the rest of the proxy's life; a
+/// target in `denied` is refused without asking; concurrent requests for one
+/// target share one ask. All three die with the proxy, which is the session
+/// grant's whole lifecycle (spec 45.5 §3.3).
 struct EgressGate {
     matcher: ProxyMatcher,
     on_denied: NetworkOnDenied,
@@ -114,12 +116,12 @@ impl EgressGate {
         self.env.as_ref()
     }
 
-    fn denial(&self, host: &str) -> Option<ProxyDenialReason> {
-        lock(&self.state).denied.get(host).copied()
+    fn denial(&self, target: &NetworkTarget) -> Option<ProxyDenialReason> {
+        lock(&self.state).denied.get(target).copied()
     }
 
-    fn is_allowed(&self, host: &str) -> bool {
-        lock(&self.state).allowed.contains(host)
+    fn is_allowed(&self, target: &NetworkTarget) -> bool {
+        lock(&self.state).allowed.contains(target)
     }
 
     fn set_approver(&self, approver: Arc<dyn NetworkApprover>) {
@@ -156,20 +158,20 @@ impl EgressGate {
             .clone()
     }
 
-    fn begin(&self, host: &str) -> Begin {
+    fn begin(&self, target: &NetworkTarget) -> Begin {
         let mut state = lock(&self.state);
-        if let Some(sender) = state.pending.get(host) {
+        if let Some(sender) = state.pending.get(target) {
             return Begin::Join(sender.subscribe());
         }
         if state.pending.len() >= MAX_PENDING_NETWORK_APPROVALS {
             return Begin::Full;
         }
         let (sender, receiver) = watch::channel(None);
-        state.pending.insert(host.to_owned(), sender);
+        state.pending.insert(target.clone(), sender);
         Begin::Leader(receiver)
     }
 
-    fn finish(&self, host: &str, decision: NetworkApproval, reason: ProxyDenialReason) {
+    fn finish(&self, target: &NetworkTarget, decision: NetworkApproval, reason: ProxyDenialReason) {
         let outcome = match decision {
             NetworkApproval::Once | NetworkApproval::Session => HostOutcome::Allowed,
             NetworkApproval::Denied | NetworkApproval::Unavailable => HostOutcome::Denied,
@@ -177,30 +179,30 @@ impl EgressGate {
         let mut state = lock(&self.state);
         match decision {
             NetworkApproval::Session => {
-                state.allowed.insert(host.to_owned());
+                state.allowed.insert(target.clone());
             }
             NetworkApproval::Denied => {
-                state.denied.insert(host.to_owned(), reason);
+                state.denied.insert(target.clone(), reason);
             }
             NetworkApproval::Once | NetworkApproval::Unavailable => {}
         }
-        if let Some(sender) = state.pending.remove(host) {
+        if let Some(sender) = state.pending.remove(target) {
             let _ = sender.send(Some(outcome));
         }
     }
 
-    async fn ask(&self, host: &str, reason: ProxyDenialReason) -> HostOutcome {
-        let (leader, mut receiver) = match self.begin(host) {
+    async fn ask(&self, target: &NetworkTarget, reason: ProxyDenialReason) -> HostOutcome {
+        let (leader, mut receiver) = match self.begin(target) {
             Begin::Full => return HostOutcome::Denied,
             Begin::Leader(receiver) => (true, receiver),
             Begin::Join(receiver) => (false, receiver),
         };
         if leader {
             let decision = match self.approver() {
-                Some(approver) => approver.approve(host).await,
+                Some(approver) => approver.approve(target).await,
                 None => NetworkApproval::Unavailable,
             };
-            self.finish(host, decision, reason);
+            self.finish(target, decision, reason);
         }
         loop {
             if let Some(outcome) = *receiver.borrow_and_update() {
@@ -217,7 +219,7 @@ impl EgressGate {
 ///
 /// A public allowlist miss asks as before; a private denial asks only when the
 /// target is loopback, RFC1918, or the exact name `localhost` resolving into
-/// that set. Deny-list hits never ask, and a granted host is not asked again.
+/// that set. Deny-list hits never ask, and a granted target is not asked again.
 fn should_ask(
     decision: ProxyDecision,
     host: &str,
@@ -679,11 +681,18 @@ where
     };
     let port = authority.port.unwrap_or(80);
     let host = authority.host.as_str();
+    // One target per connection: every gate table, the approver seam, the
+    // denial record, and the audit lines key on `(host, port)` (spec 309.3
+    // §3.2). The matcher keeps deciding on the host alone (D1).
+    let authority_target = NetworkTarget {
+        host: host.to_owned(),
+        port,
+    };
 
-    if let Some(reason) = gate.denial(host) {
-        return deny(client.stream_mut(), denials, host, reason).await;
+    if let Some(reason) = gate.denial(&authority_target) {
+        return deny(client.stream_mut(), denials, &authority_target, reason).await;
     }
-    let approved = gate.is_allowed(host);
+    let approved = gate.is_allowed(&authority_target);
 
     if !approved {
         match gate.matcher.decide_host_pattern(host) {
@@ -691,7 +700,7 @@ where
                 return deny(
                     client.stream_mut(),
                     denials,
-                    host,
+                    &authority_target,
                     ProxyDenialReason::Denylist,
                 )
                 .await;
@@ -699,7 +708,7 @@ where
             Some(ProxyDenialReason::Allowlist) if gate.on_denied == NetworkOnDenied::Deny => {
                 // A deny-mode proxy keeps 139.1's no-resolve refusal for a name
                 // outside the allowlist.
-                return deny_allowlist(&mut client, denials, host).await;
+                return deny_allowlist(&mut client, denials, &authority_target).await;
             }
             _ => {}
         }
@@ -712,15 +721,15 @@ where
         gate.matcher.decide_resolved(host, &addrs)
     };
     if let Some(reason) = should_ask(decision, host, &addrs, gate.on_denied, approved) {
-        if gate.ask(host, reason).await == HostOutcome::Denied {
-            return deny(client.stream_mut(), denials, host, reason).await;
+        if gate.ask(&authority_target, reason).await == HostOutcome::Denied {
+            return deny(client.stream_mut(), denials, &authority_target, reason).await;
         }
         decision = gate.matcher.decide_granted(host, &addrs);
     }
     let target = match decision {
         ProxyDecision::Allowed(ip) => ip,
         ProxyDecision::Denied(reason) => {
-            return deny(client.stream_mut(), denials, host, reason).await;
+            return deny(client.stream_mut(), denials, &authority_target, reason).await;
         }
     };
 
@@ -872,15 +881,6 @@ async fn handshake(upstream: &UpstreamProxy, authority: &str) -> io::Result<(Tcp
     Ok(conn.into_parts())
 }
 
-/// The `host:port` authority a proxy request names, bracketing IPv6 literals.
-fn format_authority(host: &str, port: u16) -> String {
-    if host.parse::<Ipv6Addr>().is_ok() {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
 /// The status code of an `HTTP/1.x` status line, or `None` for anything else.
 fn http_status(line: &[u8]) -> Option<u16> {
     let line = line.strip_suffix(b"\r\n").unwrap_or(line);
@@ -934,7 +934,7 @@ where
 async fn deny<S>(
     stream: &mut S,
     denials: &Mutex<VecDeque<ProxyDenial>>,
-    host: &str,
+    target: &NetworkTarget,
     reason: ProxyDenialReason,
 ) -> io::Result<()>
 where
@@ -944,7 +944,8 @@ where
         let mut ring = lock(denials);
         ring.push_back(ProxyDenial {
             at: SystemClock.now(),
-            host: host.to_owned(),
+            host: target.host.clone(),
+            port: target.port,
             reason: reason.code(),
         });
         while ring.len() > DENIAL_RING {
@@ -958,7 +959,7 @@ where
 async fn deny_allowlist<S>(
     client: &mut Conn<S>,
     denials: &Mutex<VecDeque<ProxyDenial>>,
-    host: &str,
+    target: &NetworkTarget,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -966,7 +967,7 @@ where
     deny(
         client.stream_mut(),
         denials,
-        host,
+        target,
         ProxyDenialReason::Allowlist,
     )
     .await
@@ -1218,8 +1219,7 @@ mod tests {
     use crate::sandbox_proxy::upstream::UpstreamProxy;
 
     use super::{
-        Request, connect_upstream_with_timeout, format_authority, http_status, parse_request_line,
-        should_ask,
+        Request, connect_upstream_with_timeout, http_status, parse_request_line, should_ask,
     };
 
     fn ip(text: &str) -> IpAddr {
@@ -1365,13 +1365,6 @@ mod tests {
             }
             Request::Connect(_) => panic!("an absolute URI must parse as HTTP"),
         }
-    }
-
-    #[test]
-    fn an_ipv6_target_is_bracketed_in_the_connect_request() {
-        assert_eq!(format_authority("::1", 443), "[::1]:443");
-        assert_eq!(format_authority("github.com", 443), "github.com:443");
-        assert_eq!(format_authority("127.0.0.1", 8080), "127.0.0.1:8080");
     }
 
     #[test]

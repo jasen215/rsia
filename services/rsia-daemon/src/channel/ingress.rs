@@ -1383,6 +1383,7 @@ impl IngressService {
                     status,
                     key: key.as_deref(),
                     host: history.host.as_deref(),
+                    port: history.port,
                     rule_ids: &history.rule_ids,
                     reason,
                     targets: &history.targets,

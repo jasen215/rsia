@@ -5,7 +5,7 @@
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
-use rsia_core::sandbox::proxy::SessionProxy;
+use rsia_core::sandbox::proxy::{NetworkTarget, SessionProxy, format_authority};
 use rsia_core::sandbox::{
     BackendPreference, NetworkOnDenied, NetworkPolicy, NoopAudit, SandboxAuditEvent,
     SandboxAuditKind, SandboxAuditSink, SandboxBackend,
@@ -390,7 +390,7 @@ async fn the_lifecycle_audit_carries_the_session() {
 }
 
 struct FakeApprover {
-    asks: Mutex<Vec<String>>,
+    asks: Mutex<Vec<NetworkTarget>>,
     decisions: Mutex<std::collections::VecDeque<NetworkApproval>>,
     hold: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
@@ -423,11 +423,21 @@ impl FakeApprover {
     fn ask_count(&self) -> usize {
         self.asks.lock().unwrap().len()
     }
+
+    /// Every ask as `host:port`, in ask order (spec 309.3 §3.2).
+    fn asked(&self) -> Vec<String> {
+        self.asks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|target| format_authority(&target.host, target.port))
+            .collect()
+    }
 }
 
 impl NetworkApprover for FakeApprover {
-    fn approve<'a>(&'a self, host: &'a str) -> SeamFuture<'a, NetworkApproval> {
-        self.asks.lock().unwrap().push(host.to_owned());
+    fn approve<'a>(&'a self, target: &'a NetworkTarget) -> SeamFuture<'a, NetworkApproval> {
+        self.asks.lock().unwrap().push(target.clone());
         let decision = self
             .decisions
             .lock()
@@ -468,6 +478,45 @@ async fn wait_for_asks(approver: &FakeApprover, count: usize) {
         "the approver was asked {} times, wanted {count}",
         approver.ask_count()
     );
+}
+
+#[tokio::test]
+async fn a_static_allow_entry_still_covers_every_port() {
+    let first = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let first_port = first.local_addr().unwrap().port();
+    let second = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let second_port = second.local_addr().unwrap().port();
+    for listener in [first, second] {
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(b"pong").await.unwrap();
+        });
+    }
+
+    // A deny-mode proxy installs no approver, so a 200 proves the static
+    // entry alone released the target on both ports (spec 309.3 §3.1 D1).
+    let proxy = start_without_upstream(&proxy_policy(&["127.0.0.1"], &[])).unwrap();
+    for port in [first_port, second_port] {
+        let body = connect_and_read(&proxy, &format!("127.0.0.1:{port}")).await;
+        assert!(body.starts_with("HTTP/1.1 200"), "{port}: {body}");
+        assert!(body.ends_with("pong"), "{port}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_static_deny_entry_still_covers_every_port() {
+    let proxy = start_without_upstream(&asking_policy(&[], &["127.0.0.1"])).unwrap();
+    let approver = Arc::new(FakeApprover::default());
+    proxy.install_approver(approver.clone());
+    for port in [22, 443] {
+        let body = connect_and_read(&proxy, &format!("127.0.0.1:{port}")).await;
+        assert!(body.contains("blocked-by-denylist"), "{port}: {body}");
+    }
+    assert_eq!(approver.ask_count(), 0, "a deny entry never asks");
 }
 
 #[tokio::test]
@@ -555,8 +604,8 @@ async fn a_human_denial_is_remembered_while_unavailable_is_not() {
     assert!(private.contains("blocked-by-private-target"), "{private}");
 
     assert_eq!(
-        approver.asks.lock().unwrap().as_slice(),
-        &["192.0.2.2", "192.0.2.4", "192.0.2.4"]
+        approver.asked(),
+        ["192.0.2.2:9", "192.0.2.4:9", "192.0.2.4:9"]
     );
 }
 
@@ -596,6 +645,74 @@ async fn the_ninth_pending_host_is_refused_without_queueing() {
 
     release.add_permits(16);
     drop(held);
+}
+
+#[tokio::test]
+async fn the_ninth_pending_target_is_refused_by_host_and_port() {
+    let proxy = start_without_upstream(&asking_policy(&[], &[])).unwrap();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let approver = Arc::new(FakeApprover::holding(Arc::clone(&release)));
+    proxy.install_approver(approver.clone());
+
+    // Eight ports of one host fill the pending table (spec 309.3 §4.7).
+    let mut held = Vec::new();
+    for port in 1..=8 {
+        held.push(write_connect(&proxy, &format!("192.0.2.8:{port}")).await);
+    }
+    wait_for_asks(&approver, 8).await;
+
+    let ninth = connect_and_read(&proxy, "192.0.2.8:9").await;
+    assert!(ninth.contains("blocked-by-allowlist"), "{ninth}");
+    assert_eq!(approver.ask_count(), 8);
+
+    release.add_permits(16);
+    drop(held);
+}
+
+#[tokio::test]
+async fn a_session_grant_covers_only_its_own_port() {
+    let proxy = start_without_upstream(&asking_policy(&[], &[])).unwrap();
+    let approver = Arc::new(FakeApprover::with([
+        NetworkApproval::Session,
+        NetworkApproval::Once,
+    ]));
+    proxy.install_approver(approver.clone());
+    let _first = write_connect(&proxy, "192.0.2.5:443").await;
+    wait_for_asks(&approver, 1).await;
+    let _second = write_connect(&proxy, "192.0.2.5:443").await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        approver.ask_count(),
+        1,
+        "the granted target is not asked twice"
+    );
+
+    // The SSH relay reaches the same host on another port and asks again
+    // (spec 309.3 §4.3/§4.4).
+    let _tunnel = write_connect(&proxy, "192.0.2.5:22").await;
+    wait_for_asks(&approver, 2).await;
+    assert_eq!(approver.asked(), ["192.0.2.5:443", "192.0.2.5:22"]);
+}
+
+#[tokio::test]
+async fn a_denied_target_is_remembered_by_host_and_port() {
+    let proxy = start_without_upstream(&asking_policy(&[], &[])).unwrap();
+    let approver = Arc::new(FakeApprover::with([
+        NetworkApproval::Denied,
+        NetworkApproval::Denied,
+    ]));
+    proxy.install_approver(approver.clone());
+
+    let first = connect_and_read(&proxy, "192.0.2.7:22").await;
+    assert!(first.contains("blocked-by-allowlist"), "{first}");
+    let second = connect_and_read(&proxy, "192.0.2.7:22").await;
+    assert!(second.contains("blocked-by-allowlist"), "{second}");
+    assert_eq!(approver.ask_count(), 1, "the denied target is remembered");
+
+    // Another port of the same host asks on its own (spec 309.3 §4.6).
+    let other = connect_and_read(&proxy, "192.0.2.7:443").await;
+    assert!(other.contains("blocked-by-allowlist"), "{other}");
+    assert_eq!(approver.asked(), ["192.0.2.7:22", "192.0.2.7:443"]);
 }
 
 #[tokio::test]
@@ -742,7 +859,7 @@ async fn an_approved_loopback_connection_is_released_and_dialed() {
     let body = connect_and_read(&proxy, &format!("127.0.0.1:{port}")).await;
     assert!(body.starts_with("HTTP/1.1 200"), "{body}");
     assert!(body.ends_with("pong"), "{body}");
-    assert_eq!(approver.asks.lock().unwrap().as_slice(), &["127.0.0.1"]);
+    assert_eq!(approver.asked(), [format!("127.0.0.1:{port}")]);
 }
 
 #[tokio::test]
@@ -755,7 +872,7 @@ async fn an_approved_rfc1918_literal_is_released_to_dial() {
     // loopback case above proves the dial itself.
     let client = write_connect(&proxy, "192.168.1.5:9").await;
     wait_for_asks(&approver, 1).await;
-    assert_eq!(approver.asks.lock().unwrap().as_slice(), &["192.168.1.5"]);
+    assert_eq!(approver.asked(), ["192.168.1.5:9"]);
     drop(client);
 }
 
@@ -768,7 +885,7 @@ async fn localhost_is_asked_once_and_dialed_after_a_session_grant() {
     let second = connect_and_read(&proxy, "localhost:9").await;
     assert!(!first.contains("403"), "{first}");
     assert!(!second.contains("403"), "{second}");
-    assert_eq!(approver.asks.lock().unwrap().as_slice(), &["localhost"]);
+    assert_eq!(approver.asked(), ["localhost:9"]);
 }
 
 #[tokio::test]

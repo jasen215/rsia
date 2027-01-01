@@ -377,6 +377,7 @@ mod tests {
                 status,
                 key: None,
                 host: None,
+                port: None,
                 rule_ids: Vec::new(),
                 reason: None,
                 targets: Vec::new(),

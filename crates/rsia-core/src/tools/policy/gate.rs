@@ -877,6 +877,7 @@ impl ToolGate {
                             key: pre.approval_key,
                             rule_ids: pre.audit.rule_ids.clone(),
                             host: None,
+                            port: None,
                             targets: pre.audit.targets.clone(),
                         },
                         session_id: inv.ctx.session_id(),
