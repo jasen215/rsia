@@ -112,6 +112,15 @@ fn project_permissions(fixture: &Fixture, workspace: WorkspaceId) -> PathBuf {
         .join("PERMISSIONS.toml")
 }
 
+/// Writes the project rule file verbatim, creating the workspace directory.
+fn seed_project_file(fixture: &Fixture, body: &str) -> PathBuf {
+    let path = project_permissions(fixture, fixture.workspace.clone());
+    std::fs::create_dir_all(path.parent().expect("the workspace directory"))
+        .expect("the project directory");
+    std::fs::write(&path, body).expect("the rule file");
+    path
+}
+
 async fn accepting_conn(fixture: &Fixture) -> ConnectionContext {
     let conn = fixture.conn();
     fixture
@@ -810,10 +819,7 @@ async fn a_read_only_rule_file_splits_the_failure_by_mount_need() {
 #[tokio::test]
 async fn a_corrupt_project_file_does_not_block_startup_and_is_reported() {
     let fixture = Fixture::new(vec![]);
-    let path = project_permissions(&fixture, fixture.workspace.clone());
-    std::fs::create_dir_all(path.parent().expect("the workspace directory"))
-        .expect("the project directory");
-    std::fs::write(&path, "not toml").expect("the corrupt rule file");
+    seed_project_file(&fixture, "not toml");
 
     let conn = fixture.conn();
     let status = SecurityStatusHandler::new(fixture.shared(true))
@@ -1409,23 +1415,41 @@ async fn a_deny_rule_returns_forbidden_with_the_rule_id_and_sends_no_request() {
 }
 
 #[tokio::test]
-async fn a_tool_rule_skips_the_mcp_prompt() {
+async fn a_seeded_mcp_allow_rule_loads_and_still_allows() {
+    // Spec 341 C1 refuses new MCP `allow` rules but keeps loading the ones
+    // already on disk, so the fixture writes the file directly.
     let fixture = Fixture::new(vec![]);
     let tool_id = "mcp.codebase-memory.get_architecture";
-    let rule = add_rule(
+    seed_project_file(
         &fixture,
-        rsia_protocol::PermissionScope::Project,
-        PermissionEffect::Allow,
-        PermissionMatcherView::Tool {
-            tool_id: tool_id.to_string(),
-        },
+        r#"schema = "rsia.permissions/v1"
+revision = 1
+updated_at = 0
+
+[[rules]]
+id = "prm_01M95ZPEAPY9Y3ZHJEFTSQPHYE"
+effect = "allow"
+scope = "project"
+created_at = 0
+created_by = "user"
+
+[rules.matcher]
+type = "tool"
+tool_id = "mcp.codebase-memory.get_architecture"
+"#,
     );
-    // The daemon renders a tool matcher as its exact id (spec 45.2 §3.6).
-    assert_eq!(rule.summary, tool_id);
+
+    let snapshot = fixture
+        .runtime
+        .permissions
+        .snapshot(Some(fixture.workspace.clone()));
+    assert!(snapshot.errors.is_empty(), "{:?}", snapshot.errors);
+    assert_eq!(snapshot.project.len(), 1, "{snapshot:?}");
+    let stored = &snapshot.project[0];
     assert_eq!(
-        rule.matcher,
-        PermissionMatcherView::Tool {
-            tool_id: tool_id.to_string(),
+        stored.matcher,
+        PermissionMatcher::Tool {
+            tool_id: ToolId::new(tool_id).expect("a non-empty tool id"),
         }
     );
 
@@ -1457,8 +1481,74 @@ async fn a_tool_rule_skips_the_mcp_prompt() {
     };
     assert_eq!(
         evaluate(&facts, &evaluator.snapshot(), evaluator.defaults()),
-        PermissionDecision::AllowRule(rule.id)
+        PermissionDecision::AllowRule(stored.id)
     );
+
+    // The daemon renders a tool matcher as its exact id (spec 45.2 §3.6).
+    let conn = accepting_conn(&fixture).await;
+    let listed = RulesListHandler::new(Arc::clone(&fixture.runtime))
+        .handle(
+            json!(RulesListParams {
+                scope: Some(rsia_protocol::PermissionScope::Project),
+                session: None,
+            }),
+            &RequestMeta::default(),
+            &conn,
+        )
+        .await
+        .expect("approval.rules.list is served");
+    let rules = listed["rules"].as_array().expect("a rule list");
+    assert_eq!(rules.len(), 1, "{listed}");
+    assert_eq!(rules[0]["summary"], tool_id, "{listed}");
+}
+
+#[tokio::test]
+async fn an_mcp_tool_rule_add_is_refused() {
+    let fixture = Fixture::new(vec![]);
+    let conn = accepting_conn(&fixture).await;
+    for effect in [PermissionEffect::Allow, PermissionEffect::Ask] {
+        for id in [
+            "mcp.codebase-memory.search_code",
+            "mcp__codebase-memory__search_code",
+        ] {
+            let error = rsia_daemon::RulesAddHandler::new(Arc::clone(&fixture.runtime))
+                .handle(
+                    json!(RulesAddParams {
+                        scope: rsia_protocol::PermissionScope::Project,
+                        effect,
+                        matcher: PermissionMatcherView::Tool {
+                            tool_id: id.to_owned(),
+                        },
+                        note: None,
+                        expires_at: None,
+                    }),
+                    &RequestMeta::default(),
+                    &conn,
+                )
+                .await
+                .expect_err("an MCP allow or ask rule has no effect");
+            assert_eq!(error.code_enum(), ErrorCode::Forbidden, "{id}");
+            assert!(error.message.contains("deny"), "{id}: {}", error.message);
+        }
+    }
+    assert!(!project_permissions(&fixture, fixture.workspace.clone()).exists());
+
+    let tool_id = "mcp.codebase-memory.search_code";
+    let stored = add_rule(
+        &fixture,
+        rsia_protocol::PermissionScope::Project,
+        PermissionEffect::Deny,
+        PermissionMatcherView::Tool {
+            tool_id: tool_id.to_owned(),
+        },
+    );
+    assert_eq!(
+        stored.matcher,
+        PermissionMatcherView::Tool {
+            tool_id: tool_id.to_owned(),
+        }
+    );
+    assert!(project_permissions(&fixture, fixture.workspace.clone()).exists());
 }
 
 #[tokio::test]

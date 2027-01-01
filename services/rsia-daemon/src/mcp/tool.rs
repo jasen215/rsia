@@ -688,6 +688,35 @@ mod tests {
     }
 
     #[test]
+    fn every_mcp_id_and_wire_name_keeps_its_prefix() {
+        // Spec 341 C1 refuses stored rules by these two prefixes, so every id
+        // and wire name the daemon builds must carry them: the plain form, the
+        // hashed form, and both sides of a post-normalization collision.
+        let (_dir, log) = daemon_log();
+        let long = "x".repeat(200);
+        let specs = prepare_tools(
+            &server("github"),
+            vec![
+                raw(&long, "Long", json!({})),
+                raw("a b", "Space", json!({})),
+                raw("a_b", "Underscore", json!({})),
+            ],
+            &log,
+        );
+
+        assert_eq!(specs.len(), 3);
+        for prepared in &specs {
+            let id = prepared.spec.id.as_str();
+            assert!(id.starts_with("mcp."), "{id}");
+            assert!(
+                prepared.spec.name.starts_with("mcp__"),
+                "{}",
+                prepared.spec.name
+            );
+        }
+    }
+
+    #[test]
     fn hashed_names_stay_within_limits_for_both_digest_lengths() {
         let long = format!("mcp__srv__{}", "x".repeat(300));
         for digest_length in [8_usize, 12] {

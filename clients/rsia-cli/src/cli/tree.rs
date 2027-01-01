@@ -766,6 +766,7 @@ pub(crate) struct PermissionsAddArgs {
     #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "project|user")]
     pub(crate) scope: Vec<String>,
     /// pre-authorize one exact tool id
+    /// (an MCP tool id under `mcp.` or `mcp__` is accepted only with `--effect deny`)
     #[arg(long, action = ArgAction::Append, allow_hyphen_values = true, value_name = "tool_id")]
     pub(crate) tool: Vec<String>,
     /// the rule words, verbatim, after a literal `--`

@@ -337,7 +337,6 @@ fn suggest_for_plan(plan: &Plan, policy: &CommandPolicy) -> Option<ApprovalSugge
     let unwrapped = suggestion_segment(plan)?;
     let mut roots = policy.read_roots.clone();
     roots.extend(policy.write_roots.iter().cloned());
-    roots.extend(policy.read_allow.iter().cloned());
     let input = SuggestInput {
         kind: unwrapped.kind,
         class: class_of(&unwrapped.program),

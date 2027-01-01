@@ -226,7 +226,6 @@ fn the_ignored_fields_do_not_narrow() {
     let roots = roots();
     let started = base(&[&roots.ws], &[&roots.ws], &[]);
     let mut current = started.clone();
-    current.read_allow.push(roots.data.clone());
     current.forbidden_commands.push("rm".to_owned());
     current.allowed_commands.push("ls".to_owned());
     current.write_approval = rsia_core::tools::shell::WriteApproval::All;

@@ -203,12 +203,16 @@ async fn suggest_aggregates_across_workspace_sessions_and_sorts() {
         .collect();
     assert_eq!(
         matchers,
-        vec![
-            path_matcher(&docs(&fixture, DOCS), false),
-            command,
-            tool_matcher("mcp__docs__search"),
-        ],
+        vec![path_matcher(&docs(&fixture, DOCS), false), command],
         "{result:?}"
+    );
+    // An MCP tool rule cannot be created (spec 341 C1), so a suggestion the
+    // UI cannot store is never offered, even when the history holds one.
+    assert!(
+        !matchers
+            .iter()
+            .any(|matcher| matches!(matcher, PermissionMatcherView::Tool { .. })),
+        "{matchers:?}"
     );
     assert_eq!(result.candidates[0].count, 2);
     assert_eq!(
@@ -220,7 +224,6 @@ async fn suggest_aggregates_across_workspace_sessions_and_sorts() {
         result.candidates[1].last_seen,
         Timestamp::from_millis(now - 1_000)
     );
-    assert_eq!(result.candidates[2].count, 1);
 }
 
 #[tokio::test]
@@ -347,7 +350,7 @@ async fn suggestion_allowed_filters_unsafe_candidates() {
         vec![
             command_matcher(&["rtk", "python3"]),
             path_matcher("/etc", true),
-            tool_matcher("mcp__docs__search"),
+            tool_matcher("cargo"),
         ],
         Timestamp::from_millis(now - 1_000),
     );
@@ -355,10 +358,7 @@ async fn suggestion_allowed_filters_unsafe_candidates() {
         .await
         .expect("suggest works");
     assert_eq!(result.candidates.len(), 1, "{result:?}");
-    assert_eq!(
-        result.candidates[0].matcher,
-        tool_matcher("mcp__docs__search")
-    );
+    assert_eq!(result.candidates[0].matcher, tool_matcher("cargo"));
 }
 
 #[tokio::test]

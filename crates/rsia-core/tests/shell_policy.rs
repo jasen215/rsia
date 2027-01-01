@@ -2596,7 +2596,7 @@ fn transparent_shell_verdict_keeps_v6_golden_shape() {
             "reason": "read-only command",
             "kind": "other"
         }],
-        "ruleset": "rsia.shell.risk.v6"
+        "ruleset": "rsia.shell.risk.v7"
     });
     assert_eq!(actual, expected);
 }
