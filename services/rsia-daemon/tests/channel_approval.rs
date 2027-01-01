@@ -1377,6 +1377,7 @@ fn approval_request(
         meta,
         display: None,
         cwd: std::path::PathBuf::from("/work"),
+        session_key: None,
         execution: None,
     }
 }
@@ -1716,6 +1717,7 @@ async fn degraded_channel_fails_closed() {
         meta: ApprovalRequestMeta::default(),
         display: None,
         cwd: std::path::PathBuf::from("/work"),
+        session_key: None,
         execution: None,
     };
     let outcome = hub

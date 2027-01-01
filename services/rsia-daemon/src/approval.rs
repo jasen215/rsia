@@ -833,6 +833,36 @@ impl ApprovalRespondHandler {
                 "this approval cannot be granted for the session",
             ));
         }
+        // A card that carries a session-memory key remembers the narrow
+        // decision itself; it offers no matcher to turn into a grant
+        // (spec 314.1 §3.2).
+        if let Some(key) = self
+            .runtime
+            .approvals
+            .broker()
+            .pending_session_key(responder.clone(), approval_id)
+        {
+            let Some(cwd) = self
+                .runtime
+                .approvals
+                .broker()
+                .pending_cwd(responder.clone(), approval_id)
+            else {
+                return Err(ErrorObject::from_code(
+                    ErrorCode::NotFound_,
+                    "approval not found",
+                ));
+            };
+            if self
+                .runtime
+                .permissions
+                .add_session_memory(session, workspace, cwd, key, self.runtime.clock.now())
+                .is_err()
+            {
+                return self.fail_session(responder, approval_id, history);
+            }
+            return self.grant_session(responder, approval_id, meta, history);
+        }
         let Some(first) = meta.suggestions.first() else {
             return Err(ErrorObject::from_code(
                 ErrorCode::Validation_,
@@ -900,6 +930,19 @@ impl ApprovalRespondHandler {
                 return self.fail_session(responder, approval_id, history);
             }
         }
+        self.grant_session(responder, approval_id, meta, history)
+    }
+
+    /// Allows the asking call after the session grant (or the session-memory
+    /// entry) landed: the same one-shot roots, response, audit and decision
+    /// record for both answers.
+    fn grant_session(
+        &self,
+        responder: Responder,
+        approval_id: rsia_protocol::ApprovalId,
+        meta: &ApprovalRequestMeta,
+        history: &ApprovalHistoryFacts,
+    ) -> Result<(), ErrorObject> {
         // The grant was added after this turn's pre-approval snapshot, so the
         // asking call still needs the same one-shot roots.
         let one_shot = one_shot_roots(&self.runtime, meta);

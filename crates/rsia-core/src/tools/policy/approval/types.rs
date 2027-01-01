@@ -16,7 +16,7 @@ use rsia_protocol::{
 
 use super::super::cache::ApprovalKey;
 use super::super::types::{ApprovalDenyReason, ApprovalRequestMeta, ApprovalRoute};
-use crate::permissions::OneShotRoot;
+use crate::permissions::{OneShotRoot, SessionMemoryKey};
 
 /// One delivery target an approval notification is routed to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +141,10 @@ pub struct ApprovalRequest {
     /// The turn's frozen cwd, so a session grant is scoped to where it was
     /// made (spec 142 §3.5).
     pub cwd: PathBuf,
+    /// The shell-side git session-memory key the approver's `s` records
+    /// instead of a matcher (spec 314.1 §3.2). `None` for every other
+    /// approval.
+    pub session_key: Option<SessionMemoryKey>,
     /// The executor this decision unlocks (spec 268 §6.1-§6.2).
     pub execution: Option<rsia_protocol::ApprovalExecutionView>,
 }

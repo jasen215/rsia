@@ -254,6 +254,7 @@ fn the_session_client_env_reaches_the_executor() {
             ssh_auth_sock: Some("/var/run/agent.sock".into()),
         }),
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        remember_git_session: true,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
         spill_dir: None,

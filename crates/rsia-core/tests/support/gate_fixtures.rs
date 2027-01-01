@@ -8,7 +8,8 @@ use std::task::Poll;
 use rsia_core::context::turn_context::TurnContext;
 use rsia_core::domain::WorkspaceRoot;
 use rsia_core::permissions::{
-    EffectiveRoots, PermissionDefaults, PermissionSnapshot, SessionGrant,
+    EffectiveRoots, PermissionDefaults, PermissionSnapshot, SessionGrant, SessionMemoryEntry,
+    SessionMemoryKey,
 };
 use rsia_core::tools::policy::{
     Access, ApprovalBroker, ApprovalCache, ApprovalNeed, ApprovalNotice, ApprovalReason,
@@ -108,6 +109,7 @@ pub struct FixedPermissions {
     snapshot: PermissionSnapshot,
     defaults: PermissionDefaults,
     grants: Vec<SessionGrant>,
+    memory: Vec<SessionMemoryEntry>,
 }
 
 impl FixedPermissions {
@@ -117,6 +119,7 @@ impl FixedPermissions {
             snapshot,
             defaults,
             grants: Vec::new(),
+            memory: Vec::new(),
         }
     }
 
@@ -129,6 +132,13 @@ impl FixedPermissions {
     #[must_use]
     pub fn with_grants(mut self, grants: Vec<SessionGrant>) -> Self {
         self.grants = grants;
+        self
+    }
+
+    /// The evaluator serves these session-memory entries to their own root.
+    #[must_use]
+    pub fn with_memory(mut self, memory: Vec<SessionMemoryEntry>) -> Self {
+        self.memory = memory;
         self
     }
 }
@@ -148,6 +158,17 @@ impl PermissionEvaluator for FixedPermissions {
             .filter(|grant| grant.key.approval_root == root)
             .cloned()
             .collect()
+    }
+
+    fn session_memory_grant(
+        &self,
+        root: SessionId,
+        key: &SessionMemoryKey,
+    ) -> Option<PermissionRuleId> {
+        self.memory
+            .iter()
+            .find(|entry| entry.approval_root == root && &entry.key == key)
+            .map(|entry| entry.rule_id)
     }
 }
 

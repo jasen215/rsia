@@ -8,14 +8,15 @@ use rsia_extension::{
     CallCtx, CancelFuture, Capability, Limits, SeamFuture, ToolCall, ToolError, ToolResult,
     ToolSource, ToolSpec,
 };
-use rsia_protocol::{PermissionRuleId, SessionId, Timestamp};
+use rsia_protocol::{ApprovalPolicy, PermissionRuleId, SessionId, Timestamp};
 
 use crate::context::turn_context::TurnContext;
 use crate::domain::WorkspaceRoot;
 use crate::permissions::{
-    BoundaryReason, ClassifiedPath, DenialKind, EffectiveRoots, ExternalRoot, OneShotRoot,
-    PathClass, PermissionDecision, PermissionDefaults, PermissionFacts, PermissionSnapshot,
-    RiskKind, SessionGrant, evaluate, roots::canonical_workspace_roots,
+    ApprovalAsk, BoundaryReason, CanonicalTarget, ClassifiedPath, DenialKind, EffectiveRoots,
+    ExternalRoot, MatchSubject, OneShotRoot, PathAccess, PathClass, PermissionDecision,
+    PermissionDefaults, PermissionEffect, PermissionFacts, PermissionSnapshot, RiskKind,
+    SessionGrant, SessionMemoryKey, best_match_iter, evaluate, roots::canonical_workspace_roots,
     roots::external_roots_against, session_grant_roots, suggest_path,
 };
 use crate::tools::remediation::{
@@ -92,6 +93,18 @@ pub trait PermissionEvaluator: Send + Sync {
     /// grant: the asking call would then fail closed with no working grant.
     fn session_grant_has_capacity(&self, _root: SessionId) -> bool {
         true
+    }
+
+    /// The session-memory entry `root` holds for `key` (spec 314.1 C3).
+    ///
+    /// A layer without session memory returns `None`, so the key never
+    /// suppresses a prompt.
+    fn session_memory_grant(
+        &self,
+        _root: SessionId,
+        _key: &SessionMemoryKey,
+    ) -> Option<PermissionRuleId> {
+        None
     }
 }
 
@@ -172,6 +185,10 @@ pub struct PreApproval {
     pub approval_key: Option<ApprovalKey>,
     /// The `Ask` rule that decided this call, for the audit line.
     pub matched_rule: Option<rsia_protocol::PermissionRuleId>,
+    /// The shell-side git session-memory key the approver's `s` would record
+    /// (spec 314.1 §3.2). `None` when no key applies or a memory hit already
+    /// suppressed the prompt.
+    pub session_key: Option<SessionMemoryKey>,
     /// The facts the request (or allow) audit line reports.
     pub audit: ApprovalAudit,
     /// Whether the call may share a concurrent segment, from the same
@@ -348,6 +365,11 @@ impl ToolGate {
         // prompt: a rule-decided allow wins over the containment record
         // (spec 142 §3.8).
         let mut allowed_emitted = false;
+        // The shell-side git session-memory key of this call, when the surface
+        // derives one (spec 314.1 §3.2). A key is offered as `s` on the card and
+        // travels to the approver's answer; a hit consumes it here instead.
+        let mut session_key_offered = false;
+        let mut session_key: Option<SessionMemoryKey> = None;
         // `FallThrough` means no rule matched (a matching user `Ask` would
         // have returned `Ask` above), so the hook-composed requirement keeps
         // the session option. An `Ask` decision carries the resolver's own
@@ -413,19 +435,67 @@ impl ToolGate {
                             },
                         });
                     }
-                    PermissionDecision::Ask(ask) => (
-                        {
-                            session_grantable = ask.session_grantable;
-                            ApprovalRequirement::Required {
-                                reason: ask.reason,
-                                rememberable: ask.rememberable,
-                                cacheable: ask.rememberable,
-                            }
-                        },
-                        ask.rule_resolvable,
-                        ask.suggestions,
-                        ask.rule_id,
-                    ),
+                    PermissionDecision::Ask(ask) => {
+                        let unlockable = !unlockable_risk_kinds(&verdict).is_empty();
+                        // A user-scope `Ask` rule owns the call (spec 142 §3.5):
+                        // the suppression never beats it, and the card offers
+                        // no `s`. Only a step-4 ask can be suppressed, so the
+                        // question is asked for those alone.
+                        let user_ask = unlockable
+                            && user_ask_rule_matches(
+                                &snapshot,
+                                &inv.spec.id,
+                                &verdict,
+                                &classified,
+                            );
+                        let key = deps.hook.session_grant_key(&inv.call, inv.ctx);
+                        let remembered = key.as_ref().and_then(|key| {
+                            remembered_git_session(deps, inv, &ask, key, unlockable, user_ask)
+                        });
+                        if let Some(rule_id) = remembered {
+                            allowed_emitted = true;
+                            emit_allowed(
+                                deps,
+                                inv,
+                                facts.containment.as_ref(),
+                                "shell_git_session_memory",
+                                "session",
+                                rule_id,
+                            );
+                            session_grantable = false;
+                            (
+                                ApprovalRequirement::NotRequired {
+                                    rememberable: false,
+                                },
+                                false,
+                                Vec::new(),
+                                None,
+                            )
+                        } else {
+                            // Step 4 pins `session_grantable` to false (spec
+                            // 45.2 §3.3); a derivable key makes `s` available
+                            // again without touching the resolver (spec 314.1
+                            // §3.2).
+                            let offer_key = unlockable
+                                && !user_ask
+                                && key.is_some()
+                                && inv.ctx.local_operator()
+                                && inv.policy.approval_policy != ApprovalPolicy::Never;
+                            session_grantable = ask.session_grantable || offer_key;
+                            session_key_offered = offer_key;
+                            session_key = offer_key.then_some(key).flatten();
+                            (
+                                ApprovalRequirement::Required {
+                                    reason: ask.reason,
+                                    rememberable: ask.rememberable,
+                                    cacheable: ask.rememberable,
+                                },
+                                ask.rule_resolvable,
+                                ask.suggestions,
+                                ask.rule_id,
+                            )
+                        }
+                    }
                     PermissionDecision::Allow => (
                         ApprovalRequirement::NotRequired { rememberable: true },
                         false,
@@ -577,7 +647,7 @@ impl ToolGate {
             ApprovalRequirement::NotRequired { .. } => "not_required".to_owned(),
         };
         let session_rememberable = session_grantable
-            && !suggestions.is_empty()
+            && (session_key_offered || !suggestions.is_empty())
             && deps.permissions.is_some_and(|permissions| {
                 permissions.session_grant_has_capacity(inv.policy.approval_root)
             });
@@ -606,6 +676,7 @@ impl ToolGate {
             approval_key,
             matched_rule,
             audit,
+            session_key,
             overlap: facts.overlap,
         })
     }
@@ -823,6 +894,7 @@ impl ToolGate {
                         meta,
                         display: pre.display.clone(),
                         cwd: std::path::PathBuf::from(inv.ctx.cwd()),
+                        session_key: pre.session_key.clone(),
                         execution: {
                             let (uid, gid) = crate::process::identity::current_uid_gid();
                             Some(rsia_protocol::ApprovalExecutionView {
@@ -1169,6 +1241,74 @@ fn merge_external_roots(mounts: &mut Vec<ExternalRoot>, extra: Vec<ExternalRoot>
             None => mounts.push(root),
         }
     }
+}
+
+/// The session-memory entry that lets this `Ask` run without a prompt
+/// (spec 314.1 §3.2).
+///
+/// Every condition must hold: the `Ask` carries step 4's unlockable risk, no
+/// `always_ask` or `Always` preset claimed the call, no `Ask` rule owns it, the
+/// local operator started the turn under a policy that never stops asking, and
+/// the approval root already holds an entry for the key derived for this call.
+/// A `Deny` never reaches here: step 0-2 returns it before the prompt.
+fn remembered_git_session(
+    deps: &GateDeps<'_>,
+    inv: &ToolInvocation<'_>,
+    ask: &ApprovalAsk,
+    key: &SessionMemoryKey,
+    unlockable: bool,
+    user_ask: bool,
+) -> Option<PermissionRuleId> {
+    if !unlockable || user_ask || ask.rule_id.is_some() {
+        return None;
+    }
+    if inv.policy.asks_always(&inv.spec.id)
+        || matches!(
+            inv.policy.approval_policy,
+            ApprovalPolicy::Always | ApprovalPolicy::Never
+        )
+    {
+        return None;
+    }
+    if !inv.ctx.local_operator() {
+        return None;
+    }
+    deps.permissions?
+        .session_memory_grant(inv.policy.approval_root, key)
+}
+
+/// Whether a user-scope `Ask` rule matches this call (spec 142 §3.5).
+///
+/// `permissions::resolve` answers the same question for its own step 5/6
+/// result, but a step-4 verdict returns from the resolver before any rule is
+/// consulted, so the gate asks again here. The resolver keeps its fixed order
+/// and its zero diff (spec 314.1 D2); the gate matrix locks that the two
+/// agree on every key-producing form (AC-2).
+fn user_ask_rule_matches(
+    snapshot: &PermissionSnapshot,
+    tool_id: &rsia_extension::ToolId,
+    verdict: &ApprovalContext,
+    classified: &[ClassifiedPath],
+) -> bool {
+    let targets: Vec<CanonicalTarget> = classified
+        .iter()
+        .map(|path| CanonicalTarget {
+            path: path.canonical.clone(),
+            access: match path.check.access {
+                Access::Read => PathAccess::Read,
+                Access::Write => PathAccess::Write,
+            },
+        })
+        .collect();
+    let subject = MatchSubject {
+        tool_id,
+        argv: verdict.command.as_deref(),
+        targets: &targets,
+    };
+    matches!(
+        best_match_iter(snapshot.user.iter(), &subject),
+        Some(rule) if rule.effect == PermissionEffect::Ask
+    )
 }
 
 /// The hook verdicts no persistent rule may unlock (spec 45.2 §3.3 step 4).

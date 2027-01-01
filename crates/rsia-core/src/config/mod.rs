@@ -87,7 +87,8 @@ pub use schema::{
     ModelCapability, ModelDefault, ModelSpec, PermissionsTable, PowerConfig, PromptUpdate,
     ProviderConfig, ProviderKind, ProviderOAuthConfig, ReasoningConfig, ReasoningEffort,
     ReasoningFormat, RetryPolicy, RoutePolicy, SESSION_BUFFER_MAX_BYTES, SESSION_BUFFER_MIN_BYTES,
-    SESSION_MAX_ACTIVE_MAX, SESSION_MAX_ACTIVE_MIN, ShellTable, SkillsConfig, Timeouts,
+    SESSION_MAX_ACTIVE_MAX, SESSION_MAX_ACTIVE_MIN, ShellGitTable, ShellTable, SkillsConfig,
+    Timeouts,
 };
 pub(crate) use schema::{
     normalize_agent, normalize_cron, normalize_goal, normalize_mcp, normalize_power, normalize_tui,

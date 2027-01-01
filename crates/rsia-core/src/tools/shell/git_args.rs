@@ -221,6 +221,66 @@ const REMOTE_VALUE_OPTIONS: &[&str] = &[
     "--upload-pack",
 ];
 
+/// The first positional word of a remote-taking subcommand (spec 314.1 §3.1).
+///
+/// Only the first positional word after the subcommand is returned: refspecs
+/// (`main:main`, `refs/heads/x:refs/heads/y`) and a clone directory are never
+/// treated as remotes. Options and the values of `REMOTE_VALUE_OPTIONS` are
+/// skipped; a `--` returns the word right after it. `None` when the subcommand
+/// takes no remote or names no positional word.
+#[must_use]
+pub fn remote_word(args: &[String]) -> Option<&str> {
+    let rest = args.get(subcommand_index(args)..)?;
+    let subcommand = rest.first()?.as_str();
+    if !REMOTE_SUBCOMMANDS.contains(&subcommand) {
+        return None;
+    }
+    let mut words = rest[1..].iter();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            return words.next().map(String::as_str);
+        }
+        if word.starts_with('-') {
+            if REMOTE_VALUE_OPTIONS.contains(&word.as_str()) {
+                let _ = words.next();
+            }
+            continue;
+        }
+        return Some(word.as_str());
+    }
+    None
+}
+
+/// Whether the first positional word names a configured remote rather than a
+/// URL, an scp-like address, or a path (spec 314.1 §3.1).
+///
+/// A bare name is non-empty, does not start with `.` or `-`, and carries no
+/// path separator, URL separator, or shell/glob metacharacter. Anything else
+/// fails closed: the call simply is not remembered.
+#[must_use]
+pub fn bare_remote_name(word: &str) -> bool {
+    if word.is_empty() || word.starts_with('.') || word.starts_with('-') {
+        return false;
+    }
+    !word.chars().any(|ch| {
+        matches!(
+            ch,
+            '/' | '\\' | ':' | '@' | '*' | '?' | '[' | ']' | '~' | '$' | ' ' | '\t' | '\n'
+        )
+    })
+}
+
+/// Whether the raw command text mentions a git environment override
+/// (spec 314.1 §3.1).
+///
+/// The published projection strips `VAR=value` wrapper words, so the argv layer
+/// cannot see `GIT_SSH_COMMAND=x git fetch`. The scan is lexical and fails
+/// closed: a false positive only loses the memory, never a boundary.
+#[must_use]
+pub fn command_mentions_env_override(command: &str) -> bool {
+    command.contains("GIT_SSH") || command.contains("GIT_CONFIG_")
+}
+
 /// Whether a remote-taking git subcommand names an SSH remote
 /// (spec 313.3 §3.6).
 ///
@@ -231,27 +291,7 @@ const REMOTE_VALUE_OPTIONS: &[&str] = &[
 /// and a non-empty path not starting with `\`.
 #[must_use]
 pub(super) fn ssh_remote_present(args: &[String]) -> bool {
-    let rest = args.get(subcommand_index(args)..).unwrap_or(&[]);
-    let Some(subcommand) = rest.first().map(String::as_str) else {
-        return false;
-    };
-    if !REMOTE_SUBCOMMANDS.contains(&subcommand) {
-        return false;
-    }
-    let mut words = rest[1..].iter();
-    while let Some(word) = words.next() {
-        if word == "--" {
-            return words.next().is_some_and(|remote| is_ssh_remote(remote));
-        }
-        if word.starts_with('-') {
-            if REMOTE_VALUE_OPTIONS.contains(&word.as_str()) {
-                let _ = words.next();
-            }
-            continue;
-        }
-        return is_ssh_remote(word);
-    }
-    false
+    remote_word(args).is_some_and(is_ssh_remote)
 }
 
 fn is_ssh_remote(remote: &str) -> bool {

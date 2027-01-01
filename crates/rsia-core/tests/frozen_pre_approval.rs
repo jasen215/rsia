@@ -237,6 +237,7 @@ fn f06_a_shell_pre_approval_carries_the_hook_overlap_fact() {
         git_author: None,
         client_env: None,
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        remember_git_session: true,
         execution: ExecutionBackend::Process,
         policy_integrity: None,
         sessions: None,

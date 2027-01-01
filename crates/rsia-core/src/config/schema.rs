@@ -414,6 +414,33 @@ pub struct ShellTable {
     /// (spec 52.6 §2.1, D1). Absent means off.
     #[serde(default)]
     pub sticky_shell: Option<bool>,
+    /// The optional `[shell.git]` table: shell-side git network session
+    /// memory (spec 314.1 C5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<ShellGitTable>,
+}
+
+/// The `[shell.git]` table: shell-side git network session memory
+/// (spec 314.1 C5).
+///
+/// Every field is optional; an absent field keeps its default. An absent table
+/// and an empty one mean the same thing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct ShellGitTable {
+    /// Whether an approved `git fetch` / `git pull` is remembered for the
+    /// session; absent means `session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remember: Option<String>,
+}
+
+impl ShellGitTable {
+    /// Whether an approved `git fetch` / `git pull` is remembered for the
+    /// session (spec 314.1 C5).
+    #[must_use]
+    pub fn remember_for_session(&self) -> bool {
+        self.remember.as_deref() != Some("off")
+    }
 }
 
 impl ShellTable {
@@ -422,8 +449,8 @@ impl ShellTable {
     /// # Errors
     ///
     /// Returns `ConfigInvalid` naming `shell.session_max_active`,
-    /// `shell.session_buffer_bytes`, `shell.foreground_budget_ms`, or
-    /// `shell.session_ttl_ms`.
+    /// `shell.session_buffer_bytes`, `shell.foreground_budget_ms`,
+    /// `shell.session_ttl_ms`, or `shell.git.remember`.
     pub fn resolve(&self) -> Result<(), ConfigError> {
         if let Some(max_active) = self.session_max_active
             && !(SESSION_MAX_ACTIVE_MIN..=SESSION_MAX_ACTIVE_MAX).contains(&max_active)
@@ -468,6 +495,14 @@ impl ShellTable {
                     "session_ttl_ms must be between {SESSION_TTL_MIN_MS} and \
                      {SESSION_TTL_MAX_MS}, got {ttl}"
                 ),
+            ));
+        }
+        if let Some(remember) = self.git.as_ref().and_then(|git| git.remember.as_deref())
+            && !matches!(remember, "session" | "off")
+        {
+            return Err(ConfigError::invalid(
+                "shell.git.remember",
+                format!("{remember:?} is not one of \"session\" or \"off\""),
             ));
         }
         Ok(())
@@ -770,6 +805,16 @@ impl DeploymentConfig {
             .as_ref()
             .and_then(|table| table.sticky_shell)
             .unwrap_or(false)
+    }
+
+    /// Whether an approved shell-side `git fetch` / `git pull` is remembered
+    /// for the session (spec 314.1 C5); an absent table or field is on.
+    #[must_use]
+    pub fn remember_git_session(&self) -> bool {
+        self.shell
+            .as_ref()
+            .and_then(|table| table.git.as_ref())
+            .is_none_or(ShellGitTable::remember_for_session)
     }
 }
 

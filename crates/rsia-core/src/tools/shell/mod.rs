@@ -60,6 +60,7 @@ pub use exec::{
     PersistProcess, SIGTERM_GRACE_MS, SandboxExecutor, SandboxRebinder, SessionDenialFacts,
     TokioExecutor, UnavailableRebinder, read_bounded,
 };
+pub use git_args::{bare_remote_name, command_mentions_env_override, remote_word};
 pub use gitignore::gitignored;
 pub use hardline_scan::{scan_text, scan_words};
 pub use hook::{ShellPolicyHook, approval_meta, approval_summary};

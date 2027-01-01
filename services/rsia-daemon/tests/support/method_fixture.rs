@@ -1612,6 +1612,7 @@ pub fn pending_request(session: SessionId, agent: AgentId) -> ApprovalRequest {
         meta: rsia_core::tools::policy::ApprovalRequestMeta::default(),
         display: None,
         cwd: std::path::PathBuf::from("/ws"),
+        session_key: None,
         execution: None,
     }
 }

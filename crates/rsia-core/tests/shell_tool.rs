@@ -41,6 +41,7 @@ fn config(
         git_author: None,
         client_env: None,
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        remember_git_session: true,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
         spill_dir: None,

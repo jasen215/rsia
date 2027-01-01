@@ -60,6 +60,7 @@ fn config() -> (ShellToolConfig, tempfile::TempDir) {
         git_author: None,
         client_env: None,
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        remember_git_session: true,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
         spill_dir: None,
@@ -94,6 +95,7 @@ fn deny_is_returned_before_approval() {
         git_author: None,
         client_env: None,
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        remember_git_session: true,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
         spill_dir: None,
@@ -399,6 +401,7 @@ fn run_gate_with_policy(
         git_author: None,
         client_env: None,
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        remember_git_session: true,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
         spill_dir: None,
@@ -492,6 +495,7 @@ fn run_gate_with_rule_layer(
         git_author: None,
         client_env: None,
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        remember_git_session: true,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
         spill_dir: None,
@@ -810,6 +814,7 @@ fn run_gate_with_rule(
         git_author: None,
         client_env: None,
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        remember_git_session: true,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
         spill_dir: None,
@@ -1069,6 +1074,7 @@ fn run_escalation_gate(
         git_author: None,
         client_env: None,
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        remember_git_session: true,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
         spill_dir: None,
@@ -2183,6 +2189,7 @@ async fn the_frozen_plan_reaches_the_exec_request_only_under_the_posture() {
         git_author: None,
         client_env: None,
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        remember_git_session: true,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
         spill_dir: None,
@@ -2344,6 +2351,7 @@ async fn a_freeze_failure_refuses_before_execution() {
         git_author: None,
         client_env: None,
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        remember_git_session: true,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
         spill_dir: None,
@@ -2664,4 +2672,342 @@ fn an_opaque_command_matches_neither_a_prefix_rule_nor_a_session_grant() {
         Some("case $x in a) ls; esac")
     );
     assert!(matches!(context.need, ApprovalNeed::Required { .. }));
+}
+
+/// One gate run over a shell call with an empty rule snapshot, the given
+/// session-memory entries, and the given policy bits.
+struct GitSessionGateRun {
+    outcome: ToolGateOutcome,
+    dispatch: FakeDispatch,
+    observer: Arc<RecordingObserver>,
+    sender: Arc<RecordingSender>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_git_session_gate(
+    command: &str,
+    memory: &[rsia_core::permissions::GitNetworkSubcommand],
+    rule: Option<PermissionRule>,
+    always_ask: Vec<String>,
+    approval_policy: ApprovalPolicy,
+    ctx: Arc<rsia_core::context::turn_context::TurnContext>,
+    remember_git_session: bool,
+) -> GitSessionGateRun {
+    let fixture = fixture();
+    let config = ShellToolConfig {
+        sticky: None,
+        session_policy: None,
+        sessions: None,
+        foreground_budget_ms: None,
+        policy: fixture.policy.clone(),
+        cwd: fixture.rw.clone(),
+        executor: Arc::new(RecordingExecutor::new(b"", b"")),
+        audit: Arc::new(RecordingAudit::default()),
+        redaction: redaction(),
+        roots: Vec::new(),
+        rebind: Arc::new(rsia_core::tools::shell::UnavailableRebinder),
+        git_author: None,
+        client_env: None,
+        origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        remember_git_session,
+        execution: rsia_core::tools::shell::ExecutionBackend::Process,
+        policy_integrity: None,
+        spill_dir: None,
+    };
+    let hook = ShellPolicyHook::from_config(&config);
+    let precondition = ShellPreExecution::from_config(&config);
+    let workspace_roots = vec![WorkspaceRoot {
+        path: fixture.rw.clone(),
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let paths = RootsGuard::new(WorkspaceRoots::new(workspace_roots.clone()));
+    let repo = std::fs::canonicalize(&fixture.rw).expect("a canonical workspace");
+    let entries: Vec<rsia_core::permissions::SessionMemoryEntry> = memory
+        .iter()
+        .map(|subcommand| rsia_core::permissions::SessionMemoryEntry {
+            key: rsia_core::permissions::SessionMemoryKey::ShellGit(
+                rsia_core::permissions::ShellGitSessionKey {
+                    tool_id: ToolId::new("shell.exec").unwrap(),
+                    repo: repo.clone(),
+                    subcommand: *subcommand,
+                },
+            ),
+            approval_root: ctx.session_id(),
+            workspace: ctx.workspace_id(),
+            cwd: repo.clone(),
+            rule_id: PermissionRuleId::new(),
+            created_at: Timestamp::from_millis(1),
+        })
+        .collect();
+    let snapshot = PermissionSnapshot {
+        generation: 1,
+        user: rule
+            .iter()
+            .filter(|rule| rule.scope == PermissionScope::User)
+            .cloned()
+            .collect(),
+        project: rule
+            .iter()
+            .filter(|rule| rule.scope != PermissionScope::User)
+            .cloned()
+            .collect(),
+        ..PermissionSnapshot::default()
+    };
+    let permissions =
+        FixedPermissions::new(snapshot, PermissionDefaults::default()).with_memory(entries);
+    let dispatch = FakeDispatch::default();
+    let observer = Arc::new(RecordingObserver::default());
+    let clock = FixedClock;
+    let sender = Arc::new(RecordingSender::new());
+    let router = Arc::new(ApprovalRouter::new());
+    router.register_approver(ctx.session_id(), 1);
+    sender.answer_next(rsia_protocol::ApprovalDecision::Allow, false);
+    let sender_port: Arc<dyn rsia_core::tools::policy::ApprovalSender> =
+        Arc::clone(&sender) as Arc<dyn rsia_core::tools::policy::ApprovalSender>;
+    let broker = Arc::new(ApprovalBroker::new(Arc::clone(&router), sender_port));
+    sender.wire(
+        Arc::downgrade(&broker),
+        rsia_core::tools::policy::Responder {
+            session_id: ctx.session_id(),
+            agent_id: ctx.agent_id(),
+        },
+    );
+    let gate = ToolGate::with_parts(
+        Arc::new(ApprovalCache::new()),
+        broker,
+        Arc::new(DenialBreaker::new()),
+    );
+    let deps = GateDeps {
+        hook: &hook,
+        paths: &paths,
+        preconditions: &precondition,
+        dispatch: &dispatch,
+        clock: &clock,
+        observer: observer.as_ref(),
+        dispatch_budget: None,
+        permissions: Some(&permissions),
+        workspace_roots: &workspace_roots,
+        add_dirs: &[],
+        full_disk_read: false,
+    };
+    let spec = spec();
+    let tool_policy = rsia_core::tools::policy::ToolPolicy::new(
+        rsia_protocol::PresetId::new(),
+        1,
+        vec![rsia_extension::Capability::CodeExecute],
+        approval_policy,
+        always_ask,
+        rsia_core::tools::policy::ApprovalRoute::Connection,
+        60_000,
+        ctx.session_id(),
+        None,
+        ctx.tool_policy_hash().clone(),
+        None,
+        rsia_core::tools::shell::ExecutionBackend::Process,
+    );
+    let inv = ToolInvocation {
+        call: call(json!({ "command": command })),
+        spec: &spec,
+        policy: &tool_policy,
+        turn_limits: Limits::new(u64::MAX, 0),
+        request_limits: None,
+        ctx: &ctx,
+        notice: ApprovalNotice {
+            session_id: ctx.session_id(),
+            seq: 1,
+            created_at: Timestamp::from_millis(1),
+        },
+    };
+    let abort = AbortCell::new();
+    let mut future = gate.invoke(&inv, &deps, &abort);
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let outcome = match future.as_mut().poll(&mut cx) {
+        Poll::Ready(outcome) => outcome,
+        Poll::Pending => panic!("gate did not resolve synchronously"),
+    };
+    drop(future);
+    GitSessionGateRun {
+        outcome,
+        dispatch,
+        observer,
+        sender,
+    }
+}
+
+/// AC-1 and AC-8: a `(repo, fetch)` memory entry lets the second `git fetch`
+/// run without a prompt, and the audit line names the memory rather than a
+/// human approval. `push` has no key, so it still asks.
+#[test]
+fn git_fetch_session_memory_is_suppressed_behind_step_four() {
+    use rsia_core::permissions::GitNetworkSubcommand::{Fetch, Pull};
+    for (subcommand, command) in [(Fetch, "git fetch origin"), (Pull, "git pull --rebase")] {
+        let run = run_git_session_gate(
+            command,
+            &[subcommand],
+            None,
+            Vec::new(),
+            ApprovalPolicy::Ask,
+            turn_context(),
+            true,
+        );
+        assert!(
+            matches!(run.outcome, ToolGateOutcome::Executed(_)),
+            "{command}: {:?}",
+            run.outcome
+        );
+        assert_eq!(run.dispatch.calls(), 1, "{command}");
+        assert!(
+            run.sender.requests.lock().unwrap().is_empty(),
+            "{command} must not prompt"
+        );
+        let allowed = run.observer.allowed_lines();
+        assert_eq!(allowed.len(), 1, "{command}: {allowed:?}");
+        assert_eq!(allowed[0].0, "shell_git_session_memory");
+        assert_eq!(allowed[0].1, "session");
+    }
+    // A `push` never derives a key, so an entry of another subcommand does not
+    // cover it and the card still asks.
+    let run = run_git_session_gate(
+        "git push origin",
+        &[Fetch],
+        None,
+        Vec::new(),
+        ApprovalPolicy::Ask,
+        turn_context(),
+        true,
+    );
+    assert_eq!(run.sender.requests.lock().unwrap().len(), 1);
+    let payload = &run.sender.requests.lock().unwrap()[0].1;
+    assert_ne!(payload.can_remember_session, Some(true));
+}
+
+/// AC-2: the five conditions that outrank the suppression each keep the
+/// original decision. A read-only-root write is step 2's refusal and no
+/// key-producing command has a write target, so that row stays with the
+/// resolver's own ordering tests.
+#[test]
+fn git_session_memory_never_outranks_the_five_prior_conditions() {
+    use rsia_core::permissions::GitNetworkSubcommand::Fetch;
+    let rule = |effect: PermissionEffect| PermissionRule {
+        id: PermissionRuleId::new(),
+        effect,
+        matcher: PermissionMatcher::CommandPrefix {
+            argv: vec!["git".to_owned(), "fetch".to_owned()],
+        },
+        scope: PermissionScope::Project,
+        created_at: Timestamp::from_millis(1),
+        created_by: RuleAuthor::User,
+        source_session: None,
+        expires_at: None,
+    };
+    // A matching deny rule wins before any prompt.
+    let run = run_git_session_gate(
+        "git fetch origin",
+        &[Fetch],
+        Some(rule(PermissionEffect::Deny)),
+        Vec::new(),
+        ApprovalPolicy::Ask,
+        turn_context(),
+        true,
+    );
+    assert!(matches!(run.outcome, ToolGateOutcome::Failed(_)));
+    assert!(run.sender.requests.lock().unwrap().is_empty());
+    assert!(run.observer.allowed_lines().is_empty());
+    // `always_ask` keeps the prompt.
+    let run = run_git_session_gate(
+        "git fetch origin",
+        &[Fetch],
+        None,
+        vec!["shell.exec".to_owned()],
+        ApprovalPolicy::Ask,
+        turn_context(),
+        true,
+    );
+    assert_eq!(run.sender.requests.lock().unwrap().len(), 1);
+    // The `Always` preset keeps the prompt.
+    let run = run_git_session_gate(
+        "git fetch origin",
+        &[Fetch],
+        None,
+        Vec::new(),
+        ApprovalPolicy::Always,
+        turn_context(),
+        true,
+    );
+    assert_eq!(run.sender.requests.lock().unwrap().len(), 1);
+    // A user-scope `Ask` rule owns the call, so the memory cannot suppress it.
+    let mut ask_rule = rule(PermissionEffect::Ask);
+    ask_rule.scope = PermissionScope::User;
+    let run = run_git_session_gate(
+        "git fetch origin",
+        &[Fetch],
+        Some(ask_rule),
+        Vec::new(),
+        ApprovalPolicy::Ask,
+        turn_context(),
+        true,
+    );
+    assert_eq!(
+        run.sender.requests.lock().unwrap().len(),
+        1,
+        "a user Ask rule keeps the prompt: {:?}",
+        run.outcome
+    );
+    // A call the operator did not start asks every time.
+    let run = run_git_session_gate(
+        "git fetch origin",
+        &[Fetch],
+        None,
+        Vec::new(),
+        ApprovalPolicy::Ask,
+        support::policy::context_without_local_operator(),
+        true,
+    );
+    assert_eq!(run.sender.requests.lock().unwrap().len(), 1);
+    // The switch turns the whole mechanism off.
+    let run = run_git_session_gate(
+        "git fetch origin",
+        &[Fetch],
+        None,
+        Vec::new(),
+        ApprovalPolicy::Ask,
+        turn_context(),
+        false,
+    );
+    assert_eq!(run.sender.requests.lock().unwrap().len(), 1);
+}
+
+/// AC-12 (gate side): step 4's `Ask` offers `s` only when the call derives a
+/// key, the turn is local, the switch is on, and the policy still asks.
+#[test]
+fn git_step_four_ask_offers_s_only_with_a_key() {
+    let offers_s = |command: &str, ctx, remember: bool| {
+        let run = run_git_session_gate(
+            command,
+            &[],
+            None,
+            Vec::new(),
+            ApprovalPolicy::Ask,
+            ctx,
+            remember,
+        );
+        let requests = run.sender.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "{command}");
+        requests[0].1.can_remember_session == Some(true)
+    };
+    assert!(offers_s("git fetch origin", turn_context(), true));
+    assert!(!offers_s("git push origin", turn_context(), true));
+    assert!(!offers_s(
+        "git fetch origin",
+        support::policy::context_without_local_operator(),
+        true
+    ));
+    assert!(!offers_s("git fetch origin", turn_context(), false));
+    assert!(!offers_s(
+        "git fetch origin main && git log",
+        turn_context(),
+        true
+    ));
 }

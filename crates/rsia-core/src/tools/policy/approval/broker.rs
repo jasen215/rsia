@@ -17,7 +17,7 @@ use rsia_protocol::{
     SessionId, TaskId, Timestamp, TurnId, UlidId,
 };
 
-use crate::permissions::{PathAccess, PermissionMatcher, PermissionScope};
+use crate::permissions::{PathAccess, PermissionMatcher, PermissionScope, SessionMemoryKey};
 use crate::turn::{AbortCause, AbortCell};
 
 use super::super::cache::ApprovalKey;
@@ -412,6 +412,25 @@ impl ApprovalBroker {
             || entry.request.root_session == responder.session_id)
             && entry.request.agent_id == responder.agent_id;
         owned.then(|| entry.request.cwd.clone())
+    }
+
+    /// The session-memory key of one pending approval, when `responder` owns
+    /// it (spec 314.1 §3.2).
+    ///
+    /// The response handler records the narrow decision the approver chose
+    /// instead of a matcher-based grant.
+    #[must_use]
+    pub fn pending_session_key(
+        &self,
+        responder: Responder,
+        approval_id: ApprovalId,
+    ) -> Option<SessionMemoryKey> {
+        let pending = self.pending.lock().expect("approval broker poisoned");
+        let entry = pending.get(&approval_id)?;
+        let owned = (entry.request.session_id == responder.session_id
+            || entry.request.root_session == responder.session_id)
+            && entry.request.agent_id == responder.agent_id;
+        owned.then(|| entry.request.session_key.clone()).flatten()
     }
 
     /// Registers, routes, and waits for one approval (spec 45 §3, rules 11-15).
