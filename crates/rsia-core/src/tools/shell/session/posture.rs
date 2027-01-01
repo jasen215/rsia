@@ -68,8 +68,8 @@ pub fn refuses_snapshot(started: Option<&PersistPosture>, current: Option<&Comma
 ///
 /// The snapshot and the current policy are never compared by whole-value
 /// equality: fields that change per turn (the private temp root, the temp
-/// roots) and fields outside the guard (the command-level rules, `read_allow`)
-/// do not take part.
+/// roots) and fields outside the guard (the command-level rules) do not take
+/// part.
 #[must_use]
 pub fn covers(started: &CommandPolicy, current: &CommandPolicy) -> bool {
     covers_snapshot(&snapshot(started), current)

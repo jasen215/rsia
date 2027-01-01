@@ -10,7 +10,7 @@ use rsia_core::permissions::{
     RuleEnvironment, RuleValidationError, SuggestInput, loaded_credential_rejection,
     loaded_rule_rejection, payload_runner, payload_takes_argument, prefix_ends_with_payload_runner,
     render_matcher, suggest_command_from, suggest_command_prefix, suggest_path, suggest_tool,
-    validate_rule,
+    validate_loaded_rule, validate_rule,
 };
 use rsia_core::tools::policy::{Access, ApprovalSuggestion, PathCheck};
 use rsia_core::tools::shell::{CommandClass, UnwrappedKind, class_of};
@@ -459,7 +459,61 @@ fn a_tool_allow_rule_may_not_name_git_fetch() {
 fn a_tool_allow_rule_may_not_name_a_builtin_shell_or_fs_tool() {
     assert!(validate_tool("shell.exec").is_err());
     assert!(validate_tool("fs.write").is_err());
-    assert!(validate_tool("mcp__github__create_issue").is_ok());
+    assert!(validate_tool("cargo").is_ok());
+}
+
+#[test]
+fn an_mcp_tool_rule_is_refused_for_allow_and_ask() {
+    for effect in [PermissionEffect::Allow, PermissionEffect::Ask] {
+        for id in [
+            "mcp.codebase-memory.search_code",
+            "mcp__codebase-memory__search_code",
+        ] {
+            let env = environment();
+            let rule = rule(
+                effect,
+                PermissionMatcher::Tool {
+                    tool_id: ToolId::new(id).expect("a non-empty tool id"),
+                },
+            );
+            let error = validate_rule(&rule, &env).expect_err("an MCP rule has no effect");
+            assert!(
+                matches!(&error, RuleValidationError::Forbidden { field, detail }
+                    if field == "tool_id" && detail.contains("deny")),
+                "{id}: {error:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_mcp_tool_deny_rule_is_stored_and_loaded() {
+    for id in [
+        "mcp.codebase-memory.search_code",
+        "mcp__codebase-memory__search_code",
+    ] {
+        let env = environment();
+        let rule = rule(
+            PermissionEffect::Deny,
+            PermissionMatcher::Tool {
+                tool_id: ToolId::new(id).expect("a non-empty tool id"),
+            },
+        );
+        assert!(validate_rule(&rule, &env).is_ok(), "{id}");
+        assert!(validate_loaded_rule(&rule, &env).is_ok(), "{id}");
+    }
+}
+
+#[test]
+fn a_loaded_mcp_allow_rule_is_not_rejected() {
+    let env = environment();
+    let rule = rule(
+        PermissionEffect::Allow,
+        PermissionMatcher::Tool {
+            tool_id: ToolId::new("mcp.codebase-memory.search_code").expect("a non-empty tool id"),
+        },
+    );
+    assert!(validate_loaded_rule(&rule, &env).is_ok());
 }
 
 #[test]

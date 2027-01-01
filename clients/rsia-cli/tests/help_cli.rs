@@ -98,6 +98,7 @@ fn the_help_subcommand_prints_top_level_and_topic_help() {
     );
     let add = help(&["help", "permissions", "add"]);
     assert!(add.contains("Usage: rsia permissions add"), "{add}");
+    assert!(add.contains("--effect deny"), "{add}");
 }
 
 #[test]

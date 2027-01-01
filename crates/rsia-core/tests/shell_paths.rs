@@ -62,23 +62,6 @@ fn a_write_outside_every_root_is_left_to_the_rule_layer() {
 }
 
 #[test]
-fn a_read_inside_read_allow_is_allowed() {
-    let fixture = fixture();
-    let allowed = fixture.temp.path().join("allow");
-    std::fs::create_dir_all(&allowed).unwrap();
-    let file = allowed.join("runtime");
-    std::fs::write(&file, "x").unwrap();
-    let mut policy = fixture.policy;
-    policy.read_allow.push(allowed);
-    let checker = PathChecker::new(&policy);
-    assert!(
-        checker
-            .check_read(file.to_str().unwrap(), &fixture.rw)
-            .is_ok()
-    );
-}
-
-#[test]
 fn a_read_outside_every_root_is_left_to_the_rule_layer() {
     let fixture = fixture();
     let checker = PathChecker::new(&fixture.policy);
@@ -90,6 +73,16 @@ fn a_read_outside_every_root_is_left_to_the_rule_layer() {
             .check_read(outside.to_str().unwrap(), fixture.temp.path())
             .unwrap(),
         std::fs::canonicalize(&outside).unwrap()
+    );
+    // The checker consults no extra read-root list (spec 341 C4 retired the
+    // unused policy field that named one), so a system path is handed to the
+    // rule layer too: system read roots are project path rules.
+    let system = std::fs::canonicalize("/usr/bin/env").expect("a system binary");
+    assert_eq!(
+        checker
+            .check_read(system.to_str().unwrap(), fixture.temp.path())
+            .unwrap(),
+        system
     );
 }
 

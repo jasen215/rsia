@@ -147,6 +147,17 @@ fn validate_rule_with(
                     format!("{tool_id} must be approved on every call"),
                 ));
             }
+            if source == RuleSource::Stored
+                && rule.effect != PermissionEffect::Deny
+                && is_mcp_tool_id(tool_id.as_str())
+            {
+                return Err(RuleValidationError::forbidden(
+                    "tool_id",
+                    format!(
+                        "{tool_id} is an MCP tool; MCP calls take no human approval (spec 269 §2.2), so an allow or ask rule has no effect: only deny is accepted"
+                    ),
+                ));
+            }
             PermissionMatcher::Tool {
                 tool_id: tool_id.clone(),
             }
@@ -164,6 +175,16 @@ fn validate_rule_with(
         matcher,
         ..rule.clone()
     })
+}
+
+/// Whether `tool_id` uses either of the two MCP spellings the daemon emits:
+/// `mcp.<server>.<tool>` for the id and `mcp__<server>__<tool>` for the wire
+/// name (spec 341 C1). Validation is a pure function with no server list, so
+/// this prefix is the whole criterion; the gate's exemption itself keys on
+/// `ToolSource::Mcp` instead.
+#[must_use]
+fn is_mcp_tool_id(tool_id: &str) -> bool {
+    tool_id.starts_with("mcp.") || tool_id.starts_with("mcp__")
 }
 
 /// Whether a tool id names a built-in whose allow rule would be a blanket

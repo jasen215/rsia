@@ -130,7 +130,7 @@ struct RegistryFile {
 ///
 /// It holds the boundary fields the posture guard compares and nothing that
 /// changes per turn (the private temp root, the temp roots) or sits outside
-/// the guard (command rules, `read_allow`).
+/// the guard (command rules).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistPosture {
     /// The sandbox mode grade at start.

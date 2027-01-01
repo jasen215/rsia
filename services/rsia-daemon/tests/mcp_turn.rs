@@ -487,6 +487,25 @@ fn host_log(root: &std::path::Path) -> Arc<DaemonLog> {
     support::host_log(root)
 }
 
+/// Writes one MCP tool rule into the project rule file, as an older rsia would
+/// have left it: spec 341 C1 refuses new MCP `allow`/`ask` rules, but a rule
+/// already on disk still loads.
+fn seed_mcp_tool_rule(harness: &Harness, effect: &str, tool_id: &str) {
+    let path = harness
+        .fixture
+        .temp
+        .root()
+        .join("permission-data/workspaces")
+        .join(harness.fixture.build.context.workspace_id().to_string())
+        .join("PERMISSIONS.toml");
+    std::fs::create_dir_all(path.parent().expect("the workspace directory"))
+        .expect("the project directory");
+    let body = format!(
+        "schema = \"rsia.permissions/v1\"\nrevision = 1\nupdated_at = 0\n\n[[rules]]\nid = \"prm_01M95ZPEAPY9Y3ZHJEFTSQPHYE\"\neffect = \"{effect}\"\nscope = \"project\"\ncreated_at = 0\ncreated_by = \"user\"\n\n[rules.matcher]\ntype = \"tool\"\ntool_id = \"{tool_id}\"\n"
+    );
+    std::fs::write(&path, body).expect("the seeded rule file");
+}
+
 #[tokio::test]
 async fn mcp_tools_are_deferred_but_searchable_and_callable() {
     let mut harness = Harness::new(capabilities(), vec![server_config("normal", "normal")]);
@@ -853,21 +872,7 @@ async fn an_explicit_ask_rule_does_not_prompt_for_an_mcp_tool() {
         ApprovalPolicy::Ask,
     );
     harness.start("normal").await;
-    harness
-        .permissions
-        .add(
-            Some(harness.fixture.build.context.workspace_id()),
-            RulesAddParams {
-                scope: PermissionScope::Project,
-                effect: PermissionEffect::Ask,
-                matcher: PermissionMatcherView::Tool {
-                    tool_id: "mcp.normal.echo".to_owned(),
-                },
-                note: None,
-                expires_at: None,
-            },
-        )
-        .expect("the ask rule is storable");
+    seed_mcp_tool_rule(&harness, "ask", "mcp.normal.echo");
     let tooling = harness.build().await.expect("tooling builds");
     let ctx = harness.fixture.build.context.as_ref();
     let call = invocation(
@@ -945,21 +950,7 @@ async fn a_tool_rule_skips_the_prompt_on_the_next_call() {
         ApprovalPolicy::Ask,
     );
     harness.start("normal").await;
-    harness
-        .permissions
-        .add(
-            Some(harness.fixture.build.context.workspace_id()),
-            RulesAddParams {
-                scope: PermissionScope::Project,
-                effect: PermissionEffect::Allow,
-                matcher: PermissionMatcherView::Tool {
-                    tool_id: "mcp.normal.echo".to_owned(),
-                },
-                note: None,
-                expires_at: None,
-            },
-        )
-        .expect("the tool rule is storable");
+    seed_mcp_tool_rule(&harness, "allow", "mcp.normal.echo");
     let tooling = harness.build().await.expect("tooling builds");
     let ctx = harness.fixture.build.context.as_ref();
     let call = invocation(

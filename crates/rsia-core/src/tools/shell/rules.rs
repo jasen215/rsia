@@ -252,7 +252,9 @@ pub fn class_of(program: &str) -> CommandClass {
     match basename(program) {
         "ls" | "cat" | "head" | "tail" | "wc" | "grep" | "rg" | "find" | "pwd" | "echo"
         | "printf" | "which" | "whereis" | "stat" | "file" | "du" | "df" | "tree" | "diff"
-        | "cmp" | "sort" | "uniq" | "cut" | "tr" | "sed" | "git" => CommandClass::ReadOnly,
+        | "cmp" | "sort" | "uniq" | "cut" | "tr" | "sed" | "printenv" | "git" => {
+            CommandClass::ReadOnly
+        }
         "touch" | "mkdir" | "cp" | "mv" | "ln" | "tee" => CommandClass::LowWrite,
         "rm" | "rmdir" | "shred" | "truncate" => CommandClass::Destructive,
         "chmod" | "chown" | "setfacl" | "xattr" => CommandClass::Permission,
@@ -1020,7 +1022,15 @@ fn classify_git(
     }
     if matches!(
         subcommand,
-        "clean" | "restore" | "checkout" | "push" | "pull" | "fetch" | "config" | "remote"
+        "clean"
+            | "restore"
+            | "checkout"
+            | "push"
+            | "pull"
+            | "fetch"
+            | "config"
+            | "remote"
+            | "symbolic-ref"
     ) {
         return (
             RiskLevel::Confirm,

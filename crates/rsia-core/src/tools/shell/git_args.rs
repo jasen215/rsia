@@ -574,6 +574,7 @@ pub(super) fn git_subcommand_is_read_only(subcommand: &str, options: &[String]) 
                 "--get" | "--get-all" | "--list" | "-l" | "--show-origin"
             )
         }),
+        "symbolic-ref" => symbolic_ref_is_read_only(options),
         _ => false,
     }
 }
@@ -597,6 +598,40 @@ pub(super) fn merge_is_ff_only(options: &[String]) -> bool {
         _ => return false,
     };
     !operand.is_empty() && !operand.starts_with('-') && !has_dynamic_shell_syntax(operand)
+}
+
+/// Whether `git symbolic-ref` only reads the symref (spec 341 C5).
+///
+/// The read-only shape is exactly one positional operand (the symref name) with
+/// every other token in the exact read-only allow list. Anything else
+/// (a second operand, `-m <reason>`, `-d`/`--delete`, `--`, a long-option
+/// abbreviation such as `--sho`, a combined short flag, an unknown flag, or no
+/// operand) mutates or fails closed, so it is not read-only.
+#[must_use]
+pub(super) fn symbolic_ref_is_read_only(options: &[String]) -> bool {
+    const READ_ONLY_FLAGS: &[&str] = &[
+        "-q",
+        "--quiet",
+        "--no-quiet",
+        "--short",
+        "--no-short",
+        "--recurse",
+        "--no-recurse",
+    ];
+    let mut operands = 0;
+    for option in options {
+        if READ_ONLY_FLAGS.contains(&option.as_str()) {
+            continue;
+        }
+        if option.starts_with('-') {
+            return false;
+        }
+        operands += 1;
+        if operands > 1 {
+            return false;
+        }
+    }
+    operands == 1
 }
 
 /// Whether `cwd` is inside a linked worktree's `.worktrees` directory.

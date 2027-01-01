@@ -326,7 +326,7 @@ fn the_approval_summary_carries_level_ruleset_and_rule_ids() {
         &config.policy.writable_fingerprint(),
     );
     assert!(summary.contains("level=confirm"));
-    assert!(summary.contains("rsia.shell.risk.v6"));
+    assert!(summary.contains("rsia.shell.risk.v7"));
     assert!(summary.contains("shell.risk.destructive"));
 }
 

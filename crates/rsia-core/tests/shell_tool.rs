@@ -254,7 +254,7 @@ fn executed_events_carry_level_ruleset_and_rule_ids_without_the_command_text() {
     let events = audit.take();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, ShellAuditKind::Executed);
-    assert_eq!(events[0].ruleset, "rsia.shell.risk.v6");
+    assert_eq!(events[0].ruleset, "rsia.shell.risk.v7");
     assert_eq!(events[0].fingerprint.len(), 64);
     let rendered = serde_json::to_string(&events[0]).unwrap();
     assert!(!rendered.contains("secret-name.txt"));

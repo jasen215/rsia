@@ -183,6 +183,8 @@ fn a_tool_rule_round_trips() {
         matcher: PermissionMatcher::Tool {
             tool_id: ToolId::new("mcp__github__create_issue").unwrap(),
         },
+        // Spec 341 C1 accepts only a deny rule for an MCP tool id.
+        effect: PermissionEffect::Deny,
         ..rule_command(&["unused"])
     };
     fixture
@@ -192,6 +194,7 @@ fn a_tool_rule_round_trips() {
 
     let snapshot = fixture.store.load(None);
     assert_eq!(snapshot.user.len(), 1);
+    assert_eq!(snapshot.user[0].effect, PermissionEffect::Deny);
     match &snapshot.user[0].matcher {
         PermissionMatcher::Tool { tool_id } => {
             assert_eq!(tool_id.as_str(), "mcp__github__create_issue");

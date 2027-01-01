@@ -94,6 +94,26 @@ fn the_command_table_assigns_the_spec_levels() {
 }
 
 #[test]
+fn printenv_is_a_read_only_program() {
+    for argv in [Vec::new(), vec!["HOME".to_owned()]] {
+        let (level, findings) = classify_program("printenv", &argv);
+        assert_eq!(level, RiskLevel::Safe, "printenv {argv:?}");
+        assert!(
+            findings.iter().any(|f| f.rule_id == "shell.risk.read_only"),
+            "printenv {argv:?}: {findings:?}"
+        );
+        assert!(payload_flag_risk("printenv", &argv).is_none(), "{argv:?}");
+    }
+    assert_eq!(class_of("printenv"), CommandClass::ReadOnly);
+    // `env` stays unknown (spec 341 D9), and so does an unknown program.
+    assert_eq!(
+        classify_program("env", &["FOO=1".into(), "ls".into()]).0,
+        RiskLevel::Confirm
+    );
+    assert_eq!(class_of("env"), CommandClass::Unknown);
+}
+
+#[test]
 fn git_subcommands_refine_the_git_level() {
     assert_eq!(
         classify_program("git", &["status".into()]).0,
@@ -1824,6 +1844,48 @@ fn git_branch_listing_shapes_stay_safe() {
 }
 
 #[test]
+fn git_symbolic_ref_read_only_shape_matrix() {
+    // Spec 341 C5: the read-only shape is one positional operand and exact
+    // read-only flags; every other shape is a mutation (step 4 unresolvable),
+    // so a stored `["git","symbolic-ref"]` prefix no longer unlocks writes.
+    for args in [
+        vec!["symbolic-ref", "HEAD"],
+        vec!["symbolic-ref", "-q", "--short", "HEAD"],
+        vec!["symbolic-ref", "--no-recurse", "HEAD"],
+    ] {
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        let (level, findings) = classify_program("git", &args);
+        assert_eq!(level, RiskLevel::Safe, "git {args:?}");
+        assert!(
+            findings.iter().any(|f| f.rule_id == "shell.risk.read_only"),
+            "git {args:?}: {findings:?}"
+        );
+    }
+    for args in [
+        vec!["symbolic-ref", "HEAD", "refs/heads/x"],
+        vec!["symbolic-ref", "-m", "why", "HEAD", "refs/heads/y"],
+        vec!["symbolic-ref", "--delete", "HEAD"],
+        vec!["symbolic-ref", "-d", "HEAD"],
+        vec!["symbolic-ref", "--del", "HEAD"],
+        vec!["symbolic-ref", "--bogus", "HEAD"],
+        vec!["symbolic-ref"],
+        vec!["symbolic-ref", "--sho", "HEAD"],
+        vec!["symbolic-ref", "--", "HEAD"],
+        vec!["symbolic-ref", "-qm", "HEAD"],
+    ] {
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        let (level, findings) = classify_program("git", &args);
+        assert_eq!(level, RiskLevel::Confirm, "git {args:?}");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.kind == RiskKind::Destructive && f.rule_id == "shell.risk.destructive"),
+            "git {args:?}: {findings:?}"
+        );
+    }
+}
+
+#[test]
 fn tree_output_is_not_a_program_level_finding() {
     let args: Vec<String> = ["-o", "out.txt", "src"]
         .into_iter()
@@ -2036,6 +2098,7 @@ fn git_retarget_access_follows_read_only_and_payload_flags() {
         &["-C", "/other", "remote", "-v"][..],
         &["-C", "/other", "config", "--get"][..],
         &["-C", "/other", "cat-file", "-t", "HEAD"][..],
+        &["-C", "/other", "symbolic-ref", "HEAD"][..],
     ] {
         assert_eq!(
             path_args_of("git", argv),
@@ -2050,6 +2113,7 @@ fn git_retarget_access_follows_read_only_and_payload_flags() {
         &["-C", "/other", "worktree", "remove", "w"][..],
         &["-C", "/other", "remote", "add", "o", "u"][..],
         &["-C", "/other", "config", "--unset", "k"][..],
+        &["-C", "/other", "symbolic-ref", "HEAD", "refs/heads/x"][..],
         &["-C", "/other", "frobnicate"][..],
         &["-C", "/other", "merge", "--ff-only", "origin/main"][..],
     ] {

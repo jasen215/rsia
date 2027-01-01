@@ -41,9 +41,13 @@ pub const RULESET_V5: &str = "rsia.shell.risk.v5";
 /// write.
 pub const RULESET_V6: &str = "rsia.shell.risk.v6";
 
+/// The fixed rule set identifier for v7 (spec 341): `printenv` is a read-only
+/// command, and `git symbolic-ref` is read-only only in its one-operand shape.
+pub const RULESET_V7: &str = "rsia.shell.risk.v7";
+
 /// The rule set identifier new verdicts, fingerprints, and approval summaries
 /// carry.
-pub const RULESET_CURRENT: &str = RULESET_V6;
+pub const RULESET_CURRENT: &str = RULESET_V7;
 
 /// The finding id containment appends when it lowers a `Confirm` verdict.
 pub(crate) const CONTAINED_RULE_ID: &str = "shell.risk.contained";
@@ -613,8 +617,6 @@ pub struct CommandPolicy {
     pub write_roots: Vec<PathBuf>,
     /// Roots writes may never target.
     pub read_only_roots: Vec<PathBuf>,
-    /// Extra read-only system and runtime paths supplied by spec 53.
-    pub read_allow: Vec<PathBuf>,
     /// Non-empty means only these basenames pass the allowlist.
     pub allowed_commands: Vec<String>,
     /// Basenames always refused, before allowlist and approval.
@@ -681,7 +683,6 @@ impl CommandPolicy {
             read_roots,
             write_roots,
             read_only_roots,
-            read_allow: Vec::new(),
             allowed_commands: Vec::new(),
             forbidden_commands: Vec::new(),
             require_approval_for_unknown: true,
