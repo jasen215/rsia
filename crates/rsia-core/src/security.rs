@@ -1,9 +1,12 @@
 //! Security policy contract implementation: canonical form (315.1),
-//! compiler and pure evaluator (315.2).
+//! compiler and pure evaluator (315.2), the in-memory grant ledger and the
+//! one-shot permit store (316.1).
 
 pub mod compile;
 pub mod evaluate;
 pub mod grant;
+pub mod ledger;
+pub mod permit;
 pub mod publish;
 pub mod request;
 pub mod surface;
@@ -11,6 +14,11 @@ pub mod surface;
 pub use compile::{CompileError, CompileInputs, CompiledPolicy, compile};
 pub use evaluate::{EvaluationInput, RuleDecision, RuleDenyOrigin, evaluate, permit_valid};
 pub use grant::grant_covers;
+pub use ledger::{
+    GrantFilter, GrantLedger, GrantRejected, LedgerCommit, LedgerError, RevocationTombstone,
+    RevokeOutcome, SESSION_GRANT_LIMIT,
+};
+pub use permit::{Consumed, PermitError, PermitStore};
 pub use publish::{
     CommitGrantsError, PolicyPublication, PolicyPublish, PolicyPublishError, PublishedSnapshot,
     SecurityPublication, SnapshotError, canonical_grant,

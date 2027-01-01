@@ -3,7 +3,7 @@
 //! `evaluate` is a pure function: it reads only the frozen snapshot, rule
 //! decisions, grant view, one-shot permit and `now`. It never matches paths,
 //! never calls the 306/231 fixed-layer predicates, never builds an
-//! `ApprovalAsk`, never computes a digest other than verifying the request
+//! `ApprovalPrompt`, never computes a digest other than verifying the request
 //! digest through 317.1's implementation, and never produces Execute or
 //! Unavailable.
 

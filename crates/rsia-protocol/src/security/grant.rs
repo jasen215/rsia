@@ -15,6 +15,7 @@ use crate::ids::{GrantId, RequestId, SnapshotId};
 use crate::{ApprovalId, PathAccess, SessionId, Timestamp, TurnId, WorkspaceId};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GrantConstraints {
     /// Control-plane normalized absolute path (317.1 §3.2), same form as
     /// `SessionBindingRef.cwd` (315.1 §3.3).
@@ -41,6 +42,7 @@ pub enum GrantScope {
 /// delegable; v3 fields (`audience`, `parent_grant`, `delegable`) are not
 /// pre-populated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CapabilityGrant {
     pub id: GrantId,
     pub subject: SecuritySubject,

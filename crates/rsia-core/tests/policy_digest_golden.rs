@@ -13,7 +13,7 @@ fn policy_digest_golden_cases_are_frozen() {
         Value::String(POLICY_DIGEST_PREFIX.to_owned())
     );
     let cases = fixture["cases"].as_array().expect("golden cases array");
-    assert_eq!(cases.len(), 6);
+    assert_eq!(cases.len(), 7);
     for case in cases {
         let name = case["name"].as_str().expect("case name");
         let input: CanonicalPolicyInput =
