@@ -660,7 +660,9 @@ fn symbolic_ref_write_form_stays_confirm() {
     assert!(
         findings
             .iter()
-            .any(|finding| finding.rule_id == "shell.risk.unknown")
+            .any(|finding| finding.kind == RiskKind::Destructive
+                && finding.rule_id == "shell.risk.destructive"),
+        "{findings:?}"
     );
     assert!(payload_flag_risk("git", &argv).is_none());
 }
