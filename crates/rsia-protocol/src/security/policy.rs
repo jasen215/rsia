@@ -113,7 +113,9 @@ pub struct PolicyIntent {
 }
 
 /// Why the active policy is narrower than the requested intent. Not the same
-/// vocabulary as `PolicyLayer` (§3.2).
+/// vocabulary as `PolicyLayer` (§3.2). Every v1 variant has a compile-time
+/// producer in 315.2 §3.1: a variant with no triggering input would be a
+/// vocabulary entry no acceptance test could observe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyNarrowingReason {
@@ -121,10 +123,6 @@ pub enum PolicyNarrowingReason {
     Ceiling,
     /// Origin tightening (non-local / subagent / never-approval) narrowed the policy.
     Origin,
-    /// Workspace trust narrowed the policy (trust never grants write).
-    Trust,
-    /// Preset or static rule narrowed the policy.
-    PresetOrRule,
     /// full_disk precondition or evidence insufficient; fell back to scoped.
     ReadScopeFallback,
 }

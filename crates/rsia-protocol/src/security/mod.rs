@@ -20,7 +20,7 @@ pub use policy::{
     PolicyNarrowingReason, Principal, ReadScope, RequestDigest, ResourcePolicy, ResourceSelector,
     SecuritySubject, SourceTrust,
 };
-pub use snapshot::{SecuritySnapshot, SecuritySnapshotView};
+pub use snapshot::SecuritySnapshot;
 pub use surface::{
     AvailabilityStatus, BackendGuarantee, ExecutionSurfaceId, ExecutionSurfaceReport,
     GuaranteeLevel, RegistrationStatus,

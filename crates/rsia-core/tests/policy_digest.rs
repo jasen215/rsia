@@ -1,8 +1,8 @@
 use rsia_core::context::{blob_of, canonical_json};
 use rsia_core::security::{
-    CanonicalGrant, CanonicalPolicyInput, MAX_ACTIONS, MAX_CANONICAL_POLICY_BYTES,
-    MAX_DENIED_PATHS, MAX_GRANTS, MAX_POLICY_PATH_BYTES, MAX_WORKSPACE_ROOTS, POLICY_DIGEST_PREFIX,
-    PolicyCanonicalError, policy_digest,
+    CanonicalGrant, CanonicalPolicyInput, EVALUATOR_VERSION, MAX_ACTIONS,
+    MAX_CANONICAL_POLICY_BYTES, MAX_DENIED_PATHS, MAX_GRANTS, MAX_POLICY_PATH_BYTES,
+    MAX_WORKSPACE_ROOTS, POLICY_DIGEST_PREFIX, PolicyCanonicalError, policy_digest,
 };
 use rsia_core::tools::shell::types::DEFAULT_MAX_COMMAND_BYTES;
 use rsia_protocol::security::{
@@ -23,16 +23,18 @@ const WORKSPACE_ID: &str = "dev-project";
 const GRANT_ID: &str = "01JCE7Y8Z6QK4M2N8V3T5B9X1H";
 const GRANT_ID_B: &str = "01JCE7Y8Z6QK4M2N8V3T5B9X1J";
 const REQUEST_DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-const POLICY_DIGEST: &str = "f1fbea1fdb3ba45a765146bf85b8f7c8d5900f3c99e870b33e6679b13096d2e9";
+const POLICY_DIGEST: &str = "fb20d51621f184644787a6c8149d9ef48839a866129fd3884fcf6ea45e0c3088";
+const RULE_SET_DIGEST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const TIMESTAMP_MS: i64 = 1_793_232_000_000;
 
 const G1_CANONICAL: &str = concat!(
-    r#"{"evaluator_version":1,"grants":[],"policy":{"actions":["fs_read","fs_write","shell_exec"],"#,
+    r#"{"evaluator_version":2,"grants":[],"policy":{"actions":["fs_read","fs_write","shell_exec"],"#,
     r#""approval":"ask","profile":"workspace_write","read_scope":"full_disk","resources":{"#,
     r#""denied_paths":["/Users/dev/project/.env","/Users/dev/project/.git/objects"],"#,
     r#""workspace_roots":[{"mode":"rw","path":"/Users/dev/project","primary":true},"#,
     r#"{"mode":"ro","path":"/Users/dev/project-ro","primary":false}]},"#,
-    r#""source":"local_interactive","trust":"untrusted"}}"#,
+    r#""source":"local_interactive","trust":"untrusted"},"#,
+    r#""rule_set_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#,
 );
 
 fn root(path: &str, mode: RootMode, primary: bool) -> WorkspaceRootView {
@@ -64,15 +66,20 @@ fn base_policy() -> EffectiveSecurityPolicy {
     }
 }
 
+fn rule_set_digest() -> BlobRef {
+    BlobRef::parse(RULE_SET_DIGEST).expect("a 64-digit hex blob ref is valid")
+}
+
 fn base_input() -> CanonicalPolicyInput {
     input_from_policy(base_policy())
 }
 
 fn input_from_policy(policy: EffectiveSecurityPolicy) -> CanonicalPolicyInput {
     CanonicalPolicyInput {
-        evaluator_version: EvaluatorVersion(1),
+        evaluator_version: EVALUATOR_VERSION,
         policy,
         grants: Vec::new(),
+        rule_set_digest: rule_set_digest(),
     }
 }
 
@@ -193,7 +200,7 @@ fn policy_digest_hashes_prefix_length_prefixed_canonical_json() {
     let input = base_input();
     let json = canonical_json(&serde_json::to_value(&input).unwrap());
     assert_eq!(json, G1_CANONICAL);
-    assert_eq!(json.len(), 440);
+    assert_eq!(json.len(), 525);
     assert_eq!(prefixed_hex(POLICY_DIGEST_PREFIX, &json), POLICY_DIGEST);
     assert_eq!(digest_hex(&input), POLICY_DIGEST);
 }
@@ -204,21 +211,21 @@ fn policy_digest_is_domain_separated_from_request_and_blob_digests() {
     let json = canonical_json(&serde_json::to_value(&input).unwrap());
     assert_eq!(
         prefixed_hex("rsia.request/v1", &json),
-        "55b00fccf49c9745cc44d8fb3b66b32512303be48b1908270ea7ae4423408d85"
+        "5038be488b218b453e674a398322efa45574cd3ae4554e22a5bc0ad55c7f24f0"
     );
     assert_eq!(
         prefixed_hex("rsia.security.request/v1", &json),
-        "31add4890be72f5b1e68193c06c1be31ded63f88bda7333b621294376daa4eba"
+        "9cfc4b8e8db1eec394ec3e6adf1868b2ac1876f727f6be712e9a0331c111d3bb"
     );
     let bare = blob_of(json.as_bytes()).as_str().to_owned();
     let policy = digest_hex(&input);
     assert_ne!(
         policy,
-        "55b00fccf49c9745cc44d8fb3b66b32512303be48b1908270ea7ae4423408d85"
+        "5038be488b218b453e674a398322efa45574cd3ae4554e22a5bc0ad55c7f24f0"
     );
     assert_ne!(
         policy,
-        "31add4890be72f5b1e68193c06c1be31ded63f88bda7333b621294376daa4eba"
+        "9cfc4b8e8db1eec394ec3e6adf1868b2ac1876f727f6be712e9a0331c111d3bb"
     );
     assert_ne!(policy, bare);
     assert_eq!(POLICY_DIGEST_PREFIX, "rsia.policy/v1");
@@ -237,7 +244,7 @@ fn normalized_paths_do_not_change_the_digest_or_entry_count() {
     assert_eq!(digest_hex(&g2_input()), digest_hex(&base_input()));
     assert_eq!(
         digest_hex(&g3_input()),
-        "d1eec1fa33eaa619e12047ff1b29405adc1d432027ef015eb9a635f29af8a1df"
+        "7db25a121c69d14271b9a87d63a580c0d9e34dc52bc8287a5be992dfb9ea38c1"
     );
     assert_ne!(digest_hex(&g3_input()), POLICY_DIGEST);
 }
@@ -363,7 +370,7 @@ fn path_normalization_preserves_root_slash() {
     }
     assert_eq!(
         expected,
-        "76b19672024411bdd4de57d8edd69da3202268d4ea3f4d977af6451589fd45e4"
+        "69b4c9e3200e897bade56c3836443a154ecfac03ce2c20644aca86ace78ec266"
     );
 }
 
@@ -440,7 +447,7 @@ fn actions_sort_by_derived_order_and_keep_duplicates() {
 fn workspace_roots_sort_by_normalized_path_then_wire_mode_then_primary() {
     assert_eq!(
         digest_hex(&g4_input()),
-        "3306a48341f959d238905061cbdac568e1238eaf2f043020214f36b9e756cd70"
+        "4c00974c4b51d68d6f50896fde11c0f364775ebfc3acc05289f24a2d5b070527"
     );
     let sorted = policy_input(
         sorted_actions(),
@@ -473,7 +480,7 @@ fn denied_paths_sort_by_utf8_bytes_without_locale() {
     );
     assert_eq!(
         digest_hex(&input),
-        "fc29222a8d70690fabf10dec826002ab2f3c6bf3f0d4160a6aa7c3b503a4a94d"
+        "bd3c61063edc7402e5028d82dda3110dce520f25026b875e045b05a5adc24548"
     );
     let sorted = policy_input(
         sorted_actions(),
@@ -595,8 +602,8 @@ fn every_effective_policy_field_changes_the_digest() {
         p.approval = ApprovalPolicy::Always
     }));
     let mut evaluator = base_input();
-    evaluator.evaluator_version = EvaluatorVersion(2);
-    cases.push(("evaluator_version 2".to_owned(), evaluator));
+    evaluator.evaluator_version = EvaluatorVersion(EVALUATOR_VERSION.0 + 1);
+    cases.push(("a newer evaluator_version".to_owned(), evaluator));
     for (name, input) in cases {
         assert_ne!(digest_hex(&input), base, "{name}");
     }
@@ -752,7 +759,7 @@ fn canonical_grant_has_exactly_the_eight_v1_fields() {
 }
 
 #[test]
-fn canonical_policy_input_has_exactly_three_fields() {
+fn canonical_policy_input_has_exactly_four_fields() {
     let input = base_input();
     let value = serde_json::to_value(&input).unwrap();
     let keys: Vec<&str> = value
@@ -761,8 +768,8 @@ fn canonical_policy_input_has_exactly_three_fields() {
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(keys.len(), 3);
-    for expected in ["evaluator_version", "policy", "grants"] {
+    assert_eq!(keys.len(), 4);
+    for expected in ["evaluator_version", "policy", "grants", "rule_set_digest"] {
         assert!(keys.contains(&expected));
     }
     let canonical = canonical_json(&value);
@@ -807,8 +814,9 @@ fn excluded_snapshot_fields_do_not_change_the_digest() {
             approval: ApprovalPolicy::Ask,
         },
         active_policy: base_policy(),
+        ceiling_profile: SandboxMode::DangerFullAccess,
         policy_digest: digest_of(&base_input()),
-        evaluator_version: EvaluatorVersion(1),
+        evaluator_version: EVALUATOR_VERSION,
         frozen_at: Timestamp::from_millis(frozen_at),
     };
     let first = snapshot(
@@ -831,6 +839,7 @@ fn excluded_snapshot_fields_do_not_change_the_digest() {
             evaluator_version: snapshot.evaluator_version,
             policy: snapshot.active_policy.clone(),
             grants: Vec::new(),
+            rule_set_digest: rule_set_digest(),
         };
         digest_hex(&input)
     };

@@ -20,7 +20,7 @@ use rsia_protocol::security::{
     PolicyDigest, PolicyEpoch, PolicyIntent, PolicyNarrowingReason, SecuritySnapshot,
     SecuritySubject, SnapshotId,
 };
-use rsia_protocol::{AgentId, SessionId, Timestamp, WorkspaceId};
+use rsia_protocol::{AgentId, BlobRef, SandboxMode, SessionId, Timestamp, WorkspaceId};
 
 use super::compile::reason_rank;
 use super::{
@@ -43,6 +43,11 @@ pub struct PolicyPublication {
     pub requested: PolicyIntent,
     /// The 315.2 compile result for this subject.
     pub compiled: CompiledPolicy,
+    /// L0 ceiling posture the compile ran against; frozen into the snapshot so
+    /// the evaluator reads one source for `Layer(Ceiling)` attribution.
+    pub ceiling_profile: SandboxMode,
+    /// `rule_set_digest` of the L2 rule set the compile read (315.1 §3.5).
+    pub rule_set_digest: BlobRef,
     /// Daemon trusted clock reading frozen into `frozen_at`.
     pub now: Timestamp,
 }
@@ -116,8 +121,8 @@ struct PublishedState {
     grants: Arc<GrantSnapshot>,
     /// Last published compile result per subject.
     policies: HashMap<SubjectKey, SubjectPolicy>,
-    /// Current-epoch materialized snapshot per subject; cleared on every epoch
-    /// advance, so every entry belongs to `epoch`.
+    /// Current-epoch materialized snapshot per subject; cleared when the epoch
+    /// advances, so every entry belongs to `epoch`.
     snapshots: HashMap<SubjectKey, SubjectSnapshot>,
 }
 
@@ -161,6 +166,12 @@ struct SubjectPolicy {
     /// this build. The unchanged check compares it so an evaluator upgrade is
     /// caught by the same comparison instead of being masked by equal content.
     evaluator_version: EvaluatorVersion,
+    /// L0 ceiling posture the compile ran against; written into every snapshot
+    /// materialized for this subject and excluded from `policy_digest`.
+    ceiling_profile: SandboxMode,
+    /// Digest of the L2 rule set that produced this policy's `rule_decisions`;
+    /// enters `policy_digest`, so a rule change is a new policy content.
+    rule_set_digest: BlobRef,
     /// Memoized `policy_digest` of `active` with this subject's Session grant
     /// view. The digest is a pure function of the policy content, the
     /// evaluator version and the Session grant projection, so it survives an
@@ -245,6 +256,8 @@ impl SecurityPublication {
                 current.evaluator_version != EVALUATOR_VERSION
                     || *current.active != publication.compiled.effective
                     || current.workspace_id != publication.workspace_id
+                    || current.ceiling_profile != publication.ceiling_profile
+                    || current.rule_set_digest != publication.rule_set_digest
             }
         };
         if !changed {
@@ -259,6 +272,8 @@ impl SecurityPublication {
             active: Arc::new(publication.compiled.effective.clone()),
             narrowed_reasons: Arc::clone(&reasons),
             evaluator_version: EVALUATOR_VERSION,
+            ceiling_profile: publication.ceiling_profile,
+            rule_set_digest: publication.rule_set_digest.clone(),
             digest: None,
         };
         let snapshot = materialize_snapshot(
@@ -292,11 +307,19 @@ impl SecurityPublication {
 
     /// Commit one ledger mutation under the same serial boundary (315.3 §3.1).
     ///
-    /// The closure edits a draft of the current active grants. Overflow is
-    /// checked first, then the closure runs on the draft, then ids are sorted
-    /// and checked for duplicates, then the state is replaced once. A closure
-    /// error, a duplicate id or an identical grant set return without touching
-    /// the state; an identical set returns the current grant snapshot.
+    /// The closure edits a draft of the current active grants. The closure runs
+    /// on the draft, then ids are sorted and checked for duplicates, then the
+    /// state is replaced once. A closure error, a duplicate id or an identical
+    /// grant set return without touching the state; an identical set returns the
+    /// current grant snapshot.
+    ///
+    /// Only a change to the `GrantScope::Session` projection advances
+    /// `policy_epoch` and drops the materialized snapshots. `GrantScope::Turn`
+    /// grants never enter a snapshot or the digest, so their lifecycle changes
+    /// install a new grant snapshot at the current epoch: every subject keeps
+    /// its `(subject, policy_epoch)` snapshot identity and no in-flight request
+    /// is invalidated. The evaluator reads the grant view fresh under the same
+    /// lock, so a revoked turn grant still stops authorizing immediately.
     ///
     /// The closure runs while the state mutex is held: it must not call back
     /// into the same [`SecurityPublication`], because the mutex is not
@@ -305,8 +328,8 @@ impl SecurityPublication {
     ///
     /// # Errors
     ///
-    /// - [`CommitGrantsError::EpochOverflow`] when `u64::MAX` is reached (the
-    ///   closure is not run);
+    /// - [`CommitGrantsError::EpochOverflow`] when a Session-projection change
+    ///   would need `u64::MAX + 1` (the state is left untouched);
     /// - [`CommitGrantsError::Rejected`] when the closure returns an error;
     /// - [`CommitGrantsError::DuplicateGrantId`] when the draft repeats a
     ///   `GrantId`.
@@ -315,7 +338,6 @@ impl SecurityPublication {
         mutate: impl FnOnce(&mut Vec<CapabilityGrant>) -> Result<(), E>,
     ) -> Result<Arc<GrantSnapshot>, CommitGrantsError<E>> {
         let mut state = lock(&self.state);
-        let next = successor(state.epoch).ok_or(CommitGrantsError::EpochOverflow)?;
         let mut draft = state.grants.grants.clone();
         mutate(&mut draft).map_err(CommitGrantsError::Rejected)?;
         draft.sort_by_key(|grant| grant.id);
@@ -327,21 +349,27 @@ impl SecurityPublication {
         }
         let session_view_changed =
             !session_projection(&draft).eq(session_projection(&state.grants.grants));
+        let epoch = if session_view_changed {
+            successor(state.epoch).ok_or(CommitGrantsError::EpochOverflow)?
+        } else {
+            state.epoch
+        };
         let grants = Arc::new(GrantSnapshot {
-            policy_epoch: next,
+            policy_epoch: epoch,
             grants: draft,
         });
-        state.epoch = next;
-        state.grants = Arc::clone(&grants);
-        state.snapshots.clear();
         if session_view_changed {
-            // Only `GrantScope::Session` grants enter a digest view, so an
-            // unchanged Session projection leaves every memoized digest valid
-            // while the snapshots themselves still belong to the old epoch.
+            // Only `GrantScope::Session` grants enter a snapshot digest view, so
+            // an epoch advance is owed only when that projection changed. Every
+            // other commit keeps the epoch, the snapshot identities, the paired
+            // reads and the memoized digests.
+            state.epoch = epoch;
+            state.snapshots.clear();
             for policy in state.policies.values_mut() {
                 policy.digest = None;
             }
         }
+        state.grants = Arc::clone(&grants);
         Ok(grants)
     }
 
@@ -463,11 +491,13 @@ fn subject_policy_digest(
     key: &SubjectKey,
     workspace_id: &WorkspaceId,
     active: &EffectiveSecurityPolicy,
+    rule_set_digest: &BlobRef,
 ) -> Result<PolicyDigest, PolicyCanonicalError> {
     policy_digest(&CanonicalPolicyInput {
         evaluator_version: EVALUATOR_VERSION,
         policy: active.clone(),
         grants: digest_grants(grants, key, workspace_id),
+        rule_set_digest: rule_set_digest.clone(),
     })
 }
 
@@ -481,7 +511,13 @@ fn resolve_digest(
     if let Some(digest) = &policy.digest {
         return Ok(digest.clone());
     }
-    let digest = subject_policy_digest(grants, key, &policy.workspace_id, &policy.active)?;
+    let digest = subject_policy_digest(
+        grants,
+        key,
+        &policy.workspace_id,
+        &policy.active,
+        &policy.rule_set_digest,
+    )?;
     policy.digest = Some(digest.clone());
     Ok(digest)
 }
@@ -503,15 +539,16 @@ fn materialize_snapshot(
         policy_epoch: epoch,
         requested_policy: policy.requested.clone(),
         active_policy: (*policy.active).clone(),
+        ceiling_profile: policy.ceiling_profile,
         policy_digest: digest,
         evaluator_version: EVALUATOR_VERSION,
         frozen_at: now,
     }))
 }
 
-/// 315.2 fixed order `Ceiling < Origin < Trust < PresetOrRule <
-/// ReadScopeFallback`, deduplicated and strictly increasing. The rank table is
-/// 315.2's `reason_rank`; this check only asserts the order that table encodes.
+/// 315.2 fixed order `Ceiling < Origin < ReadScopeFallback`, deduplicated and
+/// strictly increasing. The rank table is 315.2's `reason_rank`; this check
+/// only asserts the order that table encodes.
 fn validate_narrowed_reasons(reasons: &[PolicyNarrowingReason]) -> bool {
     let mut last = None;
     reasons.iter().all(|reason| {
@@ -538,8 +575,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-
     use rsia_protocol::security::{
         Action, EffectiveSecurityPolicy, PolicyIntent, ReadScope, ResourcePolicy, SourceTrust,
     };
@@ -582,6 +617,10 @@ mod tests {
         }
     }
 
+    fn rule_set_digest_fixture() -> BlobRef {
+        BlobRef::parse(&"a".repeat(64)).expect("a 64-digit hex blob ref is valid")
+    }
+
     fn policy_publication() -> PolicyPublication {
         PolicyPublication {
             subject: subject(),
@@ -595,6 +634,8 @@ mod tests {
                 effective: active_policy(),
                 narrowed_reasons: Vec::new(),
             },
+            ceiling_profile: SandboxMode::DangerFullAccess,
+            rule_set_digest: rule_set_digest_fixture(),
             now: Timestamp::from_millis(T0),
         }
     }
@@ -627,16 +668,94 @@ mod tests {
     #[test]
     fn commit_overflow_does_not_apply() {
         let publication = publication_at_max_epoch();
-        let called = Cell::new(false);
-        let result = publication.commit_grants(|_| -> Result<(), ()> {
-            called.set(true);
-            Ok(())
+        let result = publication.commit_grants(|grants| {
+            grants.push(session_grant());
+            Ok::<(), ()>(())
         });
         assert_eq!(result, Err(CommitGrantsError::EpochOverflow));
-        assert!(!called.get(), "overflow is checked before the closure runs");
         let state = lock(&publication.state);
         assert_eq!(state.epoch, PolicyEpoch(u64::MAX));
         assert!(state.grants.grants.is_empty());
+    }
+
+    #[test]
+    fn turn_scope_commit_keeps_the_epoch_and_snapshot_identity() {
+        let publication = SecurityPublication::new();
+        publication
+            .publish_policy(PolicyEpoch(0), &policy_publication())
+            .expect("the first publication installs epoch 1");
+        let before = publication
+            .snapshot_for(&subject(), Timestamp::from_millis(T0))
+            .expect("the subject has a published policy");
+        publication
+            .commit_grants(|grants| {
+                grants.push(turn_grant());
+                Ok::<(), ()>(())
+            })
+            .expect("a turn-scope grant commits");
+        let after = publication
+            .snapshot_for(&subject(), Timestamp::from_millis(T0))
+            .expect("the subject has a published policy");
+        assert_eq!(publication.epoch(), PolicyEpoch(1));
+        assert_eq!(before.snapshot.snapshot_id, after.snapshot.snapshot_id);
+        assert_eq!(before.snapshot.policy_digest, after.snapshot.policy_digest);
+        assert_eq!(after.grant_snapshot.grants.len(), 1);
+    }
+
+    fn session_grant() -> CapabilityGrant {
+        let workspace_id = WorkspaceId::parse(WORKSPACE_ID).expect("valid workspace id");
+        CapabilityGrant {
+            scope: GrantScope::Session {
+                approval_root: SessionId::parse(SESSION_ID).expect("valid session id"),
+                workspace_id,
+            },
+            ..base_grant()
+        }
+    }
+
+    fn turn_grant() -> CapabilityGrant {
+        let workspace_id = WorkspaceId::parse(WORKSPACE_ID).expect("valid workspace id");
+        CapabilityGrant {
+            scope: GrantScope::Turn {
+                turn_id: rsia_protocol::TurnId::parse("01JCE7Y8Z6QK4M2N8V3T5B9X1E")
+                    .expect("valid turn id"),
+                workspace_id,
+            },
+            ..base_grant()
+        }
+    }
+
+    fn base_grant() -> CapabilityGrant {
+        use rsia_protocol::security::{
+            ExecutionSurfaceId, GrantConstraints, Principal, ResourceSelector,
+        };
+        use rsia_protocol::{ApprovalId, PathAccess};
+
+        CapabilityGrant {
+            id: GrantId::new(),
+            subject: subject(),
+            authorizer: Principal::User,
+            action: Action::FsRead,
+            resource: ResourceSelector::Path {
+                path: "/Users/dev/other".to_owned(),
+                access: PathAccess::Read,
+            },
+            execution_surface: ExecutionSurfaceId(ExecutionSurfaceId::FS.to_owned()),
+            constraints: GrantConstraints {
+                cwd: "/Users/dev/project".to_owned(),
+                path_access: Some(PathAccess::Read),
+                command_prefix: None,
+                exact_args_digest: None,
+            },
+            scope: GrantScope::Session {
+                approval_root: SessionId::parse(SESSION_ID).expect("valid session id"),
+                workspace_id: WorkspaceId::parse(WORKSPACE_ID).expect("valid workspace id"),
+            },
+            source_approval_id: ApprovalId::parse("01JCE7Y8Z6QK4M2N8V3T5B9X1G")
+                .expect("valid approval id"),
+            created_at: Timestamp::from_millis(T0),
+            expires_at: None,
+        }
     }
 
     #[test]
@@ -656,7 +775,9 @@ mod tests {
                         requested: base.requested,
                         active: Arc::new(active_policy()),
                         narrowed_reasons: Arc::from(Vec::new()),
-                        evaluator_version: EvaluatorVersion(2),
+                        evaluator_version: EvaluatorVersion(EVALUATOR_VERSION.0 - 1),
+                        ceiling_profile: base.ceiling_profile,
+                        rule_set_digest: base.rule_set_digest,
                         digest: None,
                     },
                 )]),
@@ -674,10 +795,10 @@ mod tests {
 
     #[test]
     fn narrowing_reason_rank_requires_strictly_increasing_unique_order() {
-        use PolicyNarrowingReason::{Ceiling, Origin, PresetOrRule, ReadScopeFallback, Trust};
+        use PolicyNarrowingReason::{Ceiling, Origin, ReadScopeFallback};
         let valid: [&[PolicyNarrowingReason]; 3] = [
             &[],
-            &[Ceiling, Origin, Trust, PresetOrRule, ReadScopeFallback],
+            &[Ceiling, Origin, ReadScopeFallback],
             &[Ceiling, ReadScopeFallback],
         ];
         for reasons in valid {
@@ -686,8 +807,11 @@ mod tests {
                 "{reasons:?} should be valid"
             );
         }
-        let invalid: [&[PolicyNarrowingReason]; 3] =
-            [&[Trust, Origin], &[Ceiling, Ceiling], &[Origin, Ceiling]];
+        let invalid: [&[PolicyNarrowingReason]; 3] = [
+            &[Origin, Ceiling],
+            &[Ceiling, Ceiling],
+            &[ReadScopeFallback, Origin],
+        ];
         for reasons in invalid {
             assert!(
                 !validate_narrowed_reasons(reasons),

@@ -189,12 +189,7 @@ fn concurrent_commit_and_read_never_pair_epochs() {
             }));
         }
         for index in 0..20 {
-            let grant = turn_grant(
-                &grant_id(index).to_string(),
-                &subject_a(),
-                WORKSPACE_ID,
-                TURN_ID,
-            );
+            let grant = session_grant(&grant_id(index).to_string(), &subject_a(), WORKSPACE_ID);
             publication
                 .commit_grants(|draft| {
                     draft.push(grant);

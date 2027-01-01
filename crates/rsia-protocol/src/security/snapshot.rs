@@ -4,10 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use super::policy::{
     EffectiveSecurityPolicy, EvaluatorVersion, PolicyDigest, PolicyEpoch, PolicyIntent,
-    PolicyNarrowingReason, SecuritySubject,
+    SecuritySubject,
 };
-use super::surface::ExecutionSurfaceReport;
-use crate::{SnapshotId, Timestamp};
+use crate::{SandboxMode, SnapshotId, Timestamp};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecuritySnapshot {
@@ -21,16 +20,12 @@ pub struct SecuritySnapshot {
     /// not derived from it (§4).
     pub requested_policy: PolicyIntent,
     pub active_policy: EffectiveSecurityPolicy,
+    /// L0 deployment/agent ceiling posture frozen at compile time. Excluded
+    /// from `policy_digest` (it is an attribution input, not policy content):
+    /// the evaluator reads it here instead of taking a second input, so
+    /// `Layer(Ceiling)` attribution cannot disagree with the compiled policy.
+    pub ceiling_profile: SandboxMode,
     pub policy_digest: PolicyDigest,
     pub evaluator_version: EvaluatorVersion,
     pub frozen_at: Timestamp,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecuritySnapshotView {
-    pub snapshot: SecuritySnapshot,
-    /// Assembled by 315.5 from the publication record (315.3 §3.1); not
-    /// stored inside `SecuritySnapshot`.
-    pub narrowed_reasons: Vec<PolicyNarrowingReason>,
-    pub surface_reports: Vec<ExecutionSurfaceReport>,
 }

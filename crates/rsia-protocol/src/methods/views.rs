@@ -533,9 +533,9 @@ pub struct SecurityStatusView {
 }
 
 /// The session-level policy projection (spec 315.5 §3.1). It reuses 315.1's
-/// `SecuritySnapshot` only: `SecuritySnapshotView` is not used on the wire
-/// because its `narrowed_reasons` rejects unknown values as a whole payload
-/// and its `surface_reports` would duplicate a top-level list.
+/// `SecuritySnapshot` only: the snapshot contract enum rejects unknown values
+/// as a whole payload, which would break older clients on a newly added
+/// reason, and this view needs only the snapshot plus the read-path reasons.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecurityPolicyView {
     pub snapshot: SecuritySnapshot,
@@ -551,8 +551,6 @@ pub struct SecurityPolicyView {
 pub enum PolicyNarrowingReasonView {
     Ceiling,
     Origin,
-    Trust,
-    PresetOrRule,
     ReadScopeFallback,
     /// A reason this client does not know; keeps the projection readable and fails closed.
     #[serde(other)]
@@ -564,8 +562,6 @@ impl From<PolicyNarrowingReason> for PolicyNarrowingReasonView {
         match reason {
             PolicyNarrowingReason::Ceiling => Self::Ceiling,
             PolicyNarrowingReason::Origin => Self::Origin,
-            PolicyNarrowingReason::Trust => Self::Trust,
-            PolicyNarrowingReason::PresetOrRule => Self::PresetOrRule,
             PolicyNarrowingReason::ReadScopeFallback => Self::ReadScopeFallback,
         }
     }

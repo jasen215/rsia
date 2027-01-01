@@ -259,12 +259,6 @@ pub(crate) const fn reason_rank(reason: PolicyNarrowingReason) -> u8 {
     match reason {
         PolicyNarrowingReason::Ceiling => 0,
         PolicyNarrowingReason::Origin => 1,
-        // `Trust` and `PresetOrRule` have no triggering input in v1: the
-        // control plane merges presets into `requested` before `compile` and
-        // `CompileInputs` carries no dropped-input provenance (315.2 §3.1
-        // rule 8 forbids deriving reasons from requested/effective diffs).
-        PolicyNarrowingReason::Trust => 2,
-        PolicyNarrowingReason::PresetOrRule => 3,
-        PolicyNarrowingReason::ReadScopeFallback => 4,
+        PolicyNarrowingReason::ReadScopeFallback => 2,
     }
 }

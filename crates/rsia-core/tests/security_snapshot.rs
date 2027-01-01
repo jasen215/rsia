@@ -75,7 +75,7 @@ fn reads_do_not_advance_epoch_and_reuse_snapshot_identity_and_frozen_at() {
 }
 
 #[test]
-fn epoch_advance_mints_new_snapshot_id_with_unchanged_digest() {
+fn turn_scope_grant_change_keeps_epoch_and_snapshot_identity() {
     let publication = SecurityPublication::new();
     let request = policy_publication(
         &subject_a(),
@@ -87,19 +87,23 @@ fn epoch_advance_mints_new_snapshot_id_with_unchanged_digest() {
     publish_ok(&publication, 0, &request);
     let first = expect_snapshot(publication.snapshot_for(&subject_a(), timestamp(T0_MS)));
 
+    // `GrantScope::Turn` grants never enter a snapshot or the digest, so their
+    // lifecycle neither advances the epoch nor mints a new snapshot identity
+    // (315.3 §3.1 rule 3).
     let grants = publication
         .commit_grants(|draft| {
             draft.push(turn_grant(GRANT_ID, &subject_a(), WORKSPACE_ID, TURN_ID));
             Ok::<(), ()>(())
         })
         .unwrap();
-    assert_eq!(grants.policy_epoch, PolicyEpoch(2));
+    assert_eq!(grants.policy_epoch, PolicyEpoch(1));
 
     let second = expect_snapshot(publication.snapshot_for(&subject_a(), timestamp(T1_MS)));
-    assert_eq!(second.snapshot.policy_epoch, PolicyEpoch(2));
-    assert_ne!(second.snapshot.snapshot_id, first.snapshot.snapshot_id);
+    assert_eq!(second.snapshot.policy_epoch, PolicyEpoch(1));
+    assert_eq!(second.snapshot.snapshot_id, first.snapshot.snapshot_id);
     assert_eq!(second.snapshot.policy_digest, first.snapshot.policy_digest);
-    assert_eq!(second.snapshot.frozen_at, timestamp(T1_MS));
+    assert_eq!(second.snapshot.frozen_at, timestamp(T0_MS));
+    assert_eq!(second.grant_snapshot.grants.len(), 1);
 }
 
 #[test]
@@ -353,7 +357,7 @@ fn session_grant_lifecycle_changes_digest_and_epoch() {
 }
 
 #[test]
-fn turn_grant_lifecycle_advances_epoch_without_changing_digest() {
+fn turn_grant_lifecycle_never_advances_epoch_or_changes_digest() {
     let publication = SecurityPublication::new();
     let request = policy_publication(
         &subject_a(),
@@ -373,9 +377,10 @@ fn turn_grant_lifecycle_advances_epoch_without_changing_digest() {
         })
         .unwrap();
     let added = expect_snapshot(publication.snapshot_for(&subject_a(), timestamp(T1_MS)));
-    assert_eq!(added.snapshot.policy_epoch, PolicyEpoch(2));
-    assert_ne!(added.snapshot.snapshot_id, first.snapshot.snapshot_id);
+    assert_eq!(added.snapshot.policy_epoch, PolicyEpoch(1));
+    assert_eq!(added.snapshot.snapshot_id, first.snapshot.snapshot_id);
     assert_eq!(added.snapshot.policy_digest, first.snapshot.policy_digest);
+    assert_eq!(added.grant_snapshot.grants.len(), 1);
 
     publication
         .commit_grants(|draft| {
@@ -384,9 +389,10 @@ fn turn_grant_lifecycle_advances_epoch_without_changing_digest() {
         })
         .unwrap();
     let removed = expect_snapshot(publication.snapshot_for(&subject_a(), timestamp(T2_MS)));
-    assert_eq!(removed.snapshot.policy_epoch, PolicyEpoch(3));
-    assert_ne!(removed.snapshot.snapshot_id, added.snapshot.snapshot_id);
+    assert_eq!(removed.snapshot.policy_epoch, PolicyEpoch(1));
+    assert_eq!(removed.snapshot.snapshot_id, first.snapshot.snapshot_id);
     assert_eq!(removed.snapshot.policy_digest, first.snapshot.policy_digest);
+    assert!(removed.grant_snapshot.grants.is_empty());
 }
 
 #[test]
@@ -585,7 +591,7 @@ fn narrowed_reasons_stay_paired_with_subject_and_snapshot_id() {
 
     publication
         .commit_grants(|draft| {
-            draft.push(turn_grant(GRANT_ID, &subject_a(), WORKSPACE_ID, TURN_ID));
+            draft.push(session_grant(GRANT_ID, &subject_a(), WORKSPACE_ID));
             Ok::<(), ()>(())
         })
         .unwrap();
@@ -649,7 +655,7 @@ fn frozen_at_tracks_the_passed_clock_and_not_the_wall_clock() {
 
     publication
         .commit_grants(|draft| {
-            draft.push(turn_grant(GRANT_ID, &subject_a(), WORKSPACE_ID, TURN_ID));
+            draft.push(session_grant(GRANT_ID, &subject_a(), WORKSPACE_ID));
             Ok::<(), ()>(())
         })
         .unwrap();
@@ -658,7 +664,10 @@ fn frozen_at_tracks_the_passed_clock_and_not_the_wall_clock() {
     let at_t2 = expect_snapshot(publication.snapshot_for(&subject_a(), timestamp(T2_MS)));
     assert_eq!(at_t2.snapshot.frozen_at, timestamp(T1_MS));
     assert_eq!(at_t2.snapshot.snapshot_id, at_t1.snapshot.snapshot_id);
-    assert_eq!(first.snapshot.policy_digest, at_t1.snapshot.policy_digest);
+    assert_ne!(
+        first.snapshot.policy_digest, at_t1.snapshot.policy_digest,
+        "the Session grant enters the digest view (315.1 §3.5 rule 8)"
+    );
     assert_eq!(at_t1.snapshot.policy_digest, at_t2.snapshot.policy_digest);
 }
 
@@ -677,7 +686,7 @@ fn restarted_publication_starts_at_epoch_one_with_fresh_identity() {
         ),
     );
     old.commit_grants(|draft| {
-        draft.push(turn_grant(GRANT_ID, &subject_a(), WORKSPACE_ID, TURN_ID));
+        draft.push(session_grant(GRANT_ID, &subject_a(), WORKSPACE_ID));
         Ok::<(), ()>(())
     })
     .unwrap();
@@ -703,7 +712,12 @@ fn restarted_publication_starts_at_epoch_one_with_fresh_identity() {
     assert_ne!(new_read.snapshot.snapshot_id, old_read.snapshot.snapshot_id);
     assert_eq!(
         new_read.snapshot.policy_digest,
-        old_read.snapshot.policy_digest
+        expected_digest(&active_policy(), Vec::new()),
+        "a fresh process starts from the base policy digest"
+    );
+    assert_ne!(
+        new_read.snapshot.policy_digest, old_read.snapshot.policy_digest,
+        "the old publication still carries its Session grant in the digest view"
     );
     assert_eq!(old_read.snapshot.policy_epoch, PolicyEpoch(2));
     assert!(new.grant_snapshot().grants.is_empty());

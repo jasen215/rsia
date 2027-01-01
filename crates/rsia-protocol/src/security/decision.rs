@@ -88,8 +88,6 @@ pub enum PolicyLayer {
     Ceiling,
     /// L1 hard deny (credentials, data roots, system paths) or sensitive excludes.
     HardDeny,
-    /// L0 protected deny.
-    Protected,
     /// L2 profile/mode.
     Mode,
     /// L2 static rule or source/trust narrowing.
