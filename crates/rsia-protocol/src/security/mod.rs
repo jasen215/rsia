@@ -4,6 +4,7 @@
 pub mod decision;
 pub mod grant;
 pub mod policy;
+pub mod prompt;
 pub mod snapshot;
 pub mod surface;
 
@@ -20,6 +21,7 @@ pub use policy::{
     PolicyNarrowingReason, Principal, ReadScope, RequestDigest, ResourcePolicy, ResourceSelector,
     SecuritySubject, SourceTrust,
 };
+pub use prompt::ApprovalPrompt;
 pub use snapshot::SecuritySnapshot;
 pub use surface::{
     AvailabilityStatus, BackendGuarantee, ExecutionSurfaceId, ExecutionSurfaceReport,

@@ -50,7 +50,7 @@ pub struct AuthorizationDecision {
 
 /// Every verdict names its deciding layer exactly once: `Allow`/`Ask` carry
 /// `layer`, `Deny` carries it inside `PolicyDenyReason::Layer`. `Ask` carries
-/// no approval payload: 317.1 builds 316.1 `ApprovalAsk` from the decision,
+/// no approval payload: 317.1 builds 316.1 `ApprovalPrompt` from the decision,
 /// the request and the pending effects.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
