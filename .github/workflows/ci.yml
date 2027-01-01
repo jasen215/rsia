@@ -114,6 +114,12 @@ jobs:
           tool: just,nextest
       - uses: Swatinem/rust-cache@v2
         with:
+          # Evict the entry saved before the linux job stopped mounting its
+          # build on a separate volume: a full-match restore never re-saves, so
+          # only a key change makes a new entry get written (spec 334 §3.1.5).
+          # The suffix applies to both matrix legs, so the macOS leg rebuilds
+          # once too.
+          key: target-v2
           # PR runs only restore: an entry saved from a PR ref is eviction
           # pressure on the repository quota; main is the only writer.
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
