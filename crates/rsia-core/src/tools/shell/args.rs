@@ -1,6 +1,7 @@
 //! Generic argv helpers shared by the command rules and the git grammar; the
 //! `has_*` predicates are also reused by `permissions::suggest` (spec 302.8
-//! §2.1).
+//! §2.1), and `has_dynamic_shell_syntax` reads one shell word for expansion
+//! (spec 340 C2).
 
 pub(super) fn values(args: &[String]) -> Vec<String> {
     let mut values = Vec::new();
@@ -90,4 +91,23 @@ pub(crate) fn has_short(args: &[String], flag: char) -> bool {
     args.iter().any(|arg| {
         arg.starts_with('-') && !arg.starts_with("--") && arg.chars().skip(1).any(|c| c == flag)
     })
+}
+
+/// Whether a shell payload carries dynamic expansion or unquoted glob
+/// metacharacters (spec 340 C2): `$`, a backtick, or an unquoted
+/// `* ? [ { \`. The shell expands these before a program sees its arguments.
+#[must_use]
+pub(super) fn has_dynamic_shell_syntax(payload: &str) -> bool {
+    let mut in_single_quotes = false;
+    let mut in_double_quotes = false;
+    for &byte in payload.as_bytes() {
+        match byte {
+            b'\'' if !in_double_quotes => in_single_quotes = !in_single_quotes,
+            b'"' if !in_single_quotes => in_double_quotes = !in_double_quotes,
+            b'$' | b'`' => return true,
+            b'*' | b'?' | b'[' | b'{' | b'\\' if !in_single_quotes => return true,
+            _ => {}
+        }
+    }
+    false
 }

@@ -124,6 +124,27 @@ fn git_subcommands_refine_the_git_level() {
         classify_program("git", &["branch".into(), "--show-current".into()]).0,
         RiskLevel::Safe
     );
+    let (level, findings) = classify_program("git", &["worktree".into(), "add".into(), "w".into()]);
+    assert_eq!(level, RiskLevel::Confirm);
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.rule_id == "shell.risk.destructive")
+    );
+    let (level, findings) = classify_program("git", &["worktree".into(), "list".into()]);
+    assert_eq!(level, RiskLevel::Safe);
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.rule_id == "shell.risk.read_only")
+    );
+    let (level, findings) = classify_program("git", &["branch".into(), "-D".into(), "main".into()]);
+    assert_eq!(level, RiskLevel::Confirm);
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.rule_id == "shell.risk.destructive")
+    );
 }
 
 #[test]
@@ -459,6 +480,169 @@ fn git_worktree_and_branch_changes_are_confirm() {
         classify_program_at("git", &["branch".into(), "-D".into(), "x".into()], none).0,
         RiskLevel::Confirm
     );
+}
+
+/// Owns a literal argv in the shape the classifier takes.
+fn argv_of(args: &[&str]) -> Vec<String> {
+    args.iter().map(|arg| (*arg).to_owned()).collect()
+}
+
+#[test]
+fn git_cat_file_read_only() {
+    for argv in [
+        &["cat-file", "-t", "HEAD"][..],
+        &["cat-file", "-s", "HEAD"][..],
+        &["cat-file", "-p", "HEAD"][..],
+        &["cat-file", "-e", "HEAD"][..],
+        &["cat-file", "--batch"][..],
+        &["cat-file", "--batch-check"][..],
+        &["cat-file", "--batch-command"][..],
+        &["cat-file", "--batch-all-objects"][..],
+        &["cat-file", "-Z", "--batch"][..],
+        &["cat-file", "--batch", "--buffer"][..],
+        &["cat-file", "--batch", "--no-buffer"][..],
+        &["cat-file", "--batch", "--use-mailmap"][..],
+        &["cat-file", "--batch", "--no-use-mailmap"][..],
+        &["cat-file", "--batch", "--mailmap"][..],
+        &["cat-file", "--batch", "--no-mailmap"][..],
+        &["cat-file", "--batch", "--follow-symlinks"][..],
+        &["cat-file", "--batch", "--no-follow-symlinks"][..],
+        &["cat-file", "--batch", "--unordered"][..],
+        &["cat-file", "--batch", "--no-unordered"][..],
+        &["cat-file", "--batch", "--path=HEAD:data.txt"][..],
+        &["cat-file", "--batch", "--no-path"][..],
+        &["cat-file", "--batch", "--no-filter"][..],
+    ] {
+        let (level, findings) = classify_program("git", &argv_of(argv));
+        assert_eq!(level, RiskLevel::Safe, "{argv:?}");
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.rule_id == "shell.risk.read_only"),
+            "{argv:?}: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.kind != RiskKind::ExecVehicle),
+            "{argv:?}: {findings:?}"
+        );
+    }
+}
+
+#[test]
+fn git_cat_file_driver_prefixes_are_exec_vehicles() {
+    for argv in [
+        &["cat-file", "--textconv", "HEAD:data.txt"][..],
+        &["cat-file", "--textc", "HEAD:data.txt"][..],
+        &["cat-file", "--text", "HEAD:data.txt"][..],
+        &["cat-file", "--textconv=HEAD:data.txt"][..],
+        &["cat-file", "--filters", "HEAD:data.txt"][..],
+        &["cat-file", "--filters=HEAD:data.txt"][..],
+        &["cat-file", "--filter", "HEAD:data.txt"][..],
+        &["cat-file", "--filter=blob:none", "--batch", "HEAD"][..],
+        &["cat-file", "--filt", "HEAD:data.txt"][..],
+        &["cat-file", "--filte", "HEAD:data.txt"][..],
+        &["cat-file", "--f", "HEAD:data.txt"][..],
+    ] {
+        let (level, findings) = classify_program("git", &argv_of(argv));
+        assert_eq!(level, RiskLevel::Confirm, "{argv:?}");
+        assert!(
+            findings.iter().any(|finding| {
+                finding.kind == RiskKind::ExecVehicle
+                    && finding.rule_id == "shell.risk.exec_vehicle"
+            }),
+            "{argv:?}: {findings:?}"
+        );
+    }
+    // An extension of a driver option is not a git option, and `-t` stays safe.
+    for argv in [
+        &["cat-file", "-t", "HEAD"][..],
+        &["cat-file", "--no-textconv", "HEAD:data.txt"][..],
+        &["cat-file", "--no-filters", "HEAD:data.txt"][..],
+        &["cat-file", "--filtersX", "HEAD:data.txt"][..],
+    ] {
+        assert_eq!(
+            classify_program("git", &argv_of(argv)).0,
+            RiskLevel::Safe,
+            "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn git_merge_ff_only_matrix() {
+    for argv in [
+        &["merge", "--ff-only", "origin/main"][..],
+        &["merge", "--ff-only", "--", "origin/main"][..],
+    ] {
+        let (level, findings) = classify_program("git", &argv_of(argv));
+        assert_eq!(level, RiskLevel::Low, "{argv:?}");
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.rule_id == "shell.risk.bounded_write"),
+            "{argv:?}: {findings:?}"
+        );
+    }
+    for argv in [
+        &["merge", "origin/main"][..],
+        &["merge", "--ff-onl", "origin/main"][..],
+        &["merge", "--ff", "origin/main"][..],
+        &["merge", "--no-ff", "origin/main"][..],
+        &["merge", "--ff-only"][..],
+        &["merge", "--ff-only", "a", "b"][..],
+        &["merge", "--ff-only", "-"][..],
+        &["merge", "--ff-only", ""][..],
+        &["merge", "--ff-only", "origin/$BRANCH"][..],
+        &["merge", "--ff-only", "--ff-only", "x"][..],
+        &["merge", "--ff-only", "--", "origin/main", "--"][..],
+        &["merge", "--ff-only", "origin/main", "--"][..],
+        &["merge", "--ff-only", "-s", "ours", "x"][..],
+        &["merge", "--ff-only", "--no-ff", "x"][..],
+        &["merge", "--ff-only", "--squash", "x"][..],
+        &["merge", "--ff-only", "--autostash", "x"][..],
+        &["merge", "--ff-only", "--abort"][..],
+        &["merge", "--ff-only", "-X", "theirs", "x"][..],
+        &["merge", "--ff-only", "-m", "x", "y"][..],
+        &["merge", "--ff-only", "-F", "msg", "x"][..],
+        &["merge", "--ff-only", "--allow-unrelated-histories", "x"][..],
+        &["merge", "--ff-only", "origin/main*"][..],
+        &["merge", "--ff-only", "*"][..],
+    ] {
+        let (level, findings) = classify_program("git", &argv_of(argv));
+        assert_eq!(level, RiskLevel::Confirm, "{argv:?}");
+        assert!(
+            findings.iter().any(|finding| {
+                finding.kind == RiskKind::Unknown && finding.rule_id == "shell.risk.unknown"
+            }),
+            "{argv:?}: {findings:?}"
+        );
+    }
+}
+
+#[test]
+fn git_check_ignore_stays_unknown() {
+    let (level, findings) = classify_program("git", &argv_of(&["check-ignore", "--no-index", "x"]));
+    assert_eq!(level, RiskLevel::Confirm);
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.rule_id == "shell.risk.unknown")
+    );
+}
+
+#[test]
+fn symbolic_ref_write_form_stays_confirm() {
+    let argv = argv_of(&["symbolic-ref", "HEAD", "refs/heads/x"]);
+    let (level, findings) = classify_program("git", &argv);
+    assert_eq!(level, RiskLevel::Confirm);
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.rule_id == "shell.risk.unknown")
+    );
+    assert!(payload_flag_risk("git", &argv).is_none());
 }
 
 #[test]
@@ -1851,6 +2035,7 @@ fn git_retarget_access_follows_read_only_and_payload_flags() {
         &["-C", "/other", "worktree", "list"][..],
         &["-C", "/other", "remote", "-v"][..],
         &["-C", "/other", "config", "--get"][..],
+        &["-C", "/other", "cat-file", "-t", "HEAD"][..],
     ] {
         assert_eq!(
             path_args_of("git", argv),
@@ -1866,6 +2051,7 @@ fn git_retarget_access_follows_read_only_and_payload_flags() {
         &["-C", "/other", "remote", "add", "o", "u"][..],
         &["-C", "/other", "config", "--unset", "k"][..],
         &["-C", "/other", "frobnicate"][..],
+        &["-C", "/other", "merge", "--ff-only", "origin/main"][..],
     ] {
         assert_eq!(
             path_args_of("git", argv),
@@ -2007,6 +2193,8 @@ fn git_forms_outside_the_table_produce_no_target() {
         ][..],
         &["--namespace=ns", "status"][..],
         &["frobnicate", "-C", "/other"][..],
+        &["cat-file", "-t", "HEAD"][..],
+        &["merge", "--ff-only", "origin/main"][..],
     ] {
         assert!(
             path_args_of("git", argv).is_empty(),

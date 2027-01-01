@@ -87,7 +87,8 @@ pub use render::{
 };
 pub use rules::{
     CommandClass, OPAQUE_SCRIPT_RULE_ID, PathArg, class_of, classify_program, classify_program_at,
-    classify_redirect, hardline_script, path_args, payload_flag_risk, pipeline_findings,
+    classify_program_in, classify_redirect, hardline_script, path_args, payload_flag_risk,
+    pipeline_findings,
 };
 pub use safe_set::{BoundedScope, SafeScope, exempts, exempts_bounded};
 pub use session::{
@@ -106,8 +107,9 @@ pub use types::{
     ExecutionBackend, Launch, MAX_CAPTURE_BYTES_PER_STREAM, MAX_MERGED_CAPTURE_BYTES,
     MAX_PARSE_SEGMENTS, MAX_PAYLOAD_DEPTH, MAX_WRAPPER_DEPTH, NetworkBoundary, OutputSpill, Plan,
     ProtectedTarget, RULESET_CURRENT, RULESET_V1, RULESET_V2, RULESET_V3, RULESET_V4, RULESET_V5,
-    RiskFinding, RiskLevel, RiskVerdict, SAFE_SINKS, SandboxCapabilities, SandboxPromise,
-    ShellEscalation, ShellOrigin, ShellRequest, WriteApproval, default_env_passthrough,
+    RULESET_V6, RiskFinding, RiskLevel, RiskVerdict, SAFE_SINKS, SandboxCapabilities,
+    SandboxPromise, ShellEscalation, ShellOrigin, ShellRequest, WriteApproval,
+    default_env_passthrough,
 };
 pub use unwrap::{
     ProcessUnwrapEnv, UnwrapEnv, Unwrapped, UnwrappedKind, unwrap_segment, unwrap_segment_in,

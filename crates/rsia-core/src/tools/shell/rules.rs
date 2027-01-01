@@ -281,6 +281,21 @@ pub fn classify_program_at(
     args: &[String],
     cwd: Option<&Path>,
 ) -> (RiskLevel, Vec<RiskFinding>) {
+    classify_program_in(program, args, cwd, false)
+}
+
+/// Classifies one program, using `cwd` for the git operations whose risk
+/// depends on the working tree and `script_has_substitutions` for the
+/// `git merge` bounded write whose operand the lexer may have rewritten
+/// (spec 340 C2). The lexer lifts `$(...)` and backticks out of the words, so
+/// the token layer cannot see them.
+#[must_use]
+pub fn classify_program_in(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    script_has_substitutions: bool,
+) -> (RiskLevel, Vec<RiskFinding>) {
     let program = basename(program);
     let mut findings = Vec::new();
     let mut level = RiskLevel::Safe;
@@ -293,7 +308,7 @@ pub fn classify_program_at(
     match classify_runner(program, args).unwrap_or_else(|| class_of(program)) {
         CommandClass::ReadOnly => {
             if program == "git" {
-                return classify_git(args, cwd);
+                return classify_git(args, cwd, script_has_substitutions);
             }
             if let Some((kind, rule_id, reason)) = payload_flag_risk(program, args) {
                 findings.push(finding_kind(kind, rule_id, reason));
@@ -927,7 +942,11 @@ pub(crate) fn hardline_program_named(
     }
 }
 
-fn classify_git(args: &[String], cwd: Option<&Path>) -> (RiskLevel, Vec<RiskFinding>) {
+fn classify_git(
+    args: &[String],
+    cwd: Option<&Path>,
+    script_has_substitutions: bool,
+) -> (RiskLevel, Vec<RiskFinding>) {
     if let Some((kind, rule_id, reason)) = payload_flag_risk("git", args) {
         return (
             RiskLevel::Confirm,
@@ -946,6 +965,17 @@ fn classify_git(args: &[String], cwd: Option<&Path>) -> (RiskLevel, Vec<RiskFind
     // and git refuses to overwrite a registered path; the object database is
     // untouched (spec 45.7 §3.5).
     if matches!(subcommand, "add" | "commit" | "worktree") {
+        return (
+            RiskLevel::Low,
+            vec![finding("shell.risk.bounded_write", "git write")],
+        );
+    }
+    // `merge --ff-only` either fast-forwards or refuses; it discards no local
+    // work, and the operand must be one static word (spec 340 C2).
+    if subcommand == "merge"
+        && !script_has_substitutions
+        && super::git_args::merge_is_ff_only(options)
+    {
         return (
             RiskLevel::Low,
             vec![finding("shell.risk.bounded_write", "git write")],
