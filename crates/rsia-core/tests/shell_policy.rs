@@ -9,7 +9,7 @@ use rsia_core::permissions::RiskKind;
 use rsia_core::tools::shell::containment::{containable, containable_single_axis, leading_kind};
 use rsia_core::tools::shell::{
     Access, CommandPolicy, Launch, Plan, RiskLevel, RiskVerdict, ShellError, ShellRequest,
-    WriteApproval, build_env, evaluate,
+    WriteApproval, build_env, classify_program_in, evaluate,
 };
 use rsia_protocol::{ErrorCode, SandboxMode, ToolCallId};
 use support::shell::{command_request, fixture, request as request_argv};
@@ -2580,7 +2580,7 @@ fn network_and_nested_interpreters_are_not_transparent() {
 }
 
 #[test]
-fn transparent_shell_verdict_keeps_v5_golden_shape() {
+fn transparent_shell_verdict_keeps_v6_golden_shape() {
     let (_temp, cwd, _ro, mut policy) = setup();
     policy.capabilities = SandboxCapabilities::host();
     std::fs::write(cwd.join("file"), "line1\n").expect("in-workspace file");
@@ -2596,9 +2596,73 @@ fn transparent_shell_verdict_keeps_v5_golden_shape() {
             "reason": "read-only command",
             "kind": "other"
         }],
-        "ruleset": "rsia.shell.risk.v5"
+        "ruleset": "rsia.shell.risk.v6"
     });
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn a_merge_with_a_substitution_is_not_a_bounded_write() {
+    // An operand that still carries `$` fails the token shape on its own.
+    let flagged = [
+        "merge".to_owned(),
+        "--ff-only".to_owned(),
+        "$(printf x)".to_owned(),
+    ];
+    for script_has_substitutions in [false, true] {
+        let (level, findings) =
+            classify_program_in("git", &flagged, None, script_has_substitutions);
+        assert_eq!(level, RiskLevel::Confirm, "{script_has_substitutions}");
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.rule_id == "shell.risk.unknown"),
+            "{findings:?}"
+        );
+    }
+
+    // The lexer lifts an unquoted substitution out of the words, so the argv
+    // `classify_script` sees is the plain bounded-write form; the script flag
+    // is what keeps it out of that row.
+    let lifted = [
+        "merge".to_owned(),
+        "--ff-only".to_owned(),
+        "origin/main".to_owned(),
+    ];
+    let (level, findings) = classify_program_in("git", &lifted, None, false);
+    assert_eq!(level, RiskLevel::Low);
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.rule_id == "shell.risk.bounded_write"),
+        "{findings:?}"
+    );
+    let (level, findings) = classify_program_in("git", &lifted, None, true);
+    assert_eq!(level, RiskLevel::Confirm);
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.rule_id == "shell.risk.unknown"),
+        "{findings:?}"
+    );
+
+    let (_temp, rw, _ro, policy) = setup();
+    for line in [
+        "git merge --ff-only $(printf -- -s) origin/main",
+        "git merge --ff-only \"$(printf x)\"",
+    ] {
+        let plan = evaluate(&command_request(line), &policy, &rw, None)
+            .unwrap_or_else(|error| panic!("{line} must not be denied: {error:?}"));
+        assert_eq!(plan.verdict.level, RiskLevel::Confirm, "{line}");
+        assert!(
+            plan.verdict
+                .rule_ids()
+                .iter()
+                .any(|id| id == "shell.risk.unknown"),
+            "{line}: {:?}",
+            plan.verdict.rule_ids()
+        );
+    }
 }
 
 #[test]

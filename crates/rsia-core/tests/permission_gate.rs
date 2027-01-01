@@ -1299,6 +1299,31 @@ fn a_stored_allow_rule_does_not_unlock_a_dangerous_payload_flag() {
 }
 
 #[test]
+fn a_git_worktree_add_stays_unresolvable_behind_a_stored_allow() {
+    let abort = AbortCell::new();
+    let (hook, _temp) = shell_hook();
+    let deps = deps_with_rule(&allow_command(&["git", "worktree"])).with_hook(Box::new(hook));
+    let pre = deps
+        .pre_approval(
+            &shell_low_invocation(&["git", "worktree", "add", "w"]),
+            &abort,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            pre.requirement,
+            ApprovalRequirement::Required {
+                rememberable: false,
+                ..
+            }
+        ),
+        "worktree add asks behind a stored `git worktree` allow: {:?}",
+        pre.requirement
+    );
+    assert!(!pre.rule_resolvable);
+}
+
+#[test]
 fn a_sensitive_file_outside_the_workspace_is_forbidden_without_an_approval() {
     let env_file = world().outside.join(".env");
     ensure_file(&env_file);

@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 
 use crate::permissions::RiskKind;
 
-use super::args::{has_flag, has_prefix, has_short, values, values_after};
+use super::args::{
+    has_dynamic_shell_syntax, has_flag, has_prefix, has_short, values, values_after,
+};
 use super::types::Access;
 
 /// Global options that take no value word (spec 302.7 §3.1 table A).
@@ -478,6 +480,11 @@ pub(super) fn git_payload_flag_risk(
                 None
             }
         }
+        "cat-file" => cat_file_runs_driver(options).then_some((
+            RiskKind::ExecVehicle,
+            "shell.risk.exec_vehicle",
+            "git cat-file driver execution",
+        )),
         _ => None,
     }
 }
@@ -516,6 +523,28 @@ pub(super) fn branch_mutation(args: &[String]) -> bool {
     })
 }
 
+/// Whether `git cat-file` options name a long option that runs a configured
+/// driver (spec 340 C1).
+#[must_use]
+fn cat_file_runs_driver(options: &[String]) -> bool {
+    options.iter().any(|arg| {
+        let Some(rest) = arg.strip_prefix("--") else {
+            return false;
+        };
+        let name = format!("--{}", rest.split('=').next().unwrap_or(rest));
+        name.len() > 2
+            && CAT_FILE_DRIVER_LONG
+                .iter()
+                .any(|known| known.starts_with(name.as_str()))
+    })
+}
+
+/// `git cat-file` long options that run a configured driver. Git accepts a
+/// unique abbreviation of a long option, so any prefix of these runs the same
+/// driver; `--filter` shares the `--filters` prefix and is treated the same.
+/// An extension (`--filtersX`) is not a git option.
+const CAT_FILE_DRIVER_LONG: &[&str] = &["--textconv", "--filters"];
+
 /// The `git` subcommand and the options that follow it, after the
 /// global-option zone.
 #[must_use]
@@ -534,7 +563,7 @@ pub(super) fn git_subcommand(args: &[String]) -> (&str, &[String]) {
 #[must_use]
 pub(super) fn git_subcommand_is_read_only(subcommand: &str, options: &[String]) -> bool {
     match subcommand {
-        "" | "status" | "diff" | "log" | "show" | "rev-parse" | "branch" => true,
+        "" | "status" | "diff" | "log" | "show" | "rev-parse" | "branch" | "cat-file" => true,
         "worktree" => options.first().is_none_or(|arg| arg == "list"),
         "remote" => options
             .first()
@@ -547,6 +576,27 @@ pub(super) fn git_subcommand_is_read_only(subcommand: &str, options: &[String]) 
         }),
         _ => false,
     }
+}
+
+/// Whether `git merge` options are exactly `--ff-only <operand>` or
+/// `--ff-only -- <operand>` with one static operand (spec 340 C2). Git accepts
+/// abbreviations of `--ff-only`, several heads, and a trailing `--`; this
+/// allow list does not, and leaves every other `merge` form to the unknown
+/// row.
+#[must_use]
+pub(super) fn merge_is_ff_only(options: &[String]) -> bool {
+    let Some((flag, rest)) = options.split_first() else {
+        return false;
+    };
+    if flag != "--ff-only" {
+        return false;
+    }
+    let operand = match rest {
+        [operand] => operand,
+        [separator, operand] if separator == "--" => operand,
+        _ => return false,
+    };
+    !operand.is_empty() && !operand.starts_with('-') && !has_dynamic_shell_syntax(operand)
 }
 
 /// Whether `cwd` is inside a linked worktree's `.worktrees` directory.

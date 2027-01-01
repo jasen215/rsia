@@ -36,9 +36,14 @@ pub const RULESET_V4: &str = "rsia.shell.risk.v4";
 /// single program segment publishes its grant projection.
 pub const RULESET_V5: &str = "rsia.shell.risk.v5";
 
+/// The fixed rule set identifier for v6 (spec 340): `git cat-file` is
+/// read-only and `git merge --ff-only` with one static operand is a bounded
+/// write.
+pub const RULESET_V6: &str = "rsia.shell.risk.v6";
+
 /// The rule set identifier new verdicts, fingerprints, and approval summaries
 /// carry.
-pub const RULESET_CURRENT: &str = RULESET_V5;
+pub const RULESET_CURRENT: &str = RULESET_V6;
 
 /// The finding id containment appends when it lowers a `Confirm` verdict.
 pub(crate) const CONTAINED_RULE_ID: &str = "shell.risk.contained";

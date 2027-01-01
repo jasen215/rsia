@@ -8,6 +8,7 @@ use rsia_protocol::SandboxMode;
 use crate::command_profile::{is_assignment, strip_assignment_prefix};
 use crate::permissions::RiskKind;
 
+use super::args::has_dynamic_shell_syntax;
 use super::containment::{
     bounded, containable, containable_single_axis, is_hardline, leading_kind,
 };
@@ -21,7 +22,7 @@ use super::paths::{PathChecker, canonical_roots, resolve_candidate, under_any_ro
 use super::policy_paths::PolicyPathKind;
 use super::rules::{
     KeywordDisposition, OPAQUE_RULE_ID, OPAQUE_SCRIPT_RULE_ID, POSIX_SHELLS, PathArg, changes_cwd,
-    classify_program_at, classify_redirect, hardline_script_with, is_anchored_path,
+    classify_program_in, classify_redirect, hardline_script_with, is_anchored_path,
     is_recursive_destructive, is_shell_c_flag, keyword_disposition, navigation_target, path_args,
     pipeline_findings_with,
 };
@@ -830,6 +831,7 @@ fn classify_script(
     let mut effective_cwd: PathBuf = context.cwd.to_path_buf();
     let mut pinned = cwd_pinned;
     let mut classified = ClassifiedScript::default();
+    let script_has_substitutions = !script.substitutions.is_empty();
     for (index, (segment, (stripped, unwrapped_segment))) in view
         .segments
         .iter()
@@ -885,6 +887,7 @@ fn classify_script(
             segment,
             segment_context,
             pinned,
+            script_has_substitutions,
             verdict,
             paths,
             destructive,
@@ -976,6 +979,7 @@ pub fn classify_unwrapped(
         segment,
         context,
         true,
+        false,
         verdict,
         &mut paths,
         &mut Vec::new(),
@@ -984,7 +988,8 @@ pub fn classify_unwrapped(
 }
 
 /// Classifies one already-unwrapped segment and records every path target
-/// whose check succeeds.
+/// whose check succeeds. `script_has_substitutions` reports whether the
+/// script the segment belongs to carries a substitution (spec 340 C2).
 #[expect(
     clippy::too_many_arguments,
     reason = "one segment pass threads the verdict, paths, and recursion depth"
@@ -994,6 +999,7 @@ fn classify_unwrapped_with(
     segment: &Segment,
     context: ClassifyContext<'_>,
     cwd_pinned: bool,
+    script_has_substitutions: bool,
     verdict: &mut RiskVerdict,
     paths: &mut Vec<PathArg>,
     destructive: &mut Vec<(String, bool)>,
@@ -1140,7 +1146,12 @@ fn classify_unwrapped_with(
         UnwrappedKind::Unknown => {}
     }
 
-    let (level, findings) = classify_program_at(&unwrapped.program, &unwrapped.args, Some(cwd));
+    let (level, findings) = classify_program_in(
+        &unwrapped.program,
+        &unwrapped.args,
+        Some(cwd),
+        script_has_substitutions,
+    );
     verdict.level = verdict.level.max(level);
     let destructive_segment = findings
         .iter()
@@ -1526,20 +1537,4 @@ fn try_unwrap_posix_shell_payload(
         return None;
     };
     Some((script, prepared))
-}
-
-/// Returns true when a shell payload contains dynamic expansion or unquoted glob metacharacters.
-fn has_dynamic_shell_syntax(payload: &str) -> bool {
-    let mut in_single_quotes = false;
-    let mut in_double_quotes = false;
-    for &byte in payload.as_bytes() {
-        match byte {
-            b'\'' if !in_double_quotes => in_single_quotes = !in_single_quotes,
-            b'"' if !in_single_quotes => in_double_quotes = !in_double_quotes,
-            b'$' | b'`' => return true,
-            b'*' | b'?' | b'[' | b'{' | b'\\' if !in_single_quotes => return true,
-            _ => {}
-        }
-    }
-    false
 }
