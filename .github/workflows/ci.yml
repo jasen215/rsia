@@ -120,9 +120,6 @@ jobs:
           # The suffix applies to both matrix legs, so the macOS leg rebuilds
           # once too.
           key: target-v3
-          # Keep ~/.cargo/registry intact (the default trims registry/src to
-          # -sys crates, so ring is re-unpacked and the rustls chain rebuilds).
-          cache-all-crates: "true"
           # PR runs only restore: an entry saved from a PR ref is eviction
           # pressure on the repository quota; main is the only writer.
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
