@@ -5,6 +5,7 @@
 pub mod compile;
 pub mod evaluate;
 pub mod grant;
+pub mod integrity;
 pub mod ledger;
 pub mod permit;
 pub mod publish;
@@ -14,6 +15,11 @@ pub mod surface;
 pub use compile::{CompileError, CompileInputs, CompiledPolicy, compile};
 pub use evaluate::{EvaluationInput, RuleDecision, RuleDenyOrigin, evaluate, permit_valid};
 pub use grant::grant_covers;
+pub use integrity::{
+    AnchorComparison, AnchorFile, AnchorRead, AnchorRecord, IntegrityInputs, PathIdentity,
+    PlacementError, VerifiedInput, anchor_file_for_path, anchor_path, compare_anchor,
+    optional_rule_files, read_anchor, revalidate, verify_optional, verify_placement,
+};
 pub use ledger::{
     GrantFilter, GrantLedger, GrantRejected, LedgerCommit, LedgerError, RevocationTombstone,
     RevokeOutcome, SESSION_GRANT_LIMIT,

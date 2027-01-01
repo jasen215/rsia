@@ -339,8 +339,13 @@ impl Harness {
             Arc::clone(&fixture.clock),
             None,
         ));
+        let permissions_root = fixture.temp.root().join("permissions");
+        std::fs::create_dir_all(&permissions_root).expect("the permission data root");
+        // A real data root carries its deployment document; the policy store
+        // integrity check fails closed without it (spec 315.4 §3.1).
+        std::fs::write(permissions_root.join("config.toml"), "schema = 1\n").expect("config.toml");
         let permissions = Arc::new(PermissionService::for_test(
-            fixture.temp.root().join("permissions"),
+            permissions_root,
             fixture.temp.root().join("workspaces"),
         ));
         build_turn_tooling(

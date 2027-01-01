@@ -676,6 +676,8 @@ impl BoundaryHarness {
         let data_root = temp.path().join("data");
         let home = temp.path().join("home");
         std::fs::create_dir_all(&data_root).expect("data root");
+        // An empty deployment document: the fixture loads it as the default.
+        std::fs::write(data_root.join("config.toml"), "").expect("config.toml");
         std::fs::create_dir_all(&home).expect("home root");
 
         let fixture = Fixture::new_with_sandbox_config(vec![], native_files_only_sandbox());

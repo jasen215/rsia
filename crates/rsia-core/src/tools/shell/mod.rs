@@ -75,6 +75,7 @@ pub use policy::{ClassifyContext, classify_request, classify_unwrapped, evaluate
 pub use policy_paths::{
     GIT_DIR_PROTECTED_ENTRIES, PROJECT_PROTECTED_DIRS, PROJECT_PROTECTED_FILES, PolicyFingerprint,
     PolicyIntegrity, PolicyIntegrityState, PolicyPathKind, PolicyPathSet, changed_fingerprints,
+    evaluable_writable_roots,
 };
 pub use posture::WorkspaceBoundExecution;
 pub use precondition::ShellPreExecution;

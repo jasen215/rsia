@@ -109,9 +109,12 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
         .permissions
         .home()
         .unwrap_or_else(|| deps.permissions.data_root());
-    let policy_integrity: Option<Arc<dyn rsia_core::tools::shell::PolicyIntegrity>> = Some(
-        super::policy_integrity::DaemonPolicyIntegrity::shared(deps.permissions.data_root(), home),
-    );
+    let policy_integrity: Option<Arc<dyn rsia_core::tools::shell::PolicyIntegrity>> =
+        Some(super::policy_integrity::DaemonPolicyIntegrity::shared(
+            deps.permissions.data_root(),
+            home,
+            deps.log,
+        ));
     let protected_seed = if execution == ExecutionBackend::Process {
         workspace_bound.as_ref().map(|posture| HandleProtected {
             protected_fingerprint: posture.protected.protected_fingerprint(),
@@ -522,6 +525,9 @@ mod tests {
         std::fs::create_dir_all(&ws).expect("ws");
         let data_root = temp.path().join("data");
         std::fs::create_dir_all(&data_root).expect("data");
+        // A real data root always carries its deployment document; the policy
+        // store integrity check fails closed without it (spec 315.4 §3.1).
+        std::fs::write(data_root.join("config.toml"), deployment_toml).expect("config.toml");
         let config = SandboxConfig::default();
         let service = Arc::new(SandboxService::for_test(
             config.clone(),

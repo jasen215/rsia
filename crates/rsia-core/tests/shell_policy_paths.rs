@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 
 use rsia_core::tools::shell::{
-    Access, GIT_DIR_PROTECTED_ENTRIES, PROJECT_PROTECTED_DIRS, PROJECT_PROTECTED_FILES,
-    PolicyPathKind, PolicyPathSet,
+    Access, CommandPolicy, GIT_DIR_PROTECTED_ENTRIES, PROJECT_PROTECTED_DIRS,
+    PROJECT_PROTECTED_FILES, PolicyPathKind, PolicyPathSet, evaluable_writable_roots,
 };
 
 fn set(temp: &tempfile::TempDir) -> PolicyPathSet {
@@ -310,4 +310,36 @@ fn an_unresolvable_target_is_protected() {
     let unresolvable = temp.path().join("missing-parent/file.txt");
     let write_roots: Vec<PathBuf> = Vec::new();
     assert!(set.protects(&unresolvable, &write_roots));
+}
+
+#[test]
+fn the_integrity_check_receives_the_evaluable_writable_roots() {
+    let temp = tempfile::tempdir().expect("temp");
+    let workspace = temp.path().join("workspace");
+    let extra = temp.path().join("extra");
+    let external = temp.path().join("external");
+    let scratch = temp.path().join("tmp").join("call-1");
+    for directory in [&workspace, &extra, &external, &scratch] {
+        std::fs::create_dir_all(directory).expect("a root");
+    }
+    let mut policy = CommandPolicy::new(
+        vec![workspace.clone()],
+        vec![
+            workspace.clone(),
+            extra.clone(),
+            external.clone(),
+            scratch.clone(),
+        ],
+        Vec::new(),
+    );
+    policy.temp_roots = vec![scratch.clone()];
+
+    let roots = evaluable_writable_roots(&policy);
+    assert!(roots.contains(&workspace), "{roots:?}");
+    assert!(roots.contains(&extra), "{roots:?}");
+    assert!(roots.contains(&external), "{roots:?}");
+    assert!(
+        !roots.contains(&scratch),
+        "the private temp is not a store root"
+    );
 }
