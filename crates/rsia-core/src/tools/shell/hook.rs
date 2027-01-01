@@ -3,12 +3,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rsia_extension::ToolCall;
+use rsia_extension::{ToolCall, ToolId};
 
 use crate::context::turn_context::TurnContext;
 use crate::permissions::{
-    EffectiveRoots, GitNetworkSubcommand, RiskKind, SessionMemoryKey, ShellGitSessionKey,
-    SuggestInput, suggest_command_from, suggest_known_cli,
+    ClassifiedPath, EffectiveRoots, GitNetworkSubcommand, PathAccess, RiskKind, SessionMemoryKey,
+    ShellExactSessionKey, ShellExactTarget, ShellGitSessionKey, SuggestInput, suggest_command_from,
+    suggest_known_cli,
 };
 use crate::tools::policy::hook::{
     Access as HookAccess, Containment, HookFacts, PathCheck, ToolPolicyHook,
@@ -158,18 +159,34 @@ impl ShellPolicyHook {
         })
     }
 
-    /// The shell-side git session-memory key of one call (spec 314.1 §3.1).
+    /// One call's frozen plan, the request it came from, and the effective cwd
+    /// it was classified against (spec 314.1 §3.1, spec 302 §2.1 item 2).
+    fn plan_for(&self, call: &ToolCall) -> Option<(Plan, ShellRequest, PathBuf)> {
+        let request = serde_json::from_value::<ShellRequest>(call.args.clone()).ok()?;
+        let policy = self.policy.for_call(Some(&call.id));
+        let cwd = self.cwd_for(&policy, &request);
+        let plan = evaluate(&request, &policy, &cwd, None).ok()?;
+        Some((plan, request, cwd))
+    }
+
+    /// The shell-side git session-memory key of one frozen plan
+    /// (spec 314.1 §3.1).
     ///
     /// Derived from the frozen plan: one program segment that runs
     /// `git fetch` or `git pull`, with no config override and no explicit
     /// `GIT_SSH*` / `GIT_CONFIG_*` word, and a first positional word that is
     /// either absent or a bare remote name. Anything else yields no key, so
     /// the call asks every time.
-    fn git_session_key(&self, call: &ToolCall) -> Option<SessionMemoryKey> {
+    fn git_session_key(
+        &self,
+        tool_id: &ToolId,
+        plan: &Plan,
+        request: &ShellRequest,
+        cwd: &Path,
+    ) -> Option<SessionMemoryKey> {
         if !self.remember_git_session || self.origin == ShellOrigin::Cron {
             return None;
         }
-        let request = serde_json::from_value::<ShellRequest>(call.args.clone()).ok()?;
         let raw = match (&request.command, &request.argv) {
             (Some(command), _) => command.clone(),
             (None, Some(argv)) => argv.join(" "),
@@ -178,9 +195,6 @@ impl ShellPolicyHook {
         if command_mentions_env_override(&raw) {
             return None;
         }
-        let policy = self.policy.for_call(Some(&call.id));
-        let cwd = self.cwd_for(&policy, &request);
-        let plan = evaluate(&request, &policy, &cwd, None).ok()?;
         // `expanded_argv` is published only for one program segment with no
         // background `&` and no opaque script (spec 338 C4): a multi-segment
         // line never produces a key.
@@ -206,13 +220,56 @@ impl ShellPolicyHook {
         {
             return None;
         }
-        let folded = fold(args, Some(&cwd));
+        let folded = fold(args, Some(cwd));
         let repo = std::fs::canonicalize(folded.cwd?).ok()?;
         Some(SessionMemoryKey::ShellGit(ShellGitSessionKey {
-            tool_id: call.tool_id.clone(),
+            tool_id: tool_id.clone(),
             repo,
             subcommand,
         }))
+    }
+
+    /// The exact-call session-memory key of one frozen plan
+    /// (spec 302 §2.1 item 2).
+    ///
+    /// Derived when the git key does not apply: one program segment
+    /// (`expanded_argv`), the canonical effective cwd, and the classified path
+    /// targets the gate passed in. A cron call, a multi-segment line, a
+    /// background `&`, an opaque script, or an unresolvable cwd yields no key,
+    /// so the call asks every time. Whether the call may be remembered at all
+    /// is the gate's decision (spec 302 §2.1 item 4).
+    fn exact_session_key(
+        &self,
+        tool_id: &ToolId,
+        plan: &Plan,
+        cwd: &Path,
+        classified: &[ClassifiedPath],
+    ) -> Option<ShellExactSessionKey> {
+        if self.origin == ShellOrigin::Cron {
+            return None;
+        }
+        let argv = plan.expanded_argv.clone()?;
+        // The sticky shell reports its own `$PWD`, which can be a symlinked
+        // spelling of the same directory; the key holds the canonical path.
+        let cwd = std::fs::canonicalize(cwd).ok()?;
+        let targets = classified
+            .iter()
+            .map(|path| ShellExactTarget {
+                canonical: path.canonical.clone(),
+                access: match path.check.access {
+                    HookAccess::Read => PathAccess::Read,
+                    HookAccess::Write => PathAccess::Write,
+                },
+                class: path.class.clone(),
+                escalated: path.check.escalated,
+            })
+            .collect();
+        Some(ShellExactSessionKey::new(
+            tool_id.clone(),
+            argv,
+            cwd,
+            targets,
+        ))
     }
 }
 
@@ -249,8 +306,24 @@ impl ToolPolicyHook for ShellPolicyHook {
         Vec::new()
     }
 
-    fn session_grant_key(&self, call: &ToolCall, _ctx: &TurnContext) -> Option<SessionMemoryKey> {
-        self.git_session_key(call)
+    fn session_grant_key(
+        &self,
+        call: &ToolCall,
+        _ctx: &TurnContext,
+        classified: &[ClassifiedPath],
+    ) -> Option<SessionMemoryKey> {
+        // One frozen plan for both keys: a cron call derives none, and the git
+        // key is tried before the exact-call key (spec 314.1 §3.1, spec 302
+        // §2.1 item 2).
+        if self.origin == ShellOrigin::Cron {
+            return None;
+        }
+        let (plan, request, cwd) = self.plan_for(call)?;
+        self.git_session_key(&call.tool_id, &plan, &request, &cwd)
+            .or_else(|| {
+                self.exact_session_key(&call.tool_id, &plan, &cwd, classified)
+                    .map(SessionMemoryKey::ShellExact)
+            })
     }
 }
 

@@ -219,11 +219,13 @@ fn interaction_view(pending: &PendingApprovalView) -> InteractionViewWire {
     }
     if pending.can_remember_session {
         // A batched card names the count so the choice is not read as a
-        // single-path rule (spec 305 §8.8).
-        let session_label = if pending.suggestions.len() > 1 {
-            format!("Allow {} paths for this session", pending.suggestions.len())
-        } else {
-            label.to_owned()
+        // single-path rule (spec 305 §8.8); a card with no suggestion says
+        // what the choice remembers instead of copying the "Always allow"
+        // fallback (spec 302 §2.1 item 8).
+        let session_label = match pending.suggestions.len() {
+            0 => "Allow for this session".to_owned(),
+            1 => label.to_owned(),
+            count => format!("Allow {count} paths for this session"),
         };
         options.push(option("allow_session", &session_label, None));
     }

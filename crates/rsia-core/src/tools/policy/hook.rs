@@ -3,7 +3,7 @@
 use rsia_extension::{ToolCall, ToolSpec};
 
 use crate::context::turn_context::TurnContext;
-use crate::permissions::{EffectiveRoots, SessionMemoryKey};
+use crate::permissions::{ClassifiedPath, EffectiveRoots, SessionMemoryKey};
 
 use super::error::PolicyError;
 use super::types::{ApprovalContext, ApprovalNeed, ApprovalRequestMeta, ToolPolicy};
@@ -203,12 +203,19 @@ pub trait ToolPolicyHook: Send + Sync {
     }
 
     /// The narrow session-memory key of this call, when the surface has one
-    /// (spec 314.1 §3.1, §3.2).
+    /// (spec 314.1 §3.1, §3.2; spec 302 §2.1 item 3).
     ///
     /// The default is `None`: a hook that does not implement it leaves its
-    /// calls asking every time. The key only decides whether a prompt is
-    /// needed; every boundary is still evaluated on each call.
-    fn session_grant_key(&self, _call: &ToolCall, _ctx: &TurnContext) -> Option<SessionMemoryKey> {
+    /// calls asking every time. `classified` is the gate's path
+    /// classification before any one-shot root is applied, so a temporary root
+    /// never enters a key. The key only decides whether a prompt is needed;
+    /// every boundary is still evaluated on each call.
+    fn session_grant_key(
+        &self,
+        _call: &ToolCall,
+        _ctx: &TurnContext,
+        _classified: &[ClassifiedPath],
+    ) -> Option<SessionMemoryKey> {
         None
     }
 }

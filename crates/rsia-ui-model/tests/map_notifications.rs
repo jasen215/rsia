@@ -465,6 +465,45 @@ fn a_live_approval_with_can_remember_session_offers_the_session_option() {
     assert_eq!(session.label, "always allow cargo test (this project)");
 }
 
+/// A card with no suggestion and a session choice names what the choice
+/// remembers instead of copying the "Always allow" fallback (spec 302 §2.1
+/// item 8).
+#[test]
+fn a_no_suggestion_live_approval_labels_the_session_choice() {
+    let mut page = empty_page();
+    let mut mapper = Mapper::new();
+    let requested = session_envelope(
+        "approval.requested",
+        1,
+        2,
+        json!({
+            "approval_id": "a",
+            "kind": "tool",
+            "tool_id": "shell",
+            "turn_id": TURN,
+            "summary": "gh api repos/foo/bar",
+            "deadline": 0,
+            "can_remember": false,
+            "can_remember_session": true,
+            "suggestions": []
+        }),
+    );
+    mapper.apply(&mut page, &requested);
+    let pending = page.facts.pending_interaction.clone().unwrap();
+    let ids: Vec<&str> = pending
+        .options
+        .iter()
+        .map(|option| option.id.as_str())
+        .collect();
+    assert_eq!(ids, ["allow_once", "allow_session", "deny"]);
+    let session = pending
+        .options
+        .iter()
+        .find(|option| option.id == "allow_session")
+        .expect("the session option exists");
+    assert_eq!(session.label, "Allow for this session");
+}
+
 #[test]
 fn a_live_approval_without_can_remember_session_omits_the_session_option() {
     let mut page = empty_page();

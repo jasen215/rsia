@@ -22,7 +22,8 @@ pub use roots::{
     session_grant_roots,
 };
 pub use session_memory::{
-    GitNetworkSubcommand, SessionMemoryEntry, SessionMemoryKey, ShellGitSessionKey,
+    GitNetworkSubcommand, SessionMemoryEntry, SessionMemoryKey, ShellExactSessionKey,
+    ShellExactTarget, ShellGitSessionKey,
 };
 pub use suggest::{
     SuggestInput, payload_runner, payload_takes_argument, prefix_ends_with_payload_runner,

@@ -1538,9 +1538,11 @@ impl Handler for RulesRevokeHandler {
                 serde_json::from_value(params).map_err(|_| crate::turn::invalid_params())?;
             let (_session, workspace) = attached_workspace(&self.runtime, conn)?;
             let revoked = if let Some(root) = params.session {
-                // A session revoke drops the root's whole in-memory grant list;
-                // no rule file is touched.
-                let removed = self.runtime.permissions.session_grants(root).len();
+                // A session revoke drops the root's whole in-memory grant list
+                // and its session-memory entries with it; no rule file is
+                // touched (spec 302 §2.1 item 7).
+                let removed = self.runtime.permissions.session_grants(root).len()
+                    + self.runtime.permissions.session_memory_count(root);
                 self.runtime.permissions.clear_session_grants(Some(root));
                 u32::try_from(removed).unwrap_or(u32::MAX)
             } else {

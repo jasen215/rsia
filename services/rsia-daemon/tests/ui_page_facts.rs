@@ -323,6 +323,39 @@ fn a_batched_path_approval_labels_the_session_choice_by_count() {
     assert_eq!(session.label, suggestions[0].summary);
 }
 
+/// A card with no suggestion and a session choice names what the choice
+/// remembers instead of copying the "Always allow" fallback (spec 302 §2.1
+/// item 8).
+#[test]
+fn a_no_suggestion_session_choice_reads_allow_for_this_session() {
+    let pending = vec![PendingApprovalView {
+        approval_id: rsia_protocol::ApprovalId::parse("01JCE7Y8Z6QK4M2N8V3T5B9X1F")
+            .expect("valid approval id"),
+        tool_id: Some(ToolId::new("shell.exec").expect("valid tool id")),
+        summary: "gh api repos/foo/bar".into(),
+        suggestions: Vec::new(),
+        can_remember: false,
+        can_remember_session: true,
+        display: None,
+    }];
+    let facts = build_facts(&[], &SessionUsage::default(), None, None, None, &pending);
+    let interaction = facts
+        .pending_interaction
+        .expect("a pending approval is an interaction");
+    let ids: Vec<&str> = interaction
+        .options
+        .iter()
+        .map(|option| option.id.as_str())
+        .collect();
+    assert_eq!(ids, ["allow_once", "allow_session", "deny"]);
+    let session = interaction
+        .options
+        .iter()
+        .find(|option| option.id == "allow_session")
+        .expect("the session choice");
+    assert_eq!(session.label, "Allow for this session");
+}
+
 #[test]
 fn only_the_first_pending_approval_is_shown() {
     let pending = vec![
