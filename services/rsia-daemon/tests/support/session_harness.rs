@@ -298,6 +298,10 @@ impl Harness {
             Arc::clone(&log),
         ));
         let mcp = McpHost::inactive(Arc::clone(&log));
+        let registry_permissions = Arc::new(PermissionService::for_test(
+            fixture.temp.root().join("permissions"),
+            fixture.temp.root().join("workspaces"),
+        ));
         Self {
             fixture,
             generation,
@@ -305,6 +309,7 @@ impl Harness {
             sandbox,
             sandbox_proxy: Arc::new(rsia_daemon::sandbox_proxy::SandboxProxyRegistry::new(
                 Arc::new(rsia_core::sandbox::NoopAudit),
+                registry_permissions,
             )),
             approvals,
             todo,

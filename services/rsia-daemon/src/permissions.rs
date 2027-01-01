@@ -7,7 +7,7 @@
 //! snapshot through [`TurnPermissionEvaluator`], which is why a rule written by
 //! `a` takes effect on the very next call.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -19,6 +19,7 @@ use rsia_core::permissions::{
     RuleFileError, RuleValidationError, SessionGrant, SessionGrantKey, SessionMemoryEntry,
     SessionMemoryKey, is_expired, render_matcher, validate_rule,
 };
+use rsia_core::sandbox::proxy::NetworkTarget;
 use rsia_core::tools::policy::{ApprovalSuggestion, PermissionEvaluator};
 use rsia_extension::ToolId;
 use rsia_protocol::{
@@ -193,6 +194,13 @@ pub struct PermissionService {
     /// The in-memory session-memory entries, bucketed by approval root
     /// (spec 314.1 C3). They share [`SESSION_GRANT_LIMIT`] with the grants.
     session_memory: Mutex<HashMap<SessionId, Vec<SessionMemoryEntry>>>,
+    /// The live network session grants of one approval root (spec 342 §3.2).
+    ///
+    /// One target is a member: there is no per-entry id because nothing reads
+    /// one. The bucket is its own store with its own lock and its own count,
+    /// so a network grant never shows up in `status.session_grants` and never
+    /// consumes [`SESSION_GRANT_LIMIT`] (spec 342 D3, D8).
+    network_session_grants: Mutex<HashMap<SessionId, HashSet<NetworkTarget>>>,
 }
 
 impl PermissionService {
@@ -244,6 +252,7 @@ impl PermissionService {
             connections: OnceLock::new(),
             session_grants: Mutex::new(HashMap::new()),
             session_memory: Mutex::new(HashMap::new()),
+            network_session_grants: Mutex::new(HashMap::new()),
         }
     }
 
@@ -552,10 +561,47 @@ impl PermissionService {
         grants
     }
 
+    /// Remember one network target for `approval_root` (spec 342 §3.2).
+    ///
+    /// This is the only write point of a network session grant: the proxy's
+    /// `s` answer and any later tool-gate `s` both call it. Re-adding an equal
+    /// target keeps the single member, and there is no limit and no failure,
+    /// so the approval card always offers `s` (spec 342 §3.3, D8).
+    pub fn add_network_session_grant(&self, approval_root: SessionId, target: &NetworkTarget) {
+        self.network_session_grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(approval_root)
+            .or_default()
+            .insert(target.clone());
+    }
+
+    /// Whether `approval_root` already holds a session grant for `target`
+    /// (spec 342 §3.3).
+    ///
+    /// This is the only membership read of a network session grant. A proxy
+    /// without a ledger handle never reaches it and therefore never allows a
+    /// target by grant.
+    #[must_use]
+    pub fn has_network_session_grant(
+        &self,
+        approval_root: SessionId,
+        target: &NetworkTarget,
+    ) -> bool {
+        self.network_session_grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&approval_root)
+            .is_some_and(|targets| targets.contains(target))
+    }
+
     /// Drop every grant one root holds, or every grant when `None`.
     ///
     /// The session-memory entries of the same root go with the grants: they
-    /// are remembered approvals of the same session (spec 314.1 C3).
+    /// are remembered approvals of the same session (spec 314.1 C3). The
+    /// network bucket goes with them too (spec 342 §3.2), which is what makes
+    /// a clear, an estop, and a config re-apply revoke a network grant without
+    /// any invalidation hook.
     pub fn clear_session_grants(&self, approval_root: Option<SessionId>) {
         let mut store = self
             .session_grants
@@ -565,14 +611,20 @@ impl PermissionService {
             .session_memory
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut network = self
+            .network_session_grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match approval_root {
             Some(root) => {
                 store.remove(&root);
                 memory.remove(&root);
+                network.remove(&root);
             }
             None => {
                 store.clear();
                 memory.clear();
+                network.clear();
             }
         }
         self.refresh_session_gauge(&store, &memory);

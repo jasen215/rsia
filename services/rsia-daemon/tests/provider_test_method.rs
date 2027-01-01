@@ -202,6 +202,10 @@ fn shared_from_document(
         Arc::new(rsia_core::turn::SystemClock),
         Arc::clone(&log),
     ));
+    let registry_permissions = Arc::new(rsia_daemon::PermissionService::for_test(
+        paths.root.join("permissions"),
+        paths.root.join("workspaces"),
+    ));
     let shared = Arc::new(DaemonShared {
         paths,
         started_at: Instant::now(),
@@ -220,6 +224,7 @@ fn shared_from_document(
         host_probe: "unavailable: test".to_owned(),
         sandbox_proxy: Arc::new(rsia_daemon::sandbox_proxy::SandboxProxyRegistry::new(
             Arc::new(rsia_core::sandbox::NoopAudit),
+            registry_permissions,
         )),
         secrets,
         oauth: Arc::new(rsia_provider::oauth::OAuthTokenManager::disabled()),

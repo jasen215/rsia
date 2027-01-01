@@ -846,9 +846,10 @@ impl BoundaryHarness {
             generation,
             binding,
             sandbox,
-            sandbox_proxy: Arc::new(SandboxProxyRegistry::new(Arc::new(
-                rsia_core::sandbox::NoopAudit,
-            ))),
+            sandbox_proxy: Arc::new(SandboxProxyRegistry::new(
+                Arc::new(rsia_core::sandbox::NoopAudit),
+                Arc::clone(&permissions),
+            )),
             approvals,
             meter,
             todo,

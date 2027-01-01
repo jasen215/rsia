@@ -149,6 +149,7 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
             log: Arc::clone(deps.log),
             context: executor_audit.clone(),
             registry: deps.sandbox_proxy,
+            approval_root: deps.approval_root,
             deployment: deps.deployment,
             protected: protected_seed,
         })
@@ -569,7 +570,6 @@ mod tests {
             None,
         ));
         let memory = Arc::new(MemoryStore::new(temp.path().join("workspaces")));
-        let proxy = Arc::new(SandboxProxyRegistry::new(Arc::new(NoopAudit)));
         let deployment: DeploymentConfig = toml::from_str(deployment_toml).expect("deployment");
         let leases = Arc::new(crate::workspace_lease::WorkspaceLeases::new(
             Arc::clone(&index),
@@ -584,6 +584,10 @@ mod tests {
         let permissions = Arc::new(PermissionService::for_test(
             data_root.clone(),
             data_root.join("workspaces"),
+        ));
+        let proxy = Arc::new(SandboxProxyRegistry::new(
+            Arc::new(NoopAudit),
+            Arc::clone(&permissions),
         ));
         let capabilities: Vec<rsia_core::Capability> = Vec::new();
         let excluded: Vec<rsia_extension::ToolId> = Vec::new();
