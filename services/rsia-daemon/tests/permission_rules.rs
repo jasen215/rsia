@@ -2033,3 +2033,223 @@ async fn a_network_answer_line_names_the_id_key_and_host() {
         "the network approver owns both network events"
     );
 }
+
+/// The `s` answer on a card that carries a session-memory key stores the
+/// narrow entry in the memory store: no matcher grant, no rule file, and the
+/// entry answers only its own repository and subcommand.
+#[tokio::test]
+async fn a_session_answer_on_a_git_card_records_session_memory() {
+    use rsia_core::permissions::{GitNetworkSubcommand, SessionMemoryKey, ShellGitSessionKey};
+    let fixture = Fixture::new(vec![]);
+    let conn = accepting_conn(&fixture).await;
+    fixture
+        .approvals
+        .router()
+        .register_approver(fixture.session, 1);
+    let repo = PathBuf::from("/work/repo");
+    let key = SessionMemoryKey::ShellGit(ShellGitSessionKey {
+        tool_id: ToolId::new("shell.exec").unwrap(),
+        repo: repo.clone(),
+        subcommand: GitNetworkSubcommand::Fetch,
+    });
+    let request = ApprovalRequest {
+        meta: ApprovalRequestMeta {
+            session_rememberable: true,
+            ..ApprovalRequestMeta::default()
+        },
+        cwd: repo.clone(),
+        session_key: Some(key.clone()),
+        ..pending_request(fixture.session, fixture.agent.clone())
+    };
+    let broker = Arc::clone(fixture.approvals.broker());
+    let clock = Arc::new(FrozenClock);
+    let abort = Arc::new(AbortCell::new());
+    let pending = tokio::spawn(async move {
+        broker
+            .request(request, clock.as_ref(), abort.as_ref())
+            .await
+            .into_parts()
+            .0
+    });
+    let approval_id = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(view) = fixture
+                .approvals
+                .broker()
+                .pending_views(fixture.session)
+                .first()
+            {
+                return view.approval_id;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the approval registers");
+
+    respond_grant(&fixture, &conn, approval_id, "session")
+        .await
+        .expect("the session answer is accepted");
+    assert!(matches!(
+        pending.await.expect("the wait resolves"),
+        ApprovalOutcome::Allowed { .. }
+    ));
+    assert!(
+        fixture
+            .runtime
+            .permissions
+            .session_memory_grant(fixture.session, &key)
+            .is_some(),
+        "the memory entry is recorded"
+    );
+    assert!(
+        fixture
+            .runtime
+            .permissions
+            .session_grants(fixture.session)
+            .is_empty(),
+        "no matcher grant is created for a memory card"
+    );
+    assert!(
+        !snapshot_has_command(&fixture, &["git", "fetch"]),
+        "no rule is written for a memory card"
+    );
+    // The entry is narrow: another repository and another subcommand miss it.
+    let other_repo = SessionMemoryKey::ShellGit(ShellGitSessionKey {
+        tool_id: ToolId::new("shell.exec").unwrap(),
+        repo: PathBuf::from("/work/other"),
+        subcommand: GitNetworkSubcommand::Fetch,
+    });
+    let other_subcommand = SessionMemoryKey::ShellGit(ShellGitSessionKey {
+        tool_id: ToolId::new("shell.exec").unwrap(),
+        repo: repo.clone(),
+        subcommand: GitNetworkSubcommand::Pull,
+    });
+    assert!(
+        fixture
+            .runtime
+            .permissions
+            .session_memory_grant(fixture.session, &other_repo)
+            .is_none()
+    );
+    assert!(
+        fixture
+            .runtime
+            .permissions
+            .session_memory_grant(fixture.session, &other_subcommand)
+            .is_none()
+    );
+    // Another approval root does not see it either.
+    assert!(
+        fixture
+            .runtime
+            .permissions
+            .session_memory_grant(SessionId::new(), &key)
+            .is_none()
+    );
+}
+
+/// The session-memory entries share `SESSION_GRANT_LIMIT` with the matcher
+/// grants, and a full store fails the `s` answer closed rather than allowing
+/// the call.
+#[tokio::test]
+async fn session_memory_shares_the_grant_limit_and_fails_closed() {
+    use rsia_core::permissions::{GitNetworkSubcommand, SessionMemoryKey, ShellGitSessionKey};
+    let fixture = Fixture::new(vec![]);
+    let conn = accepting_conn(&fixture).await;
+    // Fill the shared store to the limit with matcher grants, so the memory
+    // entry has no slot left.
+    for index in 0..SESSION_GRANT_LIMIT {
+        fixture
+            .runtime
+            .permissions
+            .add_session_grant(
+                fixture.session,
+                fixture.workspace.clone(),
+                PathBuf::from("/work/fill"),
+                session_matcher(&[&format!("fill-{index}")]),
+                Timestamp::from_millis(1),
+            )
+            .expect("the store has room");
+    }
+    assert!(
+        !fixture
+            .runtime
+            .permissions
+            .session_grant_has_capacity(fixture.session)
+    );
+    let key = SessionMemoryKey::ShellGit(ShellGitSessionKey {
+        tool_id: ToolId::new("shell.exec").unwrap(),
+        repo: PathBuf::from("/work/repo"),
+        subcommand: GitNetworkSubcommand::Fetch,
+    });
+    assert!(
+        fixture
+            .runtime
+            .permissions
+            .add_session_memory(
+                fixture.session,
+                fixture.workspace.clone(),
+                PathBuf::from("/work/repo"),
+                key.clone(),
+                Timestamp::from_millis(2),
+            )
+            .is_err(),
+        "the shared limit refuses the entry"
+    );
+    fixture
+        .approvals
+        .router()
+        .register_approver(fixture.session, 1);
+    let request = ApprovalRequest {
+        meta: ApprovalRequestMeta {
+            session_rememberable: true,
+            ..ApprovalRequestMeta::default()
+        },
+        cwd: PathBuf::from("/work/repo"),
+        session_key: Some(key.clone()),
+        ..pending_request(fixture.session, fixture.agent.clone())
+    };
+    let broker = Arc::clone(fixture.approvals.broker());
+    let clock = Arc::new(FrozenClock);
+    let abort = Arc::new(AbortCell::new());
+    let pending = tokio::spawn(async move {
+        broker
+            .request(request, clock.as_ref(), abort.as_ref())
+            .await
+            .into_parts()
+            .0
+    });
+    let approval_id = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(view) = fixture
+                .approvals
+                .broker()
+                .pending_views(fixture.session)
+                .first()
+            {
+                return view.approval_id;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the approval registers");
+    respond_grant(&fixture, &conn, approval_id, "session")
+        .await
+        .expect("the answer is accepted");
+    assert!(
+        !matches!(
+            pending.await.expect("the wait resolves"),
+            ApprovalOutcome::Allowed { .. }
+        ),
+        "a full store fails the call closed"
+    );
+    assert!(
+        fixture
+            .runtime
+            .permissions
+            .session_memory_grant(fixture.session, &key)
+            .is_none()
+    );
+}

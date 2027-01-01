@@ -7,9 +7,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rsia_core::permissions::{
-    EffectiveRoots, ExternalDefault, PermissionDecision, PermissionDefaults, PermissionEffect,
-    PermissionFacts, PermissionMatcher, PermissionRule, PermissionScope, PermissionSnapshot,
-    RiskKind, RuleAuthor, WorkspaceWriteDefault, evaluate,
+    EffectiveRoots, ExternalDefault, GitNetworkSubcommand, PermissionDecision, PermissionDefaults,
+    PermissionEffect, PermissionFacts, PermissionMatcher, PermissionRule, PermissionScope,
+    PermissionSnapshot, RiskKind, RuleAuthor, SessionMemoryKey, ShellGitSessionKey,
+    WorkspaceWriteDefault, evaluate,
 };
 use rsia_core::tools::policy::{
     ApprovalContext, ApprovalNeed, ApprovalRequestMeta, ToolPolicyHook,
@@ -41,6 +42,7 @@ fn config() -> (ShellToolConfig, tempfile::TempDir) {
         git_author: None,
         client_env: None,
         origin: rsia_core::tools::shell::ShellOrigin::Agent,
+        remember_git_session: true,
         execution: rsia_core::tools::shell::ExecutionBackend::Process,
         policy_integrity: None,
         spill_dir: None,
@@ -835,4 +837,95 @@ fn an_opaque_script_finding_is_never_rememberable_or_rule_resolvable() {
     );
     let meta = approval_meta(&plan, &config.policy);
     assert_eq!(meta, ApprovalRequestMeta::none());
+}
+
+fn session_key(hook: &ShellPolicyHook, command: &str) -> Option<SessionMemoryKey> {
+    hook.session_grant_key(&call(json!({ "command": command })), &turn_context())
+}
+
+fn git_key(repo: PathBuf, subcommand: GitNetworkSubcommand) -> Option<SessionMemoryKey> {
+    Some(SessionMemoryKey::ShellGit(ShellGitSessionKey {
+        tool_id: ToolId::new("shell.exec").expect("a tool id"),
+        repo,
+        subcommand,
+    }))
+}
+
+#[test]
+fn git_fetch_and_pull_derive_a_session_memory_key() {
+    let (config, _temp) = config();
+    let repo = std::fs::canonicalize(&config.cwd).expect("the fixture cwd");
+    let hook = ShellPolicyHook::from_config(&config);
+    for line in [
+        "git fetch",
+        "git fetch origin",
+        "git fetch origin main",
+        "git fetch origin main:tmp",
+        "git --prune fetch origin",
+        "git fetch --prune origin --tags",
+    ] {
+        assert_eq!(
+            session_key(&hook, line),
+            git_key(repo.clone(), GitNetworkSubcommand::Fetch),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        session_key(&hook, "git pull --rebase"),
+        git_key(repo.clone(), GitNetworkSubcommand::Pull)
+    );
+    // The `-C` retarget folds into the canonical repository, so it is the
+    // same key as the same call made from that repository.
+    let absolute = format!("git -C {} fetch origin", repo.display());
+    assert_eq!(
+        session_key(&hook, &absolute),
+        git_key(repo.clone(), GitNetworkSubcommand::Fetch)
+    );
+    assert_eq!(
+        session_key(&hook, "git -C . fetch origin"),
+        git_key(repo, GitNetworkSubcommand::Fetch)
+    );
+}
+
+#[test]
+fn git_forms_outside_the_session_memory_key_fail_closed() {
+    let (config, _temp) = config();
+    let hook = ShellPolicyHook::from_config(&config);
+    for line in [
+        "git push origin",
+        "git clone https://host/x",
+        "git clean -fd",
+        "git restore .",
+        "git checkout main",
+        "git config user.name x",
+        "git remote set-url origin https://host/x",
+        "git status",
+        "git -c core.sshCommand=x fetch origin",
+        "git --config-env=core.sshCommand=SSH fetch origin",
+        "GIT_SSH_COMMAND=x git fetch origin",
+        "GIT_CONFIG_COUNT=1 git fetch origin",
+        "git fetch https://host/x",
+        "git fetch /abs/path",
+        "git pull ../sib",
+        "git fetch .",
+        "git fetch origin && git log",
+        "git fetch origin ; git log",
+        "git fetch origin &",
+        "echo hi && git fetch origin",
+        "sh -c 'git fetch origin'",
+    ] {
+        assert_eq!(session_key(&hook, line), None, "{line}");
+    }
+}
+
+#[test]
+fn a_disabled_or_cron_hook_derives_no_session_memory_key() {
+    let (mut disabled, _temp) = config();
+    disabled.remember_git_session = false;
+    let hook = ShellPolicyHook::from_config(&disabled);
+    assert_eq!(session_key(&hook, "git fetch origin"), None);
+    let (mut cron, _temp) = config();
+    cron.origin = rsia_core::tools::shell::ShellOrigin::Cron;
+    let hook = ShellPolicyHook::from_config(&cron);
+    assert_eq!(session_key(&hook, "git fetch origin"), None);
 }

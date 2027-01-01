@@ -7,7 +7,8 @@ use rsia_extension::ToolCall;
 
 use crate::context::turn_context::TurnContext;
 use crate::permissions::{
-    EffectiveRoots, RiskKind, SuggestInput, suggest_command_from, suggest_known_cli,
+    EffectiveRoots, GitNetworkSubcommand, RiskKind, SessionMemoryKey, ShellGitSessionKey,
+    SuggestInput, suggest_command_from, suggest_known_cli,
 };
 use crate::tools::policy::hook::{
     Access as HookAccess, Containment, HookFacts, PathCheck, ToolPolicyHook,
@@ -18,6 +19,10 @@ use crate::tools::policy::types::{
 
 use super::audit::fingerprint;
 use super::containment::leading_kind;
+use super::git_args::{
+    bare_remote_name, command_mentions_env_override, config_override_present, fold, git_subcommand,
+    overrides_ssh_command, remote_word,
+};
 use super::policy::{HOST_GIT_OVER_SSH_RULE, evaluate};
 use super::rules::{OPAQUE_RULE_ID, OPAQUE_SCRIPT_RULE_ID, class_of};
 use super::safe_set;
@@ -25,7 +30,7 @@ use super::sticky::StickyShells;
 use super::tool::ShellToolConfig;
 use super::types::{
     Access as ShellAccess, CommandPolicy, Plan, RULESET_CURRENT, RiskLevel, RiskVerdict,
-    SandboxPromise, ShellRequest,
+    SandboxPromise, ShellOrigin, ShellRequest,
 };
 use super::unwrap::Unwrapped;
 
@@ -37,6 +42,12 @@ pub struct ShellPolicyHook {
     /// §3 rule 4): the classification baseline follows the resident shell's
     /// current cwd instead of the session cwd.
     sticky: Option<Arc<StickyShells>>,
+    /// Where this hook's calls originate (spec 314.1 §3.2): a cron call is
+    /// never remembered for the session.
+    origin: ShellOrigin,
+    /// Whether `git fetch` / `git pull` may be remembered for the session
+    /// (spec 314.1 C5). Absent configuration means on.
+    remember_git_session: bool,
 }
 
 impl ShellPolicyHook {
@@ -48,6 +59,8 @@ impl ShellPolicyHook {
             policy: config.policy.clone(),
             cwd: config.cwd.clone(),
             sticky: config.sticky.clone(),
+            origin: config.origin,
+            remember_git_session: config.remember_git_session,
         }
     }
 
@@ -144,6 +157,63 @@ impl ShellPolicyHook {
             overlap: super::admission::may_overlap(&plan, &request, self.sticky.is_some()),
         })
     }
+
+    /// The shell-side git session-memory key of one call (spec 314.1 §3.1).
+    ///
+    /// Derived from the frozen plan: one program segment that runs
+    /// `git fetch` or `git pull`, with no config override and no explicit
+    /// `GIT_SSH*` / `GIT_CONFIG_*` word, and a first positional word that is
+    /// either absent or a bare remote name. Anything else yields no key, so
+    /// the call asks every time.
+    fn git_session_key(&self, call: &ToolCall) -> Option<SessionMemoryKey> {
+        if !self.remember_git_session || self.origin == ShellOrigin::Cron {
+            return None;
+        }
+        let request = serde_json::from_value::<ShellRequest>(call.args.clone()).ok()?;
+        let raw = match (&request.command, &request.argv) {
+            (Some(command), _) => command.clone(),
+            (None, Some(argv)) => argv.join(" "),
+            (None, None) => String::new(),
+        };
+        if command_mentions_env_override(&raw) {
+            return None;
+        }
+        let policy = self.policy.for_call(Some(&call.id));
+        let cwd = self.cwd_for(&policy, &request);
+        let plan = evaluate(&request, &policy, &cwd, None).ok()?;
+        // `expanded_argv` is published only for one program segment with no
+        // background `&` and no opaque script (spec 338 C4): a multi-segment
+        // line never produces a key.
+        let argv = plan.expanded_argv.as_ref()?;
+        let (program, args) = argv.split_first()?;
+        if Path::new(program)
+            .file_name()
+            .and_then(|name| name.to_str())
+            != Some("git")
+        {
+            return None;
+        }
+        let subcommand = match git_subcommand(args).0 {
+            "fetch" => GitNetworkSubcommand::Fetch,
+            "pull" => GitNetworkSubcommand::Pull,
+            _ => return None,
+        };
+        if config_override_present(args) || overrides_ssh_command(args) {
+            return None;
+        }
+        if let Some(word) = remote_word(args)
+            && !bare_remote_name(word)
+        {
+            return None;
+        }
+        let folded = fold(args, Some(&cwd));
+        let repo = std::fs::canonicalize(folded.cwd?).ok()?;
+        Some(SessionMemoryKey::ShellGit(ShellGitSessionKey {
+            tool_id: call.tool_id.clone(),
+            repo,
+            subcommand,
+        }))
+    }
 }
 
 impl ToolPolicyHook for ShellPolicyHook {
@@ -177,6 +247,10 @@ impl ToolPolicyHook for ShellPolicyHook {
         // Rule-5 checks run inside `evaluate`, where the command semantics are
         // known; a raw argument would be checked with the wrong access class.
         Vec::new()
+    }
+
+    fn session_grant_key(&self, call: &ToolCall, _ctx: &TurnContext) -> Option<SessionMemoryKey> {
+        self.git_session_key(call)
     }
 }
 

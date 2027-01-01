@@ -187,6 +187,7 @@ fn config() -> (ShellToolConfig, tempfile::TempDir) {
         git_author: None,
         client_env: None,
         origin: ShellOrigin::Agent,
+        remember_git_session: true,
         execution: ExecutionBackend::Process,
         policy_integrity: None,
         spill_dir: None,

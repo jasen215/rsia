@@ -137,6 +137,13 @@ pub fn turn_context() -> Arc<TurnContext> {
     build_turn_context(input()).unwrap().context
 }
 
+/// A frozen turn context of a turn the local operator did not start.
+pub fn context_without_local_operator() -> Arc<TurnContext> {
+    let mut input = input();
+    input.local_operator = false;
+    build_turn_context(input).unwrap().context
+}
+
 /// A frozen turn context bound to `session`, keeping every other input fixed.
 pub fn context_with_session(session: SessionId) -> Arc<TurnContext> {
     let mut input = input();
@@ -416,6 +423,7 @@ pub fn pending_request(session: SessionId, agent: AgentId) -> ApprovalRequest {
         meta: rsia_core::tools::policy::ApprovalRequestMeta::default(),
         display: None,
         cwd: PathBuf::from("/ws"),
+        session_key: None,
         execution: None,
     }
 }
@@ -489,6 +497,7 @@ pub fn network_request(
             target: host.to_owned(),
         }),
         cwd: PathBuf::new(),
+        session_key: None,
         execution: None,
     }
 }

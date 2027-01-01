@@ -63,6 +63,9 @@ pub struct ShellToolConfig {
     pub client_env: Option<rsia_extension::ClientEnv>,
     /// Where this tool's calls originate.
     pub origin: ShellOrigin,
+    /// Whether `git fetch` / `git pull` may be remembered for the session
+    /// (spec 314.1 C5). `[shell.git] remember` resolves it; absent means on.
+    pub remember_git_session: bool,
     /// Which backend runs this tool's calls.
     pub execution: ExecutionBackend,
     /// The policy baseline the daemon checked before execution.

@@ -7,9 +7,10 @@ use std::path::Path;
 
 use rsia_core::permissions::RiskKind;
 use rsia_core::tools::shell::{
-    Access, CommandClass, PathArg, Redirect, RedirectKind, RiskLevel, class_of, classify_program,
-    classify_program_at, classify_redirect, hardline_script, parse_command, path_args,
-    payload_flag_risk, pipeline_findings, unwrap_segment,
+    Access, CommandClass, PathArg, Redirect, RedirectKind, RiskLevel, bare_remote_name, class_of,
+    classify_program, classify_program_at, classify_redirect, command_mentions_env_override,
+    hardline_script, parse_command, path_args, payload_flag_risk, pipeline_findings, remote_word,
+    unwrap_segment,
 };
 use support::shell::classify_policy;
 
@@ -2424,4 +2425,53 @@ fn git_and_cargo_extraction_keeps_classification() {
             "{program} {argv:?}: {findings:?}"
         );
     }
+}
+
+#[test]
+fn git_remote_word_and_bare_name() {
+    let word = |args: &[&str]| {
+        let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        remote_word(&owned).map(str::to_owned)
+    };
+    for (args, expected) in [
+        (&["fetch", "origin", "main"][..], Some("origin")),
+        (&["fetch", "--depth", "1", "origin"][..], Some("origin")),
+        (
+            &["fetch", "--prune", "origin", "--tags"][..],
+            Some("origin"),
+        ),
+        (&["fetch", "--", "origin", "main"][..], Some("origin")),
+        (&["fetch", "origin", "main:tmp"][..], Some("origin")),
+        (&["fetch"][..], None),
+        (&["pull", "--rebase"][..], None),
+        (&["status", "origin"][..], None),
+    ] {
+        assert_eq!(word(args).as_deref(), expected, "{args:?}");
+    }
+    for name in ["origin", "upstream-1", "a.b"] {
+        assert!(bare_remote_name(name), "{name}");
+    }
+    for name in [
+        "https://host/x",
+        "git@host:x",
+        "/abs/path",
+        "./rel",
+        "../sib",
+        ".",
+        "..",
+        "origin:tmp",
+        "main*",
+        "$REMOTE",
+        "",
+        "-origin",
+    ] {
+        assert!(!bare_remote_name(name), "{name}");
+    }
+    assert!(command_mentions_env_override(
+        "GIT_SSH_COMMAND=x git fetch origin"
+    ));
+    assert!(command_mentions_env_override(
+        "GIT_CONFIG_COUNT=1 git fetch origin"
+    ));
+    assert!(!command_mentions_env_override("git fetch origin"));
 }

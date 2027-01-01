@@ -161,6 +161,7 @@ pub(crate) async fn session_shell_config(
         git_author: None,
         client_env: runtime.client_env_for(session),
         origin,
+        remember_git_session: snapshot.deployment.remember_git_session(),
         execution,
         policy_integrity,
         spill_dir: None,

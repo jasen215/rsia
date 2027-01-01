@@ -295,6 +295,7 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
         git_author: super::tooling::git::agent_git_author(deps.deployment, context.agent_id()),
         client_env: deps.client_env.clone(),
         origin,
+        remember_git_session: deps.deployment.remember_git_session(),
         execution,
         policy_integrity,
         spill_dir,

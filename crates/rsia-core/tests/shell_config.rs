@@ -102,3 +102,27 @@ fn foreground_budget_bounds_are_inclusive_and_out_of_range_values_are_refused() 
         assert_eq!(error.field(), Some("shell.foreground_budget_ms"), "{text}");
     }
 }
+
+/// The `[shell.git] remember` switch: absent, `session` and `off` load, and an
+/// unknown value is refused by name.
+#[test]
+fn shell_git_remember_switch_defaults_on_and_accepts_off() {
+    let absent = load("").expect("an absent table loads");
+    assert!(absent.remember_git_session());
+    let empty = load("[shell]\n").expect("an empty shell table loads");
+    assert!(empty.remember_git_session());
+    let no_table = load("[shell.git]\n").expect("an empty git table loads");
+    assert!(no_table.remember_git_session());
+
+    let session = load("[shell.git]\nremember = \"session\"\n").expect("session loads");
+    assert!(session.remember_git_session());
+    let off = load("[shell.git]\nremember = \"off\"\n").expect("off loads");
+    assert!(!off.remember_git_session());
+
+    let error = load("[shell.git]\nremember = \"always\"\n").expect_err("an unknown value");
+    assert_eq!(error.code, ErrorCode::ConfigInvalid);
+    assert!(error.to_string().contains("shell.git.remember"), "{error}");
+
+    let error = load("[shell.git]\nunknown_key = 1\n").expect_err("an unknown key");
+    assert!(error.to_string().contains("unknown"), "{error}");
+}

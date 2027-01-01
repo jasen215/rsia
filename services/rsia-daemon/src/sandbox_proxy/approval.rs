@@ -166,6 +166,7 @@ impl NetworkApprover for DaemonNetworkApprover {
                     target: host.to_owned(),
                 }),
                 cwd: PathBuf::new(),
+                session_key: None,
                 execution: None,
             };
             let clock = DaemonPolicyClock {

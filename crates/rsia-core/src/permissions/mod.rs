@@ -10,6 +10,7 @@ use std::path::{Component, Path};
 pub mod matcher;
 pub mod resolve;
 pub mod roots;
+pub mod session_memory;
 pub mod suggest;
 pub mod types;
 pub mod validate;
@@ -19,6 +20,9 @@ pub use resolve::{ApprovalAsk, PermissionDecision, evaluate};
 pub use roots::{
     EffectiveRoots, external_roots, internal_workspace_id, is_internal_workspace_root,
     session_grant_roots,
+};
+pub use session_memory::{
+    GitNetworkSubcommand, SessionMemoryEntry, SessionMemoryKey, ShellGitSessionKey,
 };
 pub use suggest::{
     SuggestInput, payload_runner, payload_takes_argument, prefix_ends_with_payload_runner,

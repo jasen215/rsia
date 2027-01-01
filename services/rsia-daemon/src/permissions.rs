@@ -16,8 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rsia_core::permissions::{
     OneShotRoot, PathAccess, PermissionDefaults, PermissionEffect, PermissionMatcher,
     PermissionRule, PermissionScope, PermissionSnapshot, RuleAuthor, RuleEnvironment,
-    RuleFileError, RuleValidationError, SessionGrant, SessionGrantKey, is_expired, render_matcher,
-    validate_rule,
+    RuleFileError, RuleValidationError, SessionGrant, SessionGrantKey, SessionMemoryEntry,
+    SessionMemoryKey, is_expired, render_matcher, validate_rule,
 };
 use rsia_core::tools::policy::{ApprovalSuggestion, PermissionEvaluator};
 use rsia_extension::ToolId;
@@ -190,6 +190,9 @@ pub struct PermissionService {
     /// The in-memory session grants, bucketed by approval root
     /// (spec 142 §3.5).
     session_grants: Mutex<HashMap<SessionId, Vec<SessionGrant>>>,
+    /// The in-memory session-memory entries, bucketed by approval root
+    /// (spec 314.1 C3). They share [`SESSION_GRANT_LIMIT`] with the grants.
+    session_memory: Mutex<HashMap<SessionId, Vec<SessionMemoryEntry>>>,
 }
 
 impl PermissionService {
@@ -240,6 +243,7 @@ impl PermissionService {
             seen_warnings: Mutex::new(BTreeSet::new()),
             connections: OnceLock::new(),
             session_grants: Mutex::new(HashMap::new()),
+            session_memory: Mutex::new(HashMap::new()),
         }
     }
 
@@ -366,6 +370,10 @@ impl PermissionService {
             .session_grants
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let memory = self
+            .session_memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let grants = store.entry(approval_root).or_default();
         if let Some(existing) = grants
             .iter()
@@ -373,18 +381,8 @@ impl PermissionService {
         {
             return Ok(existing.rule_id);
         }
-        if grants.len() >= SESSION_GRANT_LIMIT {
-            if let Some(log) = self.log.as_ref() {
-                log.warn(&format!(
-                    "security.state_changed reason=session_grant_limit area=permissions \
-                     root={} cwd={} grants={}",
-                    approval_root,
-                    cwd.display(),
-                    grants.len()
-                ));
-            }
-            return Err(SessionGrantLimit { approval_root });
-        }
+        let held = grants.len() + memory.get(&approval_root).map_or(0, Vec::len);
+        self.check_session_capacity(approval_root, &cwd, held)?;
         let rule_id = PermissionRuleId::new();
         grants.push(SessionGrant {
             key: SessionGrantKey {
@@ -396,9 +394,108 @@ impl PermissionService {
             rule_id,
             created_at,
         });
-        self.metrics
-            .set_session_grants(count_grants(store.values().map(Vec::len)));
+        self.refresh_session_gauge(&store, &memory);
         Ok(rule_id)
+    }
+
+    /// Record one in-memory session-memory entry for `approval_root`
+    /// (spec 314.1 C3).
+    ///
+    /// The store shares [`SESSION_GRANT_LIMIT`] with the session grants: a
+    /// root that already holds the limit refuses the new entry, and the
+    /// asking call fails closed. Re-adding an equal key returns the id the
+    /// first add produced.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionGrantLimit`] when the root is full.
+    pub fn add_session_memory(
+        &self,
+        approval_root: SessionId,
+        workspace: WorkspaceId,
+        cwd: PathBuf,
+        key: SessionMemoryKey,
+        created_at: Timestamp,
+    ) -> Result<PermissionRuleId, SessionGrantLimit> {
+        let store = self
+            .session_grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut memory = self
+            .session_memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entries = memory.entry(approval_root).or_default();
+        if let Some(existing) = entries.iter().find(|entry| entry.key == key) {
+            return Ok(existing.rule_id);
+        }
+        let held = entries.len() + store.get(&approval_root).map_or(0, Vec::len);
+        self.check_session_capacity(approval_root, &cwd, held)?;
+        let rule_id = PermissionRuleId::new();
+        entries.push(SessionMemoryEntry {
+            key,
+            approval_root,
+            workspace,
+            cwd,
+            rule_id,
+            created_at,
+        });
+        self.refresh_session_gauge(&store, &memory);
+        Ok(rule_id)
+    }
+
+    /// Refuses one more entry when the root already holds
+    /// [`SESSION_GRANT_LIMIT`] grants and session-memory entries together,
+    /// recording the same `security.state_changed` line for both stores
+    /// (spec 314.1 C3).
+    fn check_session_capacity(
+        &self,
+        approval_root: SessionId,
+        cwd: &Path,
+        held: usize,
+    ) -> Result<(), SessionGrantLimit> {
+        if held < SESSION_GRANT_LIMIT {
+            return Ok(());
+        }
+        if let Some(log) = self.log.as_ref() {
+            log.warn(&format!(
+                "security.state_changed reason=session_grant_limit area=permissions \
+                 root={} cwd={} held={}",
+                approval_root,
+                cwd.display(),
+                held
+            ));
+        }
+        Err(SessionGrantLimit { approval_root })
+    }
+
+    /// Report both stores in the one gauge, because they share one limit.
+    fn refresh_session_gauge(
+        &self,
+        grants: &HashMap<SessionId, Vec<SessionGrant>>,
+        memory: &HashMap<SessionId, Vec<SessionMemoryEntry>>,
+    ) {
+        self.metrics.set_session_grants(
+            count_grants(grants.values().map(Vec::len))
+                + count_grants(memory.values().map(Vec::len)),
+        );
+    }
+
+    /// The session-memory entry `approval_root` holds for `key`
+    /// (spec 314.1 C3).
+    #[must_use]
+    pub fn session_memory_grant(
+        &self,
+        approval_root: SessionId,
+        key: &SessionMemoryKey,
+    ) -> Option<PermissionRuleId> {
+        self.session_memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&approval_root)?
+            .iter()
+            .find(|entry| &entry.key == key)
+            .map(|entry| entry.rule_id)
     }
 
     /// The live session grants `approval_root` holds.
@@ -415,14 +512,23 @@ impl PermissionService {
     /// Whether `approval_root` may record one more session grant.
     ///
     /// The approval surface uses this before offering `s`, so the grant the
-    /// approver would choose is one [`Self::add_session_grant`] accepts.
+    /// approver would choose is one [`Self::add_session_grant`] accepts. The
+    /// session-memory entries count against the same limit (spec 314.1 C3).
     #[must_use]
     pub fn session_grant_has_capacity(&self, approval_root: SessionId) -> bool {
-        self.session_grants
+        let grants = self
+            .session_grants
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&approval_root)
-            .is_none_or(|grants| grants.len() < SESSION_GRANT_LIMIT)
+            .map_or(0, Vec::len);
+        let memory = self
+            .session_memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&approval_root)
+            .map_or(0, Vec::len);
+        grants + memory < SESSION_GRANT_LIMIT
     }
 
     /// Every live session grant recorded for `workspace`, oldest first.
@@ -447,19 +553,29 @@ impl PermissionService {
     }
 
     /// Drop every grant one root holds, or every grant when `None`.
+    ///
+    /// The session-memory entries of the same root go with the grants: they
+    /// are remembered approvals of the same session (spec 314.1 C3).
     pub fn clear_session_grants(&self, approval_root: Option<SessionId>) {
         let mut store = self
             .session_grants
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut memory = self
+            .session_memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match approval_root {
             Some(root) => {
                 store.remove(&root);
+                memory.remove(&root);
             }
-            None => store.clear(),
+            None => {
+                store.clear();
+                memory.clear();
+            }
         }
-        self.metrics
-            .set_session_grants(count_grants(store.values().map(Vec::len)));
+        self.refresh_session_gauge(&store, &memory);
     }
 
     /// Validate one `rsia ask --add-dir` root.
@@ -850,6 +966,14 @@ impl PermissionEvaluator for TurnPermissionEvaluator {
 
     fn session_grant_has_capacity(&self, root: SessionId) -> bool {
         self.service.session_grant_has_capacity(root)
+    }
+
+    fn session_memory_grant(
+        &self,
+        root: SessionId,
+        key: &SessionMemoryKey,
+    ) -> Option<rsia_protocol::PermissionRuleId> {
+        self.service.session_memory_grant(root, key)
     }
 }
 
