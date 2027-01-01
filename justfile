@@ -1,5 +1,6 @@
 # Single entry point for local runs and CI. CI calls `just ci` and nothing else
 # (spec 12 §4.2), so a green laptop and a green PR mean the same thing.
+# (warm-cache v3 sample probe, to be discarded)
 set shell := ["bash", "-euo", "pipefail", "-c"]
 # Windows recipes run in the native shell: a `just` child process cannot assume
 # Git Bash is on PATH on a Windows runner.
