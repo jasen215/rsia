@@ -1083,14 +1083,10 @@ impl ApprovalRespondHandler {
             .key
             .as_ref()
             .map_or_else(|| "-".to_owned(), |key| key.hex());
-        let host = history
-            .host
-            .as_deref()
-            .map(|host| format!(" host={host}"))
-            .unwrap_or_default();
+        let target = approval_target_fields(history);
         self.runtime.log.line(&format!(
             "approval.audit event=decided approval={approval_id} key={key} decision={decision} \
-             scope={scope} rule={rule} write={write} one_shot={one_shot} grant={grant}{host}"
+             scope={scope} rule={rule} write={write} one_shot={one_shot} grant={grant}{target}"
         ));
     }
 
@@ -1113,6 +1109,7 @@ impl ApprovalRespondHandler {
                 status,
                 key: key.as_deref(),
                 host: history.host.as_deref(),
+                port: history.port,
                 rule_ids: &history.rule_ids,
                 reason,
                 targets: &history.targets,
@@ -1251,17 +1248,27 @@ pub(crate) fn audit_channel_answer(
         .key
         .as_ref()
         .map_or_else(|| "-".to_owned(), |key| key.hex());
-    let host = history
-        .host
-        .as_deref()
-        .map(|host| format!(" host={host}"))
-        .unwrap_or_default();
+    let target = approval_target_fields(history);
     runtime.log.line(&format!(
         "approval.audit event=decided approval={approval_id} key={key} decision={decision} \
-         scope={scope} rule={rule} write={write} one_shot={} channel={channel} peer_hash={}{host}",
+         scope={scope} rule={rule} write={write} one_shot={} channel={channel} peer_hash={}{target}",
         render_one_shot(one_shot),
         peer_hash(peer)
     ));
+}
+
+/// The `host=` and `port=` fields both decided audit lines carry, in that
+/// order (spec 309.3 §3.1). Empty when the approval names no network target,
+/// so a non-network line keeps its exact bytes.
+fn approval_target_fields(history: &ApprovalHistoryFacts) -> String {
+    let mut fields = String::new();
+    if let Some(host) = history.host.as_deref() {
+        fields.push_str(&format!(" host={host}"));
+    }
+    if let Some(port) = history.port {
+        fields.push_str(&format!(" port={port}"));
+    }
+    fields
 }
 
 /// The one-shot mounts a path suggestion authorizes.

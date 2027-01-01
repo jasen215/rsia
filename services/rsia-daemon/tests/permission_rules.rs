@@ -2034,6 +2034,71 @@ async fn a_network_answer_line_names_the_id_key_and_host() {
     );
 }
 
+/// A network approval that knows its port names it after the host on the
+/// decided line (spec 309.3 §3.1 C4). The same fact feeds the terminal event,
+/// so the line and the event name one `(host, port)`.
+#[tokio::test]
+async fn a_network_decided_line_carries_the_port_after_the_host() {
+    let fixture = Fixture::new(vec![]);
+    let conn = accepting_conn(&fixture).await;
+    let mut request = pending_request(fixture.session, fixture.agent.clone());
+    request.kind = ApprovalKind::Network;
+    request.meta.session_rememberable = true;
+    request.history = rsia_core::tools::policy::ApprovalHistoryFacts::network(
+        fixture.session,
+        "example.com",
+        443,
+    );
+    let approval_id = request.approval_id;
+    fixture
+        .approvals
+        .broker()
+        .register(request)
+        .expect("the pending table accepts a network request");
+
+    respond_grant(&fixture, &conn, approval_id, "once")
+        .await
+        .expect("the network answer is accepted");
+
+    fixture.runtime.log.flush();
+    let log = std::fs::read_to_string(fixture.runtime.log.path()).expect("the daemon log");
+    let decided = log
+        .lines()
+        .find(|line| line.contains("approval.audit event=decided"))
+        .unwrap_or_else(|| panic!("a decided line:\n{log}"));
+    assert!(decided.contains("host=example.com port=443"), "{decided}");
+}
+
+/// An approval that carries no port writes exactly today's line.
+#[tokio::test]
+async fn a_network_decided_line_without_a_port_is_unchanged() {
+    let fixture = Fixture::new(vec![]);
+    let conn = accepting_conn(&fixture).await;
+    let mut request = pending_request(fixture.session, fixture.agent.clone());
+    request.kind = ApprovalKind::Network;
+    request.meta.session_rememberable = true;
+    request.history.host = Some("example.com".into());
+    let approval_id = request.approval_id;
+    fixture
+        .approvals
+        .broker()
+        .register(request)
+        .expect("the pending table accepts a network request");
+
+    respond_grant(&fixture, &conn, approval_id, "once")
+        .await
+        .expect("the network answer is accepted");
+
+    fixture.runtime.log.flush();
+    let log = std::fs::read_to_string(fixture.runtime.log.path()).expect("the daemon log");
+    let decided = log
+        .lines()
+        .find(|line| line.contains("approval.audit event=decided"))
+        .unwrap_or_else(|| panic!("a decided line:\n{log}"));
+    assert!(decided.contains("host=example.com"), "{decided}");
+    assert!(!decided.contains("port="), "{decided}");
+}
+
 /// The `s` answer on a card that carries a session-memory key stores the
 /// narrow entry in the memory store: no matcher grant, no rule file, and the
 /// entry answers only its own repository and subcommand.

@@ -3,7 +3,7 @@
 //! Parsing is separate from matching so configuration can reject a bad
 //! pattern at load time and the runtime matcher can be built once per proxy.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::PathBuf;
 
 use crate::config::ConfigError;
@@ -342,6 +342,30 @@ impl ProxyMatcher {
     }
 }
 
+/// One proxy target, and the key of every network approval, session grant and
+/// denial record (spec 309.3 §3.1). The port is never `0`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NetworkTarget {
+    /// The lowercased host, or an IP literal.
+    pub host: String,
+    /// The authority port; `80` when a rewritten request omitted it.
+    pub port: u16,
+}
+
+/// The `host:port` authority a target names, bracketing IPv6 literals.
+///
+/// This is the one place that renders a network target (spec 309.3 §3.1):
+/// the approval card, the audit lines, and the model-visible denial list all
+/// call it.
+#[must_use]
+pub fn format_authority(host: &str, port: u16) -> String {
+    if host.parse::<Ipv6Addr>().is_ok() {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 /// One denial record read by the execution that triggered it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyDenial {
@@ -349,6 +373,8 @@ pub struct ProxyDenial {
     pub at: Timestamp,
     /// The target host name or literal, never a URL.
     pub host: String,
+    /// The authority port of the refused target; never `0`.
+    pub port: u16,
     /// The frozen reason code.
     pub reason: &'static str,
 }

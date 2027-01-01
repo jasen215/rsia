@@ -4,6 +4,7 @@
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
+use rsia_core::sandbox::proxy::{NetworkTarget, format_authority};
 use rsia_core::tools::policy::{
     ApprovalBroker, ApprovalGrant, ApprovalRoute, ApprovalSender, CancelCause, Responder,
     RouteError,
@@ -85,7 +86,17 @@ struct Fixture {
     turn_id: TurnId,
     requests: Receiver<ApprovalRequestedPayload>,
     store: Arc<RecordingStore>,
+    log: Arc<DaemonLog>,
+    log_path: std::path::PathBuf,
     _log: tempfile::TempDir,
+}
+
+/// One proxy target for these fixtures (spec 309.3 §3.2).
+fn target(host: &str, port: u16) -> NetworkTarget {
+    NetworkTarget {
+        host: host.to_owned(),
+        port,
+    }
 }
 
 fn fixture(session: SessionId, agent: AgentId, route: ApprovalRoute) -> Fixture {
@@ -99,6 +110,7 @@ fn fixture(session: SessionId, agent: AgentId, route: ApprovalRoute) -> Fixture 
     let hub = ApprovalHub::new(router, sender);
     let log_dir = tempfile::tempdir().unwrap();
     let log = Arc::new(DaemonLog::open(log_dir.path()).unwrap());
+    let log_path = log.path().to_path_buf();
     let store = Arc::new(RecordingStore::default());
     let writer = Arc::new(SessionEventWriter::new(
         store.clone(),
@@ -108,7 +120,7 @@ fn fixture(session: SessionId, agent: AgentId, route: ApprovalRoute) -> Fixture 
     let approver = Arc::new(DaemonNetworkApprover::new(
         Arc::clone(hub.broker()),
         Arc::clone(&clock) as Arc<dyn Clock>,
-        log,
+        Arc::clone(&log),
         writer,
         Arc::new(TurnMeter::new()),
         NetworkTurnFacts {
@@ -131,18 +143,20 @@ fn fixture(session: SessionId, agent: AgentId, route: ApprovalRoute) -> Fixture 
         turn_id,
         requests: rx,
         store,
+        log,
+        log_path,
         _log: log_dir,
     }
 }
 
 async fn decide_keeping(
     fixture: Fixture,
-    host: &str,
+    target: &NetworkTarget,
     decision: ApprovalDecision,
     grant: ApprovalGrant,
 ) -> (NetworkApproval, Fixture) {
     let approver = Arc::clone(&fixture.approver);
-    let ask = host.to_owned();
+    let ask = target.clone();
     let task = tokio::spawn(async move { approver.approve(&ask).await });
     let payload = fixture.requests.recv().unwrap();
     assert_eq!(payload.kind, ApprovalKind::Network);
@@ -157,7 +171,11 @@ async fn decide_keeping(
     assert!(payload.suggestions.is_empty());
     let display = payload.display.expect("network approval carries a display");
     assert_eq!(display.action, ApprovalAction::Network);
-    assert_eq!(display.target, host);
+    assert_eq!(
+        display.target,
+        format_authority(&target.host, target.port),
+        "the card names the host and port (spec 309.3 §3.1)"
+    );
     fixture
         .broker
         .respond_grant(
@@ -173,21 +191,21 @@ async fn decide_keeping(
 
 async fn decide(
     fixture: Fixture,
-    host: &str,
+    target: &NetworkTarget,
     decision: ApprovalDecision,
     grant: ApprovalGrant,
 ) -> NetworkApproval {
-    decide_keeping(fixture, host, decision, grant).await.0
+    decide_keeping(fixture, target, decision, grant).await.0
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn network_approval_events_pair_and_carry_the_host() {
+async fn network_approval_events_pair_and_carry_the_host_and_port() {
     let session = SessionId::new();
     let agent = AgentId::parse("agent-a").unwrap();
     let fixture = fixture(session, agent, ApprovalRoute::Connection);
     let (outcome, fixture) = decide_keeping(
         fixture,
-        "example.com",
+        &target("example.com", 443),
         ApprovalDecision::Allow,
         ApprovalGrant::default(),
     )
@@ -203,8 +221,9 @@ async fn network_approval_events_pair_and_carry_the_host() {
                 approval_id,
                 status,
                 host,
+                port,
                 ..
-            } => Some((approval_id, status, host)),
+            } => Some((approval_id, status, host, port)),
             _ => None,
         })
         .collect();
@@ -214,16 +233,42 @@ async fn network_approval_events_pair_and_carry_the_host() {
     assert_eq!(approvals[1].1, ApprovalStatus::Approved);
     assert_eq!(approvals[0].2.as_deref(), Some("example.com"));
     assert_eq!(approvals[1].2.as_deref(), Some("example.com"));
+    assert_eq!(approvals[0].3, Some(443));
+    assert_eq!(approvals[1].3, Some(443));
+}
+
+/// The request audit line and the card carry the same `(host, port)` the
+/// events do, so a reader of either can tell :443 from :22 (spec 309.3 §3.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_request_line_and_card_carry_the_port() {
+    let session = SessionId::new();
+    let agent = AgentId::parse("agent-a").unwrap();
+    let fixture = fixture(session, agent, ApprovalRoute::Connection);
+    let (outcome, fixture) = decide_keeping(
+        fixture,
+        &target("example.com", 22),
+        ApprovalDecision::Deny,
+        ApprovalGrant::default(),
+    )
+    .await;
+    assert_eq!(outcome, NetworkApproval::Denied);
+    fixture.log.flush();
+    let log = std::fs::read_to_string(&fixture.log_path).expect("the daemon log");
+    let request = log
+        .lines()
+        .find(|line| line.contains("approval.audit event=request"))
+        .unwrap_or_else(|| panic!("a request line:\n{log}"));
+    assert!(request.contains("host=example.com port=22"), "{request}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_once_answer_releases_the_host_once() {
+async fn an_ipv6_target_is_bracketed_on_the_card() {
     let session = SessionId::new();
     let agent = AgentId::parse("agent-a").unwrap();
     let fixture = fixture(session, agent, ApprovalRoute::Connection);
     let outcome = decide(
         fixture,
-        "example.com",
+        &target("::1", 443),
         ApprovalDecision::Allow,
         ApprovalGrant::default(),
     )
@@ -232,13 +277,28 @@ async fn a_once_answer_releases_the_host_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_session_answer_releases_the_host_for_the_session() {
+async fn a_once_answer_releases_the_target_once() {
     let session = SessionId::new();
     let agent = AgentId::parse("agent-a").unwrap();
     let fixture = fixture(session, agent, ApprovalRoute::Connection);
     let outcome = decide(
         fixture,
-        "example.com",
+        &target("example.com", 443),
+        ApprovalDecision::Allow,
+        ApprovalGrant::default(),
+    )
+    .await;
+    assert_eq!(outcome, NetworkApproval::Once);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_answer_releases_the_target_for_the_session() {
+    let session = SessionId::new();
+    let agent = AgentId::parse("agent-a").unwrap();
+    let fixture = fixture(session, agent, ApprovalRoute::Connection);
+    let outcome = decide(
+        fixture,
+        &target("example.com", 443),
         ApprovalDecision::Allow,
         ApprovalGrant {
             remember: false,
@@ -252,13 +312,13 @@ async fn a_session_answer_releases_the_host_for_the_session() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_denied_answer_refuses_the_host() {
+async fn a_denied_answer_refuses_the_target() {
     let session = SessionId::new();
     let agent = AgentId::parse("agent-a").unwrap();
     let fixture = fixture(session, agent, ApprovalRoute::Connection);
     let outcome = decide(
         fixture,
-        "example.com",
+        &target("example.com", 443),
         ApprovalDecision::Deny,
         ApprovalGrant::default(),
     )
@@ -267,13 +327,13 @@ async fn a_denied_answer_refuses_the_host() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_private_host_round_trips_the_same_request_shape() {
+async fn a_private_target_round_trips_the_same_request_shape() {
     let session = SessionId::new();
     let agent = AgentId::parse("agent-a").unwrap();
     let fixture = fixture(session, agent, ApprovalRoute::Connection);
     let outcome = decide(
         fixture,
-        "127.0.0.1",
+        &target("127.0.0.1", 443),
         ApprovalDecision::Allow,
         ApprovalGrant::default(),
     )
@@ -287,7 +347,7 @@ async fn a_route_with_no_approver_is_unavailable_not_denied() {
     let agent = AgentId::parse("agent-a").unwrap();
     let fixture = fixture(session, agent, ApprovalRoute::Unavailable);
     let approver = Arc::clone(&fixture.approver);
-    let outcome = approver.approve("example.com").await;
+    let outcome = approver.approve(&target("example.com", 443)).await;
     assert_eq!(outcome, NetworkApproval::Unavailable);
 }
 
@@ -297,7 +357,7 @@ async fn a_cancelled_turn_releases_a_pending_network_approval() {
     let agent = AgentId::parse("agent-a").unwrap();
     let fixture = fixture(session, agent, ApprovalRoute::Connection);
     let approver = Arc::clone(&fixture.approver);
-    let task = tokio::spawn(async move { approver.approve("example.com").await });
+    let task = tokio::spawn(async move { approver.approve(&target("example.com", 443)).await });
     let _payload = fixture.requests.recv().unwrap();
     assert_eq!(fixture.broker.pending_count(session), 1);
     fixture

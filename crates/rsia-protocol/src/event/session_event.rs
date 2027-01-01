@@ -264,6 +264,11 @@ pub enum SessionEvent {
         key: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
+        /// The authority port of a network target (spec 309.3 §3.1); `Some`
+        /// exactly when `host` is. Omitted when absent, so an event from a
+        /// build without this field serializes byte for byte the same.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         rule_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -311,6 +316,7 @@ impl SessionEvent {
             status,
             key: None,
             host: None,
+            port: None,
             rule_ids: Vec::new(),
             reason: None,
             targets: Vec::new(),
@@ -429,6 +435,7 @@ mod tests {
             status: ApprovalStatus::Denied,
             key: Some("ab".repeat(32)),
             host: Some("example.com".into()),
+            port: Some(443),
             rule_ids: vec!["shell.risk.shell_operator".into()],
             reason: Some("timeout".into()),
             targets: vec!["/outside".into()],
@@ -437,6 +444,47 @@ mod tests {
         let text = serde_json::to_string(&event).expect("serialize");
         let back: SessionEvent = serde_json::from_str(&text).expect("round trip");
         assert_eq!(back, event);
+    }
+
+    #[test]
+    fn an_approval_event_round_trips_the_port() {
+        let event = SessionEvent::Approval {
+            approval_id: ApprovalId::new(),
+            status: ApprovalStatus::Approved,
+            key: None,
+            host: Some("example.com".into()),
+            port: Some(443),
+            rule_ids: Vec::new(),
+            reason: None,
+            targets: Vec::new(),
+            suggestions: vec![],
+        };
+        let text = serde_json::to_string(&event).expect("serialize");
+        assert!(text.contains("\"port\":443"), "{text}");
+        let back: SessionEvent = serde_json::from_str(&text).expect("round trip");
+        assert_eq!(back, event);
+    }
+
+    #[test]
+    fn an_approval_event_without_a_port_serializes_like_before() {
+        let approval_id = ApprovalId::new();
+        let event = SessionEvent::Approval {
+            approval_id,
+            status: ApprovalStatus::Approved,
+            key: None,
+            host: None,
+            port: None,
+            rule_ids: Vec::new(),
+            reason: None,
+            targets: Vec::new(),
+            suggestions: vec![],
+        };
+        assert_eq!(
+            serde_json::to_string(&event).expect("serialize"),
+            format!(
+                "{{\"approval\":{{\"approval_id\":\"{approval_id}\",\"status\":\"approved\"}}}}"
+            )
+        );
     }
 
     #[test]
@@ -459,6 +507,7 @@ mod tests {
             status: ApprovalStatus::Approved,
             key: None,
             host: None,
+            port: None,
             rule_ids: Vec::new(),
             reason: None,
             targets: Vec::new(),

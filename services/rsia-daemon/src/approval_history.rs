@@ -18,6 +18,7 @@ pub(crate) struct ApprovalEvent<'a> {
     pub(crate) status: ApprovalStatus,
     pub(crate) key: Option<&'a str>,
     pub(crate) host: Option<&'a str>,
+    pub(crate) port: Option<u16>,
     pub(crate) rule_ids: &'a [String],
     pub(crate) reason: Option<&'a str>,
     pub(crate) targets: &'a [String],
@@ -32,6 +33,7 @@ pub(crate) fn append(writer: &SessionEventWriter, log: &DaemonLog, event: Approv
         status,
         key,
         host,
+        port,
         rule_ids,
         reason,
         targets,
@@ -53,6 +55,7 @@ pub(crate) fn append(writer: &SessionEventWriter, log: &DaemonLog, event: Approv
         status,
         key: key.map(str::to_owned),
         host: host.map(str::to_owned),
+        port,
         rule_ids: rule_ids.to_vec(),
         reason: reason.map(str::to_owned),
         targets: targets.to_vec(),
@@ -139,6 +142,7 @@ mod tests {
             status: ApprovalStatus::Pending,
             key: None,
             host: None,
+            port: None,
             rule_ids: &[],
             reason: None,
             targets: &[],
@@ -182,6 +186,7 @@ mod tests {
                 status: ApprovalStatus::Denied,
                 key: Some("ab"),
                 host: Some("example.com"),
+                port: Some(443),
                 rule_ids: &rule_ids,
                 reason: Some("timeout"),
                 targets: &targets,
@@ -196,6 +201,7 @@ mod tests {
             status,
             key,
             host,
+            port,
             rule_ids: recorded_rules,
             reason,
             targets: recorded_targets,
@@ -208,6 +214,7 @@ mod tests {
         assert_eq!(status, &ApprovalStatus::Denied);
         assert_eq!(key.as_deref(), Some("ab"));
         assert_eq!(host.as_deref(), Some("example.com"));
+        assert_eq!(port, &Some(443));
         assert_eq!(recorded_rules, &rule_ids);
         assert_eq!(reason.as_deref(), Some("timeout"));
         assert_eq!(recorded_targets, &targets);
@@ -260,6 +267,7 @@ mod tests {
                     status,
                     key: None,
                     host: None,
+                    port: None,
                     rule_ids: &[],
                     reason: None,
                     targets: &[],
@@ -276,6 +284,7 @@ mod tests {
                 status: ApprovalStatus::Approved,
                 key: None,
                 host: None,
+                port: None,
                 rule_ids: &[],
                 reason: None,
                 targets: &[],
@@ -323,6 +332,7 @@ mod tests {
                 status: ApprovalStatus::Approved,
                 key: None,
                 host: None,
+                port: None,
                 rule_ids: &[],
                 reason: None,
                 targets: &[],

@@ -69,6 +69,7 @@ fn append_approval(
             status,
             key: None,
             host: None,
+            port: None,
             rule_ids: Vec::new(),
             reason: None,
             targets: Vec::new(),

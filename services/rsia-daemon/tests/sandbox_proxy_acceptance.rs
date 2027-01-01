@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rsia_core::domain::WorkspaceRoot;
+#[cfg(target_os = "macos")]
+use rsia_core::sandbox::proxy::NetworkTarget;
 use rsia_core::sandbox::{
     HostTools, NetworkEgress, NetworkOnDenied, NetworkPolicy, NoopAudit, Platform, PlatformInfo,
     ProxySession, SandboxConfig, SandboxPaths, SandboxService,
@@ -145,7 +147,7 @@ mod macos {
     }
 
     impl NetworkApprover for RecordingApprover {
-        fn approve<'a>(&'a self, _host: &'a str) -> SeamFuture<'a, NetworkApproval> {
+        fn approve<'a>(&'a self, _target: &'a NetworkTarget) -> SeamFuture<'a, NetworkApproval> {
             self.asks.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
                 // A human would take longer than the probe's two-second
