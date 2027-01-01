@@ -131,6 +131,7 @@ pub(crate) async fn session_shell_config(
         crate::turn::policy_integrity::DaemonPolicyIntegrity::shared(
             runtime.permissions.data_root(),
             home,
+            &runtime.log,
         ),
     );
     let config = ShellToolConfig {

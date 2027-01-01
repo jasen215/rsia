@@ -10,9 +10,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use sha2::{Digest, Sha256};
+use crate::security::integrity::hex_digest;
 
-use super::types::Access;
+use super::types::{Access, CommandPolicy};
 
 /// The project-scope rule file name.
 const PROJECT_RULE_FILE: &str = "PERMISSIONS.toml";
@@ -475,15 +475,9 @@ fn metadata_of(metadata: &std::fs::Metadata) -> FileMetadata {
 
 fn fingerprint_file(path: &Path, metadata: &FileMetadata) -> io::Result<PolicyFingerprint> {
     let bytes = std::fs::read(path)?;
-    let digest = Sha256::digest(&bytes);
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
-    }
     Ok(PolicyFingerprint {
         path: path.to_path_buf(),
-        digest: hex,
+        digest: hex_digest(&bytes),
         size: metadata.size,
         modified_ms: metadata.modified_ms,
     })
@@ -532,5 +526,27 @@ pub enum PolicyIntegrityState {
 /// The daemon-side baseline the core shell path consults before execution.
 pub trait PolicyIntegrity: Send + Sync {
     /// Check the current files against the frozen baseline.
-    fn check(&self) -> PolicyIntegrityState;
+    ///
+    /// `writable_roots` is what this call may write: a policy store path that
+    /// resolves inside one of them is refused (spec 315.4 §3.1).
+    fn check(&self, writable_roots: &[PathBuf]) -> PolicyIntegrityState;
+}
+
+/// The roots one shell call may write, for the policy integrity check.
+///
+/// `CommandPolicy::write_roots` carries every write root, including the
+/// per-call private temp directory that `for_call` adds. The private temp is
+/// scratch, never a policy store location, so it is dropped here
+/// (spec 315.4 §3.1).
+#[must_use]
+pub fn evaluable_writable_roots(policy: &CommandPolicy) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = policy
+        .write_roots
+        .iter()
+        .filter(|root| !policy.temp_roots.contains(root))
+        .cloned()
+        .collect();
+    roots.sort();
+    roots.dedup();
+    roots
 }

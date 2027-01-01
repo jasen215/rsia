@@ -22,7 +22,7 @@ mod journal;
 mod log_sink;
 mod notice_sink;
 mod notify;
-mod policy_integrity;
+pub(crate) mod policy_integrity;
 mod provider_adapter;
 mod recovery;
 mod route;

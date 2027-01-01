@@ -429,7 +429,7 @@ fn a_host_shell_hardline_command_renders_the_hardline_remediation() {
 struct ChangedBaseline;
 
 impl PolicyIntegrity for ChangedBaseline {
-    fn check(&self) -> PolicyIntegrityState {
+    fn check(&self, _writable_roots: &[std::path::PathBuf]) -> PolicyIntegrityState {
         PolicyIntegrityState::Changed(vec![PolicyFingerprint {
             path: std::path::PathBuf::from("/data/config.toml"),
             digest: "00".to_owned(),

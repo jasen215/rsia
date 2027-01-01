@@ -1,0 +1,357 @@
+//! Policy store placement checks and the accepted-baseline anchor
+//! (spec 315.4 §3.1).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rsia_core::security::integrity::{
+    ANCHOR_SCHEMA_V1, AnchorComparison, AnchorFile, AnchorRead, AnchorRecord, IntegrityInputs,
+    PlacementError, SOURCE_BOOTSTRAP, anchor_file_for_path, anchor_path, compare_anchor,
+    optional_rule_files, read_anchor, revalidate, verify_optional, verify_placement,
+};
+
+struct Store {
+    _root: tempfile::TempDir,
+    data_root: PathBuf,
+    config: PathBuf,
+    binary: PathBuf,
+    anchor: PathBuf,
+}
+
+fn store() -> Store {
+    let root = tempfile::tempdir().expect("a temp directory");
+    let data_root = root.path().join("data");
+    fs::create_dir_all(data_root.join("state")).expect("the data root");
+    let config = data_root.join("config.toml");
+    fs::write(&config, "schema = 1\n").expect("config.toml");
+    let binary = root.path().join("rsia-daemon");
+    fs::write(&binary, b"binary").expect("the binary");
+    let anchor = anchor_path(&data_root);
+    fs::write(&anchor, "{}").expect("the anchor");
+    Store {
+        data_root,
+        config,
+        binary,
+        anchor,
+        _root: root,
+    }
+}
+
+fn required(store: &Store) -> Vec<&Path> {
+    vec![
+        store.config.as_path(),
+        store.binary.as_path(),
+        store.anchor.as_path(),
+    ]
+}
+
+#[test]
+fn p01_a_writable_root_covering_an_input_is_refused() {
+    let store = store();
+    let error = verify_placement(&required(&store), std::slice::from_ref(&store.data_root))
+        .expect_err("a writable root covering config.toml is refused");
+    match error {
+        PlacementError::WithinWritableRoot { path, root } => {
+            assert!(path.ends_with("config.toml"), "{}", path.display());
+            assert_eq!(
+                root,
+                fs::canonicalize(&store.data_root).expect("canonical root")
+            );
+        }
+        other => panic!("expected WithinWritableRoot, got {other:?}"),
+    }
+}
+
+#[test]
+fn p02_a_symlink_input_is_refused() {
+    let store = store();
+    let link = store.data_root.join("linked.toml");
+    std::os::unix::fs::symlink(&store.config, &link).expect("a symlink");
+    let error = verify_placement(&[link.as_path()], &[]).expect_err("a symlink is refused");
+    assert_eq!(error, PlacementError::Symlink(link));
+}
+
+#[test]
+fn p03_a_hard_link_alias_is_refused() {
+    let store = store();
+    let alias = store.data_root.join("alias.toml");
+    fs::hard_link(&store.config, &alias).expect("a hard link");
+    let error =
+        verify_placement(&[store.config.as_path()], &[]).expect_err("a hard-link alias is refused");
+    assert_eq!(
+        error,
+        PlacementError::HardLinkAlias {
+            path: store.config.clone(),
+            nlink: 2,
+        }
+    );
+}
+
+#[test]
+fn p04_a_resolved_path_inside_a_writable_root_is_refused() {
+    let store = store();
+    let writable = store._root.path().join("workspace");
+    fs::create_dir_all(&writable).expect("the workspace");
+    fs::write(writable.join("config.toml"), "schema = 1\n").expect("the copied config");
+    let through_link = store._root.path().join("link");
+    std::os::unix::fs::symlink(&writable, &through_link).expect("a directory symlink");
+    let error = verify_placement(
+        &[through_link.join("config.toml").as_path()],
+        std::slice::from_ref(&writable),
+    )
+    .expect_err("the resolved path is inside the writable root");
+    assert!(
+        matches!(error, PlacementError::WithinWritableRoot { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn p05_a_missing_required_input_is_refused() {
+    let store = store();
+    fs::remove_file(&store.config).expect("remove config.toml");
+    let error =
+        verify_placement(&[store.config.as_path()], &[]).expect_err("a missing input is refused");
+    assert_eq!(error, PlacementError::Missing(store.config.clone()));
+}
+
+#[test]
+fn p06_an_absent_optional_rule_file_is_fine_but_a_symlink_is_not() {
+    let store = store();
+    let optional = optional_rule_files(&store.data_root);
+    let verified = verify_optional(&optional, &[]).expect("absent rule files are skipped");
+    assert!(verified.is_empty(), "{verified:?}");
+
+    let rules = store.data_root.join("permissions.toml");
+    std::os::unix::fs::symlink(&store.config, &rules).expect("a symlink");
+    let error = verify_optional(&optional, &[]).expect_err("a symlinked rule file is refused");
+    assert_eq!(error, PlacementError::Symlink(rules));
+}
+
+#[test]
+fn p07_a_symlinked_directory_input_is_refused() {
+    let store = store();
+    let link = store._root.path().join("state-link");
+    std::os::unix::fs::symlink(store.data_root.join("state"), &link).expect("a directory symlink");
+    let error =
+        verify_placement(&[link.as_path()], &[]).expect_err("a symlinked directory is refused");
+    assert_eq!(error, PlacementError::Symlink(link));
+}
+
+#[test]
+fn p08_an_optional_rule_file_inside_a_writable_root_is_refused() {
+    let store = store();
+    let rules = store.data_root.join("permissions.toml");
+    fs::write(&rules, "").expect("permissions.toml");
+    let optional = optional_rule_files(&store.data_root);
+    let error = verify_optional(&optional, std::slice::from_ref(&store.data_root))
+        .expect_err("the rule file is inside a writable root");
+    assert!(
+        matches!(error, PlacementError::WithinWritableRoot { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn i01_a_rewritten_input_fails_revalidation() {
+    let store = store();
+    let verified =
+        verify_placement(&[store.config.as_path()], &[]).expect("the config is verified");
+    fs::write(&store.config, "schema = 1\n# rewritten\n").expect("rewrite config.toml");
+    let error = revalidate(&verified[0], &[]).expect_err("the identity moved");
+    assert_eq!(error, PlacementError::IdentityChanged(store.config.clone()));
+}
+
+#[test]
+fn i02_an_unchanged_input_passes_revalidation() {
+    let store = store();
+    let verified = verify_placement(&required(&store), &[]).expect("the inputs are verified");
+    for input in &verified {
+        revalidate(input, &[]).expect("nothing moved");
+    }
+}
+
+#[test]
+fn the_inputs_name_config_binary_and_the_anchor_under_state() {
+    let store = store();
+    let inputs = IntegrityInputs::for_daemon(&store.data_root, store.binary.clone());
+    assert_eq!(inputs.config, store.config);
+    assert_eq!(inputs.binary, store.binary);
+    assert_eq!(inputs.anchor, store.anchor);
+    assert!(inputs.anchor.ends_with("state/policy-baseline.json"));
+    assert_eq!(inputs.recorded_paths(), [store.config.as_path()]);
+    assert_eq!(
+        inputs.tracked_paths(),
+        [store.config.as_path(), store.binary.as_path()]
+    );
+}
+
+fn anchor_record(store: &Store) -> AnchorRecord {
+    let files: Vec<AnchorFile> = [store.binary.as_path(), store.config.as_path()]
+        .iter()
+        .map(|path| anchor_file_for_path(path).expect("hash an input"))
+        .collect();
+    AnchorRecord::new(0, 1_700_000_000_000, SOURCE_BOOTSTRAP, files)
+}
+
+fn write_record(path: &Path, record: &AnchorRecord) {
+    fs::write(path, serde_json::to_vec(record).expect("encode")).expect("write the record");
+}
+
+#[test]
+fn a01_the_record_round_trips_with_its_diagnostic_fields() {
+    let store = store();
+    let record = anchor_record(&store);
+    write_record(&store.anchor, &record);
+    let AnchorRead::Present(read) = read_anchor(&store.anchor) else {
+        panic!("the record reads back");
+    };
+    assert_eq!(read, record);
+    assert_eq!(read.schema, ANCHOR_SCHEMA_V1);
+    assert_eq!(read.generation, 0);
+    assert_eq!(read.accepted_at, 1_700_000_000_000);
+    assert_eq!(read.source, SOURCE_BOOTSTRAP);
+    assert_eq!(read.files.len(), 2);
+}
+
+#[test]
+fn a02_the_record_files_are_sorted_by_path() {
+    let store = store();
+    let mut files: Vec<AnchorFile> = [store.binary.as_path(), store.config.as_path()]
+        .iter()
+        .map(|path| anchor_file_for_path(path).expect("hash an input"))
+        .collect();
+    files.reverse();
+    let record = AnchorRecord::new(0, 0, SOURCE_BOOTSTRAP, files);
+    let paths: Vec<&str> = record.files.iter().map(|file| file.path.as_str()).collect();
+    let sorted = {
+        let mut copy = paths.clone();
+        copy.sort_unstable();
+        copy
+    };
+    assert_eq!(paths, sorted);
+    write_record(&store.anchor, &record);
+    let AnchorRead::Present(read) = read_anchor(&store.anchor) else {
+        panic!("the record reads back");
+    };
+    let read_paths: Vec<&str> = read.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(read_paths, sorted);
+}
+
+#[test]
+fn a03_only_a_missing_record_is_absent() {
+    let store = store();
+    assert_eq!(
+        read_anchor(&store.data_root.join("no-such.json")),
+        AnchorRead::Absent
+    );
+
+    let cases = [
+        ("not json", "not json".to_owned()),
+        (
+            "missing schema",
+            serde_json::json!({ "files": [] }).to_string(),
+        ),
+        (
+            "missing files",
+            serde_json::json!({ "schema": 1 }).to_string(),
+        ),
+        (
+            "unknown schema",
+            serde_json::json!({ "schema": 2, "files": [] }).to_string(),
+        ),
+    ];
+    for (name, text) in cases {
+        fs::write(&store.anchor, text).expect("write the record");
+        match read_anchor(&store.anchor) {
+            AnchorRead::Unusable(reason) => assert!(!reason.is_empty(), "{name}"),
+            other => panic!("{name}: expected Unusable, got {other:?}"),
+        }
+    }
+    let directory = store.data_root.join("state");
+    assert!(
+        matches!(read_anchor(&directory), AnchorRead::Unusable(_)),
+        "a directory is not a readable record"
+    );
+}
+
+#[test]
+fn a04_a_difference_reports_added_removed_and_changed_paths() {
+    let store = store();
+    let record = anchor_record(&store);
+    assert_eq!(
+        compare_anchor(&record, &record.files),
+        AnchorComparison::Match
+    );
+
+    let mut changed = record.files.clone();
+    changed[0].digest = "00".to_owned();
+    assert_eq!(
+        compare_anchor(&record, &changed),
+        AnchorComparison::Mismatch(vec![record.files[0].path.clone()])
+    );
+
+    let removed: Vec<AnchorFile> = record.files[1..].to_vec();
+    assert_eq!(
+        compare_anchor(&record, &removed),
+        AnchorComparison::Mismatch(vec![record.files[0].path.clone()])
+    );
+
+    let mut added = record.files.clone();
+    added.push(AnchorFile {
+        path: "/data/extra.toml".to_owned(),
+        size: 1,
+        digest: "00".to_owned(),
+    });
+    assert_eq!(
+        compare_anchor(&record, &added),
+        AnchorComparison::Mismatch(vec!["/data/extra.toml".to_owned()])
+    );
+}
+
+#[test]
+fn a05_the_record_carries_no_mtime_inode_or_body() {
+    let store = store();
+    let file = anchor_file_for_path(&store.config).expect("hash config.toml");
+    let value = serde_json::to_value(&file).expect("encode");
+    let object = value.as_object().expect("an object");
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["digest", "path", "size"]);
+    assert_eq!(file.size, 11);
+    assert_eq!(file.digest.len(), 64);
+    assert!(
+        file.digest
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    );
+}
+
+#[test]
+fn a06_a_symlinked_parent_resolves_to_the_canonical_path() {
+    let store = store();
+    let link = store._root.path().join("through");
+    std::os::unix::fs::symlink(&store.data_root, &link).expect("a directory symlink");
+    let file = anchor_file_for_path(&link.join("config.toml")).expect("hash through the link");
+    let expected = anchor_file_for_path(&store.config).expect("hash the real path");
+    assert_eq!(file, expected);
+    assert_eq!(file.path, expected.path);
+    assert!(file.path.starts_with('/'));
+}
+
+#[test]
+fn i03_a_touch_rehashes_to_the_same_digest() {
+    let store = store();
+    let before = anchor_file_for_path(&store.config).expect("hash config.toml");
+    let verified = verify_placement(&[store.config.as_path()], &[]).expect("verified");
+    let content = fs::read(&store.config).expect("read config.toml");
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    fs::write(&store.config, &content).expect("rewrite the same bytes");
+    let after = anchor_file_for_path(&store.config).expect("hash again");
+    assert_eq!(before, after, "same bytes produce the same digest");
+    let moved = revalidate(&verified[0], &[]);
+    assert!(
+        matches!(moved, Err(PlacementError::IdentityChanged(_))),
+        "the identity still moved, so the caller re-hashes: {moved:?}"
+    );
+}

@@ -176,6 +176,10 @@ impl Harness {
         // root that contained the workspace would make the hardline deny set
         // refuse every tool path in these fixtures.
         let permission_data = fixture.temp.root().join("permission-data");
+        std::fs::create_dir_all(&permission_data).expect("the data root");
+        // A real data root carries its deployment document; the policy store
+        // integrity check fails closed without it (spec 315.4 §3.1).
+        std::fs::write(permission_data.join("config.toml"), "schema = 1\n").expect("config.toml");
         let permissions = Arc::new(rsia_daemon::PermissionService::for_test(
             permission_data.clone(),
             permission_data.join("workspaces"),

@@ -185,8 +185,11 @@ pub struct RiskSummary {
 ///
 /// An unreadable baseline is treated as a change: a check that cannot prove
 /// the policy is unchanged must fail closed.
-pub fn changed_policy_paths(integrity: Option<&dyn PolicyIntegrity>) -> Option<Vec<String>> {
-    match integrity?.check() {
+pub fn changed_policy_paths(
+    integrity: Option<&dyn PolicyIntegrity>,
+    writable_roots: &[std::path::PathBuf],
+) -> Option<Vec<String>> {
+    match integrity?.check(writable_roots) {
         PolicyIntegrityState::Unchanged => None,
         PolicyIntegrityState::Changed(paths) => Some(
             paths
@@ -338,7 +341,10 @@ pub fn execute_shell<'a>(
             .and_then(|sticky| sticky.default_cwd(&policy, &args))
             .unwrap_or_else(|| config.cwd.clone());
         let (isolation, authorization, roots_fingerprint, generation) = posture_fields(&policy);
-        if let Some(changed) = changed_policy_paths(config.policy_integrity.as_deref()) {
+        if let Some(changed) = changed_policy_paths(
+            config.policy_integrity.as_deref(),
+            &super::policy_paths::evaluable_writable_roots(&policy),
+        ) {
             config.audit.record(ShellAuditEvent {
                 kind: ShellAuditKind::PolicyChanged,
                 origin: config.origin,

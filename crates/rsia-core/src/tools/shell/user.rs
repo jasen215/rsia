@@ -111,7 +111,10 @@ pub async fn execute_user_shell(
     // A user shell is the operator's own action: a moved baseline is recorded,
     // not turned into a refusal. The next agent call fails closed on the same
     // change.
-    if let Some(changed) = super::tool::changed_policy_paths(config.policy_integrity.as_deref()) {
+    if let Some(changed) = super::tool::changed_policy_paths(
+        config.policy_integrity.as_deref(),
+        &super::policy_paths::evaluable_writable_roots(&policy),
+    ) {
         config.audit.record(ShellAuditEvent {
             kind: ShellAuditKind::PolicyChanged,
             origin: config.origin,
