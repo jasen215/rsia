@@ -384,8 +384,6 @@ fn projected_status() -> SecurityStatusView {
         narrowed_reasons: vec![
             PolicyNarrowingReasonView::Ceiling,
             PolicyNarrowingReasonView::Origin,
-            PolicyNarrowingReasonView::Trust,
-            PolicyNarrowingReasonView::PresetOrRule,
             PolicyNarrowingReasonView::ReadScopeFallback,
         ],
     });
@@ -417,9 +415,7 @@ fn projection_fields_roundtrip_the_frozen_names() {
     let json = serde_json::to_value(&view).unwrap();
     assert_eq!(json["policy"]["narrowed_reasons"][0], "ceiling");
     assert_eq!(json["policy"]["narrowed_reasons"][1], "origin");
-    assert_eq!(json["policy"]["narrowed_reasons"][2], "trust");
-    assert_eq!(json["policy"]["narrowed_reasons"][3], "preset_or_rule");
-    assert_eq!(json["policy"]["narrowed_reasons"][4], "read_scope_fallback");
+    assert_eq!(json["policy"]["narrowed_reasons"][2], "read_scope_fallback");
     assert_eq!(json["policy_integrity"], "match");
     assert_eq!(json["policy_epoch"], 3);
     assert_eq!(json["evaluator_version"], 1);
@@ -430,7 +426,8 @@ fn projection_fields_roundtrip_the_frozen_names() {
 #[test]
 fn an_unknown_narrowing_reason_stays_unknown_without_rejecting_the_payload() {
     let mut json = serde_json::to_value(projected_status()).unwrap();
-    json["policy"]["narrowed_reasons"] = serde_json::json!(["ceiling", "future_reason", "trust"]);
+    json["policy"]["narrowed_reasons"] =
+        serde_json::json!(["ceiling", "future_reason", "read_scope_fallback"]);
     let view: SecurityStatusView = serde_json::from_value(json).unwrap();
     let policy = view.policy.expect("policy survives an unknown reason");
     assert_eq!(
@@ -438,7 +435,7 @@ fn an_unknown_narrowing_reason_stays_unknown_without_rejecting_the_payload() {
         vec![
             PolicyNarrowingReasonView::Ceiling,
             PolicyNarrowingReasonView::Unknown,
-            PolicyNarrowingReasonView::Trust,
+            PolicyNarrowingReasonView::ReadScopeFallback,
         ]
     );
     assert_eq!(policy.snapshot, projected_snapshot());
@@ -505,14 +502,6 @@ fn the_reason_view_maps_each_contract_variant_one_to_one() {
             PolicyNarrowingReasonView::Origin,
         ),
         (
-            PolicyNarrowingReason::Trust,
-            PolicyNarrowingReasonView::Trust,
-        ),
-        (
-            PolicyNarrowingReason::PresetOrRule,
-            PolicyNarrowingReasonView::PresetOrRule,
-        ),
-        (
             PolicyNarrowingReason::ReadScopeFallback,
             PolicyNarrowingReasonView::ReadScopeFallback,
         ),
@@ -523,8 +512,6 @@ fn the_reason_view_maps_each_contract_variant_one_to_one() {
     let ordered: Vec<PolicyNarrowingReasonView> = [
         PolicyNarrowingReason::Ceiling,
         PolicyNarrowingReason::Origin,
-        PolicyNarrowingReason::Trust,
-        PolicyNarrowingReason::PresetOrRule,
         PolicyNarrowingReason::ReadScopeFallback,
     ]
     .into_iter()
@@ -535,8 +522,6 @@ fn the_reason_view_maps_each_contract_variant_one_to_one() {
         vec![
             PolicyNarrowingReasonView::Ceiling,
             PolicyNarrowingReasonView::Origin,
-            PolicyNarrowingReasonView::Trust,
-            PolicyNarrowingReasonView::PresetOrRule,
             PolicyNarrowingReasonView::ReadScopeFallback,
         ]
     );

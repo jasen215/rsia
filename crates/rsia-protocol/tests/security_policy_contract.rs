@@ -7,8 +7,7 @@ use rsia_protocol::security::{
     EvaluatorVersion, ExecutionSurfaceId, GrantId, PolicyDenyReason, PolicyDigest, PolicyEpoch,
     PolicyIntent, PolicyLayer, PolicyNarrowingReason, Principal, ReadScope, RequestDigest,
     RequestId, RequestedEffect, ResourcePolicy, ResourceSelector, SecurityRequest,
-    SecuritySnapshot, SecuritySnapshotView, SecuritySubject, SessionBindingRef, SnapshotId,
-    SourceTrust,
+    SecuritySnapshot, SecuritySubject, SessionBindingRef, SnapshotId, SourceTrust,
 };
 use rsia_protocol::{
     AgentId, ApprovalId, ApprovalPolicy, BlobRef, ErrorCode, PathAccess, RootMode, SandboxMode,
@@ -32,7 +31,6 @@ const TIMESTAMP_MS: i64 = 1_793_232_000_000;
 
 const REQUEST_GOLDEN: &str = include_str!("contract/security/security_request.json");
 const SNAPSHOT_GOLDEN: &str = include_str!("contract/security/security_snapshot.json");
-const SNAPSHOT_VIEW_GOLDEN: &str = include_str!("contract/security/security_snapshot_view.json");
 const DECISIONS_GOLDEN: &str = include_str!("contract/security/authorization_decisions.json");
 
 fn snapshot_id() -> SnapshotId {
@@ -142,6 +140,7 @@ fn snapshot_value() -> SecuritySnapshot {
             approval: ApprovalPolicy::Ask,
         },
         active_policy: base_policy(),
+        ceiling_profile: SandboxMode::WorkspaceWrite,
         policy_digest: digest(POLICY_DIGEST),
         evaluator_version: EvaluatorVersion(1),
         frozen_at: Timestamp::from_millis(TIMESTAMP_MS),
@@ -248,15 +247,12 @@ fn policy_enum_wire_names_are_frozen() {
     assert_wire(Action::ShellExec, "shell_exec");
     assert_wire(PolicyNarrowingReason::Ceiling, "ceiling");
     assert_wire(PolicyNarrowingReason::Origin, "origin");
-    assert_wire(PolicyNarrowingReason::Trust, "trust");
-    assert_wire(PolicyNarrowingReason::PresetOrRule, "preset_or_rule");
     assert_wire(
         PolicyNarrowingReason::ReadScopeFallback,
         "read_scope_fallback",
     );
     assert_wire(PolicyLayer::Ceiling, "ceiling");
     assert_wire(PolicyLayer::HardDeny, "hard_deny");
-    assert_wire(PolicyLayer::Protected, "protected");
     assert_wire(PolicyLayer::Mode, "mode");
     assert_wire(PolicyLayer::Rule, "rule");
     assert_wire(PolicyLayer::Grant, "grant");
@@ -387,8 +383,6 @@ fn policy_intent_and_narrowing_reasons_round_trip() {
     let reasons = vec![
         PolicyNarrowingReason::Ceiling,
         PolicyNarrowingReason::Origin,
-        PolicyNarrowingReason::Trust,
-        PolicyNarrowingReason::PresetOrRule,
         PolicyNarrowingReason::ReadScopeFallback,
     ];
     let json = serde_json::to_string(&reasons).unwrap();
@@ -619,8 +613,8 @@ fn policy_deny_reason_unknown_wire_values_fail_closed() {
     }
     for (good, expected) in [
         (
-            r#"{"layer":"protected"}"#,
-            PolicyDenyReason::Layer(PolicyLayer::Protected),
+            r#"{"layer":"hard_deny"}"#,
+            PolicyDenyReason::Layer(PolicyLayer::HardDeny),
         ),
         (r#""approval_denied""#, PolicyDenyReason::ApprovalDenied),
         (r#""invalid_effect""#, PolicyDenyReason::InvalidEffect),
@@ -665,13 +659,20 @@ fn authority_ref_unknown_wire_values_fail_closed() {
 
 #[test]
 fn policy_layer_unknown_wire_values_fail_closed() {
-    for bad in [r#""unknown""#, r#""deployment""#, r#""HardDeny""#, r#""""#] {
+    for bad in [
+        r#""unknown""#,
+        r#""deployment""#,
+        r#""HardDeny""#,
+        r#""""#,
+        // Removed in 315.1 (2027-01-01): no v1 producer, and the layer is now
+        // unrepresentable rather than merely unreachable.
+        r#""protected""#,
+    ] {
         assert!(serde_json::from_str::<PolicyLayer>(bad).is_err());
     }
     for good in [
         r#""ceiling""#,
         r#""hard_deny""#,
-        r#""protected""#,
         r#""mode""#,
         r#""rule""#,
         r#""grant""#,
@@ -699,6 +700,7 @@ fn snapshot_serde_golden_is_byte_stable_and_round_trips() {
             "policy_epoch",
             "requested_policy",
             "active_policy",
+            "ceiling_profile",
             "policy_digest",
             "evaluator_version",
             "frozen_at",
@@ -715,31 +717,11 @@ fn snapshot_serde_golden_is_byte_stable_and_round_trips() {
 }
 
 #[test]
-fn snapshot_view_adds_narrowed_reasons_and_surface_reports_only() {
-    let view = SecuritySnapshotView {
-        snapshot: snapshot_value(),
-        narrowed_reasons: vec![
-            PolicyNarrowingReason::Ceiling,
-            PolicyNarrowingReason::ReadScopeFallback,
-        ],
-        surface_reports: Vec::new(),
-    };
-    let wire = format!("{}\n", serde_json::to_string(&view).unwrap());
-    assert_eq!(wire, SNAPSHOT_VIEW_GOLDEN);
-    assert_eq!(
-        serde_json::from_str::<SecuritySnapshotView>(SNAPSHOT_VIEW_GOLDEN).unwrap(),
-        view
-    );
-    let value = serde_json::to_value(&view).unwrap();
-    assert_keys(&value, &["snapshot", "narrowed_reasons", "surface_reports"]);
-    assert!(!value.as_object().unwrap().contains_key("coverage_summary"));
-    assert!(
-        serde_json::from_str::<SecuritySnapshotView>(
-            r#"{"snapshot":null,"narrowed_reasons":["unknown"],"surface_reports":[]}"#
-        )
-        .is_err()
-    );
-    assert!(serde_json::from_str::<Vec<PolicyNarrowingReason>>(r#"["unknown"]"#).is_err());
+fn unknown_narrowing_reason_and_layer_values_fail_closed() {
+    assert!(serde_json::from_str::<PolicyNarrowingReason>(r#""unknown""#).is_err());
+    assert!(serde_json::from_str::<PolicyNarrowingReason>(r#""mode""#).is_err());
+    assert!(serde_json::from_str::<PolicyLayer>(r#""read_scope_fallback""#).is_err());
+    assert!(serde_json::from_str::<PolicyLayer>(r#""protected""#).is_err());
 }
 
 #[test]
@@ -826,23 +808,6 @@ fn owned_types_have_no_placeholder_or_foreign_fields() {
             "unexpected placeholder key {forbidden}"
         );
     }
-}
-
-#[test]
-fn security_snapshot_and_snapshot_view_are_distinct_layers() {
-    let snapshot = snapshot_value();
-    let view = SecuritySnapshotView {
-        snapshot: snapshot.clone(),
-        narrowed_reasons: vec![PolicyNarrowingReason::Origin],
-        surface_reports: Vec::new(),
-    };
-    let parsed =
-        serde_json::from_str::<SecuritySnapshotView>(&serde_json::to_string(&view).unwrap())
-            .unwrap();
-    assert_eq!(parsed.snapshot, snapshot);
-    assert_eq!(parsed.narrowed_reasons, vec![PolicyNarrowingReason::Origin]);
-    assert!(serde_json::from_str::<PolicyNarrowingReason>(r#""mode""#).is_err());
-    assert!(serde_json::from_str::<PolicyLayer>(r#""read_scope_fallback""#).is_err());
 }
 
 #[test]

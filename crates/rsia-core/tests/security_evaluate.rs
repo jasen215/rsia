@@ -88,6 +88,7 @@ fn snapshot() -> SecuritySnapshot {
             approval: ApprovalPolicy::Ask,
         },
         active_policy: effective_policy(),
+        ceiling_profile: SandboxMode::DangerFullAccess,
         policy_digest: BlobRef::parse(POLICY_DIGEST).unwrap(),
         evaluator_version: EVALUATOR_VERSION,
         frozen_at: now(),
@@ -220,11 +221,14 @@ fn eval_with(
     grants: &GrantSnapshot,
     permit: Option<&OneShotPermit>,
 ) -> AuthorizationDecision {
+    // The L0 ceiling travels on the snapshot (315.1 §3.4); the helper overrides
+    // it on a copy so each case still states the ceiling it evaluates under.
+    let mut frozen = snapshot.clone();
+    frozen.ceiling_profile = ceiling_profile;
     evaluate(
         request,
         &EvaluationInput {
-            snapshot,
-            ceiling_profile,
+            snapshot: &frozen,
             rule_decisions: rules,
             grant_view: grants,
             once_permit: permit,
@@ -726,7 +730,7 @@ fn snapshot_identity_mismatch_fails_closed_with_snapshot_mismatch() {
     );
 
     let mut old_evaluator = snapshot.clone();
-    old_evaluator.evaluator_version = EvaluatorVersion(2);
+    old_evaluator.evaluator_version = EvaluatorVersion(EVALUATOR_VERSION.0 + 1);
     let decision = eval_with(
         &request,
         &old_evaluator,

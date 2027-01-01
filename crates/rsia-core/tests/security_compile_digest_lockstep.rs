@@ -2,7 +2,13 @@ use rsia_core::security::{
     CanonicalPolicyInput, CompileInputs, EVALUATOR_VERSION, compile, policy_digest,
 };
 use rsia_protocol::security::{PolicyIntent, ReadScope, SourceTrust};
-use rsia_protocol::{ApprovalPolicy, RootMode, SandboxMode, WorkspaceRootView, WorkspaceTrust};
+use rsia_protocol::{
+    ApprovalPolicy, BlobRef, RootMode, SandboxMode, WorkspaceRootView, WorkspaceTrust,
+};
+
+fn rule_digest() -> BlobRef {
+    BlobRef::parse(&"b".repeat(64)).expect("a 64-digit hex blob ref is valid")
+}
 
 fn root(path: &str) -> WorkspaceRootView {
     WorkspaceRootView {
@@ -13,7 +19,7 @@ fn root(path: &str) -> WorkspaceRootView {
 }
 
 #[test]
-fn path_deny_projection_changes_digest_and_non_path_rules_do_not() {
+fn path_deny_projection_changes_the_digest() {
     let requested = PolicyIntent {
         profile: SandboxMode::WorkspaceWrite,
         read_scope: ReadScope::FullDisk,
@@ -53,14 +59,16 @@ fn path_deny_projection_changes_digest_and_non_path_rules_do_not() {
             evaluator_version: EVALUATOR_VERSION,
             policy: policy.clone(),
             grants: Vec::new(),
+            rule_set_digest: rule_digest(),
         })
         .unwrap()
     };
     assert_ne!(digest_of(&with_a.effective), digest_of(&with_b.effective));
 
-    // Non-path deny rules and Ask/Allow rules live in `rule_decisions`, not in
-    // `CompileInputs`: the same compile inputs always produce the same policy
-    // and digest.
+    // Non-path deny and Ask/Allow rules are not compiled fields: they reach the
+    // decision through `rule_decisions` and the digest through
+    // `CanonicalPolicyInput.rule_set_digest` (315.1 §3.5 rule 11), so the same
+    // compile inputs always produce the same policy and digest.
     let again = compile_with(&denied_a);
     assert_eq!(with_a, again);
     assert_eq!(digest_of(&with_a.effective), digest_of(&again.effective));

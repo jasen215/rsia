@@ -12,8 +12,8 @@ use rsia_protocol::security::{
     ReadScope, ResourcePolicy, ResourceSelector, SecuritySubject, SourceTrust,
 };
 use rsia_protocol::{
-    AgentId, ApprovalId, ApprovalPolicy, PathAccess, RootMode, SandboxMode, SessionId, Timestamp,
-    TurnId, WorkspaceId, WorkspaceRootView, WorkspaceTrust,
+    AgentId, ApprovalId, ApprovalPolicy, BlobRef, PathAccess, RootMode, SandboxMode, SessionId,
+    Timestamp, TurnId, WorkspaceId, WorkspaceRootView, WorkspaceTrust,
 };
 
 pub const REQUEST_ID: &str = "01JCE7Y8Z6QK4M2N8V3T5B9X1B";
@@ -133,8 +133,19 @@ pub fn policy_publication(
             effective: active,
             narrowed_reasons: reasons,
         },
+        ceiling_profile: CEILING_PROFILE,
+        rule_set_digest: rule_set_digest_fixture(),
         now: timestamp(now_ms),
     }
+}
+
+/// The L0 ceiling the fixture compiles against.
+pub const CEILING_PROFILE: SandboxMode = SandboxMode::DangerFullAccess;
+
+/// A fixed L2 rule-set digest for fixtures; `publish_policy` only carries it
+/// into `policy_digest`, so its value never has to match a real rule set.
+pub fn rule_set_digest_fixture() -> BlobRef {
+    BlobRef::parse(&"b".repeat(64)).unwrap()
 }
 
 pub fn expect_published(
@@ -247,6 +258,7 @@ pub fn expected_digest(
         evaluator_version: EVALUATOR_VERSION,
         policy: active.clone(),
         grants,
+        rule_set_digest: rule_set_digest_fixture(),
     })
     .unwrap()
 }

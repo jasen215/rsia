@@ -113,7 +113,6 @@ fn evaluate_against_published_snapshot_rejects_subject_mismatch() {
         &other_subject_request,
         &EvaluationInput {
             snapshot: &first.snapshot,
-            ceiling_profile: SandboxMode::WorkspaceWrite,
             rule_decisions: &[RuleDecision::FallThrough],
             grant_view: &first.grant_snapshot,
             once_permit: None,
@@ -130,7 +129,7 @@ fn evaluate_against_published_snapshot_rejects_subject_mismatch() {
 
     publication
         .commit_grants(|draft| {
-            draft.push(turn_grant(GRANT_ID, &subject_a(), WORKSPACE_ID, TURN_ID));
+            draft.push(session_grant(GRANT_ID, &subject_a(), WORKSPACE_ID));
             Ok::<(), ()>(())
         })
         .unwrap();
@@ -140,7 +139,6 @@ fn evaluate_against_published_snapshot_rejects_subject_mismatch() {
         &stale_request,
         &EvaluationInput {
             snapshot: &first.snapshot,
-            ceiling_profile: SandboxMode::WorkspaceWrite,
             rule_decisions: &[RuleDecision::FallThrough],
             grant_view: &current_grants,
             once_permit: None,
@@ -181,7 +179,6 @@ fn frozen_at_does_not_extend_an_expired_grant() {
         &request,
         &EvaluationInput {
             snapshot: &at_t0.snapshot,
-            ceiling_profile: SandboxMode::WorkspaceWrite,
             rule_decisions: &[RuleDecision::Ask {
                 grantable: true,
                 rule_id: None,
@@ -217,7 +214,6 @@ fn frozen_at_does_not_extend_an_expired_grant() {
         &refreshed_request,
         &EvaluationInput {
             snapshot: &committed.snapshot,
-            ceiling_profile: SandboxMode::WorkspaceWrite,
             rule_decisions: &[RuleDecision::Ask {
                 grantable: true,
                 rule_id: None,

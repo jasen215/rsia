@@ -63,6 +63,7 @@ fn snapshot() -> SecuritySnapshot {
             },
             approval: ApprovalPolicy::Ask,
         },
+        ceiling_profile: SandboxMode::DangerFullAccess,
         policy_digest: BlobRef::parse(POLICY_DIGEST).unwrap(),
         evaluator_version: EVALUATOR_VERSION,
         frozen_at: now(),
@@ -129,7 +130,6 @@ fn evaluate_is_repeatable_with_fixed_now() {
     for (request, rules) in &cases {
         let input = EvaluationInput {
             snapshot: &snapshot,
-            ceiling_profile: SandboxMode::DangerFullAccess,
             rule_decisions: rules,
             grant_view: &grants,
             once_permit: None,
@@ -196,7 +196,6 @@ fn evaluate_never_reports_a_layer_it_did_not_read() {
     let request = request(vec![read("/Users/dev/project/src/lib.rs")]);
     let input = EvaluationInput {
         snapshot: &snapshot,
-        ceiling_profile: SandboxMode::DangerFullAccess,
         rule_decisions: &[RuleDecision::Ask {
             grantable: true,
             rule_id: None,

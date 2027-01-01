@@ -23,9 +23,6 @@ use super::{EVALUATOR_VERSION, normalize_path, same_subject_identity};
 #[derive(Debug)]
 pub struct EvaluationInput<'a> {
     pub snapshot: &'a SecuritySnapshot,
-    /// L0 ceiling posture frozen at compile time; only attributes
-    /// `Layer(Ceiling)`.
-    pub ceiling_profile: SandboxMode,
     /// One frozen L2 rule/boundary projection per `required_effects` entry.
     pub rule_decisions: &'a [RuleDecision],
     /// Grant view at `snapshot.policy_epoch` (session and applicable turn
@@ -118,7 +115,7 @@ pub fn evaluate(request: &SecurityRequest, input: &EvaluationInput<'_>) -> Autho
         .required_effects
         .iter()
         .zip(input.rule_decisions)
-        .map(|(effect, rule)| evaluate_effect(policy, input.ceiling_profile, effect, rule))
+        .map(|(effect, rule)| evaluate_effect(policy, snapshot.ceiling_profile, effect, rule))
         .collect();
 
     respond(bundle_verdict(request, &outcomes, input))
@@ -333,7 +330,6 @@ fn covering_grant(
 
 fn deny_rank(reason: PolicyDenyReason) -> u8 {
     match reason {
-        PolicyDenyReason::Layer(PolicyLayer::Protected) => 0,
         PolicyDenyReason::Layer(PolicyLayer::Ceiling) => 1,
         PolicyDenyReason::Layer(PolicyLayer::HardDeny) => 2,
         PolicyDenyReason::Layer(PolicyLayer::Mode) => 3,

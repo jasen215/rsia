@@ -19,8 +19,8 @@ use rsia_protocol::security::{
     ResourcePolicy, ResourceSelector, SecuritySubject, SourceTrust,
 };
 use rsia_protocol::{
-    AgentId, ApprovalId, ApprovalPolicy, PathAccess, RootMode, SandboxMode, SessionId, Timestamp,
-    WorkspaceId, WorkspaceRootView, WorkspaceTrust,
+    AgentId, ApprovalId, ApprovalPolicy, BlobRef, PathAccess, RootMode, SandboxMode, SessionId,
+    Timestamp, WorkspaceId, WorkspaceRootView, WorkspaceTrust,
 };
 use serde_json::{Value, json};
 use support::method_fixture::Fixture;
@@ -95,6 +95,8 @@ fn publication(
             effective: active_policy(),
             narrowed_reasons: reasons.to_vec(),
         },
+        ceiling_profile: SandboxMode::DangerFullAccess,
+        rule_set_digest: BlobRef::parse(&"b".repeat(64)).expect("a valid blob ref"),
         now: Timestamp::from_millis(T0),
     }
 }
@@ -249,7 +251,7 @@ async fn security_status_projects_an_explicit_session_id_over_the_active_session
         &shared.security_publication,
         &fixture.workspace,
         subject_for(&fixture.agent, other),
-        &[PolicyNarrowingReason::Trust],
+        &[PolicyNarrowingReason::Origin],
     );
     let conn = fixture.conn();
 
@@ -258,7 +260,7 @@ async fn security_status_projects_an_explicit_session_id_over_the_active_session
         explicit["policy"]["snapshot"]["subject"]["session_id"],
         json!(other.to_string())
     );
-    assert_eq!(explicit["policy"]["narrowed_reasons"], json!(["trust"]));
+    assert_eq!(explicit["policy"]["narrowed_reasons"], json!(["origin"]));
 
     let attached = status(&shared, json!({}), &conn).await;
     assert!(attached.get("policy").is_none(), "{attached}");
