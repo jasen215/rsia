@@ -119,9 +119,9 @@ jobs:
           # only a key change makes a new entry get written (spec 334 §3.1.5).
           # The suffix applies to both matrix legs, so the macOS leg rebuilds
           # once too.
-          key: target-v2
-          # Experiment: keep ~/.cargo/registry intact across runs (jcode does
-          # the same) to see whether the remaining third-party rebuilds shrink.
+          key: target-v3
+          # Keep ~/.cargo/registry intact (the default trims registry/src to
+          # -sys crates, so ring is re-unpacked and the rustls chain rebuilds).
           cache-all-crates: "true"
           # PR runs only restore: an entry saved from a PR ref is eviction
           # pressure on the repository quota; main is the only writer.
