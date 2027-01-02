@@ -324,9 +324,15 @@ impl ConfigService {
                 .map_err(|error| ConfigServiceError::ApplyFailed(error.to_string()))?;
             // The daemon's own write is accepted into the baseline anchor
             // (spec 315.4 §3.1); a failure here never fails the apply.
+            let reconfirm = candidate
+                .deployment
+                .permissions
+                .as_ref()
+                .is_none_or(|table| table.policy_baseline_reconfirm);
             crate::turn::policy_integrity::accept_config_write(
                 &self.deps.paths.root,
                 &self.deps.log,
+                reconfirm,
             );
         }
 

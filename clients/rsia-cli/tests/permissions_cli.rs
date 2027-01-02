@@ -447,6 +447,55 @@ fn candidates_four() -> Vec<Value> {
     ]
 }
 
+/// A daemon that answers only `approval.baseline.confirm`: a confirm that
+/// created or archived a session would find no handler for it.
+fn confirm_daemon(result: Value) -> (FakeDaemon, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("a temp root");
+    write_catalog(dir.path());
+    let mut script = Script::new();
+    script.on("approval.baseline.confirm", move |_, _| {
+        Reply::Value(result.clone())
+    });
+    (script.start(dir.path()), dir)
+}
+
+#[tokio::test]
+async fn confirm_sends_the_baseline_method_without_a_session() {
+    let (daemon, _dir) = confirm_daemon(json!({"files": 14, "generation": 2}));
+    let out = run_at(&daemon.root(), &["permissions", "confirm"]).await;
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "confirmed 14 policy files at baseline generation 2\n"
+    );
+    let requests = daemon.requests_named("approval.baseline.confirm");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].params["protocol_version"], "1.0");
+    assert!(
+        requests[0].params["idempotency_key"].is_string(),
+        "a confirm is a mutation: {:?}",
+        requests[0].params
+    );
+    assert_eq!(
+        requests[0].params.as_object().map(serde_json::Map::len),
+        Some(2),
+        "a confirm sends no params of its own: {:?}",
+        requests[0].params
+    );
+    assert!(daemon.requests_named("session.create").is_empty());
+    assert!(daemon.requests_named("session.delete").is_empty());
+}
+
+#[tokio::test]
+async fn confirm_prints_the_files_and_generation() {
+    let (daemon, _dir) = confirm_daemon(json!({"files": 14, "generation": 2}));
+    let out = run_at(&daemon.root(), &["permissions", "confirm", "--json"]).await;
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let envelope: Value = serde_json::from_str(&stdout(&out)).expect("a JSON envelope");
+    assert_eq!(envelope["data"]["files"], 14);
+    assert_eq!(envelope["data"]["generation"], 2);
+}
+
 fn suggest_daemon(result: Value, add: Option<Value>) -> (FakeDaemon, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("a temp root");
     write_catalog(dir.path());

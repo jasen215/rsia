@@ -21,6 +21,8 @@ pub const ANCHOR_SCHEMA_V1: u32 = 1;
 pub const SOURCE_BOOTSTRAP: &str = "bootstrap";
 /// The record's `source` for a daemon authoritative config write.
 pub const SOURCE_AUTHORITATIVE_WRITE: &str = "authoritative_write";
+/// The record's `source` for an operator reconfirmation (spec 325 §3.4.4).
+pub const SOURCE_CONFIRM: &str = "confirm";
 
 /// The required policy store inputs (spec 315.4 §3.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -513,6 +515,19 @@ pub fn compare_anchor(record: &AnchorRecord, current: &[AnchorFile]) -> AnchorCo
 #[must_use]
 pub fn hex_digest(bytes: &[u8]) -> String {
     crate::surface::sha256_hex_parts(&[bytes])
+}
+
+/// The anchor record's form of `path`: the canonical absolute path with `/`
+/// separators (spec 325 §3.3.2).
+///
+/// The record holds no other path form, so a caller naming a path in a record
+/// entry (an accepted rule-file write, a baseline fingerprint) uses this
+/// function and compares like with like. A path that no longer resolves keeps
+/// the form it was given.
+#[must_use]
+pub fn record_path(path: &Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    unify(&canonical)
 }
 
 fn unify(path: &Path) -> String {

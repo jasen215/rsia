@@ -6,12 +6,12 @@
 //! connects, calls the parsed request, and prints the decoded result.
 
 use rsia_client::permissions::{
-    PermissionsRequest, added_row, candidate_rows, no_candidates_row, revoked_row, rule_rows,
-    session_grant_rows, suggest_labels, suggestion_header,
+    PermissionsRequest, added_row, candidate_rows, confirmed_row, no_candidates_row, revoked_row,
+    rule_rows, session_grant_rows, suggest_labels, suggestion_header,
 };
 use rsia_protocol::{
-    ClientId, PermissionRuleView, RulesListResult, RulesRevokeResult, RulesSuggestResult,
-    SessionHandle,
+    BaselineConfirmResult, ClientId, PermissionRuleView, RulesListResult, RulesRevokeResult,
+    RulesSuggestResult, SessionHandle,
 };
 use serde_json::{Value, json};
 
@@ -57,6 +57,23 @@ async fn execute(
     let params = request
         .params()
         .map_err(|error| CliError::Io(format!("invalid {} params: {error}", request.method())))?;
+
+    // `rsia permissions confirm` is a local operator request about the data
+    // root's own files, so it needs no session and no workspace (spec 325
+    // §3.4.4).
+    if matches!(request, PermissionsRequest::Confirm) {
+        let client = connect_one_shot(connection).await?;
+        let key = super::mint_idempotency_key()?;
+        // A one-shot request carries its idempotency key in the params
+        // (spec 41 §3.4 rule 17).
+        let mut params = params;
+        params["idempotency_key"] = json!(key.as_str());
+        let result = client.request(request.method(), params).await;
+        let _ = client.close().await;
+        return result
+            .map_err(CliError::from_client)
+            .and_then(|value| decode(request, value));
+    }
 
     // The rule methods read the attached session's workspace. Create one short
     // session for the resolved workspace, attach to it through the resume
@@ -175,6 +192,13 @@ fn decode(request: &PermissionsRequest, value: Value) -> Result<Rendered, CliErr
                 data: serde_json::to_value(&result).map_err(invalid)?,
             }
         }
+        PermissionsRequest::Confirm => {
+            let result: BaselineConfirmResult = serde_json::from_value(value).map_err(invalid)?;
+            Rendered {
+                lines: vec![confirmed_row(result.files, result.generation)],
+                data: serde_json::to_value(result).map_err(invalid)?,
+            }
+        }
     })
 }
 
@@ -184,6 +208,22 @@ mod tests {
     use rsia_protocol::{
         PermissionEffect, PermissionMatcherView, PermissionRuleId, PermissionScope, Timestamp,
     };
+
+    #[test]
+    fn confirm_renders_rows_and_data() {
+        let value = serde_json::to_value(BaselineConfirmResult {
+            files: 14,
+            generation: 2,
+        })
+        .expect("the result serializes");
+        let rendered = decode(&PermissionsRequest::Confirm, value).expect("the result decodes");
+        assert_eq!(
+            rendered.lines,
+            vec!["confirmed 14 policy files at baseline generation 2"]
+        );
+        assert_eq!(rendered.data["files"], 14);
+        assert_eq!(rendered.data["generation"], 2);
+    }
 
     #[test]
     fn list_rows_and_json_carry_every_rule() {

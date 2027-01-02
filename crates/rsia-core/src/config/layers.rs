@@ -76,7 +76,10 @@ pub const DEPLOYMENT_TABLES: &[(&str, &[&str])] = &[
     ("mcp", &["servers"]),
     ("ssh", &["hosts"]),
     ("git", &["remotes"]),
-    ("permissions", &["workspace_write", "external"]),
+    (
+        "permissions",
+        &["workspace_write", "external", "policy_baseline_reconfirm"],
+    ),
     ("channels", &["feishu", "telegram"]),
     (
         "cron",

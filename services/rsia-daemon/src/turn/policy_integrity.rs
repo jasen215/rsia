@@ -1,15 +1,19 @@
 //! The daemon-side policy baseline and accepted-baseline anchor
-//! (spec 268 §8, spec 315.4 §3.1).
+//! (spec 268 §8, spec 315.4 §3.1, spec 325 §3).
 //!
 //! Host execution removes filesystem isolation, so the shell path cannot
 //! assume the files that decide authorization are unchanged. Each data root
-//! keeps one baseline: the rule-file fingerprints it froze (spec 268 §8) and
-//! the accepted-baseline anchor record (spec 315.4 §3.1). A check re-verifies
-//! the policy store placement and identities before it compares digests;
-//! anything it cannot prove fails closed. This is a change detector, not an OS
-//! boundary.
+//! keeps one baseline: the policy-file fingerprints and the accepted-baseline
+//! anchor record (spec 268 §8, spec 315.4 §3.1, spec 325 §3.1). A check
+//! re-verifies the policy store placement and identities before it compares
+//! digests; anything it cannot prove fails closed. This is a change detector,
+//! not an OS boundary.
+//!
+//! A data root has one checker and one mutable state (spec 325 §3.3.4). An
+//! operator confirmation rebuilds that state under the same lock a check takes,
+//! so no check sees a half-rebuilt baseline.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,16 +22,27 @@ use std::time::UNIX_EPOCH;
 use rsia_core::sandbox::writable::EffectiveWritableRoots;
 use rsia_core::security::integrity::{
     AnchorComparison, AnchorFile, AnchorRead, AnchorRecord, IntegrityInputs, PlacementError,
-    SOURCE_AUTHORITATIVE_WRITE, SOURCE_BOOTSTRAP, VerifiedInput, anchor_file_for_path,
-    compare_anchor, optional_rule_files, read_anchor, revalidate, verify_optional,
-    verify_placement,
+    SOURCE_AUTHORITATIVE_WRITE, SOURCE_BOOTSTRAP, SOURCE_CONFIRM, VerifiedInput,
+    anchor_file_for_path, compare_anchor, optional_rule_files, read_anchor, record_path,
+    revalidate, verify_optional, verify_placement,
 };
 use rsia_core::tools::shell::{
     PolicyFingerprint, PolicyIntegrity, PolicyIntegrityState, PolicyPathSet, changed_fingerprints,
+    legacy_changed_fingerprints,
 };
+use rsia_storage::RuleFileWrite;
 use rsia_storage::paths::PlatformFs;
 
 use crate::log::{DaemonLog, unix_millis};
+
+/// The result of one operator reconfirmation (spec 325 §3.4.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BaselineConfirm {
+    /// How many files the accepted record holds.
+    pub files: u64,
+    /// The generation the accepted record carries.
+    pub generation: u64,
+}
 
 /// One baseline per data root per process.
 ///
@@ -64,21 +79,38 @@ struct AnchorState {
     tracked: Vec<Tracked>,
 }
 
+/// The one mutable state a data root's checker keeps (spec 325 §3.3.4).
+#[derive(Default)]
+struct CheckerState {
+    /// The accepted policy-file baseline.
+    baseline: Vec<PolicyFingerprint>,
+    /// Why the baseline cannot be used. The open state reports it as
+    /// unavailable; the closed state folds it into an empty change
+    /// (spec 325 §3.6.2).
+    unavailable: Option<String>,
+    /// The inputs the anchor state was built from.
+    inputs: Option<IntegrityInputs>,
+    /// The anchor record and the tracked paths.
+    anchor: AnchorState,
+    /// The closed state's frozen set (spec 325 §3.6.2). The open state resolves
+    /// the roots on every check, so it keeps no set.
+    frozen_paths: Option<PolicyPathSet>,
+}
+
 /// The paths and baseline one turn checks.
 pub struct DaemonPolicyIntegrity {
-    paths: PolicyPathSet,
-    baseline: Mutex<Vec<PolicyFingerprint>>,
-    unavailable: Option<String>,
-    inputs: Option<IntegrityInputs>,
-    anchor: Mutex<AnchorState>,
-    /// The canonical spelling of the daemon binary the disclosure line names;
-    /// `None` only when canonicalization failed, in which case no disclosure
-    /// line is written.
+    data_root: PathBuf,
+    home: PathBuf,
+    /// The daemon binary the identity check holds; `None` when it could not be
+    /// located, which a confirmation resolves again.
     binary: Option<PathBuf>,
+    /// Whether the open baseline state is in force (spec 325 §3.6).
+    reconfirm: bool,
     /// The log the placement disclosure goes to (spec 343 §3.3.1).
     log: Arc<DaemonLog>,
     /// Whether the one placement disclosure line was already written.
     binary_allowance_logged: AtomicBool,
+    state: Mutex<CheckerState>,
 }
 
 impl DaemonPolicyIntegrity {
@@ -88,9 +120,19 @@ impl DaemonPolicyIntegrity {
     /// missing anchor is a first run: the current inputs are frozen, the record
     /// is written and one `policy.baseline.bootstrap` line is logged
     /// (spec 315.4 §3.1, 325.1 §3.3.5).
+    ///
+    /// `reconfirm` selects the baseline state (spec 325 §3.6): `true` keeps the
+    /// open state where a content change fails closed until the operator
+    /// confirms a new baseline, `false` keeps the earlier judgement of the
+    /// 315.4 baseline.
     #[must_use]
-    pub fn shared(data_root: &Path, home: &Path, log: &Arc<DaemonLog>) -> Arc<Self> {
-        Self::shared_with_binary(data_root, home, log, || {
+    pub fn shared(
+        data_root: &Path,
+        home: &Path,
+        log: &Arc<DaemonLog>,
+        reconfirm: bool,
+    ) -> Arc<Self> {
+        Self::shared_with_binary(data_root, home, log, reconfirm, || {
             std::env::current_exe()
                 .map_err(|error| format!("the daemon binary could not be located: {error}"))
         })
@@ -100,10 +142,11 @@ impl DaemonPolicyIntegrity {
     ///
     /// The binary is only located on a cache miss, so a steady-state call pays
     /// one map lookup and no syscall.
-    fn shared_with_binary(
+    pub(crate) fn shared_with_binary(
         data_root: &Path,
         home: &Path,
         log: &Arc<DaemonLog>,
+        reconfirm: bool,
         binary: impl FnOnce() -> Result<PathBuf, String>,
     ) -> Arc<Self> {
         let baselines = BASELINES.get_or_init(|| Mutex::new(HashMap::new()));
@@ -113,7 +156,7 @@ impl DaemonPolicyIntegrity {
         if let Some(existing) = guard.get(data_root) {
             return Arc::clone(existing);
         }
-        let integrity = Arc::new(Self::build(data_root, home, log, binary));
+        let integrity = Arc::new(Self::build(data_root, home, log, reconfirm, binary));
         guard.insert(data_root.to_path_buf(), Arc::clone(&integrity));
         integrity
     }
@@ -123,37 +166,32 @@ impl DaemonPolicyIntegrity {
     /// Tests use it to model a daemon restart against the same data root.
     #[cfg(test)]
     fn open_for_test(data_root: &Path, home: &Path, log: &Arc<DaemonLog>, binary: PathBuf) -> Self {
-        Self::build(data_root, home, log, || Ok(binary))
-    }
-
-    /// A checker that reports its baseline as unavailable.
-    fn unavailable(reason: String, log: &Arc<DaemonLog>) -> Self {
-        Self {
-            paths: PolicyPathSet::default(),
-            baseline: Mutex::new(Vec::new()),
-            unavailable: Some(reason),
-            inputs: None,
-            anchor: Mutex::new(AnchorState::default()),
-            binary: None,
-            log: Arc::clone(log),
-            binary_allowance_logged: AtomicBool::new(false),
-        }
+        Self::build(data_root, home, log, true, || Ok(binary))
     }
 
     fn build(
         data_root: &Path,
         home: &Path,
         log: &Arc<DaemonLog>,
+        reconfirm: bool,
         binary: impl FnOnce() -> Result<PathBuf, String>,
     ) -> Self {
-        match Self::try_build(data_root, home, log, binary) {
-            Ok(integrity) => integrity,
-            Err(reason) => {
-                log.warn(&format!(
-                    "policy store integrity check is unavailable: {reason}"
-                ));
-                Self::unavailable(reason, log)
-            }
+        let binary = binary();
+        let state = match &binary {
+            Ok(path) => match Self::try_build(data_root, home, log, reconfirm, path.clone()) {
+                Ok(state) => state,
+                Err(reason) => unavailable_state(log, reason),
+            },
+            Err(reason) => unavailable_state(log, reason.clone()),
+        };
+        Self {
+            data_root: data_root.to_path_buf(),
+            home: home.to_path_buf(),
+            binary: binary.ok(),
+            reconfirm,
+            log: Arc::clone(log),
+            binary_allowance_logged: AtomicBool::new(false),
+            state: Mutex::new(state),
         }
     }
 
@@ -161,42 +199,16 @@ impl DaemonPolicyIntegrity {
         data_root: &Path,
         home: &Path,
         log: &Arc<DaemonLog>,
-        binary: impl FnOnce() -> Result<PathBuf, String>,
-    ) -> Result<Self, String> {
-        let paths = PolicyPathSet::baseline_from_environment(data_root, home);
+        reconfirm: bool,
+        binary: PathBuf,
+    ) -> Result<CheckerState, String> {
+        let paths = baseline_set(data_root, home, reconfirm);
         let baseline = match paths.fingerprints() {
             Ok(baseline) => baseline,
             Err(error) => return Err(error.to_string()),
         };
-        let binary = binary()?;
         let inputs = IntegrityInputs::for_daemon(data_root, binary);
-        let binary_canonical = std::fs::canonicalize(&inputs.binary).ok();
-        let tracked_paths = inputs.tracked_paths();
-        let verified_tracked = match verify_placement(&tracked_paths, &[]) {
-            Ok(verified) => verified,
-            Err(error) => return Err(error.to_string()),
-        };
-        let mut tracked: Vec<Tracked> = Vec::new();
-        for verified in verified_tracked {
-            let role = if verified.path == inputs.config {
-                Role::Digest
-            } else {
-                Role::Identity
-            };
-            let digest = if role == Role::Digest {
-                match anchor_file_for_path(&verified.path) {
-                    Ok(file) => Some(file),
-                    Err(error) => return Err(error.to_string()),
-                }
-            } else {
-                None
-            };
-            tracked.push(Tracked {
-                verified,
-                role,
-                digest,
-            });
-        }
+        let mut tracked = track_required(&inputs)?;
         let record = match read_anchor(&inputs.anchor) {
             AnchorRead::Absent => {
                 let files: Vec<AnchorFile> = tracked
@@ -219,85 +231,153 @@ impl DaemonPolicyIntegrity {
             AnchorRead::Present(record) => record,
             AnchorRead::Unusable(reason) => return Err(reason),
         };
-        let optional = match verify_optional(&optional_rule_files(data_root), &[]) {
-            Ok(optional) => optional,
-            Err(error) => return Err(error.to_string()),
-        };
-        for verified in optional {
-            tracked.push(Tracked {
-                verified,
-                role: Role::Mutable,
-                digest: None,
-            });
-        }
-        match verify_placement(&[inputs.anchor.as_path()], &[]) {
-            Ok(mut anchor) => {
-                if let Some(verified) = anchor.pop() {
-                    tracked.push(Tracked {
-                        verified,
-                        role: Role::Mutable,
-                        digest: None,
-                    });
-                }
-            }
-            // A bootstrap whose record could not be written leaves no anchor to
-            // track; this freeze still holds (325.1 §3.1.3).
-            Err(PlacementError::Missing(_)) => {}
-            Err(error) => return Err(error.to_string()),
-        }
-        Ok(Self {
-            paths,
-            baseline: Mutex::new(baseline),
+        tracked.extend(track_optional(&inputs, data_root)?);
+        Ok(CheckerState {
+            baseline,
             unavailable: None,
             inputs: Some(inputs),
-            anchor: Mutex::new(AnchorState {
+            anchor: AnchorState {
                 record: Some(record),
                 tracked,
-            }),
-            binary: binary_canonical,
-            log: Arc::clone(log),
-            binary_allowance_logged: AtomicBool::new(false),
+            },
+            frozen_paths: if reconfirm { None } else { Some(paths) },
         })
     }
 
     /// Re-checks the tracked paths and refreshes a moved digest.
     fn refresh(
         &self,
-        state: &mut AnchorState,
+        state: &mut CheckerState,
         index: usize,
         writable_roots: &[PathBuf],
     ) -> Result<(), String> {
-        let path = state.tracked[index].verified.path.clone();
+        let path = state.anchor.tracked[index].verified.path.clone();
         // `verify_placement` returns one entry per input path.
         let mut fresh = verify_placement(&[path.as_path()], writable_roots)
             .map_err(|error| error.to_string())?;
         let verified = fresh
             .pop()
             .ok_or_else(|| format!("{} could not be verified", path.display()))?;
-        state.tracked[index].verified = verified;
-        if state.tracked[index].role == Role::Digest {
+        state.anchor.tracked[index].verified = verified;
+        if state.anchor.tracked[index].role == Role::Digest {
             let digest = anchor_file_for_path(&path).map_err(|error| error.to_string())?;
-            state.tracked[index].digest = Some(digest);
+            state.anchor.tracked[index].digest = Some(digest);
         }
         Ok(())
+    }
+
+    /// Rebuilds the accepted baseline and record from what is on disk
+    /// (spec 325 §3.4).
+    ///
+    /// The rebuild holds the state lock a check takes, so a concurrent check
+    /// sees either the old state or the new one. Any failure before the state
+    /// is replaced leaves the old state and the record untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason a confirmation is unavailable when the switch is
+    /// off, the binary cannot be located, the baseline cannot be read, or a
+    /// placement check refuses an input.
+    pub(crate) fn confirm(&self, log: &Arc<DaemonLog>) -> Result<BaselineConfirm, String> {
+        if !self.reconfirm {
+            return Err("policy baseline reconfirmation is disabled".to_owned());
+        }
+        let binary = match &self.binary {
+            Some(binary) => binary.clone(),
+            None => std::env::current_exe()
+                .map_err(|error| format!("the daemon binary could not be located: {error}"))?,
+        };
+        let mut state = self
+            .state
+            .lock()
+            .expect("the baseline state is not poisoned");
+        let paths = PolicyPathSet::baseline_from_environment(&self.data_root, &self.home);
+        let baseline = paths.fingerprints().map_err(|error| error.to_string())?;
+        let inputs = IntegrityInputs::for_daemon(&self.data_root, binary);
+        let mut tracked = track_required(&inputs)?;
+        let generation = match read_anchor(&inputs.anchor) {
+            AnchorRead::Present(record) => record.generation,
+            AnchorRead::Absent => 0,
+            AnchorRead::Unusable(reason) => {
+                log.warn(&format!(
+                    "policy.baseline.confirm replaces an unusable record: {reason}"
+                ));
+                0
+            }
+        };
+        tracked.extend(track_optional(&inputs, &self.data_root)?);
+        let mut files: Vec<AnchorFile> = tracked
+            .iter()
+            .filter_map(|entry| entry.digest.clone())
+            .collect();
+        files.extend(baseline.iter().map(|fingerprint| AnchorFile {
+            path: record_path(&fingerprint.path),
+            size: fingerprint.size,
+            digest: fingerprint.digest.clone(),
+        }));
+        let record = accept_record(
+            &inputs.anchor,
+            &[],
+            &files,
+            SOURCE_CONFIRM,
+            generation + 1,
+            log,
+        );
+        let outcome = BaselineConfirm {
+            files: record.files.len() as u64,
+            generation: record.generation,
+        };
+        log.line(&format!(
+            "policy.baseline.confirm generation={} files={}",
+            outcome.generation, outcome.files
+        ));
+        *state = CheckerState {
+            baseline,
+            unavailable: None,
+            inputs: Some(inputs),
+            anchor: AnchorState {
+                record: Some(record),
+                tracked,
+            },
+            frozen_paths: None,
+        };
+        Ok(outcome)
     }
 
     /// Accepts a daemon-side `config.toml` write into the anchor
     /// (spec 315.4 §3.1, 325.1 §3.3.2).
     fn accept_current(&self, log: &DaemonLog) {
-        let Some(inputs) = &self.inputs else {
-            return;
-        };
         let mut state = self
-            .anchor
+            .state
             .lock()
-            .expect("the anchor state is not poisoned");
-        let generation = state.record.as_ref().map_or(0, |record| record.generation);
-        let Some(record) = accept_record(inputs, generation, log) else {
+            .expect("the baseline state is not poisoned");
+        let Some(inputs) = state.inputs.clone() else {
             return;
         };
-        for index in 0..state.tracked.len() {
-            if state.tracked[index].role == Role::Identity {
+        let (previous, generation) = match state.anchor.record.as_ref() {
+            Some(record) => (record.files.clone(), record.generation),
+            None => (Vec::new(), 0),
+        };
+        let record = if self.reconfirm {
+            let Some(touched) = touched_config(&inputs, log) else {
+                return;
+            };
+            accept_record(
+                &inputs.anchor,
+                &previous,
+                &touched,
+                SOURCE_AUTHORITATIVE_WRITE,
+                generation + 1,
+                log,
+            )
+        } else {
+            let Some(record) = legacy_accept_record(&inputs, generation, log) else {
+                return;
+            };
+            record
+        };
+        for index in 0..state.anchor.tracked.len() {
+            if state.anchor.tracked[index].role == Role::Identity {
                 continue;
             }
             if let Err(error) = self.refresh(&mut state, index, &[]) {
@@ -310,84 +390,163 @@ impl DaemonPolicyIntegrity {
             && let Some(verified) = anchor.pop()
         {
             match state
+                .anchor
                 .tracked
                 .iter_mut()
                 .find(|entry| entry.verified.path == verified.path)
             {
                 Some(entry) => entry.verified = verified,
-                None => state.tracked.push(Tracked {
+                None => state.anchor.tracked.push(Tracked {
                     verified,
                     role: Role::Mutable,
                     digest: None,
                 }),
             }
         }
-        state.record = Some(record);
+        state.anchor.record = Some(record);
+    }
+
+    /// Accepts the bytes an authoritative rule-file write published into the
+    /// baseline and the record (spec 325 §3.3.2).
+    ///
+    /// The closed state does not accept a rule write: the switch is off, so the
+    /// baseline keeps judging the file as it did (spec 325 §3.6.2).
+    fn accept_written(&self, written: &RuleFileWrite, log: &DaemonLog) {
+        if !self.reconfirm {
+            return;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .expect("the baseline state is not poisoned");
+        let Some(inputs) = state.inputs.clone() else {
+            return;
+        };
+        let Some((previous, generation)) = state
+            .anchor
+            .record
+            .as_ref()
+            .map(|record| (record.files.clone(), record.generation))
+        else {
+            return;
+        };
+        let touched = AnchorFile {
+            path: record_path(&written.path),
+            size: written.size,
+            digest: written.digest.clone(),
+        };
+        let record = accept_record(
+            &inputs.anchor,
+            &previous,
+            std::slice::from_ref(&touched),
+            SOURCE_AUTHORITATIVE_WRITE,
+            generation + 1,
+            log,
+        );
+        let fingerprint = PolicyFingerprint {
+            path: written.path.clone(),
+            digest: written.digest.clone(),
+            size: written.size,
+            modified_ms: 0,
+        };
+        match state
+            .baseline
+            .iter_mut()
+            .find(|entry| record_path(&entry.path) == touched.path)
+        {
+            Some(entry) => *entry = fingerprint,
+            None => state.baseline.push(fingerprint),
+        }
+        state
+            .baseline
+            .sort_by(|left, right| left.path.cmp(&right.path));
+        state.anchor.record = Some(record);
     }
 }
 
 impl PolicyIntegrity for DaemonPolicyIntegrity {
     fn check(&self, writable_roots: &[PathBuf]) -> PolicyIntegrityState {
-        if let Some(reason) = &self.unavailable {
-            return PolicyIntegrityState::Unavailable(reason.clone());
+        let mut state = self
+            .state
+            .lock()
+            .expect("the baseline state is not poisoned");
+        if let Some(reason) = &state.unavailable {
+            if self.reconfirm {
+                return PolicyIntegrityState::Unavailable(reason.clone());
+            }
+            // The closed state keeps the 315.4 reading of an unusable baseline:
+            // an empty change list, not a separate state (spec 325 §3.6.2).
+            return PolicyIntegrityState::Changed(Vec::new());
         }
         let mut changed: Vec<PolicyFingerprint> = Vec::new();
-        {
-            let mut state = self
-                .anchor
-                .lock()
-                .expect("the anchor state is not poisoned");
-            for index in 0..state.tracked.len() {
-                // The daemon binary is not an authorization input: its bytes
-                // never decide a running authorization, so placement inside a
-                // writable root is not refused for it (spec 343 §3.1). Form and
-                // identity still are, through the empty-root path.
-                let roots: &[PathBuf] = if state.tracked[index].role == Role::Identity {
-                    &[]
-                } else {
-                    writable_roots
-                };
-                match revalidate(&state.tracked[index].verified, roots) {
-                    Ok(()) => {}
-                    Err(PlacementError::IdentityChanged(_)) => {
-                        if state.tracked[index].role == Role::Identity {
-                            // The binary moved: fail closed until the operator
-                            // accepts a new anchor (spec 315.4 §3.1).
-                            let path = state.tracked[index].verified.path.clone();
-                            changed.push(fingerprint_of(&path, String::new()));
-                        } else if let Err(reason) = self.refresh(&mut state, index, writable_roots)
-                        {
-                            return PolicyIntegrityState::Unavailable(reason);
-                        }
+        for index in 0..state.anchor.tracked.len() {
+            // The daemon binary is not an authorization input: its bytes
+            // never decide a running authorization, so placement inside a
+            // writable root is not refused for it (spec 343 §3.1). Form and
+            // identity still are, through the empty-root path.
+            let roots: &[PathBuf] = if state.anchor.tracked[index].role == Role::Identity {
+                &[]
+            } else {
+                writable_roots
+            };
+            match revalidate(&state.anchor.tracked[index].verified, roots) {
+                Ok(()) => {}
+                Err(PlacementError::IdentityChanged(_)) => {
+                    if state.anchor.tracked[index].role == Role::Identity {
+                        // The binary moved: fail closed until the operator
+                        // accepts a new anchor (spec 315.4 §3.1).
+                        let path = state.anchor.tracked[index].verified.path.clone();
+                        changed.push(fingerprint_of(&path, String::new()));
+                    } else if let Err(reason) = self.refresh(&mut state, index, writable_roots) {
+                        return PolicyIntegrityState::Unavailable(reason);
                     }
-                    Err(error) => return PolicyIntegrityState::Unavailable(error.to_string()),
                 }
+                Err(error) => return PolicyIntegrityState::Unavailable(error.to_string()),
             }
-            if let Some(record) = &state.record {
-                let current: Vec<AnchorFile> = state
-                    .tracked
-                    .iter()
-                    .filter_map(|entry| entry.digest.clone())
-                    .collect();
-                if let AnchorComparison::Mismatch(paths) = compare_anchor(record, &current) {
-                    for path in paths {
-                        changed.push(fingerprint_for(&state.tracked, &path));
-                    }
+        }
+        if let Some(record) = &state.anchor.record {
+            let tracked_paths: BTreeSet<&str> = state
+                .anchor
+                .tracked
+                .iter()
+                .filter(|entry| entry.role == Role::Digest)
+                .filter_map(|entry| entry.digest.as_ref().map(|file| file.path.as_str()))
+                .collect();
+            let current: Vec<AnchorFile> = state
+                .anchor
+                .tracked
+                .iter()
+                .filter_map(|entry| entry.digest.clone())
+                .collect();
+            // This build compares only the tracked entries (`config.toml`). The
+            // baseline entries a confirmed record also carries are accepted but
+            // not compared here (spec 325 §3.1.7; spec 325.1 §3.1 turns them
+            // into the start-up baseline).
+            let mut compared = record.clone();
+            compared
+                .files
+                .retain(|file| tracked_paths.contains(file.path.as_str()));
+            if let AnchorComparison::Mismatch(paths) = compare_anchor(&compared, &current) {
+                for path in paths {
+                    changed.push(fingerprint_for(&state.anchor.tracked, &path));
                 }
             }
         }
-        let baseline = {
-            let baseline = self
-                .baseline
-                .lock()
-                .expect("the policy baseline lock is not poisoned");
-            baseline.clone()
+        let current = if let Some(paths) = &state.frozen_paths {
+            // The closed state froze its set once (spec 325 §3.6.2).
+            paths.fingerprints_reusing(&state.baseline)
+        } else {
+            PolicyPathSet::baseline_from_environment(&self.data_root, &self.home).fingerprints()
         };
-        let current = match self.paths.fingerprints_reusing(&baseline) {
+        let current = match current {
             Ok(current) => current,
             Err(error) => return PolicyIntegrityState::Unavailable(error.to_string()),
         };
-        changed.extend(changed_fingerprints(&baseline, current));
+        if self.reconfirm {
+            changed.extend(changed_fingerprints(&state.baseline, current));
+        } else {
+            changed.extend(legacy_changed_fingerprints(&state.baseline, current));
+        }
         changed.sort_by(|left, right| left.path.cmp(&right.path));
         changed.dedup_by(|left, right| left.path == right.path);
         if changed.is_empty() {
@@ -396,6 +555,11 @@ impl PolicyIntegrity for DaemonPolicyIntegrity {
         } else {
             PolicyIntegrityState::Changed(changed)
         }
+    }
+
+    fn baseline_generation(&self) -> Option<u64> {
+        let state = self.state.lock().ok()?;
+        state.anchor.record.as_ref().map(|record| record.generation)
     }
 }
 
@@ -411,7 +575,10 @@ impl DaemonPolicyIntegrity {
         if self.binary_allowance_logged.load(Ordering::Relaxed) {
             return;
         }
-        if !binary_in_writable_roots(binary, writable_roots) {
+        let Ok(binary) = std::fs::canonicalize(binary) else {
+            return;
+        };
+        if !binary_in_writable_roots(&binary, writable_roots) {
             return;
         }
         if self.binary_allowance_logged.swap(true, Ordering::SeqCst) {
@@ -459,8 +626,11 @@ pub(crate) fn daemon_binary_in_writable_root(
 /// When a checker for `data_root` already exists its view is refreshed;
 /// otherwise the record on disk is rewritten when one exists, so the next
 /// start does not read the daemon's own write as tampering
-/// (spec 315.4 §3.1).
-pub(crate) fn accept_config_write(data_root: &Path, log: &DaemonLog) {
+/// (spec 315.4 §3.1, spec 325 §3.3.2).
+///
+/// `reconfirm` selects the record shape a write with no cached checker
+/// produces; a cached checker already carries its own switch.
+pub(crate) fn accept_config_write(data_root: &Path, log: &Arc<DaemonLog>, reconfirm: bool) {
     let baselines = BASELINES.get_or_init(|| Mutex::new(HashMap::new()));
     let cached = baselines
         .lock()
@@ -477,14 +647,67 @@ pub(crate) fn accept_config_write(data_root: &Path, log: &DaemonLog) {
     let AnchorRead::Present(record) = read_anchor(&inputs.anchor) else {
         return;
     };
-    accept_record(&inputs, record.generation, log);
+    if reconfirm {
+        let Some(touched) = touched_config(&inputs, log) else {
+            return;
+        };
+        accept_record(
+            &inputs.anchor,
+            &record.files,
+            &touched,
+            SOURCE_AUTHORITATIVE_WRITE,
+            record.generation + 1,
+            log,
+        );
+    } else {
+        legacy_accept_record(&inputs, record.generation, log);
+    }
 }
 
-/// Rebuilds the anchor record from the current inputs and writes it.
+/// Accepts the bytes an authoritative rule-file write published.
 ///
-/// Returns the accepted record even when the write fails: the acceptance holds
-/// in memory and the next acceptance catches the record up (325.1 §3.1.3).
+/// The write already holds the same lock a check takes, so the accepted
+/// baseline and the record advance together (spec 325 §3.3.2).
+pub(crate) fn accept_rule_write(
+    data_root: &Path,
+    home: &Path,
+    log: &Arc<DaemonLog>,
+    written: &RuleFileWrite,
+) {
+    DaemonPolicyIntegrity::shared(data_root, home, log, true).accept_written(written, log);
+}
+
+/// Replaces the record entries for `touched` paths and writes the record.
+///
+/// The record is returned even when the write fails: the acceptance holds in
+/// memory and the next acceptance catches the record up (325.1 §3.1.3).
 fn accept_record(
+    anchor: &Path,
+    previous: &[AnchorFile],
+    touched: &[AnchorFile],
+    source: &str,
+    generation: u64,
+    log: &DaemonLog,
+) -> AnchorRecord {
+    let mut files: Vec<AnchorFile> = previous
+        .iter()
+        .filter(|file| !touched.iter().any(|entry| entry.path == file.path))
+        .cloned()
+        .collect();
+    files.extend(touched.iter().cloned());
+    let mut record = AnchorRecord::new(generation, now_millis(), source, files);
+    record.files.dedup_by(|left, right| left.path == right.path);
+    if let Err(error) = write_anchor(anchor, &record) {
+        log.warn(&format!(
+            "the policy baseline anchor could not be recorded: {error}"
+        ));
+    }
+    record
+}
+
+/// Rebuilds the record from the recorded paths only, keeping the generation
+/// (spec 315.4 §3.1, the closed state of spec 325 §3.6.2).
+fn legacy_accept_record(
     inputs: &IntegrityInputs,
     generation: u64,
     log: &DaemonLog,
@@ -501,13 +724,103 @@ fn accept_record(
             }
         }
     }
-    let record = AnchorRecord::new(generation, now_millis(), SOURCE_AUTHORITATIVE_WRITE, files);
-    if let Err(error) = write_anchor(&inputs.anchor, &record) {
-        log.warn(&format!(
-            "the policy baseline anchor could not be recorded: {error}"
-        ));
+    Some(accept_record(
+        &inputs.anchor,
+        &[],
+        &files,
+        SOURCE_AUTHORITATIVE_WRITE,
+        generation,
+        log,
+    ))
+}
+
+/// The digest entry of `config.toml`, or `None` when it cannot be read back.
+fn touched_config(inputs: &IntegrityInputs, log: &DaemonLog) -> Option<Vec<AnchorFile>> {
+    match anchor_file_for_path(&inputs.config) {
+        Ok(file) => Some(vec![file]),
+        Err(error) => {
+            log.warn(&format!(
+                "the policy baseline anchor could not be refreshed: {error}"
+            ));
+            None
+        }
     }
-    Some(record)
+}
+
+/// The policy-file set a data root's baseline covers (spec 325 §3.1.5,
+/// §3.6.2).
+fn baseline_set(data_root: &Path, home: &Path, reconfirm: bool) -> PolicyPathSet {
+    if reconfirm {
+        PolicyPathSet::baseline_from_environment(data_root, home)
+    } else {
+        PolicyPathSet::legacy_baseline_from_environment(data_root, home)
+    }
+}
+
+/// Verifies the required inputs and records what each one contributes.
+fn track_required(inputs: &IntegrityInputs) -> Result<Vec<Tracked>, String> {
+    let verified_tracked =
+        verify_placement(&inputs.tracked_paths(), &[]).map_err(|error| error.to_string())?;
+    let mut tracked: Vec<Tracked> = Vec::new();
+    for verified in verified_tracked {
+        let role = if verified.path == inputs.config {
+            Role::Digest
+        } else {
+            Role::Identity
+        };
+        let digest = if role == Role::Digest {
+            Some(anchor_file_for_path(&verified.path).map_err(|error| error.to_string())?)
+        } else {
+            None
+        };
+        tracked.push(Tracked {
+            verified,
+            role,
+            digest,
+        });
+    }
+    Ok(tracked)
+}
+
+/// Verifies the optional rule files and the anchor record's own placement.
+fn track_optional(inputs: &IntegrityInputs, data_root: &Path) -> Result<Vec<Tracked>, String> {
+    let optional =
+        verify_optional(&optional_rule_files(data_root), &[]).map_err(|error| error.to_string())?;
+    let mut tracked: Vec<Tracked> = optional
+        .into_iter()
+        .map(|verified| Tracked {
+            verified,
+            role: Role::Mutable,
+            digest: None,
+        })
+        .collect();
+    match verify_placement(&[inputs.anchor.as_path()], &[]) {
+        Ok(mut anchor) => {
+            if let Some(verified) = anchor.pop() {
+                tracked.push(Tracked {
+                    verified,
+                    role: Role::Mutable,
+                    digest: None,
+                });
+            }
+        }
+        // A bootstrap whose record could not be written leaves no anchor to
+        // track; this freeze still holds (325.1 §3.1.3).
+        Err(PlacementError::Missing(_)) => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    Ok(tracked)
+}
+
+/// A state whose baseline cannot be used, with the one warning build logs.
+fn unavailable_state(log: &Arc<DaemonLog>, reason: String) -> CheckerState {
+    log.warn(&format!(
+        "policy store integrity check is unavailable: {reason}"
+    ));
+    CheckerState {
+        unavailable: Some(reason),
+        ..CheckerState::default()
+    }
 }
 
 /// The fingerprint for one changed path, with the digest the check holds.
@@ -553,6 +866,7 @@ fn now_millis() -> u64 {
 mod tests {
     use super::*;
     use crate::log::LogLevel;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     struct Fixture {
         _root: tempfile::TempDir,
@@ -602,12 +916,38 @@ mod tests {
 
     impl Fixture {
         fn checker(&self) -> Arc<DaemonPolicyIntegrity> {
+            self.checker_with(true)
+        }
+
+        fn checker_with(&self, reconfirm: bool) -> Arc<DaemonPolicyIntegrity> {
             DaemonPolicyIntegrity::shared_with_binary(
                 &self.data_root,
                 &self.home,
                 &self.log,
+                reconfirm,
                 || Ok(self.binary.clone()),
             )
+        }
+
+        /// Writes one credential file under the home directory.
+        fn credential(&self, relative: &str) -> PathBuf {
+            let path = self.home.join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("the credential directory");
+            }
+            std::fs::write(&path, "credential").expect("the credential");
+            path
+        }
+
+        /// Writes `data_root/permissions.toml`.
+        fn rule_file(&self) -> PathBuf {
+            let path = self.data_root.join("permissions.toml");
+            std::fs::write(
+                &path,
+                "schema = \"rsia.permissions.v1\"\nrevision = 1\nrules = []\n",
+            )
+            .expect("the rule file");
+            path
         }
 
         fn workspace(&self) -> PathBuf {
@@ -640,6 +980,24 @@ mod tests {
                 .map(|path| path.path.to_string_lossy().into_owned())
                 .collect(),
             other => panic!("expected Changed, got {other:?}"),
+        }
+    }
+
+    /// The path one check reports for a file: the walk yields canonical paths.
+    fn canonical(path: &Path) -> String {
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// The report a rule-file write publishes for the bytes at `path`.
+    fn write_of(path: &Path) -> RuleFileWrite {
+        let bytes = std::fs::read(path).expect("the written file");
+        RuleFileWrite {
+            path: std::fs::canonicalize(path).expect("the canonical path"),
+            size: bytes.len() as u64,
+            digest: rsia_core::security::integrity::hex_digest(&bytes),
         }
     }
 
@@ -830,13 +1188,13 @@ mod tests {
             checker.check(&[]),
             PolicyIntegrityState::Changed(_)
         ));
-        accept_config_write(&fixture.data_root, &fixture.log);
+        accept_config_write(&fixture.data_root, &fixture.log, true);
         assert_eq!(checker.check(&[]), PolicyIntegrityState::Unchanged);
         let AnchorRead::Present(record) = read_anchor(&fixture.anchor()) else {
             panic!("the anchor record exists");
         };
         assert_eq!(record.source, SOURCE_AUTHORITATIVE_WRITE);
-        assert_eq!(record.generation, 0);
+        assert_eq!(record.generation, 1);
     }
 
     #[cfg(unix)]
@@ -852,7 +1210,7 @@ mod tests {
         std::fs::write(&fixture.config, "schema = 1\n# applied\n").expect("apply a config");
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500))
             .expect("make state read-only");
-        accept_config_write(&fixture.data_root, &fixture.log);
+        accept_config_write(&fixture.data_root, &fixture.log, true);
         let observed = checker.check(&[]);
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))
             .expect("restore state permissions");
@@ -870,8 +1228,363 @@ mod tests {
     fn c03_an_absent_anchor_is_not_created_by_a_config_write() {
         let fixture = fixture();
         std::fs::write(&fixture.config, "schema = 1\n# applied\n").expect("apply a config");
-        accept_config_write(&fixture.data_root, &fixture.log);
+        accept_config_write(&fixture.data_root, &fixture.log, true);
         assert!(!fixture.anchor().exists(), "the first run owns the record");
+    }
+
+    #[test]
+    fn q01_a_content_change_is_reported_and_an_mtime_only_rewrite_is_not() {
+        let fixture = fixture();
+        let credential = fixture.credential(".ssh/id_ed25519");
+        let checker = fixture.checker();
+        assert_eq!(checker.check(&[]), PolicyIntegrityState::Unchanged);
+        let bytes = std::fs::read(&credential).expect("the credential");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(&credential, &bytes).expect("rewrite the same bytes");
+        assert_eq!(checker.check(&[]), PolicyIntegrityState::Unchanged);
+        std::fs::write(&credential, b"another credential").expect("change the content");
+        assert_eq!(paths_of(&checker.check(&[])), vec![canonical(&credential)]);
+    }
+
+    #[test]
+    fn q02_an_unusable_anchor_is_unavailable_until_confirm() {
+        let fixture = fixture();
+        std::fs::write(fixture.anchor(), "not json").expect("a broken record");
+        let checker = fixture.checker();
+        assert!(matches!(
+            checker.check(&[]),
+            PolicyIntegrityState::Unavailable(_)
+        ));
+        let outcome = checker.confirm(&fixture.log).expect("a confirmation");
+        assert!(outcome.files >= 1, "{outcome:?}");
+        assert_eq!(outcome.generation, 1);
+        assert_eq!(checker.check(&[]), PolicyIntegrityState::Unchanged);
+        let AnchorRead::Present(record) = read_anchor(&fixture.anchor()) else {
+            panic!("the confirmed record");
+        };
+        assert_eq!(record.source, SOURCE_CONFIRM);
+        assert_eq!(record.generation, 1);
+    }
+
+    #[test]
+    fn q03_confirm_rebuilds_the_state_advances_generation_and_writes_the_complete_set() {
+        let fixture = fixture();
+        let credential = fixture.credential(".ssh/id_ed25519");
+        let checker = fixture.checker();
+        let AnchorRead::Present(record) = read_anchor(&fixture.anchor()) else {
+            panic!("the bootstrap record");
+        };
+        assert_eq!(record.generation, 0);
+        assert_eq!(
+            record.files.len(),
+            1,
+            "the bootstrap digests config.toml only"
+        );
+        std::fs::write(&credential, b"a new credential").expect("change the credential");
+        let rules = fixture.rule_file();
+        let changed = paths_of(&checker.check(&[]));
+        assert!(changed.contains(&canonical(&credential)), "{changed:?}");
+        assert!(changed.contains(&canonical(&rules)), "{changed:?}");
+        let outcome = checker.confirm(&fixture.log).expect("a confirmation");
+        assert_eq!(outcome.generation, 1);
+        assert_eq!(checker.check(&[]), PolicyIntegrityState::Unchanged);
+        let AnchorRead::Present(record) = read_anchor(&fixture.anchor()) else {
+            panic!("the confirmed record");
+        };
+        assert_eq!(record.source, SOURCE_CONFIRM);
+        assert_eq!(record.generation, 1);
+        assert_eq!(outcome.files, record.files.len() as u64);
+        let paths: Vec<&str> = record.files.iter().map(|file| file.path.as_str()).collect();
+        assert!(
+            paths.iter().any(|path| path.ends_with("config.toml")),
+            "{paths:?}"
+        );
+        let credential_path = record_path(&credential);
+        let rule_path = record_path(&rules);
+        assert!(paths.contains(&credential_path.as_str()), "{paths:?}");
+        assert!(paths.contains(&rule_path.as_str()), "{paths:?}");
+        let mut sorted = paths.clone();
+        sorted.sort_unstable();
+        assert_eq!(paths, sorted, "the record is sorted by path");
+        let entry = serde_json::to_value(&record.files[0]).expect("encode");
+        let keys: Vec<&str> = entry
+            .as_object()
+            .expect("a record entry is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, vec!["digest", "path", "size"]);
+        assert!(
+            fixture.log_text().contains(&format!(
+                "policy.baseline.confirm generation=1 files={}",
+                outcome.files
+            )),
+            "{}",
+            fixture.log_text()
+        );
+    }
+
+    #[test]
+    fn q04_confirm_overwrites_an_unusable_record_and_logs_one_line() {
+        let fixture = fixture();
+        std::fs::write(fixture.anchor(), "not json").expect("a broken record");
+        let checker = fixture.checker();
+        assert!(matches!(
+            checker.check(&[]),
+            PolicyIntegrityState::Unavailable(_)
+        ));
+        let outcome = checker.confirm(&fixture.log).expect("a confirmation");
+        assert_eq!(outcome.generation, 1);
+        let AnchorRead::Present(record) = read_anchor(&fixture.anchor()) else {
+            panic!("the confirmed record");
+        };
+        assert_eq!(record.source, SOURCE_CONFIRM);
+        let text = fixture.log_text();
+        assert_eq!(
+            text.matches("policy.baseline.confirm generation=").count(),
+            1,
+            "{text}"
+        );
+        assert!(!text.contains("policy.baseline.bootstrap"), "{text}");
+    }
+
+    #[test]
+    fn q05_a_failed_confirm_leaves_the_state_and_record_alone() {
+        let fixture = fixture();
+        let checker = fixture.checker();
+        let _ = checker.confirm(&fixture.log).expect("a first confirmation");
+        assert_eq!(checker.check(&[]), PolicyIntegrityState::Unchanged);
+        let before = std::fs::read(fixture.anchor()).expect("the record");
+        std::fs::remove_file(&fixture.config).expect("remove config.toml");
+        let error = checker
+            .confirm(&fixture.log)
+            .expect_err("a confirmation without config.toml");
+        assert!(error.contains("config.toml"), "{error}");
+        assert!(matches!(
+            checker.check(&[]),
+            PolicyIntegrityState::Unavailable(_)
+        ));
+        assert_eq!(std::fs::read(fixture.anchor()).expect("the record"), before);
+    }
+
+    #[test]
+    fn q06_a_baseline_root_created_after_the_freeze_is_reported_then_confirmed() {
+        let fixture = fixture();
+        let checker = fixture.checker();
+        assert_eq!(checker.check(&[]), PolicyIntegrityState::Unchanged);
+        let kube = fixture.credential(".kube/config");
+        let rules = fixture.rule_file();
+        let mut expected = vec![canonical(&kube), canonical(&rules)];
+        expected.sort();
+        assert_eq!(paths_of(&checker.check(&[])), expected);
+        let _ = checker.confirm(&fixture.log).expect("a confirmation");
+        assert_eq!(checker.check(&[]), PolicyIntegrityState::Unchanged);
+        assert_eq!(checker.check(&[]), PolicyIntegrityState::Unchanged);
+    }
+
+    #[test]
+    fn q07_two_concurrent_confirms_both_succeed_with_no_partial_state() {
+        let fixture = fixture();
+        let credential = fixture.credential(".ssh/id_ed25519");
+        let checker = fixture.checker();
+        std::fs::write(&credential, b"a changed credential").expect("change the credential");
+        let stop = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let watcher = {
+            let checker = Arc::clone(&checker);
+            let stop = Arc::clone(&stop);
+            let observed = Arc::clone(&observed);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let state = checker.check(&[]);
+                    let viewed = match &state {
+                        PolicyIntegrityState::Unchanged => Vec::new(),
+                        PolicyIntegrityState::Changed(paths) => paths
+                            .iter()
+                            .map(|path| path.path.to_string_lossy().into_owned())
+                            .collect(),
+                        PolicyIntegrityState::Unavailable(reason) => {
+                            panic!("a check saw an unavailable baseline: {reason}");
+                        }
+                    };
+                    observed.lock().expect("the observation lock").push(viewed);
+                }
+            })
+        };
+        let mut generations: Vec<u64> = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                checker
+                    .confirm(&fixture.log)
+                    .map(|outcome| outcome.generation)
+            });
+            let second = scope.spawn(|| {
+                checker
+                    .confirm(&fixture.log)
+                    .map(|outcome| outcome.generation)
+            });
+            vec![
+                first.join().expect("the first confirm thread"),
+                second.join().expect("the second confirm thread"),
+            ]
+        })
+        .into_iter()
+        .map(|outcome| outcome.expect("a confirmation"))
+        .collect();
+        stop.store(true, Ordering::Relaxed);
+        watcher.join().expect("the watcher thread");
+        generations.sort_unstable();
+        assert_eq!(generations, vec![1, 2]);
+        let AnchorRead::Present(record) = read_anchor(&fixture.anchor()) else {
+            panic!("the confirmed record");
+        };
+        assert_eq!(record.generation, 2);
+        let credential_path = record_path(&credential);
+        assert!(
+            record.files.iter().any(|file| file.path == credential_path),
+            "{record:?}"
+        );
+        assert_eq!(checker.check(&[]), PolicyIntegrityState::Unchanged);
+        for seen in observed.lock().expect("the observation lock").iter() {
+            assert!(
+                seen.is_empty() || *seen == vec![canonical(&credential)],
+                "{seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn q08_an_authoritative_config_write_advances_the_generation_once() {
+        let fixture = fixture();
+        let checker = fixture.checker();
+        std::fs::write(&fixture.config, "schema = 1\n# applied\n").expect("apply a config");
+        assert!(matches!(
+            checker.check(&[]),
+            PolicyIntegrityState::Changed(_)
+        ));
+        accept_config_write(&fixture.data_root, &fixture.log, true);
+        assert_eq!(checker.check(&[]), PolicyIntegrityState::Unchanged);
+        let AnchorRead::Present(record) = read_anchor(&fixture.anchor()) else {
+            panic!("the record");
+        };
+        assert_eq!(record.source, SOURCE_AUTHORITATIVE_WRITE);
+        assert_eq!(record.generation, 1);
+        assert_eq!(record.files.len(), 1, "the accept touches config.toml only");
+        std::fs::write(&fixture.config, "schema = 1\n# applied twice\n").expect("apply again");
+        accept_config_write(&fixture.data_root, &fixture.log, true);
+        let AnchorRead::Present(record) = read_anchor(&fixture.anchor()) else {
+            panic!("the record");
+        };
+        assert_eq!(record.generation, 2);
+    }
+
+    #[test]
+    fn q09_an_authoritative_rule_write_replaces_only_the_touched_entry() {
+        let fixture = fixture();
+        let rules = fixture.rule_file();
+        let checker = fixture.checker();
+        assert_eq!(checker.check(&[]), PolicyIntegrityState::Unchanged);
+        let AnchorRead::Present(before) = read_anchor(&fixture.anchor()) else {
+            panic!("the bootstrap record");
+        };
+        let config_entry = before
+            .files
+            .iter()
+            .find(|file| file.path.ends_with("config.toml"))
+            .cloned()
+            .expect("the config entry");
+        std::fs::write(
+            &rules,
+            "schema = \"rsia.permissions.v1\"\nrevision = 2\nrules = []\n",
+        )
+        .expect("rewrite the rule file");
+        assert!(matches!(
+            checker.check(&[]),
+            PolicyIntegrityState::Changed(_)
+        ));
+        let written = write_of(&rules);
+        accept_rule_write(&fixture.data_root, &fixture.home, &fixture.log, &written);
+        assert_eq!(checker.check(&[]), PolicyIntegrityState::Unchanged);
+        let AnchorRead::Present(record) = read_anchor(&fixture.anchor()) else {
+            panic!("the accepted record");
+        };
+        assert_eq!(record.generation, 1);
+        assert_eq!(record.source, SOURCE_AUTHORITATIVE_WRITE);
+        assert!(
+            record.files.contains(&config_entry),
+            "the config entry is untouched: {record:?}"
+        );
+        let rule_path = record_path(&rules);
+        let entry = record
+            .files
+            .iter()
+            .find(|file| file.path == rule_path)
+            .expect("the touched entry");
+        assert_eq!(entry.digest, written.digest);
+        assert_eq!(entry.size, written.size);
+        let absent = fixture.data_root.join("absent.toml");
+        let report = RuleFileWrite {
+            path: absent.clone(),
+            size: 0,
+            digest: "deadbeef".to_owned(),
+        };
+        accept_rule_write(&fixture.data_root, &fixture.home, &fixture.log, &report);
+        let AnchorRead::Present(record) = read_anchor(&fixture.anchor()) else {
+            panic!("the accepted record");
+        };
+        assert_eq!(record.generation, 2);
+        assert!(
+            record
+                .files
+                .iter()
+                .any(|file| file.path == record_path(&absent)),
+            "{record:?}"
+        );
+        assert_eq!(
+            record
+                .files
+                .iter()
+                .filter(|file| file.path == config_entry.path)
+                .count(),
+            1,
+            "{record:?}"
+        );
+        assert!(record.files.contains(&entry.clone()), "{record:?}");
+    }
+
+    #[test]
+    fn q10_switch_off_keeps_the_legacy_judgement_and_collapses_unavailable() {
+        let fixture = fixture();
+        let gitconfig = fixture.credential(".gitconfig");
+        let known_hosts = fixture.credential(".ssh/known_hosts");
+        let checker = fixture.checker_with(false);
+        assert_eq!(checker.check(&[]), PolicyIntegrityState::Unchanged);
+        let AnchorRead::Present(record) = read_anchor(&fixture.anchor()) else {
+            panic!("the bootstrap record");
+        };
+        assert_eq!(record.files.len(), 1);
+        assert_eq!(record.generation, 0);
+        std::fs::write(&fixture.config, "schema = 1\n# applied\n").expect("apply a config");
+        accept_config_write(&fixture.data_root, &fixture.log, false);
+        assert_eq!(checker.check(&[]), PolicyIntegrityState::Unchanged);
+        let AnchorRead::Present(record) = read_anchor(&fixture.anchor()) else {
+            panic!("the record");
+        };
+        assert_eq!(record.generation, 0);
+        let bytes = std::fs::read(&gitconfig).expect("the git config");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(&gitconfig, &bytes).expect("rewrite the git config");
+        assert_eq!(paths_of(&checker.check(&[])), vec![canonical(&gitconfig)]);
+        std::fs::write(&known_hosts, b"another host").expect("change known_hosts");
+        assert!(
+            paths_of(&checker.check(&[])).contains(&canonical(&known_hosts)),
+            "the legacy set covers known_hosts"
+        );
+        assert!(checker.confirm(&fixture.log).is_err());
+        let broken = self::fixture();
+        std::fs::write(broken.anchor(), "not json").expect("a broken record");
+        let closed = broken.checker_with(false);
+        assert_eq!(closed.check(&[]), PolicyIntegrityState::Changed(Vec::new()));
+        assert!(closed.confirm(&broken.log).is_err());
     }
 
     #[test]

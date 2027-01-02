@@ -247,6 +247,30 @@ fn permissions_parses_a_tool_rule() {
 }
 
 #[test]
+fn permissions_confirm_parses() {
+    assert!(matches!(
+        parse("permissions confirm"),
+        Ok(Command::Permissions {
+            request: PermissionsRequest::Confirm,
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse("permissions confirm --json"),
+        Ok(Command::Permissions {
+            request: PermissionsRequest::Confirm,
+            connection,
+        }) if connection.output.mode == OutputMode::Json
+    ));
+    for text in [
+        "permissions confirm extra",
+        "permissions confirm --scope user",
+    ] {
+        assert_eq!(parse(text).unwrap_err().exit_code(), 2, "{text}");
+    }
+}
+
+#[test]
 fn entry_parses_the_suggest_verb_into_the_shared_request() {
     assert!(matches!(
         parse("permissions suggest --days 7 --min-count 2 --limit 5"),

@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 
 use rsia_core::security::integrity::{
     ANCHOR_SCHEMA_V1, AnchorComparison, AnchorFile, AnchorRead, AnchorRecord, IntegrityInputs,
-    PlacementError, SOURCE_BOOTSTRAP, anchor_file_for_path, anchor_path, compare_anchor,
-    optional_rule_files, read_anchor, revalidate, verify_optional, verify_placement,
+    PlacementError, SOURCE_BOOTSTRAP, SOURCE_CONFIRM, anchor_file_for_path, anchor_path,
+    compare_anchor, optional_rule_files, read_anchor, record_path, revalidate, verify_optional,
+    verify_placement,
 };
 
 struct Store {
@@ -387,4 +388,40 @@ fn p09_a_symlinked_binary_stays_refused_without_writable_roots() {
     std::os::unix::fs::symlink(&moved, &store.binary).expect("a symlink");
     let error = revalidate(&verified[0], &[]).expect_err("a symlink is still refused");
     assert_eq!(error, PlacementError::Symlink(store.binary.clone()));
+}
+
+#[test]
+fn a08_a_confirm_record_carries_the_confirm_source() {
+    let store = store();
+    let files = vec![anchor_file_for_path(&store.config).expect("hash config.toml")];
+    let record = AnchorRecord::new(3, 1_700_000_000_000, SOURCE_CONFIRM, files.clone());
+    write_record(&store.anchor, &record);
+    let AnchorRead::Present(read) = read_anchor(&store.anchor) else {
+        panic!("the confirmed record reads back");
+    };
+    assert_eq!(read.source, "confirm");
+    assert_eq!(read.generation, 3);
+    assert_eq!(read.files, files);
+}
+
+#[test]
+fn a09_a_record_path_is_the_canonical_slash_form() {
+    let store = store();
+    let file = anchor_file_for_path(&store.config).expect("hash config.toml");
+    assert_eq!(record_path(&store.config), file.path);
+    assert!(!record_path(&store.config).contains('\\'));
+    assert_eq!(
+        record_path(Path::new(&record_path(&store.config))),
+        record_path(&store.config),
+        "the record form is idempotent"
+    );
+    #[cfg(unix)]
+    {
+        let link = store._root.path().join("through");
+        std::os::unix::fs::symlink(&store.data_root, &link).expect("a directory symlink");
+        assert_eq!(
+            record_path(&link.join("config.toml")),
+            record_path(&store.config)
+        );
+    }
 }

@@ -437,6 +437,62 @@ impl PolicyIntegrity for ChangedBaseline {
             modified_ms: 1,
         }])
     }
+
+    fn baseline_generation(&self) -> Option<u64> {
+        Some(7)
+    }
+}
+
+/// A baseline checker whose check cannot run.
+struct UnavailableBaseline;
+
+impl PolicyIntegrity for UnavailableBaseline {
+    fn check(&self, _writable_roots: &[std::path::PathBuf]) -> PolicyIntegrityState {
+        PolicyIntegrityState::Unavailable("the anchor record is not usable".to_owned())
+    }
+
+    fn baseline_generation(&self) -> Option<u64> {
+        Some(2)
+    }
+}
+
+/// A baseline checker that keeps the default `baseline_generation`.
+struct BareBaseline;
+
+impl PolicyIntegrity for BareBaseline {
+    fn check(&self, _writable_roots: &[std::path::PathBuf]) -> PolicyIntegrityState {
+        PolicyIntegrityState::Unchanged
+    }
+}
+
+/// A baseline checker that reports the baseline unchanged with a generation.
+struct GeneratedBaseline;
+
+impl PolicyIntegrity for GeneratedBaseline {
+    fn check(&self, _writable_roots: &[std::path::PathBuf]) -> PolicyIntegrityState {
+        PolicyIntegrityState::Unchanged
+    }
+
+    fn baseline_generation(&self) -> Option<u64> {
+        Some(3)
+    }
+}
+
+fn host_config(
+    root: &WorkspaceRoot,
+    calls: &Arc<AtomicUsize>,
+    audit: &Arc<RecordingAudit>,
+) -> rsia_core::tools::shell::ShellToolConfig {
+    let mut shell = config(
+        root,
+        ExecutionBackend::Host,
+        Arc::new(CountingExecutor {
+            calls: Arc::clone(calls),
+        }),
+        Arc::clone(audit) as Arc<dyn ShellAuditSink>,
+    );
+    shell.policy_integrity = None;
+    shell
 }
 
 #[test]
@@ -444,14 +500,8 @@ fn a_changed_policy_baseline_fails_the_next_agent_call_closed() {
     let temp = tempfile::tempdir().expect("a temp directory");
     let root = workspace(&temp);
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut shell = config(
-        &root,
-        ExecutionBackend::Host,
-        Arc::new(CountingExecutor {
-            calls: Arc::clone(&calls),
-        }),
-        Arc::new(RecordingAudit::default()),
-    );
+    let audit = Arc::new(RecordingAudit::default());
+    let mut shell = host_config(&root, &calls, &audit);
     shell.policy_integrity = Some(Arc::new(ChangedBaseline));
     let provider = ShellToolProvider::new(shell);
     let result = call(
@@ -463,6 +513,147 @@ fn a_changed_policy_baseline_fails_the_next_agent_call_closed() {
     let payload = body(&result);
     assert_eq!(payload["error"]["details"]["reason"], "policy_changed");
     assert_eq!(payload["error"]["details"]["started"], false);
+    assert_eq!(
+        payload["error"]["details"]["paths"],
+        serde_json::json!(["/data/config.toml"])
+    );
+    assert_eq!(payload["error"]["details"]["unavailable"], false);
+}
+
+#[test]
+fn a_changed_policy_baseline_lists_paths_and_points_at_confirm() {
+    let temp = tempfile::tempdir().expect("a temp directory");
+    let root = workspace(&temp);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let audit = Arc::new(RecordingAudit::default());
+    let mut shell = host_config(&root, &calls, &audit);
+    shell.policy_integrity = Some(Arc::new(ChangedBaseline));
+    let provider = ShellToolProvider::new(shell);
+    let result = call(
+        &provider,
+        serde_json::json!({"argv": ["printf", "hi"], "cwd": root.path.to_string_lossy()}),
+    );
+    let payload = body(&result);
+    assert_eq!(payload["error"]["code"], "forbidden");
+    assert_eq!(
+        payload["error"]["message"],
+        "policy files changed since the last confirmed baseline"
+    );
+    let remediation = payload["error"]["remediation"]
+        .as_str()
+        .expect("a remediation sentence");
+    assert!(
+        remediation.contains("rsia permissions confirm"),
+        "{remediation}"
+    );
+    assert!(remediation.contains("restore them"), "{remediation}");
+
+    let event = audit
+        .events()
+        .into_iter()
+        .find(|event| event.kind == ShellAuditKind::PolicyChanged)
+        .expect("the policy change is audited");
+    assert_eq!(event.rule_ids, vec!["shell.policy.changed".to_owned()]);
+    assert_eq!(event.policy_writes, vec!["/data/config.toml".to_owned()]);
+    assert_eq!(event.policy_baseline_gen, Some(7));
+}
+
+#[test]
+fn an_unavailable_policy_baseline_is_reported_apart_from_a_change() {
+    let temp = tempfile::tempdir().expect("a temp directory");
+    let root = workspace(&temp);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let audit = Arc::new(RecordingAudit::default());
+    let mut shell = host_config(&root, &calls, &audit);
+    shell.policy_integrity = Some(Arc::new(UnavailableBaseline));
+    let provider = ShellToolProvider::new(shell);
+    let result = call(
+        &provider,
+        serde_json::json!({"argv": ["printf", "hi"], "cwd": root.path.to_string_lossy()}),
+    );
+    assert!(result.is_error);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let payload = body(&result);
+    assert_eq!(payload["error"]["code"], "forbidden");
+    assert_eq!(payload["error"]["details"]["reason"], "policy_changed");
+    assert_eq!(payload["error"]["details"]["started"], false);
+    assert_eq!(payload["error"]["details"]["unavailable"], true);
+    assert_eq!(payload["error"]["details"]["paths"], serde_json::json!([]));
+    let message = payload["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.starts_with("policy files could not be checked: "),
+        "{message}"
+    );
+    assert!(
+        message.contains("the anchor record is not usable"),
+        "{message}"
+    );
+    assert_eq!(
+        payload["error"]["remediation"],
+        "Report the policy check failure to the operator; do not retry."
+    );
+}
+
+#[test]
+fn an_unavailable_policy_baseline_audits_the_unavailable_rule_id() {
+    let temp = tempfile::tempdir().expect("a temp directory");
+    let root = workspace(&temp);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let audit = Arc::new(RecordingAudit::default());
+    let mut shell = host_config(&root, &calls, &audit);
+    shell.policy_integrity = Some(Arc::new(UnavailableBaseline));
+    let provider = ShellToolProvider::new(shell);
+    let _ = call(
+        &provider,
+        serde_json::json!({"argv": ["printf", "hi"], "cwd": root.path.to_string_lossy()}),
+    );
+    let event = audit
+        .events()
+        .into_iter()
+        .find(|event| event.kind == ShellAuditKind::PolicyChanged)
+        .expect("the unavailable check is audited");
+    assert_eq!(event.rule_ids, vec!["shell.policy.unavailable".to_owned()]);
+    assert!(event.policy_writes.is_empty(), "{:?}", event.policy_writes);
+    assert_eq!(event.policy_baseline_gen, Some(2));
+}
+
+#[test]
+fn the_audit_event_carries_the_policy_baseline_generation() {
+    let temp = tempfile::tempdir().expect("a temp directory");
+    let root = workspace(&temp);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let audit = Arc::new(RecordingAudit::default());
+    let mut shell = host_config(&root, &calls, &audit);
+    shell.policy_integrity = Some(Arc::new(GeneratedBaseline));
+    let provider = ShellToolProvider::new(shell);
+    let _ = call(
+        &provider,
+        serde_json::json!({"argv": ["printf", "hi"], "cwd": root.path.to_string_lossy()}),
+    );
+    let executed = audit
+        .events()
+        .into_iter()
+        .find(|event| event.kind == ShellAuditKind::Executed)
+        .expect("the execution is audited");
+    assert_eq!(executed.policy_baseline_gen, Some(3));
+
+    let temp = tempfile::tempdir().expect("a temp directory");
+    let root = workspace(&temp);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let audit = Arc::new(RecordingAudit::default());
+    let mut shell = host_config(&root, &calls, &audit);
+    shell.policy_integrity = Some(Arc::new(BareBaseline));
+    let provider = ShellToolProvider::new(shell);
+    let _ = call(
+        &provider,
+        serde_json::json!({"argv": ["printf", "hi"], "cwd": root.path.to_string_lossy()}),
+    );
+    let bare = audit
+        .events()
+        .into_iter()
+        .find(|event| event.kind == ShellAuditKind::Executed)
+        .expect("the execution is audited");
+    assert_eq!(bare.policy_baseline_gen, None);
 }
 
 #[test]

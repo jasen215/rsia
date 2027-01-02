@@ -407,6 +407,7 @@ fn existing_audit_events_omit_the_session_write_fields() {
         authorization: None,
         roots_fingerprint: None,
         generation: None,
+        policy_baseline_gen: None,
         level: RiskLevel::Low,
         ruleset: "rsia.shell.risk.v4".into(),
         rule_ids: Vec::new(),

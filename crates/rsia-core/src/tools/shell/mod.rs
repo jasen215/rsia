@@ -73,9 +73,10 @@ pub use parse::{
 pub use paths::{PathChecker, normalize_lexical, resolve_candidate};
 pub use policy::{ClassifyContext, classify_request, classify_unwrapped, evaluate};
 pub use policy_paths::{
-    GIT_DIR_PROTECTED_ENTRIES, PROJECT_PROTECTED_DIRS, PROJECT_PROTECTED_FILES, PolicyFingerprint,
-    PolicyIntegrity, PolicyIntegrityState, PolicyPathKind, PolicyPathSet, changed_fingerprints,
-    evaluable_writable_roots,
+    BASELINE_VOLATILE_EXCLUDES, GIT_DIR_PROTECTED_ENTRIES, PROJECT_PROTECTED_DIRS,
+    PROJECT_PROTECTED_FILES, PolicyFingerprint, PolicyIntegrity, PolicyIntegrityState,
+    PolicyPathKind, PolicyPathSet, changed_fingerprints, evaluable_writable_roots,
+    legacy_changed_fingerprints,
 };
 pub use posture::WorkspaceBoundExecution;
 pub use precondition::ShellPreExecution;
@@ -101,8 +102,8 @@ pub use shell_path::{default_shell, is_supported_shell, resident_shell_args, she
 pub use spill::{SPILL_STATUS_PREFIX, SPILL_STATUS_SUFFIX, status_line};
 pub use sticky::StickyShells;
 pub use tool::{
-    ESCALATE_GUIDANCE, RiskSummary, SANDBOX_DENIAL_NOTICE, ShellOutcome, ShellToolConfig,
-    execute_shell, session_window,
+    ESCALATE_GUIDANCE, PolicyBaselineChange, RiskSummary, SANDBOX_DENIAL_NOTICE, ShellOutcome,
+    ShellToolConfig, execute_shell, session_window,
 };
 pub use types::{
     Access, CommandPolicy, DEFAULT_MAX_COMMAND_BYTES, DEFAULT_TIMEOUT_MS, EnvModel,

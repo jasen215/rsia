@@ -376,6 +376,8 @@ pub struct DeploymentPermissionsView {
     pub workspace_write: Option<String>,
     /// `permissions.external`, if any.
     pub external: Option<String>,
+    /// `permissions.policy_baseline_reconfirm`, if set (spec 325 §3.6).
+    pub policy_baseline_reconfirm: Option<bool>,
 }
 
 /// The fields of one `[[providers]]` entry that onboarding reads.
@@ -496,6 +498,7 @@ impl RawDeployment {
 struct RawPermissions {
     workspace_write: Option<String>,
     external: Option<String>,
+    policy_baseline_reconfirm: Option<bool>,
 }
 
 impl RawPermissions {
@@ -503,6 +506,7 @@ impl RawPermissions {
         DeploymentPermissionsView {
             workspace_write: self.workspace_write,
             external: self.external,
+            policy_baseline_reconfirm: self.policy_baseline_reconfirm,
         }
     }
 }

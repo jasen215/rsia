@@ -182,23 +182,44 @@ pub struct RiskSummary {
     pub rule_ids: Vec<String>,
 }
 
-/// Returns the changed policy paths, if the baseline moved or is unusable.
+/// The result of one policy baseline check, as the shell layer reports it.
 ///
-/// An unreadable baseline is treated as a change: a check that cannot prove
-/// the policy is unchanged must fail closed.
+/// A baseline that could not be checked is kept apart from a change: the two
+/// carry different details, rule ids, messages and next steps (spec 325 §3.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyBaselineChange {
+    /// The baseline moved: these paths changed, were added or were removed.
+    Changed {
+        /// The changed paths, sorted.
+        paths: Vec<String>,
+    },
+    /// The baseline could not be checked.
+    Unavailable {
+        /// Why the check could not run.
+        reason: String,
+    },
+}
+
+/// Returns the changed policy paths, or why the baseline could not be checked.
+///
+/// A baseline that cannot be proved unchanged must fail closed, and it is
+/// reported as unavailable rather than as a change with no paths (spec 325
+/// §3.2).
 pub fn changed_policy_paths(
     integrity: Option<&dyn PolicyIntegrity>,
     writable_roots: &[std::path::PathBuf],
-) -> Option<Vec<String>> {
+) -> Option<PolicyBaselineChange> {
     match integrity?.check(writable_roots) {
         PolicyIntegrityState::Unchanged => None,
-        PolicyIntegrityState::Changed(paths) => Some(
-            paths
+        PolicyIntegrityState::Changed(paths) => Some(PolicyBaselineChange::Changed {
+            paths: paths
                 .into_iter()
                 .map(|path| path.path.to_string_lossy().into_owned())
                 .collect(),
-        ),
-        PolicyIntegrityState::Unavailable(_) => Some(Vec::new()),
+        }),
+        PolicyIntegrityState::Unavailable(reason) => {
+            Some(PolicyBaselineChange::Unavailable { reason })
+        }
     }
 }
 
@@ -342,10 +363,32 @@ pub fn execute_shell<'a>(
             .and_then(|sticky| sticky.default_cwd(&policy, &args))
             .unwrap_or_else(|| config.cwd.clone());
         let (isolation, authorization, roots_fingerprint, generation) = posture_fields(&policy);
-        if let Some(changed) = changed_policy_paths(
+        let policy_baseline_gen = config
+            .policy_integrity
+            .as_ref()
+            .and_then(|integrity| integrity.baseline_generation());
+        if let Some(change) = changed_policy_paths(
             config.policy_integrity.as_deref(),
             &super::policy_paths::evaluable_writable_roots(&policy),
         ) {
+            let (paths, rule_id, error) = match change {
+                PolicyBaselineChange::Changed { paths } => (
+                    paths.clone(),
+                    "shell.policy.changed",
+                    ShellError::PolicyChanged {
+                        paths,
+                        unavailable: None,
+                    },
+                ),
+                PolicyBaselineChange::Unavailable { reason } => (
+                    Vec::new(),
+                    "shell.policy.unavailable",
+                    ShellError::PolicyChanged {
+                        paths: Vec::new(),
+                        unavailable: Some(reason),
+                    },
+                ),
+            };
             config.audit.record(ShellAuditEvent {
                 kind: ShellAuditKind::PolicyChanged,
                 origin: config.origin,
@@ -354,20 +397,21 @@ pub fn execute_shell<'a>(
                 approval: ApprovalDisclosure::NotRequired,
                 started: false,
                 group_kill: crate::process::lifecycle::GroupKill::Unobserved,
-                policy_writes: changed,
+                policy_writes: paths,
                 run_id: None,
                 authorization: authorization.clone(),
                 roots_fingerprint: roots_fingerprint.clone(),
                 generation,
+                policy_baseline_gen,
                 level: RiskLevel::Deny,
                 ruleset: RULESET_CURRENT.to_owned(),
-                rule_ids: vec!["shell.policy.changed".to_owned()],
+                rule_ids: vec![rule_id.to_owned()],
                 fingerprint: fingerprint(&args, &base_cwd, RULESET_CURRENT, &writable),
                 spill: None,
                 session_write: None,
                 session_lifecycle: None,
             });
-            return Ok(ShellError::PolicyChanged.into_tool_result(call_id));
+            return Ok(error.into_tool_result(call_id));
         }
         // A persist session has no stdin and cannot run behind a PTY; the
         // combination is refused before any evaluation or process start
@@ -419,6 +463,7 @@ pub fn execute_shell<'a>(
                     authorization: authorization.clone(),
                     roots_fingerprint: roots_fingerprint.clone(),
                     generation,
+                    policy_baseline_gen,
                     level: verdict.level,
                     ruleset: verdict.ruleset.clone(),
                     rule_ids: verdict.rule_ids(),
@@ -480,6 +525,7 @@ pub fn execute_shell<'a>(
                         authorization: authorization.clone(),
                         roots_fingerprint: roots_fingerprint.clone(),
                         generation,
+                        policy_baseline_gen,
                         level: RiskLevel::Deny,
                         ruleset: RULESET_CURRENT.to_owned(),
                         rule_ids: vec!["shell.protected.freeze".to_owned()],
@@ -526,6 +572,7 @@ pub fn execute_shell<'a>(
             authorization,
             roots_fingerprint,
             generation,
+            policy_baseline_gen,
             level: plan.verdict.level,
             ruleset: plan.verdict.ruleset.clone(),
             rule_ids: plan.verdict.rule_ids(),

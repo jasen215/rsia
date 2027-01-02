@@ -38,7 +38,7 @@ pub use log_record::{
     LogStore, log_redaction_policy,
 };
 pub use paths::{DataPaths, LayoutError, Overrides, Platform, PlatformEnv, resolve, resolve_with};
-pub use permissions::{RuleEnvironmentOwned, RuleFileStore, RuleStoreError};
+pub use permissions::{RuleEnvironmentOwned, RuleFileStore, RuleFileWrite, RuleStoreError};
 pub use read_records::SqliteReadRecordStore;
 pub use search::SqliteSessionSearch;
 pub use session_import::{ImportReport, import_session_rows};

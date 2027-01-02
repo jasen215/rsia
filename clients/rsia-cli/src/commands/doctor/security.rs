@@ -42,6 +42,17 @@ fn security_check(
     let name = "security";
     let daemon_failed = status.is_err();
     let config_failed = config.is_err();
+    // A missing table or field reads as the default, which is `on`
+    // (spec 325 §3.6).
+    let reconfirm = match &config {
+        Ok(Some(view)) => view
+            .permissions
+            .as_ref()
+            .and_then(|table| table.policy_baseline_reconfirm)
+            .map_or("on", |on| if on { "on" } else { "off" }),
+        Ok(None) => "on",
+        Err(_) => "unknown",
+    };
 
     let (profile, ceiling, warnings) = match config {
         Ok(Some(view)) => posture(&view),
@@ -59,7 +70,7 @@ fn security_check(
 
     let mut detail = format!(
         "profile={profile} max={ceiling} approval={} sandbox={selected} \
-         egress={egress} credentials={} {}",
+         egress={egress} credentials={} {} baseline_reconfirm={reconfirm}",
         approval_word(&profile),
         credential_summary(credentials),
         projection_tokens(status.ok()),
@@ -422,7 +433,7 @@ mod tests {
         assert_eq!(check.status, CheckStatus::Ok);
         assert!(
             check.detail.contains(
-                "credentials=1/2 epoch=unavailable evaluator=unavailable integrity=unavailable"
+                "credentials=1/2 epoch=unavailable evaluator=unavailable integrity=unavailable baseline_reconfirm=on"
             ),
             "{}",
             check.detail
@@ -531,9 +542,43 @@ mod tests {
         let check = security_check(Ok(&view), None, Ok(Some(plain_config())));
         assert_eq!(check.status, CheckStatus::Ok);
         assert!(
-            check
-                .detail
-                .ends_with("credentials=unavailable epoch=3 evaluator=1 integrity=match"),
+            check.detail.ends_with(
+                "credentials=unavailable epoch=3 evaluator=1 integrity=match baseline_reconfirm=on"
+            ),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn the_security_line_discloses_the_baseline_reconfirm_switch() {
+        let view = projection_view(Some(3), Some(1), Some(PolicyIntegrityView::Match));
+        let mut off = plain_config();
+        off.permissions = Some(DeploymentPermissionsView {
+            policy_baseline_reconfirm: Some(false),
+            ..Default::default()
+        });
+        let check = security_check(Ok(&view), None, Ok(Some(off)));
+        assert!(
+            check.detail.ends_with("baseline_reconfirm=off"),
+            "{}",
+            check.detail
+        );
+        let check = security_check(Ok(&view), None, Ok(Some(plain_config())));
+        assert!(
+            check.detail.ends_with("baseline_reconfirm=on"),
+            "{}",
+            check.detail
+        );
+        let check = security_check(Ok(&view), None, Ok(None));
+        assert!(
+            check.detail.ends_with("baseline_reconfirm=on"),
+            "{}",
+            check.detail
+        );
+        let check = security_check(Ok(&view), None, Err("unreadable".to_owned()));
+        assert!(
+            check.detail.ends_with("baseline_reconfirm=unknown"),
             "{}",
             check.detail
         );
@@ -547,7 +592,9 @@ mod tests {
         assert!(
             check
                 .detail
-                .ends_with("epoch=unavailable evaluator=unavailable integrity=unavailable"),
+                .ends_with(
+                    "epoch=unavailable evaluator=unavailable integrity=unavailable baseline_reconfirm=on"
+                ),
             "{}",
             check.detail
         );
@@ -595,7 +642,7 @@ mod tests {
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(
             check.detail.contains(
-                "integrity=match; relaxed: agents.scout.max_security_profile=danger-full-access"
+                "integrity=match baseline_reconfirm=on; relaxed: agents.scout.max_security_profile=danger-full-access"
             ),
             "{}",
             check.detail
@@ -608,7 +655,7 @@ mod tests {
         assert_eq!(check.status, CheckStatus::Unavailable);
         assert!(
             check.detail.starts_with(
-                "profile=workspace-write max=workspace-write approval=ask sandbox=unknown egress=unknown credentials=unavailable epoch=unavailable evaluator=unavailable integrity=unavailable"
+                "profile=workspace-write max=workspace-write approval=ask sandbox=unknown egress=unknown credentials=unavailable epoch=unavailable evaluator=unavailable integrity=unavailable baseline_reconfirm=on"
             ),
             "{}",
             check.detail

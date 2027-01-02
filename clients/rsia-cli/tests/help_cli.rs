@@ -276,7 +276,8 @@ fn permissions_help_names_the_cli_command() {
         text.contains("list")
             && text.contains("add")
             && text.contains("revoke")
-            && text.contains("suggest"),
+            && text.contains("suggest")
+            && text.contains("confirm"),
         "{text}"
     );
 }

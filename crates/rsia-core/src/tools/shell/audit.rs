@@ -145,6 +145,10 @@ pub struct ShellAuditEvent {
     /// The workspace generation recorded with this execution posture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
+    /// The accepted policy baseline generation the check ran against
+    /// (spec 325 §3.5.1); distinct from `generation`, the workspace posture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_baseline_gen: Option<u64>,
     /// The verdict level.
     pub level: RiskLevel,
     /// The rule set identifier.
@@ -295,6 +299,7 @@ impl ShellAuditEvent {
             authorization: None,
             roots_fingerprint: None,
             generation: None,
+            policy_baseline_gen: None,
             level: RiskLevel::Low,
             ruleset: "rsia.shell.session.v1".to_owned(),
             rule_ids: vec!["shell.session.lifecycle".to_owned()],

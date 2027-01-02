@@ -77,6 +77,7 @@ impl ShellPreExecution {
                     authorization,
                     roots_fingerprint,
                     generation,
+                    policy_baseline_gen: None,
                     level: verdict.level,
                     ruleset: verdict.ruleset.clone(),
                     rule_ids: verdict.rule_ids(),

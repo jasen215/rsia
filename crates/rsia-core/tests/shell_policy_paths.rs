@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use rsia_core::tools::shell::{
     Access, CommandPolicy, GIT_DIR_PROTECTED_ENTRIES, PROJECT_PROTECTED_DIRS,
-    PROJECT_PROTECTED_FILES, PolicyPathKind, PolicyPathSet, evaluable_writable_roots,
+    PROJECT_PROTECTED_FILES, PolicyFingerprint, PolicyPathKind, PolicyPathSet,
+    changed_fingerprints, evaluable_writable_roots, legacy_changed_fingerprints,
 };
 
 fn set(temp: &tempfile::TempDir) -> PolicyPathSet {
@@ -155,15 +156,23 @@ fn the_policy_baseline_covers_rule_files_but_not_runtime_state() {
             .iter()
             .all(|entry| !entry.path.ends_with("daemon.log"))
     );
-    // A project rule created after the baseline is still detected.
+    // A project rule created after the baseline is still detected, because
+    // the set is resolved again on every check (spec 325 §3.1.6).
     std::fs::create_dir_all(data.join("workspaces/ws-2")).expect("a new workspace dir");
     std::fs::write(
         data.join("workspaces/ws-2/PERMISSIONS.toml"),
         b"schema = 2\n",
     )
     .expect("a new project rule");
-    let current = set.fingerprints_reusing(&baseline).expect("a fresh scan");
+    let resolved = PolicyPathSet::baseline_from_environment(&data, temp.path());
+    let current = resolved.fingerprints().expect("a fresh scan");
     assert_ne!(baseline, current);
+    assert!(
+        current
+            .iter()
+            .any(|entry| entry.path.ends_with("workspaces/ws-2/PERMISSIONS.toml")),
+        "the new project rule is in the resolved set"
+    );
 }
 
 #[test]
@@ -341,6 +350,324 @@ fn the_integrity_check_receives_the_evaluable_writable_roots() {
     assert!(
         !roots.contains(&scratch),
         "the private temp is not a store root"
+    );
+}
+
+fn home_file(home: &std::path::Path, relative: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let path = home.join(relative);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("parent dir");
+    }
+    std::fs::write(&path, bytes).expect("file");
+    path
+}
+
+fn relative_paths(fingerprints: &[PolicyFingerprint], root: &std::path::Path) -> Vec<String> {
+    let mut out: Vec<String> = fingerprints
+        .iter()
+        .map(|entry| {
+            entry
+                .path
+                .strip_prefix(root)
+                .unwrap_or(&entry.path)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn changed_paths(changed: &[PolicyFingerprint]) -> Vec<String> {
+    changed
+        .iter()
+        .map(|entry| entry.path.to_string_lossy().replace('\\', "/"))
+        .collect()
+}
+
+fn baseline_pair(temp: &tempfile::TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
+    let data = temp.path().join("data");
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&data).expect("data root");
+    std::fs::create_dir_all(&home).expect("home");
+    (data, home)
+}
+
+#[cfg(unix)]
+fn set_modified(path: &std::path::Path, time: std::time::SystemTime) {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open for mtime");
+    file.set_modified(time).expect("set mtime");
+}
+
+#[test]
+fn b01_a_baseline_ignores_an_mtime_only_rewrite() {
+    let temp = tempfile::tempdir().expect("temp");
+    let (data, home) = baseline_pair(&temp);
+    let ssh = home_file(&home, ".ssh/config", b"Host example\n");
+    let npmrc = home_file(&home, ".npmrc", b"//registry/\n");
+    let set = PolicyPathSet::baseline_from_environment(&data, &home);
+    let baseline = set.fingerprints().expect("baseline");
+
+    #[cfg(unix)]
+    set_modified(
+        &ssh,
+        std::time::SystemTime::now() + std::time::Duration::from_secs(5),
+    );
+    #[cfg(not(unix))]
+    std::fs::write(&ssh, b"Host example\n").expect("rewrite");
+    let touched = set.fingerprints().expect("after touch");
+    assert!(
+        changed_fingerprints(&baseline, touched).is_empty(),
+        "an mtime-only rewrite is not a change"
+    );
+
+    std::fs::write(&ssh, b"Host example\n# rewritten\n").expect("rewrite content");
+    std::fs::remove_file(&npmrc).expect("remove");
+    let after = set.fingerprints().expect("after edit");
+    let changed = changed_fingerprints(&baseline, after);
+    let paths = changed_paths(&changed);
+    assert!(
+        paths.iter().any(|path| path.ends_with(".ssh/config")),
+        "{paths:?}"
+    );
+    let removed = changed
+        .iter()
+        .find(|entry| entry.path.ends_with(".npmrc"))
+        .expect("the removed file is reported");
+    assert!(
+        removed.digest.is_empty(),
+        "a removed file has an empty digest"
+    );
+    assert_eq!(removed.size, 0);
+}
+
+#[test]
+fn b02_a_baseline_reports_a_content_change_and_a_removed_file() {
+    let temp = tempfile::tempdir().expect("temp");
+    let (data, home) = baseline_pair(&temp);
+    let ssh = home_file(&home, ".ssh/config", b"Host example\n");
+    let netrc = home_file(&home, ".netrc", b"machine example\n");
+    let set = PolicyPathSet::baseline_from_environment(&data, &home);
+    let baseline = set.fingerprints().expect("baseline");
+    std::fs::write(&ssh, b"Host example\n# changed bytes\n").expect("rewrite");
+    std::fs::remove_file(&netrc).expect("remove");
+    let changed = changed_fingerprints(&baseline, set.fingerprints().expect("after"));
+    let paths = changed_paths(&changed);
+    let mut sorted = paths.clone();
+    sorted.sort();
+    assert_eq!(paths, sorted, "the changed paths are sorted");
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    for entry in &changed {
+        assert!(
+            !entry.digest.contains("Host") && !entry.digest.contains("machine"),
+            "no file contents in a fingerprint"
+        );
+    }
+}
+
+#[test]
+fn b03_a_same_size_same_mtime_rewrite_is_judged_by_content() {
+    let temp = tempfile::tempdir().expect("temp");
+    let (data, home) = baseline_pair(&temp);
+    let netrc = home_file(&home, ".netrc", b"aaaa");
+    let set = PolicyPathSet::baseline_from_environment(&data, &home);
+    let baseline = set.fingerprints().expect("baseline");
+    let original = std::fs::metadata(&netrc)
+        .expect("metadata")
+        .modified()
+        .expect("mtime");
+
+    std::fs::write(&netrc, b"bbbb").expect("same-size rewrite");
+    #[cfg(unix)]
+    set_modified(&netrc, original);
+    let after = set.fingerprints().expect("after rewrite");
+    let changed = changed_fingerprints(&baseline, after);
+    assert_eq!(changed.len(), 1, "the content decides: {changed:?}");
+    assert!(changed[0].path.ends_with(".netrc"));
+    assert_ne!(changed[0].digest, baseline[0].digest);
+
+    std::fs::write(&netrc, b"aaaa").expect("restore bytes");
+    #[cfg(unix)]
+    set_modified(&netrc, original);
+    let restored = set.fingerprints().expect("after restore");
+    assert!(
+        changed_fingerprints(&baseline, restored).is_empty(),
+        "the same bytes at the same mtime are unchanged"
+    );
+}
+
+#[test]
+fn b04_a_baseline_is_credentials_and_rule_files_without_volatile_state() {
+    let temp = tempfile::tempdir().expect("temp");
+    let (data, home) = baseline_pair(&temp);
+    home_file(&home, ".ssh/config", b"Host example\n");
+    home_file(&home, ".ssh/id_ed25519", b"private key\n");
+    home_file(&home, ".ssh/known_hosts", b"host key\n");
+    home_file(&home, ".ssh/known_hosts.old", b"old host key\n");
+    home_file(&home, ".ssh/id_ed25519.pub", b"public key\n");
+    home_file(&home, ".docker/config.json", b"{}\n");
+    home_file(&home, ".docker/buildx/activity", b"activity\n");
+    home_file(&home, ".docker/buildx/refs/current", b"refs\n");
+    home_file(&home, ".kube/config", b"apiVersion: v1\n");
+    home_file(&home, ".npmrc", b"//registry/\n");
+    home_file(&home, ".gitconfig", b"[core]\n");
+    home_file(&home, ".config/git/config", b"[core]\n");
+    home_file(&home, ".config/git/credentials", b"https://example\n");
+    home_file(&home, ".config/rsia/x", b"state\n");
+    home_file(&home, ".rsia/x", b"state\n");
+    home_file(&home, ".gnupg/pubring.kbx", b"keyring\n");
+    home_file(&home, ".gnupg/random_seed", b"seed\n");
+    home_file(&home, ".gnupg/S.gpg-agent", b"socket\n");
+    home_file(&home, ".gnupg/private-keys.lock", b"lock\n");
+    home_file(&data, "permissions.toml", b"schema = 1\n");
+    home_file(&data, "workspaces/ws-1/PERMISSIONS.toml", b"schema = 1\n");
+    home_file(&data, "workspaces/ws-1/WORKSPACE.md", b"# workspace\n");
+
+    let root = std::fs::canonicalize(temp.path()).expect("canonical temp");
+    let set = PolicyPathSet::baseline_from_environment(&data, &home);
+    let baseline = set.fingerprints().expect("baseline");
+    let paths = relative_paths(&baseline, &root);
+    assert_eq!(
+        paths,
+        vec![
+            "data/permissions.toml".to_owned(),
+            "data/workspaces/ws-1/PERMISSIONS.toml".to_owned(),
+            "data/workspaces/ws-1/WORKSPACE.md".to_owned(),
+            "home/.config/git/credentials".to_owned(),
+            "home/.docker/config.json".to_owned(),
+            "home/.gnupg/pubring.kbx".to_owned(),
+            "home/.kube/config".to_owned(),
+            "home/.npmrc".to_owned(),
+            "home/.ssh/config".to_owned(),
+            "home/.ssh/id_ed25519".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn b05_a_volatile_file_is_still_a_write_policy_path() {
+    let temp = tempfile::tempdir().expect("temp");
+    let (data, home) = baseline_pair(&temp);
+    let known_hosts = home_file(&home, ".ssh/known_hosts", b"host key\n");
+    let buildx = home_file(&home, ".docker/buildx/activity", b"activity\n");
+    let gitconfig = home_file(&home, ".gitconfig", b"[core]\n");
+    let git_config = home_file(&home, ".config/git/config", b"[core]\n");
+
+    let protected = PolicyPathSet::from_environment(&data, &home);
+    for path in [&known_hosts, &gitconfig, &git_config] {
+        assert_eq!(
+            protected.classifies(path, Access::Write),
+            PolicyPathKind::WritePolicyPath,
+            "{} is still write-protected",
+            path.display()
+        );
+    }
+    // `~/.docker` is not a write-protection root: the gate's credential set
+    // and the sandbox ruleset deny it, and both are unchanged by the baseline
+    // exclusion (spec 325 §3.1.5).
+    assert_eq!(
+        protected.classifies(&buildx, Access::Write),
+        PolicyPathKind::NotPolicy
+    );
+
+    let baseline = PolicyPathSet::baseline_from_environment(&data, &home);
+    for excluded in [".gitconfig", ".config/rsia", ".rsia"] {
+        assert!(
+            !baseline.roots().iter().any(|root| root.ends_with(excluded)),
+            "{excluded} is not a baseline root"
+        );
+    }
+}
+
+#[test]
+fn b06_a_baseline_root_created_after_the_freeze_is_reported_as_new() {
+    let temp = tempfile::tempdir().expect("temp");
+    let (data, home) = baseline_pair(&temp);
+    let set = PolicyPathSet::baseline_from_environment(&data, &home);
+    let baseline = set.fingerprints().expect("baseline");
+    assert!(baseline.is_empty(), "{baseline:?}");
+
+    home_file(&home, ".kube/config", b"apiVersion: v1\n");
+    home_file(&data, "permissions.toml", b"schema = 1\n");
+    let resolved = PolicyPathSet::baseline_from_environment(&data, &home);
+    let current = resolved.fingerprints().expect("after creation");
+    let changed = changed_fingerprints(&baseline, current);
+    let paths = changed_paths(&changed);
+    assert!(
+        paths.iter().any(|path| path.ends_with(".kube/config")),
+        "{paths:?}"
+    );
+    assert!(
+        paths.iter().any(|path| path.ends_with("permissions.toml")),
+        "{paths:?}"
+    );
+}
+
+#[test]
+fn b07_a_legacy_baseline_keeps_the_home_policy_set() {
+    let temp = tempfile::tempdir().expect("temp");
+    let (data, home) = baseline_pair(&temp);
+    let known_hosts = home_file(&home, ".ssh/known_hosts", b"host key\n");
+    home_file(&home, ".gitconfig", b"[core]\n");
+    home_file(&home, ".config/rsia/x", b"state\n");
+    home_file(&home, ".rsia/x", b"state\n");
+    home_file(&data, "permissions.toml", b"schema = 1\n");
+    home_file(&data, "workspaces/ws-1/PERMISSIONS.toml", b"schema = 1\n");
+
+    let set = PolicyPathSet::legacy_baseline_from_environment(&data, &home);
+    for relative in [".gitconfig", ".config/rsia", ".rsia"] {
+        assert!(
+            set.roots().iter().any(|root| root.ends_with(relative)),
+            "{relative} is a legacy baseline root"
+        );
+    }
+    let baseline = set.fingerprints().expect("baseline");
+    let paths = changed_paths(&baseline);
+    assert!(
+        paths.iter().any(|path| path.ends_with("known_hosts")),
+        "{paths:?}"
+    );
+    assert!(
+        paths.iter().any(|path| path.ends_with(".gitconfig")),
+        "{paths:?}"
+    );
+    assert!(
+        paths
+            .iter()
+            .any(|path| path.ends_with("workspaces/ws-1/PERMISSIONS.toml")),
+        "{paths:?}"
+    );
+
+    // The reuse cache returns the recorded digest while (size, mtime) match.
+    let mut marked = baseline.clone();
+    let index = marked
+        .iter()
+        .position(|entry| entry.path.ends_with(".ssh/known_hosts"))
+        .expect("the host key entry");
+    marked[index].digest = "recorded".to_owned();
+    let reused = set.fingerprints_reusing(&marked).expect("reused scan");
+    let entry = reused
+        .iter()
+        .find(|entry| entry.path.ends_with(".ssh/known_hosts"))
+        .expect("the host key entry");
+    assert_eq!(entry.digest, "recorded");
+
+    // A metadata-only rewrite counts as a change under the legacy rule.
+    #[cfg(unix)]
+    set_modified(
+        &known_hosts,
+        std::time::SystemTime::now() + std::time::Duration::from_secs(5),
+    );
+    let after = set.fingerprints().expect("after touch");
+    let changed = legacy_changed_fingerprints(&baseline, after);
+    assert!(
+        changed_paths(&changed)
+            .iter()
+            .any(|path| path.ends_with(".ssh/known_hosts")),
+        "{changed:?}"
     );
 }
 

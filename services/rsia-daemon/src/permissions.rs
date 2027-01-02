@@ -27,11 +27,14 @@ use rsia_protocol::{
     PermissionRuleView, PermissionScope as WireScope, PermissionsStatusView, RootMode,
     RulesAddParams, SessionId, Timestamp, WorkspaceId,
 };
-use rsia_storage::permissions::{RuleEnvironmentOwned, RuleFileStore, RuleStoreError};
+use rsia_storage::permissions::{
+    RuleEnvironmentOwned, RuleFileStore, RuleFileWrite, RuleStoreError,
+};
 
 use crate::connection::ConnectionSenders;
 use crate::log::DaemonLog;
 use crate::publication::ConfigService;
+use crate::turn::policy_integrity::BaselineConfirm;
 
 /// The file name of the user-scope rule file at the data root.
 const USER_FILE: &str = "permissions.toml";
@@ -69,6 +72,8 @@ pub enum PermError {
     NotFound(String),
     /// The rule file could not be read or written.
     Io(String),
+    /// The request conflicts with the current state of the policy store.
+    Conflict(String),
 }
 
 impl PermError {
@@ -84,6 +89,9 @@ impl PermError {
             }
             Self::NotFound(message) => {
                 rsia_protocol::DomainError::new(ErrorCode::NotFound_, message)
+            }
+            Self::Conflict(message) => {
+                rsia_protocol::DomainError::new(ErrorCode::Conflict_, message)
             }
             Self::Io(message) => rsia_protocol::DomainError::new(
                 ErrorCode::InternalError,
@@ -289,6 +297,36 @@ impl PermissionService {
     #[must_use]
     pub fn home(&self) -> Option<&Path> {
         self.env.home.as_deref()
+    }
+
+    /// The home directory the baseline covers, or the data root when the home
+    /// is unknown.
+    #[must_use]
+    pub fn home_or_data_root(&self) -> PathBuf {
+        self.env
+            .home
+            .clone()
+            .unwrap_or_else(|| self.env.data_root.clone())
+    }
+
+    /// Whether an operator confirmation rebuilds the accepted policy baseline
+    /// (spec 325 §3.6).
+    ///
+    /// A missing configuration, table or field reads as `true`.
+    #[must_use]
+    pub fn policy_baseline_reconfirm(&self) -> bool {
+        self.config
+            .as_ref()
+            .and_then(|config| {
+                config
+                    .snapshot()
+                    .0
+                    .deployment
+                    .permissions
+                    .as_ref()
+                    .map(|table| table.policy_baseline_reconfirm)
+            })
+            .unwrap_or(true)
     }
 
     /// The current rules visible to `workspace`.
@@ -767,9 +805,10 @@ impl PermissionService {
             source_session,
             expires_at: request.expires_at,
         };
-        let snapshot =
+        let (snapshot, written) =
             self.store
                 .add_with_roots(scope, workspace, candidate.clone(), workspace_roots)?;
+        self.accept_rule_write(&written);
         let env = RuleEnvironment {
             data_root: &self.env.data_root,
             home: self.env.home.as_deref(),
@@ -823,10 +862,11 @@ impl PermissionService {
         }
 
         if all {
-            return self
-                .store
-                .revoke_all(scope, workspace)
-                .map_err(PermError::from);
+            let (removed, written) = self.store.revoke_all(scope, workspace)?;
+            if let Some(written) = written {
+                self.accept_rule_write(&written);
+            }
+            return Ok(removed);
         }
 
         let id = match rule_id {
@@ -836,11 +876,58 @@ impl PermissionService {
                 .ok_or_else(|| PermError::NotFound("no permission rule to revoke".to_owned()))?,
         };
         let removed = self.store.revoke(scope, workspace, id)?;
-        if removed {
+        if let Some(written) = removed {
+            self.accept_rule_write(&written);
             Ok(1)
         } else {
             Err(PermError::NotFound("permission rule not found".to_owned()))
         }
+    }
+
+    /// Rebuilds the accepted policy baseline and the anchor record from what is
+    /// on disk, then drops the rule-file cache (spec 325 §3.4).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PermError::Conflict`] when the switch is off, and
+    /// [`PermError::Io`] when the baseline or the record cannot be rebuilt; a
+    /// failure leaves the previous state and record in place.
+    pub fn confirm_baseline(&self, log: &Arc<DaemonLog>) -> Result<BaselineConfirm, PermError> {
+        if !self.policy_baseline_reconfirm() {
+            return Err(PermError::Conflict(
+                "policy baseline reconfirmation is disabled by [permissions].policy_baseline_reconfirm"
+                    .to_owned(),
+            ));
+        }
+        let checker = crate::turn::policy_integrity::DaemonPolicyIntegrity::shared(
+            &self.env.data_root,
+            &self.home_or_data_root(),
+            log,
+            true,
+        );
+        let outcome = checker.confirm(log).map_err(PermError::Io)?;
+        self.store.invalidate_cache();
+        Ok(outcome)
+    }
+
+    /// Accepts an authoritative rule-file write into the baseline
+    /// (spec 325 §3.3.1).
+    ///
+    /// A service built without a log is a test double: nothing is wired,
+    /// because the acceptance has no daemon log to report to.
+    fn accept_rule_write(&self, written: &RuleFileWrite) {
+        let Some(log) = self.log.as_ref() else {
+            return;
+        };
+        if !self.policy_baseline_reconfirm() {
+            return;
+        }
+        crate::turn::policy_integrity::accept_rule_write(
+            &self.env.data_root,
+            &self.home_or_data_root(),
+            log,
+            written,
+        );
     }
 
     /// The rules in `scope` as wire views, with the store's generation.
@@ -1183,4 +1270,185 @@ fn now_millis() -> i64 {
         .map_or(0, |elapsed| {
             i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsia_core::security::integrity::{AnchorRead, AnchorRecord, anchor_path, read_anchor};
+    use rsia_core::tools::shell::{PolicyIntegrity, PolicyIntegrityState};
+    use rsia_protocol::PermissionMatcherView;
+
+    use crate::log::{DaemonLog, LogLevel};
+    use crate::turn::policy_integrity::DaemonPolicyIntegrity;
+
+    struct Fixture {
+        _root: tempfile::TempDir,
+        data_root: PathBuf,
+        log: Arc<DaemonLog>,
+        service: PermissionService,
+        checker: Arc<DaemonPolicyIntegrity>,
+        anchor: PathBuf,
+    }
+
+    fn fixture() -> Fixture {
+        let root = tempfile::tempdir().expect("a temp directory");
+        let data_root = root.path().join("data");
+        std::fs::create_dir_all(data_root.join("home")).expect("the home");
+        std::fs::write(data_root.join("config.toml"), "schema = 1\n").expect("config.toml");
+        let binary = root.path().join("rsia-daemon");
+        std::fs::write(&binary, b"binary").expect("the binary");
+        let log = Arc::new(
+            DaemonLog::open_with_level(&root.path().join("logs"), LogLevel::Info).expect("the log"),
+        );
+        let service = PermissionService::for_test(data_root.clone(), data_root.join("workspaces"))
+            .with_log(Arc::clone(&log));
+        let checker = DaemonPolicyIntegrity::shared_with_binary(
+            &data_root,
+            &data_root.join("home"),
+            &log,
+            true,
+            || Ok(binary.clone()),
+        );
+        Fixture {
+            _root: root,
+            anchor: anchor_path(&data_root),
+            data_root,
+            log,
+            service,
+            checker,
+        }
+    }
+
+    fn command_request(scope: WireScope, argv: &[&str]) -> RulesAddParams {
+        RulesAddParams {
+            scope,
+            effect: WireEffect::Allow,
+            matcher: PermissionMatcherView::CommandPrefix {
+                argv: argv.iter().map(|token| (*token).to_owned()).collect(),
+            },
+            note: None,
+            expires_at: None,
+        }
+    }
+
+    fn add_command(
+        service: &PermissionService,
+        argv: &[&str],
+    ) -> Result<PermissionRule, PermError> {
+        service.add_in(None, &[], command_request(WireScope::User, argv), None)
+    }
+
+    fn record(fixture: &Fixture) -> AnchorRecord {
+        match read_anchor(&fixture.anchor) {
+            AnchorRead::Present(record) => record,
+            other => panic!("the anchor record is unreadable: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn u01_a_rule_write_is_accepted_and_the_next_check_is_unchanged() {
+        let fixture = fixture();
+        assert_eq!(fixture.checker.check(&[]), PolicyIntegrityState::Unchanged);
+        add_command(&fixture.service, &["cargo", "test"]).expect("the rule is storable");
+        assert_eq!(fixture.checker.check(&[]), PolicyIntegrityState::Unchanged);
+        let record = record(&fixture);
+        assert_eq!(record.generation, 1);
+        assert!(
+            record
+                .files
+                .iter()
+                .any(|file| file.path.ends_with("permissions.toml")),
+            "{record:?}"
+        );
+        std::fs::write(
+            fixture.data_root.join("permissions.toml"),
+            "schema = \"rsia.permissions.v1\"\nrevision = 9\nrules = []\n",
+        )
+        .expect("rewrite the rule file outside the service");
+        assert!(matches!(
+            fixture.checker.check(&[]),
+            PolicyIntegrityState::Changed(_)
+        ));
+    }
+
+    #[test]
+    fn u02_a_rule_revoke_is_accepted() {
+        let fixture = fixture();
+        add_command(&fixture.service, &["cargo", "test"]).expect("a rule");
+        let second = add_command(&fixture.service, &["cargo", "build"]).expect("a rule");
+        assert_eq!(record(&fixture).generation, 2);
+        fixture
+            .service
+            .revoke(None, Some(second.id), None, false)
+            .expect("a revoke");
+        assert_eq!(fixture.checker.check(&[]), PolicyIntegrityState::Unchanged);
+        assert_eq!(record(&fixture).generation, 3);
+        fixture
+            .service
+            .revoke(None, None, Some(WireScope::User), true)
+            .expect("a revoke of all");
+        assert_eq!(fixture.checker.check(&[]), PolicyIntegrityState::Unchanged);
+        assert_eq!(record(&fixture).generation, 4);
+        // A refused write leaves the generation and the record byte for byte.
+        let before = std::fs::read(&fixture.anchor).expect("the record");
+        let refused = fixture.service.add_in(
+            None,
+            &[],
+            command_request(WireScope::Project, &["cargo", "test"]),
+            None,
+        );
+        assert!(refused.is_err(), "a project rule needs a workspace");
+        assert_eq!(std::fs::read(&fixture.anchor).expect("the record"), before);
+    }
+
+    #[test]
+    fn u03_confirm_restores_a_checked_baseline_and_drops_the_rule_cache() {
+        let fixture = fixture();
+        add_command(&fixture.service, &["cargo", "test"]).expect("a rule");
+        assert_eq!(fixture.checker.check(&[]), PolicyIntegrityState::Unchanged);
+        let path = fixture.data_root.join("permissions.toml");
+        let original = std::fs::read_to_string(&path).expect("the rule file");
+        std::fs::write(&path, original.replace("test", "lint")).expect("rewrite the rule file");
+        assert!(matches!(
+            fixture.checker.check(&[]),
+            PolicyIntegrityState::Changed(_)
+        ));
+        let before = record(&fixture).generation;
+        let outcome = fixture
+            .service
+            .confirm_baseline(&fixture.log)
+            .expect("a confirmation");
+        assert_eq!(outcome.generation, before + 1);
+        assert_eq!(fixture.checker.check(&[]), PolicyIntegrityState::Unchanged);
+        let snapshot = fixture.service.snapshot(None);
+        assert!(
+            snapshot.user.iter().any(|rule| {
+                matches!(
+                    &rule.matcher,
+                    PermissionMatcher::CommandPrefix { argv }
+                        if argv == &["cargo".to_owned(), "lint".to_owned()]
+                )
+            }),
+            "the reload sees the rewritten rule: {snapshot:?}"
+        );
+    }
+
+    #[test]
+    fn u05_a_failed_confirm_leaves_the_record_alone() {
+        let fixture = fixture();
+        add_command(&fixture.service, &["cargo", "test"]).expect("a rule");
+        let before = std::fs::read(&fixture.anchor).expect("the record");
+        std::fs::remove_file(fixture.data_root.join("config.toml")).expect("remove config.toml");
+        let error = fixture
+            .service
+            .confirm_baseline(&fixture.log)
+            .expect_err("a confirmation without config.toml");
+        assert!(error.into_error().message.contains("config.toml"));
+        assert_eq!(std::fs::read(&fixture.anchor).expect("the record"), before);
+        assert!(matches!(
+            fixture.checker.check(&[]),
+            PolicyIntegrityState::Unavailable(_)
+        ));
+    }
 }

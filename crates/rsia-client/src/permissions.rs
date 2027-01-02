@@ -23,7 +23,8 @@ pub const USAGE_ARGS: &str = "list [--scope project|user] | \
      add [--scope project|user] [--effect allow|ask|deny] --tool <tool_id> | \
      revoke <id|last> [--scope project|user] | revoke --all --scope project|user | \
      list|revoke --all --session <id> | \
-     suggest [--days <n>] [--min-count <n>] [--limit <n>]";
+     suggest [--days <n>] [--min-count <n>] [--limit <n>] | \
+     confirm";
 
 /// The usage line for one frontend, for example `rsia permissions ...` or
 /// `/permissions ...`.
@@ -71,6 +72,8 @@ pub enum PermissionsRequest {
         /// Return at most this many candidates.
         limit: Option<u32>,
     },
+    /// Accept the current policy files as the new baseline (spec 325 §3.4).
+    Confirm,
 }
 
 impl PermissionsRequest {
@@ -82,13 +85,14 @@ impl PermissionsRequest {
             Self::Add { .. } => "approval.rules.add",
             Self::Revoke { .. } => "approval.rules.revoke",
             Self::Suggest { .. } => "approval.rules.suggest",
+            Self::Confirm => "approval.baseline.confirm",
         }
     }
 
     /// Whether the request mutates the rule store and needs an idempotency key.
     #[must_use]
     pub fn is_mutation(&self) -> bool {
-        matches!(self, Self::Add { .. } | Self::Revoke { .. })
+        matches!(self, Self::Add { .. } | Self::Revoke { .. } | Self::Confirm)
     }
 
     /// The protocol params for this request.
@@ -134,6 +138,8 @@ impl PermissionsRequest {
                 min_count: *min_count,
                 limit: *limit,
             }),
+            // `approval.baseline.confirm` takes no params beyond the envelope.
+            Self::Confirm => Ok(serde_json::Value::Object(serde_json::Map::new())),
         }
     }
 }
@@ -150,6 +156,7 @@ pub fn parse_permissions_args(args: &[String]) -> Result<PermissionsRequest, Str
         Some("add") => parse_add(&args[1..]),
         Some("revoke") => parse_revoke(&args[1..]),
         Some("suggest") => parse_suggest(&args[1..]),
+        Some("confirm") => parse_confirm(&args[1..]),
         _ => Err(USAGE_ARGS.to_string()),
     }
 }
@@ -285,6 +292,14 @@ fn parse_suggest(args: &[String]) -> Result<PermissionsRequest, String> {
         min_count,
         limit,
     })
+}
+
+fn parse_confirm(args: &[String]) -> Result<PermissionsRequest, String> {
+    if args.is_empty() {
+        Ok(PermissionsRequest::Confirm)
+    } else {
+        Err(USAGE_ARGS.to_string())
+    }
 }
 
 fn parse_revoke(args: &[String]) -> Result<PermissionsRequest, String> {
@@ -445,6 +460,12 @@ pub fn added_row(scope: PermissionScope, effect: PermissionEffect, summary: &str
 pub fn revoked_row(count: u32) -> String {
     let noun = if count == 1 { "rule" } else { "rules" };
     format!("revoked {count} {noun}")
+}
+
+/// The row `rsia permissions confirm` prints (spec 325 §3.4.4).
+#[must_use]
+pub fn confirmed_row(files: u64, generation: u64) -> String {
+    format!("confirmed {files} policy files at baseline generation {generation}")
 }
 
 /// The lowercase word for a rule scope.
