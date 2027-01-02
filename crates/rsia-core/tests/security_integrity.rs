@@ -355,3 +355,36 @@ fn i03_a_touch_rehashes_to_the_same_digest() {
         "the identity still moved, so the caller re-hashes: {moved:?}"
     );
 }
+
+#[test]
+fn i04_revalidation_without_writable_roots_skips_only_the_placement_rule() {
+    let store = store();
+    let root = fs::canonicalize(store._root.path()).expect("canonical root");
+    let error = verify_placement(&[store.binary.as_path()], std::slice::from_ref(&root))
+        .expect_err("a writable root covering the binary is refused");
+    assert!(
+        matches!(error, PlacementError::WithinWritableRoot { .. }),
+        "{error:?}"
+    );
+    let verified =
+        verify_placement(&[store.binary.as_path()], &[]).expect("verified without roots");
+    revalidate(&verified[0], &[]).expect("no writable roots means no placement rule");
+    let error = revalidate(&verified[0], std::slice::from_ref(&root))
+        .expect_err("the rule still applies when roots are passed");
+    assert!(
+        matches!(error, PlacementError::WithinWritableRoot { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn p09_a_symlinked_binary_stays_refused_without_writable_roots() {
+    let store = store();
+    let verified =
+        verify_placement(&[store.binary.as_path()], &[]).expect("verified without roots");
+    let moved = store._root.path().join("moved-daemon");
+    fs::rename(&store.binary, &moved).expect("move the binary");
+    std::os::unix::fs::symlink(&moved, &store.binary).expect("a symlink");
+    let error = revalidate(&verified[0], &[]).expect_err("a symlink is still refused");
+    assert_eq!(error, PlacementError::Symlink(store.binary.clone()));
+}

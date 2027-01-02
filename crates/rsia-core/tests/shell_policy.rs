@@ -1805,11 +1805,25 @@ fn bounded_policy(
     data_root: &Path,
     home: &Path,
 ) -> CommandPolicy {
+    bounded_policy_with_extra(fixture, data_root, home, None)
+}
+
+fn bounded_policy_with_extra(
+    fixture: &support::shell::Fixture,
+    data_root: &Path,
+    home: &Path,
+    extra: Option<PathBuf>,
+) -> CommandPolicy {
     let mut policy = fixture.policy.clone();
     policy.capabilities = rsia_core::tools::shell::SandboxCapabilities::files_only_allow();
     policy.temp_roots = vec![data_root.join("tmp/exec/call-1")];
+    let protected = rsia_core::tools::shell::PolicyPathSet::from_environment(data_root, home);
+    let protected = match extra {
+        Some(path) => protected.with_extra_protected_file(path),
+        None => protected,
+    };
     policy.with_workspace_bound(rsia_core::tools::shell::WorkspaceBoundExecution {
-        protected: rsia_core::tools::shell::PolicyPathSet::from_environment(data_root, home),
+        protected,
         workspace_generation: 1,
     })
 }
@@ -3411,4 +3425,70 @@ fn a_dynamically_expanded_head_publishes_no_projection() {
             .unwrap_or_else(|error| panic!("{line} must evaluate: {error:?}"));
         assert_eq!(plan.expanded_argv, None, "{line}");
     }
+}
+
+#[test]
+fn an_extra_protected_file_write_delete_and_replace_need_confirmation() {
+    let fixture = fixture();
+    let data_root = fixture.rw.parent().expect("parent").join("data");
+    let home = fixture.rw.parent().expect("parent").join("home");
+    std::fs::create_dir_all(fixture.rw.join("target/debug")).expect("debug dir");
+    std::fs::create_dir_all(&data_root).expect("data root");
+    std::fs::create_dir_all(&home).expect("home");
+    let binary = fixture.rw.join("target/debug/rsia");
+    std::fs::write(&binary, b"binary").expect("binary");
+    let canonical = std::fs::canonicalize(&binary).expect("canonical binary");
+    let policy = bounded_policy_with_extra(&fixture, &data_root, &home, Some(canonical));
+
+    for argv in [
+        &["rm", "target/debug/rsia"][..],
+        &["mv", "tmp.bin", "target/debug/rsia"][..],
+    ] {
+        let plan = evaluate(&request_argv(argv), &policy, &fixture.rw, None).expect("evaluates");
+        assert_eq!(plan.verdict.level, RiskLevel::Confirm, "{argv:?}");
+        assert!(
+            plan.verdict
+                .rule_ids()
+                .iter()
+                .any(|id| id == "shell.path.protected"),
+            "{argv:?}: {:?}",
+            plan.verdict.rule_ids()
+        );
+    }
+
+    let redirect = evaluate(
+        &command_request("echo x > target/debug/rsia"),
+        &policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("evaluates");
+    assert_eq!(redirect.verdict.level, RiskLevel::Confirm);
+    assert!(
+        redirect
+            .verdict
+            .rule_ids()
+            .iter()
+            .any(|id| id == "shell.path.protected"),
+        "{:?}",
+        redirect.verdict.rule_ids()
+    );
+
+    let sibling = evaluate(
+        &request_argv(&["rm", "target/debug/other"]),
+        &policy,
+        &fixture.rw,
+        None,
+    )
+    .expect("evaluates");
+    assert!(
+        !sibling
+            .verdict
+            .rule_ids()
+            .iter()
+            .any(|id| id == "shell.path.protected"),
+        "{:?}",
+        sibling.verdict.rule_ids()
+    );
+    assert_ne!(sibling.verdict.level, RiskLevel::Confirm);
 }

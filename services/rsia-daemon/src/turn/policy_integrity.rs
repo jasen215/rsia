@@ -11,9 +11,11 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
+use rsia_core::sandbox::writable::EffectiveWritableRoots;
 use rsia_core::security::integrity::{
     AnchorComparison, AnchorFile, AnchorRead, AnchorRecord, IntegrityInputs, PlacementError,
     SOURCE_AUTHORITATIVE_WRITE, SOURCE_BOOTSTRAP, VerifiedInput, anchor_file_for_path,
@@ -40,7 +42,8 @@ static BASELINES: OnceLock<Mutex<HashMap<PathBuf, Arc<DaemonPolicyIntegrity>>>> 
 enum Role {
     /// Digested in the anchor record; a moved identity re-hashes it.
     Digest,
-    /// Checked by placement and identity only; a moved identity fails closed.
+    /// Form and identity only: placement inside a writable root is not
+    /// refused (spec 343 §3.1); a moved identity fails closed.
     Identity,
     /// Daemon-maintained or optional: a moved identity is refreshed.
     Mutable,
@@ -68,6 +71,14 @@ pub struct DaemonPolicyIntegrity {
     unavailable: Option<String>,
     inputs: Option<IntegrityInputs>,
     anchor: Mutex<AnchorState>,
+    /// The canonical spelling of the daemon binary the disclosure line names;
+    /// `None` only when canonicalization failed, in which case no disclosure
+    /// line is written.
+    binary: Option<PathBuf>,
+    /// The log the placement disclosure goes to (spec 343 §3.3.1).
+    log: Arc<DaemonLog>,
+    /// Whether the one placement disclosure line was already written.
+    binary_allowance_logged: AtomicBool,
 }
 
 impl DaemonPolicyIntegrity {
@@ -78,7 +89,7 @@ impl DaemonPolicyIntegrity {
     /// is written and one `policy.baseline.bootstrap` line is logged
     /// (spec 315.4 §3.1, 325.1 §3.3.5).
     #[must_use]
-    pub fn shared(data_root: &Path, home: &Path, log: &DaemonLog) -> Arc<Self> {
+    pub fn shared(data_root: &Path, home: &Path, log: &Arc<DaemonLog>) -> Arc<Self> {
         Self::shared_with_binary(data_root, home, log, || {
             std::env::current_exe()
                 .map_err(|error| format!("the daemon binary could not be located: {error}"))
@@ -92,7 +103,7 @@ impl DaemonPolicyIntegrity {
     fn shared_with_binary(
         data_root: &Path,
         home: &Path,
-        log: &DaemonLog,
+        log: &Arc<DaemonLog>,
         binary: impl FnOnce() -> Result<PathBuf, String>,
     ) -> Arc<Self> {
         let baselines = BASELINES.get_or_init(|| Mutex::new(HashMap::new()));
@@ -107,21 +118,32 @@ impl DaemonPolicyIntegrity {
         integrity
     }
 
+    /// Builds a checker without touching the process-wide cache.
+    ///
+    /// Tests use it to model a daemon restart against the same data root.
+    #[cfg(test)]
+    fn open_for_test(data_root: &Path, home: &Path, log: &Arc<DaemonLog>, binary: PathBuf) -> Self {
+        Self::build(data_root, home, log, || Ok(binary))
+    }
+
     /// A checker that reports its baseline as unavailable.
-    fn unavailable(reason: String) -> Self {
+    fn unavailable(reason: String, log: &Arc<DaemonLog>) -> Self {
         Self {
             paths: PolicyPathSet::default(),
             baseline: Mutex::new(Vec::new()),
             unavailable: Some(reason),
             inputs: None,
             anchor: Mutex::new(AnchorState::default()),
+            binary: None,
+            log: Arc::clone(log),
+            binary_allowance_logged: AtomicBool::new(false),
         }
     }
 
     fn build(
         data_root: &Path,
         home: &Path,
-        log: &DaemonLog,
+        log: &Arc<DaemonLog>,
         binary: impl FnOnce() -> Result<PathBuf, String>,
     ) -> Self {
         match Self::try_build(data_root, home, log, binary) {
@@ -130,7 +152,7 @@ impl DaemonPolicyIntegrity {
                 log.warn(&format!(
                     "policy store integrity check is unavailable: {reason}"
                 ));
-                Self::unavailable(reason)
+                Self::unavailable(reason, log)
             }
         }
     }
@@ -138,7 +160,7 @@ impl DaemonPolicyIntegrity {
     fn try_build(
         data_root: &Path,
         home: &Path,
-        log: &DaemonLog,
+        log: &Arc<DaemonLog>,
         binary: impl FnOnce() -> Result<PathBuf, String>,
     ) -> Result<Self, String> {
         let paths = PolicyPathSet::baseline_from_environment(data_root, home);
@@ -148,6 +170,7 @@ impl DaemonPolicyIntegrity {
         };
         let binary = binary()?;
         let inputs = IntegrityInputs::for_daemon(data_root, binary);
+        let binary_canonical = std::fs::canonicalize(&inputs.binary).ok();
         let tracked_paths = inputs.tracked_paths();
         let verified_tracked = match verify_placement(&tracked_paths, &[]) {
             Ok(verified) => verified,
@@ -231,6 +254,9 @@ impl DaemonPolicyIntegrity {
                 record: Some(record),
                 tracked,
             }),
+            binary: binary_canonical,
+            log: Arc::clone(log),
+            binary_allowance_logged: AtomicBool::new(false),
         })
     }
 
@@ -312,7 +338,16 @@ impl PolicyIntegrity for DaemonPolicyIntegrity {
                 .lock()
                 .expect("the anchor state is not poisoned");
             for index in 0..state.tracked.len() {
-                match revalidate(&state.tracked[index].verified, writable_roots) {
+                // The daemon binary is not an authorization input: its bytes
+                // never decide a running authorization, so placement inside a
+                // writable root is not refused for it (spec 343 §3.1). Form and
+                // identity still are, through the empty-root path.
+                let roots: &[PathBuf] = if state.tracked[index].role == Role::Identity {
+                    &[]
+                } else {
+                    writable_roots
+                };
+                match revalidate(&state.tracked[index].verified, roots) {
                     Ok(()) => {}
                     Err(PlacementError::IdentityChanged(_)) => {
                         if state.tracked[index].role == Role::Identity {
@@ -356,11 +391,67 @@ impl PolicyIntegrity for DaemonPolicyIntegrity {
         changed.sort_by(|left, right| left.path.cmp(&right.path));
         changed.dedup_by(|left, right| left.path == right.path);
         if changed.is_empty() {
+            self.disclose_binary_allowance(writable_roots);
             PolicyIntegrityState::Unchanged
         } else {
             PolicyIntegrityState::Changed(changed)
         }
     }
+}
+
+impl DaemonPolicyIntegrity {
+    /// Writes the one placement disclosure line when the daemon binary lies in
+    /// a writable root of this call (spec 343 §3.3.1).
+    fn disclose_binary_allowance(&self, writable_roots: &[PathBuf]) {
+        let Some(binary) = &self.binary else {
+            return;
+        };
+        // The line is written once per instance, so a published flag skips the
+        // containment check on every later call.
+        if self.binary_allowance_logged.load(Ordering::Relaxed) {
+            return;
+        }
+        if !binary_in_writable_roots(binary, writable_roots) {
+            return;
+        }
+        if self.binary_allowance_logged.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.log.line(&format!(
+            "policy.binary_in_writable_root binary={}",
+            binary.display()
+        ));
+    }
+}
+
+/// Whether the canonical `binary` lies inside one of `writable_roots`
+/// (spec 343 §3.3.1).
+///
+/// A root is canonicalized before the comparison because a caller may hand a
+/// logical spelling; a root that cannot be canonicalized is compared verbatim.
+fn binary_in_writable_roots(binary: &Path, writable_roots: &[PathBuf]) -> bool {
+    writable_roots.iter().any(|root| {
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        binary.starts_with(&root)
+    })
+}
+
+/// The canonical daemon binary when it lies inside one of the turn's writable
+/// roots (spec 343 §3.2).
+///
+/// `writable` is the snapshot the shell also mounts, so the audit field and the
+/// mount set describe the same roots. External mounts granted per call and
+/// one-shot add-dirs are excluded (spec 343 §3.3.2). The caller adds the extra
+/// protected file whether or not the workspace-bounded posture survives: the
+/// audit field reports the layout, while the write protection and the sandbox
+/// mask only take effect through a posture.
+pub(crate) fn daemon_binary_in_writable_root(
+    writable: &EffectiveWritableRoots,
+    binary: Option<&Path>,
+) -> Option<PathBuf> {
+    let binary = std::fs::canonicalize(binary?).ok()?;
+    let roots = writable.write_roots();
+    binary_in_writable_roots(&binary, &roots).then_some(binary)
 }
 
 /// Accepts a daemon-side `config.toml` write into the anchor.
@@ -467,7 +558,7 @@ mod tests {
         _root: tempfile::TempDir,
         data_root: PathBuf,
         home: PathBuf,
-        log: DaemonLog,
+        log: Arc<DaemonLog>,
         log_path: PathBuf,
         config: PathBuf,
         binary: PathBuf,
@@ -496,7 +587,7 @@ mod tests {
         let binary = root.path().join("rsia-daemon");
         std::fs::write(&binary, b"binary").expect("the daemon binary");
         let logs = data_root.join("logs");
-        let log = DaemonLog::open_with_level(&logs, LogLevel::Info).expect("the log");
+        let log = Arc::new(DaemonLog::open_with_level(&logs, LogLevel::Info).expect("the log"));
         let log_path = logs.join("daemon.log");
         Fixture {
             _root: root,
@@ -517,6 +608,19 @@ mod tests {
                 &self.log,
                 || Ok(self.binary.clone()),
             )
+        }
+
+        fn workspace(&self) -> PathBuf {
+            self._root.path().join("workspace")
+        }
+
+        /// Places the daemon binary under `workspace/target/debug`.
+        fn place_binary_in(&mut self, workspace: &Path) {
+            let debug = workspace.join("target/debug");
+            std::fs::create_dir_all(&debug).expect("debug dir");
+            let binary = debug.join("rsia-daemon");
+            std::fs::write(&binary, b"body-marker-343").expect("the daemon binary");
+            self.binary = binary;
         }
 
         fn anchor(&self) -> PathBuf {
@@ -768,5 +872,251 @@ mod tests {
         std::fs::write(&fixture.config, "schema = 1\n# applied\n").expect("apply a config");
         accept_config_write(&fixture.data_root, &fixture.log);
         assert!(!fixture.anchor().exists(), "the first run owns the record");
+    }
+
+    #[test]
+    fn b01_a_binary_inside_a_writable_root_passes_the_check() {
+        let mut fixture = fixture();
+        let workspace = fixture.workspace();
+        fixture.place_binary_in(&workspace);
+        let checker = fixture.checker();
+        assert_eq!(
+            checker.check(std::slice::from_ref(&workspace)),
+            PolicyIntegrityState::Unchanged
+        );
+        let text = fixture.log_text();
+        let canonical = std::fs::canonicalize(&fixture.binary).expect("canonical binary");
+        assert_eq!(
+            text.matches("policy.binary_in_writable_root").count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "policy.binary_in_writable_root binary={}",
+                canonical.display()
+            )),
+            "{text}"
+        );
+        assert!(
+            !text.contains("body-marker-343"),
+            "the disclosure carries no file body: {text}"
+        );
+    }
+
+    #[test]
+    fn b02_the_binary_allowance_line_is_written_once_per_baseline() {
+        let mut fixture = fixture();
+        let workspace = fixture.workspace();
+        fixture.place_binary_in(&workspace);
+        let checker = fixture.checker();
+        assert_eq!(
+            checker.check(std::slice::from_ref(&workspace)),
+            PolicyIntegrityState::Unchanged
+        );
+        assert_eq!(
+            checker.check(std::slice::from_ref(&workspace)),
+            PolicyIntegrityState::Unchanged
+        );
+        let text = fixture.log_text();
+        assert_eq!(
+            text.matches("policy.binary_in_writable_root").count(),
+            1,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn b03_a_writable_root_elsewhere_changes_nothing() {
+        let fixture = fixture();
+        let other = fixture._root.path().join("other");
+        std::fs::create_dir_all(&other).expect("other dir");
+        let checker = fixture.checker();
+        assert_eq!(
+            checker.check(std::slice::from_ref(&other)),
+            PolicyIntegrityState::Unchanged
+        );
+        assert!(
+            !fixture
+                .log_text()
+                .contains("policy.binary_in_writable_root"),
+            "{}",
+            fixture.log_text()
+        );
+    }
+
+    #[test]
+    fn b04_a_config_inside_a_writable_root_still_fails_closed() {
+        let fixture = fixture();
+        let root = fixture._root.path().to_path_buf();
+        let checker = fixture.checker();
+        assert!(
+            matches!(
+                checker.check(std::slice::from_ref(&root)),
+                PolicyIntegrityState::Unavailable(_)
+            ),
+            "config.toml inside the writable root still refuses the call"
+        );
+        assert!(
+            !fixture
+                .log_text()
+                .contains("policy.binary_in_writable_root")
+        );
+    }
+
+    #[test]
+    fn b05_a_rebuilt_binary_inside_a_writable_root_fails_closed() {
+        let mut fixture = fixture();
+        let workspace = fixture.workspace();
+        fixture.place_binary_in(&workspace);
+        let checker = fixture.checker();
+        assert_eq!(
+            checker.check(std::slice::from_ref(&workspace)),
+            PolicyIntegrityState::Unchanged
+        );
+        std::fs::write(&fixture.binary, b"another build").expect("replace the binary");
+        let changed = paths_of(&checker.check(std::slice::from_ref(&workspace)));
+        assert!(
+            changed.iter().any(|path| path.ends_with("rsia-daemon")),
+            "{changed:?}"
+        );
+    }
+
+    #[test]
+    fn b06_a_restart_after_a_rebuild_accepts_the_new_binary_and_keeps_the_anchor() {
+        let mut fixture = fixture();
+        let workspace = fixture.workspace();
+        fixture.place_binary_in(&workspace);
+        let checker = fixture.checker();
+        assert_eq!(
+            checker.check(std::slice::from_ref(&workspace)),
+            PolicyIntegrityState::Unchanged
+        );
+        let anchor_before = std::fs::read(fixture.anchor()).expect("the anchor");
+        std::fs::write(&fixture.binary, b"another build").expect("replace the binary");
+        assert!(matches!(
+            checker.check(std::slice::from_ref(&workspace)),
+            PolicyIntegrityState::Changed(_)
+        ));
+        let restarted = DaemonPolicyIntegrity::open_for_test(
+            &fixture.data_root,
+            &fixture.home,
+            &fixture.log,
+            fixture.binary.clone(),
+        );
+        assert_eq!(
+            restarted.check(std::slice::from_ref(&workspace)),
+            PolicyIntegrityState::Unchanged
+        );
+        assert_eq!(
+            std::fs::read(fixture.anchor()).expect("the anchor"),
+            anchor_before,
+            "an affected call leaves the anchor record byte for byte"
+        );
+        let AnchorRead::Present(record) = read_anchor(&fixture.anchor()) else {
+            panic!("the anchor record exists");
+        };
+        assert_eq!(record.files.len(), 1, "only config.toml is digested");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn b07_a_symlinked_binary_inside_a_writable_root_is_refused() {
+        let mut fixture = fixture();
+        let workspace = fixture.workspace();
+        let debug = workspace.join("target/debug");
+        std::fs::create_dir_all(&debug).expect("debug dir");
+        let real = debug.join("rsia-daemon.real");
+        std::fs::write(&real, b"body-marker-343").expect("real binary");
+        let link = debug.join("rsia-daemon");
+        std::os::unix::fs::symlink(&real, &link).expect("a symlink");
+        fixture.binary = link;
+        let checker = fixture.checker();
+        assert!(matches!(
+            checker.check(std::slice::from_ref(&workspace)),
+            PolicyIntegrityState::Unavailable(_)
+        ));
+        assert!(
+            !fixture
+                .log_text()
+                .contains("policy.binary_in_writable_root")
+        );
+    }
+
+    #[test]
+    fn b08_a_missing_binary_inside_a_writable_root_is_refused() {
+        let mut fixture = fixture();
+        let workspace = fixture.workspace();
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        fixture.binary = workspace.join("target/debug/rsia-daemon");
+        let checker = fixture.checker();
+        assert!(matches!(
+            checker.check(std::slice::from_ref(&workspace)),
+            PolicyIntegrityState::Unavailable(_)
+        ));
+    }
+
+    #[test]
+    fn b09_a_hard_link_alias_binary_inside_a_writable_root_is_refused() {
+        let mut fixture = fixture();
+        let workspace = fixture.workspace();
+        fixture.place_binary_in(&workspace);
+        let alias = workspace.join("target/debug/alias");
+        std::fs::hard_link(&fixture.binary, &alias).expect("a hard link alias");
+        let checker = fixture.checker();
+        assert!(matches!(
+            checker.check(std::slice::from_ref(&workspace)),
+            PolicyIntegrityState::Unavailable(_)
+        ));
+        assert!(
+            !fixture
+                .log_text()
+                .contains("policy.binary_in_writable_root")
+        );
+    }
+
+    #[test]
+    fn the_daemon_binary_needs_a_writable_root_that_contains_it() {
+        use super::daemon_binary_in_writable_root;
+        use rsia_core::domain::WorkspaceRoot;
+        use rsia_protocol::{RootMode, SandboxMode};
+
+        let temp = tempfile::tempdir().expect("temp");
+        let workspace = temp.path().join("workspace");
+        let debug = workspace.join("target/debug");
+        std::fs::create_dir_all(&debug).expect("debug dir");
+        let binary = debug.join("rsia");
+        std::fs::write(&binary, b"binary").expect("binary");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        let outside_binary = outside.join("rsia");
+        std::fs::write(&outside_binary, b"binary").expect("outside binary");
+        let roots = vec![WorkspaceRoot {
+            path: workspace.clone(),
+            mode: RootMode::Rw,
+            primary: true,
+        }];
+
+        let canonical = std::fs::canonicalize(&binary).expect("canonical binary");
+        let writable = |mode| EffectiveWritableRoots::resolve(&roots, mode, &[], &[], None);
+        assert_eq!(
+            daemon_binary_in_writable_root(&writable(SandboxMode::WorkspaceWrite), Some(&binary)),
+            Some(canonical)
+        );
+        assert_eq!(
+            daemon_binary_in_writable_root(&writable(SandboxMode::WorkspaceWrite), None),
+            None
+        );
+        assert_eq!(
+            daemon_binary_in_writable_root(
+                &writable(SandboxMode::WorkspaceWrite),
+                Some(&outside_binary)
+            ),
+            None
+        );
+        assert_eq!(
+            daemon_binary_in_writable_root(&writable(SandboxMode::ReadOnly), Some(&binary)),
+            None
+        );
     }
 }

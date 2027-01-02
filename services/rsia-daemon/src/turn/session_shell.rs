@@ -115,6 +115,9 @@ pub(crate) async fn session_shell_config(
         turn_id: None,
         session_id: session,
         run_id: Some(run_id),
+        // A user shell run has no turn, so it never carries the turn-level
+        // binary allowance (spec 343 §3.3.2).
+        policy_binary_allowance: false,
     });
     let shell_audit: Arc<dyn ShellAuditSink> = Arc::clone(&audit) as Arc<dyn ShellAuditSink>;
     let execution = ExecutionBackend::Host;

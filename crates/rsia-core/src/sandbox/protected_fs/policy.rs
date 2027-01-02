@@ -46,7 +46,8 @@ pub const MAX_PROTECTED_ENTRIES: usize = 512;
 /// git floor entries (`hooks/`, `info/`, `config`, `config.worktree`) under
 /// `.git` and every nested submodule or linked worktree git directory
 /// (spec 337 C1); then every `PolicyPathSet` root (`Subtree`, covering the
-/// data root and existing HOME policy paths) and every expected HOME policy
+/// data root and existing HOME policy paths), every extra protected file
+/// (`File`, spec 343 §3.2), and every expected HOME policy
 /// path that does not exist (`Dir`). Approved targets subtract exact entries;
 /// unresolvable or symlink-crossing targets refuse the whole call.
 ///
@@ -122,6 +123,13 @@ pub fn freeze(
     // 3. Every PolicyPathSet root (data root and existing HOME policy paths).
     for root in posture.protected.roots() {
         record_entry(&mut entries_map, root, &write_roots, ProtectedKind::Subtree)?;
+    }
+
+    // 3b. Every extra protected file (the daemon binary when it sits inside a
+    // writable root, spec 343 §3.2). The path is canonical, so the symlink
+    // boundary check below cannot fire for it.
+    for file in posture.protected.extra_protected_files() {
+        record_entry(&mut entries_map, file, &write_roots, ProtectedKind::File)?;
     }
 
     // 4. Every expected HOME policy path missing from PolicyPathSet::roots().

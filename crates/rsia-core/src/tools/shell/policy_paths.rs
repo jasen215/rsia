@@ -68,6 +68,8 @@ pub struct PolicyPathSet {
     roots: Vec<PathBuf>,
     /// Roots walked for project rule files only.
     project_roots: Vec<PathBuf>,
+    /// Extra canonical files protected as exact write targets (spec 343 §3.2).
+    extra_protected_files: Vec<PathBuf>,
 }
 
 impl PolicyPathSet {
@@ -84,6 +86,7 @@ impl PolicyPathSet {
         Self {
             roots,
             project_roots: Vec::new(),
+            extra_protected_files: Vec::new(),
         }
     }
 
@@ -117,7 +120,26 @@ impl PolicyPathSet {
         Self {
             roots,
             project_roots,
+            extra_protected_files: Vec::new(),
         }
+    }
+
+    /// Adds one canonical file to the exact protected write targets.
+    ///
+    /// The caller passes an already canonicalized path: a logical spelling
+    /// whose ancestor is a symlink would refuse the whole freeze with
+    /// `SymlinkBoundary` (spec 343 §3.2).
+    #[must_use]
+    pub fn with_extra_protected_file(mut self, path: PathBuf) -> Self {
+        self.extra_protected_files.push(path);
+        self
+    }
+
+    /// The extra canonical files protected as exact write targets
+    /// (spec 343 §3.2).
+    #[must_use]
+    pub fn extra_protected_files(&self) -> &[PathBuf] {
+        &self.extra_protected_files
     }
 
     /// The canonical roots this set covers.
@@ -135,12 +157,23 @@ impl PolicyPathSet {
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
             .collect();
-        let material = serde_json::json!({
+        let mut material = serde_json::json!({
             "roots": roots,
             "project_protected_files": PROJECT_PROTECTED_FILES,
             "project_protected_dirs": PROJECT_PROTECTED_DIRS,
             "git_dir_protected_entries": GIT_DIR_PROTECTED_ENTRIES,
         });
+        // An empty set keeps the material byte for byte the same as before
+        // the extra protected file existed (spec 343 §3.2).
+        if !self.extra_protected_files.is_empty() {
+            let mut extra: Vec<String> = self
+                .extra_protected_files
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            extra.sort();
+            material["extra_protected_files"] = serde_json::json!(extra);
+        }
         crate::context::blob_of(crate::context::canonical_json(&material).as_bytes())
             .as_str()
             .to_owned()
@@ -271,6 +304,15 @@ impl PolicyPathSet {
         git_predicate: fn(&[&std::ffi::OsStr]) -> bool,
     ) -> bool {
         if self.roots.iter().any(|root| target.starts_with(root)) {
+            return true;
+        }
+        // Extra protected files cover the exact file only: no subtree and no
+        // sibling (spec 343 §3.2).
+        if self
+            .extra_protected_files
+            .iter()
+            .any(|file| target == file.as_path())
+        {
             return true;
         }
         for canonical_root in canonical_write_roots {

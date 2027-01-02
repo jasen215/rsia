@@ -16,6 +16,7 @@ use rsia_core::config::{DeploymentConfig, SecurityProfile};
 use rsia_core::domain::{ResolvedWorkspace, SessionBinding, WorkspaceRoot};
 use rsia_core::permissions::OneShotRoot;
 use rsia_core::sandbox::SandboxService;
+use rsia_core::sandbox::writable::EffectiveWritableRoots;
 use rsia_core::tools::fs::WriteLocks;
 use rsia_core::tools::policy::ApprovalDenyReason;
 use rsia_core::tools::policy::GroupToolScope;
@@ -735,6 +736,20 @@ pub async fn build_turn_tooling(
         one_shot: &add_dirs,
     });
     let policy_paths = PolicyPathSet::from_environment(data_root, home);
+    let writable = EffectiveWritableRoots::resolve(
+        &roots,
+        mode,
+        &deps.sandbox.config().extra_write_paths,
+        &[],
+        None,
+    );
+    let policy_paths = match super::policy_integrity::daemon_binary_in_writable_root(
+        &writable,
+        std::env::current_exe().ok().as_deref(),
+    ) {
+        Some(binary) => policy_paths.with_extra_protected_file(binary),
+        None => policy_paths,
+    };
     let workspace_bound = workspace_bound_posture(context, policy_paths.clone());
     let execution = if context.local_operator() && workspace_bound.is_none() {
         ExecutionBackend::Host
@@ -754,6 +769,7 @@ pub async fn build_turn_tooling(
         execution,
         workspace_bound,
         policy_paths,
+        writable,
         spill_dir: shell_spill_dir.clone(),
         session_visible,
     })
