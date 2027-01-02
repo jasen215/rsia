@@ -1,3 +1,5 @@
+mod security_purity_support;
+
 use rsia_core::security::{
     EVALUATOR_VERSION, EvaluationInput, RuleDecision, RuleDenyOrigin, evaluate, request_digest,
 };
@@ -11,6 +13,7 @@ use rsia_protocol::{
     AgentId, ApprovalPolicy, BlobRef, PathAccess, RootMode, SandboxMode, SessionId, Timestamp,
     WorkspaceId, WorkspaceRootView, WorkspaceTrust,
 };
+use security_purity_support::assert_no_ambient_effects;
 
 const SNAPSHOT_ID: &str = "01JCE7Y8Z6QK4M2N8V3T5B9X1A";
 const REQUEST_ID: &str = "01JCE7Y8Z6QK4M2N8V3T5B9X1B";
@@ -150,39 +153,12 @@ fn evaluate_is_repeatable_with_fixed_now() {
 
 #[test]
 fn security_module_reads_no_clock_fs_env_network() {
-    let forbidden = [
-        "std::time",
-        "std::fs",
-        "std::env",
-        "std::net",
-        "std::process",
-        "std::thread",
-        "SystemTime",
-        "Instant",
-        "rand",
-        "unsafe",
-        "read_to_string",
-        "fs::",
-        "env::",
-        "net::",
-        "File::",
-        "Command::",
-        "Utc",
-        "Local::now",
-    ];
-    for (name, source) in [
+    assert_no_ambient_effects(&[
         ("compile.rs", COMPILE_SOURCE),
         ("evaluate.rs", EVALUATE_SOURCE),
         ("grant.rs", GRANT_SOURCE),
         ("request.rs", REQUEST_SOURCE),
-    ] {
-        for pattern in forbidden {
-            assert!(
-                !source.contains(pattern),
-                "{name} contains forbidden ambient effect pattern {pattern:?}"
-            );
-        }
-    }
+    ]);
 }
 
 #[test]
