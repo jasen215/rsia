@@ -152,6 +152,9 @@ impl RepeatGuard {
                 }
             },
             ApprovalDenyReason::TooManyPending => {}
+            // Neither an emergency stop nor a lost race says anything about
+            // this call, so the table stays as it was (spec 335 §5).
+            ApprovalDenyReason::Estop | ApprovalDenyReason::Conflict => {}
         }
     }
 }

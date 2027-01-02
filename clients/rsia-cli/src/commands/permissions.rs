@@ -290,6 +290,7 @@ mod tests {
             scope: Some(PermissionScope::Project),
             all: true,
             session: None,
+            grant_id: None,
         };
         let rendered = decode(
             &revoke,
@@ -330,6 +331,12 @@ mod tests {
                 },
                 summary: "rtk python3".into(),
                 created_at: Timestamp::from_millis(0),
+                grant_id: None,
+                state: None,
+                expires_at: None,
+                source_approval_id: None,
+                revoked_reason: None,
+                revoked_at: None,
             }],
         })
         .expect("the result serializes");

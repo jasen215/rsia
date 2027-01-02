@@ -11,9 +11,9 @@
 
 use rsia_protocol::shell_quote::quote_word;
 use rsia_protocol::{
-    PermissionEffect, PermissionMatcherView, PermissionRuleId, PermissionScope, RulesAddParams,
-    RulesListParams, RulesListResult, RulesRevokeParams, RulesSuggestParams, RulesSuggestResult,
-    SessionId,
+    GrantId, PermissionEffect, PermissionMatcherView, PermissionRuleId, PermissionScope,
+    RulesAddParams, RulesListParams, RulesListResult, RulesRevokeParams, RulesSuggestParams,
+    RulesSuggestResult, SessionGrantState, SessionId,
 };
 
 /// The command body every parse error carries, without a frontend prefix.
@@ -22,6 +22,7 @@ pub const USAGE_ARGS: &str = "list [--scope project|user] | \
      add [--scope project|user] [--effect allow|ask|deny] --allow-path <path> [--write] | \
      add [--scope project|user] [--effect allow|ask|deny] --tool <tool_id> | \
      revoke <id|last> [--scope project|user] | revoke --all --scope project|user | \
+     revoke --grant <id> | \
      list|revoke --all --session <id> | \
      suggest [--days <n>] [--min-count <n>] [--limit <n>] | \
      confirm";
@@ -62,6 +63,8 @@ pub enum PermissionsRequest {
         all: bool,
         /// Revoke every session grant of this approval root.
         session: Option<SessionId>,
+        /// Revoke one ledger grant by its grant id (spec 316.2 §3.2.4).
+        grant_id: Option<GrantId>,
     },
     /// Read rule candidates mined from the approval history.
     Suggest {
@@ -123,11 +126,13 @@ impl PermissionsRequest {
                 scope,
                 all,
                 session,
+                grant_id,
             } => serde_json::to_value(RulesRevokeParams {
                 rule_id: *rule_id,
                 scope: *scope,
                 all: Some(*all),
                 session: *session,
+                grant_id: *grant_id,
             }),
             Self::Suggest {
                 days,
@@ -306,6 +311,7 @@ fn parse_revoke(args: &[String]) -> Result<PermissionsRequest, String> {
     let mut scope = None;
     let mut all = false;
     let mut session = None;
+    let mut grant_id = None;
     let mut target: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
@@ -322,6 +328,11 @@ fn parse_revoke(args: &[String]) -> Result<PermissionsRequest, String> {
                 session = Some(parse_session(value(args, index)?)?);
                 index += 2;
             }
+            "--grant" => {
+                let raw = value(args, index)?;
+                grant_id = Some(GrantId::parse(raw).map_err(|_| USAGE_ARGS.to_string())?);
+                index += 2;
+            }
             token if token.starts_with("--") => return Err(USAGE_ARGS.to_string()),
             token => {
                 if target.replace(token.to_string()).is_some() {
@@ -330,6 +341,20 @@ fn parse_revoke(args: &[String]) -> Result<PermissionsRequest, String> {
                 index += 1;
             }
         }
+    }
+    if let Some(grant_id) = grant_id {
+        // One grant is revoked by its own id: no rule id, no scope, no `--all`
+        // and no session (spec 316.2 §3.2.4).
+        if target.is_some() || scope.is_some() || all || session.is_some() {
+            return Err(USAGE_ARGS.to_string());
+        }
+        return Ok(PermissionsRequest::Revoke {
+            rule_id: None,
+            scope: None,
+            all: false,
+            session: None,
+            grant_id: Some(grant_id),
+        });
     }
     if let Some(session) = session {
         // A session root is cleared as a whole: no rule id, no rule scope, and
@@ -342,6 +367,7 @@ fn parse_revoke(args: &[String]) -> Result<PermissionsRequest, String> {
             scope: None,
             all: true,
             session: Some(session),
+            grant_id: None,
         });
     }
     if all {
@@ -353,6 +379,7 @@ fn parse_revoke(args: &[String]) -> Result<PermissionsRequest, String> {
             scope,
             all: true,
             session: None,
+            grant_id: None,
         });
     }
     let Some(target) = target else {
@@ -364,6 +391,7 @@ fn parse_revoke(args: &[String]) -> Result<PermissionsRequest, String> {
             scope: scope.or(Some(PermissionScope::Project)),
             all: false,
             session: None,
+            grant_id: None,
         });
     }
     let rule_id = PermissionRuleId::parse(&target).map_err(|_| USAGE_ARGS.to_string())?;
@@ -372,6 +400,7 @@ fn parse_revoke(args: &[String]) -> Result<PermissionsRequest, String> {
         scope,
         all: false,
         session: None,
+        grant_id: None,
     })
 }
 
@@ -425,22 +454,49 @@ pub fn rule_rows(result: &RulesListResult) -> Vec<String> {
         .collect()
 }
 
-/// Renders one row per live session grant: `id  session  matcher  summary`.
+/// Renders one row per session grant: `id  session  matcher  summary`.
+///
+/// A row that carries the ledger fields appends its state, expiry and source
+/// approval (spec 316.2 §3.2.4); a row with only the five legacy fields renders
+/// exactly as it did before.
 #[must_use]
 pub fn session_grant_rows(result: &RulesListResult) -> Vec<String> {
     result
         .session_grants
         .iter()
         .map(|grant| {
-            format!(
+            let mut row = format!(
                 "{}  session  {}  {}  {}",
                 grant.rule_id,
                 grant.session_id,
                 render_matcher(&grant.matcher),
                 grant.summary
-            )
+            );
+            if let Some(state) = grant.state {
+                row.push_str("  ");
+                row.push_str(state_word(state));
+            }
+            if let Some(expires_at) = grant.expires_at {
+                row.push_str(&format!("  expires {}", expires_at.rfc3339_utc()));
+            }
+            if let Some(approval_id) = grant.source_approval_id {
+                row.push_str(&format!("  from {approval_id}"));
+            }
+            if let Some(reason) = grant.revoked_reason.as_deref() {
+                row.push_str(&format!("  revoked: {reason}"));
+            }
+            row
         })
         .collect()
+}
+
+/// The wire word of one session grant state.
+fn state_word(state: SessionGrantState) -> &'static str {
+    match state {
+        SessionGrantState::Active => "active",
+        SessionGrantState::Revoked => "revoked",
+        SessionGrantState::Expired => "expired",
+    }
 }
 
 /// The one-line confirmation for an added rule.
@@ -857,6 +913,7 @@ mod tests {
                 scope: Some(PermissionScope::Project),
                 all: false,
                 session: None,
+                grant_id: None,
             })
         );
     }
@@ -871,6 +928,7 @@ mod tests {
                 scope: Some(PermissionScope::User),
                 all: true,
                 session: None,
+                grant_id: None,
             })
         );
         assert!(parse_permissions_args(&args(&["revoke", "--all", "last"])).is_err());
@@ -886,6 +944,7 @@ mod tests {
                 scope: None,
                 all: false,
                 session: None,
+                grant_id: None,
             })
         );
     }
@@ -982,6 +1041,12 @@ mod tests {
                 },
                 summary: "rtk python3".to_string(),
                 created_at: Timestamp::from_millis(0),
+                grant_id: None,
+                state: None,
+                expires_at: None,
+                source_approval_id: None,
+                revoked_reason: None,
+                revoked_at: None,
             }],
         };
         let rows = session_grant_rows(&result);
@@ -1243,5 +1308,109 @@ mod tests {
             no_candidates_row(7, 2),
             "no permission rule candidates found (last 7 days, min count 2)"
         );
+    }
+}
+
+#[cfg(test)]
+mod grant_revoke_tests {
+    use super::*;
+    use rsia_protocol::SessionGrantView;
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    #[test]
+    fn r_07_the_cli_parses_and_passes_a_grant_revoke() {
+        let grant_id = GrantId::new();
+        let request = parse_permissions_args(&args(&["revoke", "--grant", &grant_id.to_string()]))
+            .expect("a grant revoke parses");
+        assert_eq!(
+            request,
+            PermissionsRequest::Revoke {
+                rule_id: None,
+                scope: None,
+                all: false,
+                session: None,
+                grant_id: Some(grant_id),
+            }
+        );
+        assert_eq!(request.method(), "approval.rules.revoke");
+        let params = request.params().expect("the params encode");
+        assert_eq!(params["grant_id"], serde_json::json!(grant_id.to_string()));
+        assert!(params.get("session").is_none_or(serde_json::Value::is_null));
+        assert!(params.get("rule_id").is_none_or(serde_json::Value::is_null));
+
+        // A grant revoke takes nothing else.
+        assert!(
+            parse_permissions_args(&args(&[
+                "revoke",
+                "--grant",
+                &grant_id.to_string(),
+                "--all"
+            ]))
+            .is_err()
+        );
+        assert!(parse_permissions_args(&args(&["revoke", "--grant", "not-a-ulid"])).is_err());
+        assert!(USAGE_ARGS.contains("revoke --grant <id>"));
+    }
+
+    fn legacy_grant() -> SessionGrantView {
+        SessionGrantView {
+            rule_id: PermissionRuleId::new(),
+            session_id: rsia_protocol::SessionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+                .expect("a valid ULID"),
+            matcher: PermissionMatcherView::Path {
+                path: "/work/a.txt".to_owned(),
+                access: rsia_protocol::PathAccess::Write,
+            },
+            summary: "write /work/a.txt".to_owned(),
+            created_at: rsia_protocol::Timestamp::from_millis(1),
+            grant_id: None,
+            state: None,
+            expires_at: None,
+            source_approval_id: None,
+            revoked_reason: None,
+            revoked_at: None,
+        }
+    }
+
+    fn result_with(grants: Vec<SessionGrantView>) -> RulesListResult {
+        RulesListResult {
+            generation: 1,
+            rules: Vec::new(),
+            errors: Vec::new(),
+            session_grants: grants,
+        }
+    }
+
+    #[test]
+    fn r_07_a_legacy_session_grant_row_is_unchanged() {
+        let grant = legacy_grant();
+        let rows = session_grant_rows(&result_with(vec![grant.clone()]));
+        assert_eq!(
+            rows,
+            vec![format!(
+                "{}  session  {}  path /work/a.txt (write)  write /work/a.txt",
+                grant.rule_id,
+                rsia_protocol::SessionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+                    .expect("a valid ULID")
+            )]
+        );
+    }
+
+    #[test]
+    fn r_07_an_extended_row_shows_state_expiry_and_source() {
+        let mut grant = legacy_grant();
+        grant.grant_id = Some(GrantId::new());
+        grant.state = Some(SessionGrantState::Expired);
+        grant.expires_at = Some(rsia_protocol::Timestamp::from_millis(1_700_000_000_000));
+        grant.source_approval_id = Some(
+            rsia_protocol::ApprovalId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("a valid ULID"),
+        );
+        let row = session_grant_rows(&result_with(vec![grant])).remove(0);
+        assert!(row.contains("  expired"), "{row}");
+        assert!(row.contains("  expires 2023-11-14T22:13:20Z"), "{row}");
+        assert!(row.contains("  from 01ARZ3NDEKTSV4RRFFQ69G5FAV"), "{row}");
     }
 }

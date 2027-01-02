@@ -47,6 +47,10 @@ fn payload() -> ApprovalRequestedPayload {
         can_remember_session: None,
         display: None,
         execution: None,
+        request_digest: None,
+        snapshot_id: None,
+        policy_epoch: None,
+        surface: None,
     }
 }
 
@@ -55,6 +59,7 @@ fn decided_payload() -> ApprovalDecidedPayload {
         approval_id: ApprovalId::new(),
         decision: ApprovalDecision::Deny,
         decided_by: ApprovalDecidedBy::System,
+        terminal_reason: None,
     }
 }
 
@@ -316,7 +321,8 @@ async fn two_approvers_share_one_request_and_one_decision() {
         "approval.decided keeps the request's anchor"
     );
 
-    // The entry is final, so a second answer is not found.
+    // The entry is final, so a second answer replays the acknowledgement and
+    // decides nothing: the denial above is the one decision (spec 316.2 §3.2.3).
     let duplicate = fixture
         .approval_respond_handler()
         .handle(
@@ -325,8 +331,9 @@ async fn two_approvers_share_one_request_and_one_decision() {
             &second,
         )
         .await
-        .unwrap_err();
-    assert_eq!(duplicate.code_enum(), ErrorCode::NotFound_);
+        .expect("a second answer is acknowledged as a replay");
+    assert_eq!(duplicate["accepted"], json!(true));
+    assert_eq!(duplicate["idempotent_replay"], json!(true));
 
     next_method(&mut fixture.inbound, "turn.finished").await;
     let tools = fixture

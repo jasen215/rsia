@@ -13,8 +13,8 @@ use rsia_extension::{CancelFuture, SeamFuture, ToolId};
 use rsia_protocol::{
     ApprovalDecidedBy, ApprovalDecidedPayload, ApprovalDecision, ApprovalDisplayView,
     ApprovalGrantScope, ApprovalId, ApprovalKind, ApprovalRequestedPayload, ApprovalSuggestionView,
-    PathAccess as WirePathAccess, PermissionMatcherView, PermissionScope as WirePermissionScope,
-    SessionId, TaskId, Timestamp, TurnId, UlidId,
+    ApprovalTerminalReason, PathAccess as WirePathAccess, PermissionMatcherView,
+    PermissionScope as WirePermissionScope, SessionId, TaskId, Timestamp, TurnId, UlidId,
 };
 
 use crate::permissions::{PathAccess, PermissionMatcher, PermissionScope, SessionMemoryKey};
@@ -29,9 +29,9 @@ use super::super::types::{
 };
 use super::router::ApprovalRouter;
 use super::types::{
-    ApprovalGrant, ApprovalHistoryFacts, ApprovalOutcome, ApprovalRequest, ApprovalResolution,
-    ApprovalSender, CancelCause, DecisionCell, DecisionWait, PendingRegistration, RegisterError,
-    RespondError, Responded, Responder, RouteError,
+    ApprovalFreeze, ApprovalGrant, ApprovalHistoryFacts, ApprovalOutcome, ApprovalRequest,
+    ApprovalResolution, ApprovalSender, CancelCause, DecisionCell, DecisionWait,
+    PendingRegistration, RegisterError, RespondError, Responded, Responder, RouteError,
 };
 
 /// One pending approval, owned by the session and agent that asked for it.
@@ -41,6 +41,108 @@ struct Pending {
     /// When the waiting turn ended before the approver answered. The entry
     /// stays for one handoff window so the answer is not lost.
     abandoned_at: Option<Instant>,
+}
+
+/// One pending approval an answer has claimed (spec 316.2 §3.2.3).
+///
+/// A claim is a move: the entry has left the pending table, no decision is
+/// resolved and no event is sent until [`ApprovalBroker::finish`] is called
+/// with the claim.
+pub struct Claimed {
+    request: ApprovalRequest,
+    cell: Arc<DecisionCell>,
+    abandoned_at: Option<Instant>,
+}
+
+impl std::fmt::Debug for Claimed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Claimed")
+            .field("approval_id", &self.request.approval_id)
+            .field("abandoned", &self.abandoned_at.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Claimed {
+    /// The id the answer names.
+    #[must_use]
+    pub fn approval_id(&self) -> ApprovalId {
+        self.request.approval_id
+    }
+
+    /// The rule suggestions and rememberability frozen at registration.
+    #[must_use]
+    pub fn meta(&self) -> &ApprovalRequestMeta {
+        &self.request.meta
+    }
+
+    /// The secret-free audit facts frozen at registration.
+    #[must_use]
+    pub fn history(&self) -> &ApprovalHistoryFacts {
+        &self.request.history
+    }
+
+    /// What kind of approval this is.
+    #[must_use]
+    pub fn kind(&self) -> rsia_protocol::ApprovalKind {
+        self.request.kind
+    }
+
+    /// The turn's frozen cwd.
+    #[must_use]
+    pub fn cwd(&self) -> &std::path::Path {
+        &self.request.cwd
+    }
+
+    /// The shell-side git session-memory key, when the approval carries one.
+    #[must_use]
+    pub fn session_key(&self) -> Option<&SessionMemoryKey> {
+        self.request.session_key.as_ref()
+    }
+
+    /// The frozen prompt, when the policy pipeline attached one.
+    #[must_use]
+    pub fn approval(&self) -> Option<&ApprovalFreeze> {
+        self.request.approval.as_ref()
+    }
+
+    /// Whether the waiting turn already ended before this answer arrived.
+    #[must_use]
+    pub fn abandoned(&self) -> bool {
+        self.abandoned_at.is_some()
+    }
+
+    /// The session that asked.
+    #[must_use]
+    pub fn session_id(&self) -> SessionId {
+        self.request.session_id
+    }
+
+    /// The agent that asked, which names the subject a grant is written for.
+    #[must_use]
+    pub fn agent_id(&self) -> rsia_protocol::AgentId {
+        self.request.agent_id.clone()
+    }
+
+    /// The absolute deadline the approval was published with, computed the
+    /// same way the wait computed it (spec 45 §3).
+    #[must_use]
+    pub fn deadline(&self, now: rsia_protocol::Timestamp) -> rsia_protocol::Timestamp {
+        deadline_for(
+            now,
+            self.request.approval_timeout_ms,
+            self.request.turn_deadline,
+        )
+    }
+}
+
+/// Why a claim was refused (spec 316.2 §3.2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimError {
+    /// No pending entry carries this id: it was answered, or never existed.
+    NotFound,
+    /// The entry is still pending but belongs to another session or agent.
+    NotOwned,
 }
 
 /// How long an answer to an ended turn stays available to the next turn.
@@ -255,20 +357,66 @@ impl ApprovalBroker {
         deny_reason: ApprovalDenyReason,
         user_reason: Option<String>,
     ) -> Result<Responded, RespondError> {
-        let entry = {
-            let mut pending = self.pending.lock().expect("approval broker poisoned");
-            let owned = pending.get(&approval_id).is_some_and(|entry| {
-                (entry.request.session_id == responder.session_id
-                    || entry.request.root_session == responder.session_id)
-                    && entry.request.agent_id == responder.agent_id
-            });
-            if !owned {
-                return Err(RespondError::NotFound);
-            }
-            pending.remove(&approval_id).expect("entry checked present")
-        };
+        let claimed = self
+            .claim(responder, approval_id)
+            .map_err(|_| RespondError::NotFound)?;
+        Ok(self.finish(claimed, decision, grant, deny_reason, user_reason))
+    }
 
+    /// Claims one pending approval for `responder` (spec 316.2 §3.2.3).
+    ///
+    /// The ownership check and the removal happen under one lock. Nothing is
+    /// resolved and no event is sent: the caller settles the entry with
+    /// [`ApprovalBroker::finish`] once its grant is committed, so a failed
+    /// commit never leaves a half-answered approval in the pending table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClaimError::NotFound`] when no pending entry carries the id,
+    /// and [`ClaimError::NotOwned`] when the entry belongs to another session
+    /// or agent (spec 45 rule 13).
+    pub fn claim(
+        &self,
+        responder: Responder,
+        approval_id: ApprovalId,
+    ) -> Result<Claimed, ClaimError> {
+        let mut pending = self.pending.lock().expect("approval broker poisoned");
+        let Some(entry) = pending.get(&approval_id) else {
+            return Err(ClaimError::NotFound);
+        };
+        let owned = (entry.request.session_id == responder.session_id
+            || entry.request.root_session == responder.session_id)
+            && entry.request.agent_id == responder.agent_id;
+        if !owned {
+            return Err(ClaimError::NotOwned);
+        }
+        let Some(entry) = pending.remove(&approval_id) else {
+            return Err(ClaimError::NotFound);
+        };
+        Ok(Claimed {
+            request: entry.request,
+            cell: entry.cell,
+            abandoned_at: entry.abandoned_at,
+        })
+    }
+
+    /// Settles a claimed approval: resolves its wait (or records the followup
+    /// when the turn already ended) and sends exactly one `approval.decided`
+    /// (spec 316.2 §3.2.3).
+    ///
+    /// The free-text denial reason is sanitized here, so every caller is safe
+    /// (spec 304 §3).
+    pub fn finish(
+        &self,
+        claimed: Claimed,
+        decision: ApprovalDecision,
+        grant: ApprovalGrant,
+        deny_reason: ApprovalDenyReason,
+        user_reason: Option<String>,
+    ) -> Responded {
+        let approval_id = claimed.request.approval_id;
         let remember = grant.remember;
+        let user_reason = user_reason.as_deref().and_then(sanitize);
         let resolution = match decision {
             ApprovalDecision::Allow => {
                 ApprovalResolution::plain(ApprovalOutcome::Allowed { grant })
@@ -280,21 +428,22 @@ impl ApprovalBroker {
                 ApprovalResolution::plain(ApprovalOutcome::Denied(deny_reason))
             }
         };
-        if entry.abandoned_at.is_some() {
-            self.record_followup(&entry.request, resolution);
+        let terminal_reason = terminal_reason_of(&resolution);
+        if claimed.abandoned_at.is_some() {
+            self.record_followup(&claimed.request, resolution);
         } else {
-            entry.cell.resolve(resolution);
+            claimed.cell.resolve(resolution);
         }
 
         let payload = ApprovalDecidedPayload {
             approval_id,
             decision,
             decided_by: ApprovalDecidedBy::User,
+            terminal_reason,
         };
         self.sender
-            .send_decided(entry.request.notice, &entry.request.route, &payload);
-
-        Ok(Responded { decision, remember })
+            .send_decided(claimed.request.notice, &claimed.request.route, &payload);
+        Responded { decision, remember }
     }
 
     /// Stores one decision for the next turn, when the key permits it.
@@ -481,7 +630,7 @@ impl ApprovalBroker {
 
         let origin = (request.session_id != request.root_session).then_some(request.session_id);
         let can_remember_session = request.meta.session_rememberable;
-        let payload = ApprovalRequestedPayload {
+        let mut payload = ApprovalRequestedPayload {
             approval_id,
             kind: request.kind,
             turn_id: request.turn_id,
@@ -504,7 +653,17 @@ impl ApprovalBroker {
             can_remember_session: can_remember_session.then_some(true),
             display: request.display.clone(),
             execution: request.execution.clone(),
+            request_digest: None,
+            snapshot_id: None,
+            policy_epoch: None,
+            surface: None,
         };
+        // A frozen prompt carries the request identity; without one the four
+        // fields stay absent and the payload bytes stay what older clients
+        // read (spec 316.2 §3.2.2).
+        if let Some(freeze) = &request.approval {
+            payload.apply_prompt(&freeze.prompt);
+        }
         if let Err(error) = self
             .sender
             .send_requested(request.notice, &request.route, &payload)
@@ -634,11 +793,13 @@ impl ApprovalBroker {
             .expect("approval broker poisoned")
             .remove(&approval_id);
         if let Some(entry) = entry {
+            let terminal_reason = terminal_reason_of(&resolution);
             entry.cell.resolve(resolution);
             let payload = ApprovalDecidedPayload {
                 approval_id,
                 decision: ApprovalDecision::Deny,
                 decided_by: ApprovalDecidedBy::System,
+                terminal_reason,
             };
             self.sender
                 .send_decided(entry.request.notice, &entry.request.route, &payload);
@@ -704,6 +865,21 @@ impl Future for RequestFuture<'_> {
         }
 
         Poll::Pending
+    }
+}
+
+/// The terminal word one resolution carries on `approval.decided`
+/// (spec 316.2 §3.2.4).
+///
+/// An allow carries none: the approver answered. A denial carries the line name
+/// of its reason, so a system-ended approval and a user denial stay
+/// distinguishable on the wire.
+fn terminal_reason_of(resolution: &ApprovalResolution) -> Option<ApprovalTerminalReason> {
+    match resolution.outcome() {
+        ApprovalOutcome::Allowed { .. } => None,
+        ApprovalOutcome::Denied(reason) => Some(ApprovalTerminalReason::new(reason.as_str())),
+        ApprovalOutcome::Estop => Some(ApprovalTerminalReason::ESTOP),
+        ApprovalOutcome::Conflict => Some(ApprovalTerminalReason::CONFLICT),
     }
 }
 

@@ -23,6 +23,10 @@ fn fixture_payload() -> ApprovalRequestedPayload {
         can_remember_session: None,
         display: None,
         execution: None,
+        request_digest: None,
+        snapshot_id: None,
+        policy_epoch: None,
+        surface: None,
     }
 }
 
@@ -142,6 +146,7 @@ fn a_decided_payload_uses_the_frozen_names() {
         approval_id: rsia_protocol::ApprovalId::new(),
         decision: ApprovalDecision::Deny,
         decided_by: ApprovalDecidedBy::System,
+        terminal_reason: None,
     };
     let json = serde_json::to_value(payload).unwrap();
     assert_eq!(json["decision"], "deny");
@@ -227,4 +232,256 @@ fn execution_round_trips_the_backend_and_isolation() {
     assert_eq!(json["execution"]["isolation"], "none");
     let back: ApprovalRequestedPayload = serde_json::from_value(json).unwrap();
     assert_eq!(back, payload);
+}
+
+// --- spec 316.2 §3.2.2 / §3.2.4 wire increments ---
+
+use rsia_protocol::methods::permissions::{SessionGrantState, SessionGrantView};
+use rsia_protocol::methods::{ApprovalGrantScope, ApprovalRespondParams, PermissionMatcherView};
+use rsia_protocol::security::{
+    Action, ApprovalPrompt, ExecutionSurfaceId, GrantId, PolicyEpoch, RequestDigest,
+    RequestedEffect, ResourceSelector, SnapshotId,
+};
+use rsia_protocol::{ApprovalId, ApprovalTerminalReason, PathAccess, PermissionRuleId, SessionId};
+
+fn fixture_digest() -> RequestDigest {
+    RequestDigest::parse("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        .expect("fixture digest")
+}
+
+fn fixture_prompt() -> ApprovalPrompt {
+    ApprovalPrompt {
+        request_id: rsia_protocol::security::RequestId::new(),
+        request_digest: fixture_digest(),
+        snapshot_id: SnapshotId::new(),
+        policy_epoch: PolicyEpoch(7),
+        surface: ExecutionSurfaceId("fs".to_owned()),
+        bundle: vec![RequestedEffect {
+            action: Action::FsRead,
+            resource: ResourceSelector::Path {
+                path: "/work/a.txt".to_owned(),
+                access: PathAccess::Read,
+            },
+        }],
+        display_data: None,
+        deadline: None,
+    }
+}
+
+fn fixture_grant_view() -> SessionGrantView {
+    SessionGrantView {
+        rule_id: PermissionRuleId::new(),
+        session_id: SessionId::new(),
+        matcher: PermissionMatcherView::CommandPrefix {
+            argv: vec!["cargo".into(), "test".into()],
+        },
+        summary: "always allow cargo test".into(),
+        created_at: Timestamp::from_millis(100),
+        grant_id: None,
+        state: None,
+        expires_at: None,
+        source_approval_id: None,
+        revoked_reason: None,
+        revoked_at: None,
+    }
+}
+
+#[test]
+fn an_unknown_grant_scope_decodes_to_the_fallback() {
+    for raw in ["turn", "whatever", ""] {
+        let params: ApprovalRespondParams = serde_json::from_value(serde_json::json!({
+            "approval_id": ApprovalId::new(),
+            "decision": "allow",
+            "grant": raw,
+        }))
+        .expect("an unknown grant still decodes so the daemon can deny it");
+        assert_eq!(params.grant, Some(ApprovalGrantScope::Unknown));
+    }
+    for (raw, expected) in [
+        ("once", ApprovalGrantScope::Once),
+        ("session", ApprovalGrantScope::Session),
+        ("project", ApprovalGrantScope::Project),
+        ("user", ApprovalGrantScope::User),
+    ] {
+        let params: ApprovalRespondParams = serde_json::from_value(serde_json::json!({
+            "approval_id": ApprovalId::new(),
+            "decision": "allow",
+            "grant": raw,
+        }))
+        .expect("a known grant decodes");
+        assert_eq!(params.grant, Some(expected));
+    }
+}
+
+#[test]
+fn the_unknown_grant_scope_cannot_be_serialized() {
+    assert!(
+        serde_json::to_value(ApprovalGrantScope::Unknown).is_err(),
+        "the fallback scope is inbound only"
+    );
+    for (value, name) in [
+        (ApprovalGrantScope::Once, "once"),
+        (ApprovalGrantScope::Session, "session"),
+        (ApprovalGrantScope::Project, "project"),
+        (ApprovalGrantScope::User, "user"),
+    ] {
+        assert_eq!(
+            serde_json::to_value(value).unwrap(),
+            serde_json::json!(name)
+        );
+    }
+    let params = ApprovalRespondParams {
+        approval_id: ApprovalId::new(),
+        decision: ApprovalDecision::Allow,
+        reason: None,
+        remember: None,
+        scope: None,
+        grant: Some(ApprovalGrantScope::Session),
+    };
+    let json = serde_json::to_value(&params).unwrap();
+    assert_eq!(json["grant"], "session");
+    for absent in ["reason", "remember", "scope"] {
+        assert!(json.get(absent).is_none(), "{absent} must stay absent");
+    }
+}
+
+#[test]
+fn the_requested_payload_applies_a_prompt_projection() {
+    let prompt = fixture_prompt();
+    let mut payload = fixture_payload();
+    payload.apply_prompt(&prompt);
+    let json = serde_json::to_value(&payload).unwrap();
+    assert_eq!(
+        json["request_digest"],
+        serde_json::to_value(&prompt.request_digest).unwrap()
+    );
+    assert_eq!(
+        json["snapshot_id"],
+        serde_json::to_value(prompt.snapshot_id).unwrap()
+    );
+    assert_eq!(json["policy_epoch"], 7);
+    assert_eq!(json["surface"], "fs");
+    for absent in ["can_grant_turn", "allowed_choices", "allowed_scopes"] {
+        assert!(json.get(absent).is_none(), "{absent} must not exist");
+    }
+    let decoded: ApprovalRequestedPayload = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded, payload);
+}
+
+#[test]
+fn a_requested_payload_without_a_prompt_keeps_the_legacy_bytes() {
+    let json = serde_json::to_value(fixture_payload()).unwrap();
+    let mut keys: Vec<&str> = json
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "approval_id",
+            "deadline",
+            "kind",
+            "summary",
+            "tool_call_id",
+            "tool_id",
+            "turn_id"
+        ]
+    );
+}
+
+#[test]
+fn a_decided_payload_omits_an_absent_terminal_reason() {
+    let payload = ApprovalDecidedPayload {
+        approval_id: ApprovalId::new(),
+        decision: ApprovalDecision::Allow,
+        decided_by: ApprovalDecidedBy::User,
+        terminal_reason: None,
+    };
+    let json = serde_json::to_value(&payload).unwrap();
+    let mut keys: Vec<&str> = json
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["approval_id", "decided_by", "decision"]);
+}
+
+#[test]
+fn a_terminal_reason_round_trips_every_line_name_and_accepts_unknown_text() {
+    for (reason, name) in [
+        (ApprovalTerminalReason::DENIED, "denied"),
+        (ApprovalTerminalReason::TIMEOUT, "timeout"),
+        (ApprovalTerminalReason::CANCELLED, "cancelled"),
+        (ApprovalTerminalReason::NO_APPROVER, "no_approver"),
+        (ApprovalTerminalReason::ROUTE_FAILED, "route_failed"),
+        (ApprovalTerminalReason::TOO_MANY_PENDING, "too_many_pending"),
+        (ApprovalTerminalReason::ESTOP, "estop"),
+        (ApprovalTerminalReason::CONFLICT, "conflict"),
+    ] {
+        assert_eq!(reason.as_str(), name);
+        assert_eq!(
+            serde_json::to_value(&reason).unwrap(),
+            serde_json::json!(name)
+        );
+        let decoded: ApprovalTerminalReason =
+            serde_json::from_value(serde_json::json!(name)).unwrap();
+        assert_eq!(decoded, reason);
+    }
+    let forward: ApprovalTerminalReason =
+        serde_json::from_value(serde_json::json!("unavailable")).expect("forward compatible");
+    assert_eq!(forward.as_str(), "unavailable");
+    assert_eq!(
+        serde_json::to_value(&forward).unwrap(),
+        serde_json::json!("unavailable")
+    );
+}
+
+#[test]
+fn a_session_grant_view_omits_the_new_fields_when_absent() {
+    let json = serde_json::to_value(fixture_grant_view()).unwrap();
+    let mut keys: Vec<&str> = json
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["created_at", "matcher", "rule_id", "session_id", "summary"]
+    );
+}
+
+#[test]
+fn a_session_grant_view_carries_grant_state_and_revocation() {
+    let grant_id = GrantId::new();
+    let view = SessionGrantView {
+        grant_id: Some(grant_id),
+        state: Some(SessionGrantState::Revoked),
+        expires_at: Some(Timestamp::from_millis(500)),
+        source_approval_id: Some(ApprovalId::new()),
+        revoked_reason: Some("user_revoke".to_owned()),
+        revoked_at: Some(Timestamp::from_millis(400)),
+        ..fixture_grant_view()
+    };
+    let json = serde_json::to_value(&view).unwrap();
+    assert_eq!(json["grant_id"], serde_json::to_value(grant_id).unwrap());
+    assert_eq!(json["state"], "revoked");
+    let decoded: SessionGrantView = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded, view);
+    for (state, name) in [
+        (SessionGrantState::Active, "active"),
+        (SessionGrantState::Revoked, "revoked"),
+        (SessionGrantState::Expired, "expired"),
+    ] {
+        assert_eq!(
+            serde_json::to_value(state).unwrap(),
+            serde_json::json!(name)
+        );
+    }
 }

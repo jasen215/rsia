@@ -441,6 +441,8 @@ fn the_approval_deny_reason_wire_set_is_unchanged() {
         (ApprovalDenyReason::NoApprover, "no_approver"),
         (ApprovalDenyReason::RouteFailed, "route_failed"),
         (ApprovalDenyReason::TooManyPending, "too_many_pending"),
+        (ApprovalDenyReason::Estop, "estop"),
+        (ApprovalDenyReason::Conflict, "conflict"),
     ];
     for (reason, wire) in expected {
         assert_eq!(reason.as_str(), wire);
@@ -458,7 +460,9 @@ fn the_approval_deny_reason_wire_set_is_unchanged() {
             | ApprovalDenyReason::Cancelled
             | ApprovalDenyReason::NoApprover
             | ApprovalDenyReason::RouteFailed
-            | ApprovalDenyReason::TooManyPending => {}
+            | ApprovalDenyReason::TooManyPending
+            | ApprovalDenyReason::Estop
+            | ApprovalDenyReason::Conflict => {}
         }
     }
 }

@@ -21,8 +21,8 @@ use rsia_core::turn::AbortCell;
 use rsia_daemon::{ConnectionContext, Handler, RequestMeta, SESSION_GRANT_LIMIT};
 use rsia_extension::{SeamFuture, ToolCall, ToolId};
 use rsia_protocol::{
-    ApprovalId, ContentBlock, ErrorCode, ErrorObject, MessageRole, Notification, SessionEvent,
-    SessionMessage, Timestamp, ToolCallId, WorkspaceId,
+    ApprovalId, ContentBlock, ErrorObject, MessageRole, Notification, SessionEvent, SessionMessage,
+    Timestamp, ToolCallId, WorkspaceId,
 };
 use rsia_testkit::ScriptedTurn;
 use serde_json::{Value, json};
@@ -601,27 +601,25 @@ async fn e_05_a_persistent_rule_answer_is_refused() {
     start_turn(&fixture, &conn, "remember it").await;
     let requested = next_method(&mut fixture, "approval.requested").await;
     let approval_id = approval_id_of(&requested);
-    let error = respond_body(&fixture, &conn, approval_id, json!({"scope": "project"}))
+    // A card that offers no project rule refuses the answer by failing closed:
+    // the answer is accepted, the approval leaves the pending table, and no
+    // rule is written (spec 316.2 §3.2.3).
+    let ack = respond_body(&fixture, &conn, approval_id, json!({"scope": "project"}))
         .await
-        .expect_err("a project rule is not offered");
-    assert_eq!(error.code_enum(), ErrorCode::Validation_, "{error:?}");
+        .expect("the answer is accepted and fails closed");
+    assert_eq!(ack["accepted"], json!(true));
+    assert_eq!(ack["idempotent_replay"], json!(false));
     assert_eq!(
         fixture.approvals.broker().pending_count(fixture.session),
-        1,
-        "the refused answer leaves the approval pending"
+        0,
+        "a refused capability gate leaves no pending approval"
     );
-    let error = respond_body(&fixture, &conn, approval_id, json!({"remember": true}))
+    // A second answer to the same id is a replay that writes nothing.
+    let replay = respond_body(&fixture, &conn, approval_id, json!({"remember": true}))
         .await
-        .expect_err("the session cache is not offered");
-    assert_eq!(error.code_enum(), ErrorCode::Validation_, "{error:?}");
-    assert_eq!(
-        fixture.approvals.broker().pending_count(fixture.session),
-        1,
-        "the refused answer leaves the approval pending"
-    );
-    respond_body(&fixture, &conn, approval_id, json!({"decision": "deny"}))
-        .await
-        .expect("a deny answer");
+        .expect("the second answer is a replay ack");
+    assert_eq!(replay["accepted"], json!(true));
+    assert_eq!(replay["idempotent_replay"], json!(true));
     let _ = next_method(&mut fixture, "turn.finished").await;
 }
 

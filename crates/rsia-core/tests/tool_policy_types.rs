@@ -139,3 +139,23 @@ fn approval_denial_maps_to_the_wire_reason() {
     assert_eq!(failure.code, ErrorCode::ApprovalDenied);
     assert_eq!(failure.details["reason"], "timeout");
 }
+
+#[test]
+fn the_approval_denial_vocabulary_names_every_terminal_word() {
+    for (reason, name) in [
+        (ApprovalDenyReason::Denied, "denied"),
+        (ApprovalDenyReason::Timeout, "timeout"),
+        (ApprovalDenyReason::Cancelled, "cancelled"),
+        (ApprovalDenyReason::NoApprover, "no_approver"),
+        (ApprovalDenyReason::RouteFailed, "route_failed"),
+        (ApprovalDenyReason::TooManyPending, "too_many_pending"),
+        (ApprovalDenyReason::Estop, "estop"),
+        (ApprovalDenyReason::Conflict, "conflict"),
+    ] {
+        assert_eq!(reason.as_str(), name);
+        assert_eq!(
+            serde_json::to_value(reason).unwrap(),
+            serde_json::json!(name)
+        );
+    }
+}

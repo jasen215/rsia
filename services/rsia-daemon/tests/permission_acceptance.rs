@@ -1587,14 +1587,21 @@ async fn ac_8b_a_user_ask_rule_withholds_the_session_grant() {
     assert_eq!(views.len(), 1);
     assert!(!views[0].can_remember_session, "{views:?}");
 
-    let error = respond_body(&fixture, &conn, approval_id, json!({"grant": "session"}))
+    // A card that withholds `s` refuses the grant by failing closed, not with
+    // a retryable validation error (spec 316.2 §3.2.3).
+    let ack = respond_body(&fixture, &conn, approval_id, json!({"grant": "session"}))
         .await
-        .expect_err("a user Ask cannot be granted for the session");
-    assert_eq!(error.code_enum(), ErrorCode::Validation_);
-
-    respond_body(&fixture, &conn, approval_id, json!({"decision": "deny"}))
-        .await
-        .expect("the denial resolves the prompt");
+        .expect("the answer is accepted and fails closed");
+    assert_eq!(ack["accepted"], json!(true));
+    assert_eq!(ack["idempotent_replay"], json!(false));
+    assert!(
+        fixture
+            .runtime
+            .permissions
+            .session_grants(fixture.session)
+            .is_empty(),
+        "no session grant was recorded"
+    );
     let _ = next_method(&mut fixture, "turn.finished").await;
 }
 

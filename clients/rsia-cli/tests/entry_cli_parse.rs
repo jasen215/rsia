@@ -377,6 +377,7 @@ fn permissions_parses_every_rule_request() {
                 scope: Some(PermissionScope::Project),
                 all: false,
                 session: None,
+                grant_id: None,
             },
             ..
         })

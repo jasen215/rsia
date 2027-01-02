@@ -124,3 +124,45 @@ fn an_fs_reason_change_changes_the_approval_key() {
     assert_ne!(one, bare);
     assert_ne!(two, bare);
 }
+
+#[test]
+fn revoking_a_grant_drops_the_cache_entry_it_covers() {
+    let ctx = turn_context();
+    let policy = policy(ApprovalPolicy::Ask, vec![]);
+    let tool = ToolId::new("fs.write").unwrap();
+    let cache = ApprovalCache::new();
+    let key = approval_key(&ctx, &policy, &tool, &json!({"path": "/a"}));
+    let grant_id = rsia_protocol::GrantId::new();
+    cache.insert_with_grant(ctx.session_id(), key, grant_id);
+    assert!(cache.contains(ctx.session_id(), &key));
+    assert_eq!(cache.revoke_grant(grant_id), 1);
+    assert!(
+        !cache.contains(ctx.session_id(), &key),
+        "the call asks again after its grant is revoked"
+    );
+    assert_eq!(
+        cache.revoke_grant(grant_id),
+        0,
+        "a second revoke is a no-op"
+    );
+}
+
+#[test]
+fn clearing_a_session_also_drops_its_grant_index() {
+    let ctx = turn_context();
+    let policy = policy(ApprovalPolicy::Ask, vec![]);
+    let tool = ToolId::new("fs.write").unwrap();
+    let cache = ApprovalCache::new();
+    let key = approval_key(&ctx, &policy, &tool, &json!({"path": "/a"}));
+    let grant_id = rsia_protocol::GrantId::new();
+    cache.insert_with_grant(ctx.session_id(), key, grant_id);
+    cache.clear_session(ctx.session_id());
+    assert_eq!(
+        cache.revoke_grant(grant_id),
+        0,
+        "the index went with the session"
+    );
+    cache.insert_with_grant(ctx.session_id(), key, grant_id);
+    cache.clear_all();
+    assert_eq!(cache.revoke_grant(grant_id), 0, "the index went with all");
+}

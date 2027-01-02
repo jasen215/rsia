@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use rsia_extension::ToolId;
-use rsia_protocol::SessionId;
+use rsia_protocol::{GrantId, SessionId};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -86,9 +86,21 @@ pub fn approval_key(
 ///
 /// Only approvals are inserted; a denial is never cached. The gate enforces
 /// that rule, not this cache.
+///
+/// The cache keeps one transition index from a ledger grant id back to the
+/// cache entry it covers (spec 316.2 §3.3): while the tool gate still consumes
+/// `ApprovalCache`, revoking the grant must also drop the cached approval so
+/// the call asks again. The index disappears with 317.2's read switch.
 #[derive(Debug)]
 pub struct ApprovalCache {
-    sessions: Mutex<HashMap<SessionId, HashSet<ApprovalKey>>>,
+    state: Mutex<CacheState>,
+}
+
+/// Both maps under one lock, so a revoke never sees a half-cleared entry.
+#[derive(Debug, Default)]
+struct CacheState {
+    sessions: HashMap<SessionId, HashSet<ApprovalKey>>,
+    grants: HashMap<GrantId, (SessionId, ApprovalKey)>,
 }
 
 impl ApprovalCache {
@@ -96,52 +108,89 @@ impl ApprovalCache {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            sessions: Mutex::new(HashMap::new()),
+            state: Mutex::new(CacheState::default()),
         }
     }
 
     /// Whether `key` is already approved for `session`.
     #[must_use]
     pub fn contains(&self, session: SessionId, key: &ApprovalKey) -> bool {
-        self.sessions
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sessions
             .get(&session)
             .is_some_and(|keys| keys.contains(key))
     }
 
     /// Records `key` as approved for `session`.
     pub fn insert(&self, session: SessionId, key: ApprovalKey) {
-        self.sessions
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sessions
             .entry(session)
             .or_default()
             .insert(key);
     }
 
+    /// Records `key` as approved for `session` and remembers which ledger
+    /// grant covers it (spec 316.2 §3.3).
+    pub fn insert_with_grant(&self, session: SessionId, key: ApprovalKey, grant_id: GrantId) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.sessions.entry(session).or_default().insert(key);
+        state.grants.insert(grant_id, (session, key));
+    }
+
+    /// Drops the cached approval one revoked grant covered.
+    ///
+    /// Returns how many cache entries were removed: `1` when the grant was
+    /// indexed, `0` when it never covered one.
+    pub fn revoke_grant(&self, grant_id: GrantId) -> usize {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((session, key)) = state.grants.remove(&grant_id) else {
+            return 0;
+        };
+        let removed = state
+            .sessions
+            .get_mut(&session)
+            .is_some_and(|keys| keys.remove(&key));
+        usize::from(removed)
+    }
+
     /// Forgets every approval recorded for `session`.
     pub fn clear_session(&self, session: SessionId) {
-        self.sessions
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&session);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.sessions.remove(&session);
+        state.grants.retain(|_, (owner, _)| *owner != session);
     }
 
     /// Forgets every approval in every session.
     pub fn clear_all(&self) {
-        self.sessions
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.sessions.clear();
+        state.grants.clear();
     }
 
     /// The total number of cached approvals across all sessions.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.sessions
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sessions
             .values()
             .map(HashSet::len)
             .sum()

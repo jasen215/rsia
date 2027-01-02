@@ -322,10 +322,14 @@ const fn limit_exceeded(field: &'static str, limit: usize) -> PolicyCanonicalErr
     PolicyCanonicalError::LimitExceeded { field, limit }
 }
 
-/// Wire-level path normalization for the canonical form: always `/`, never the
-/// OS-native separator of `tools::shell::normalize_lexical`, so digests match
-/// across platforms.
-pub(crate) fn normalize_path(raw: &str) -> Result<String, PolicyCanonicalError> {
+/// Lexical path normalization for the control plane: always `/`, never the
+/// OS-native separator of `tools::shell::normalize_lexical`, so digests and
+/// `GrantConstraints.cwd` match across platforms (spec 317.1 §3.2).
+///
+/// # Errors
+///
+/// Returns [`PolicyCanonicalError::PathNotAbsolute`] when `raw` is relative.
+pub fn normalize_path(raw: &str) -> Result<String, PolicyCanonicalError> {
     let unified = if raw.contains('\\') {
         Cow::Owned(raw.replace('\\', "/"))
     } else {

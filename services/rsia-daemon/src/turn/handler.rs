@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use rsia_channel::ConversationKey;
 use rsia_core::config::{RetryPolicy, SecurityProfile};
+use rsia_core::context::turn_context::TurnBuild;
 use rsia_core::domain::{SessionBinding, SessionStatus};
 use rsia_core::goal::GOAL_ROUND_PRODUCER;
 use rsia_core::permissions::{OneShotRoot, RuleValidationError};
@@ -856,6 +857,56 @@ impl TurnStartHandler {
             })
     }
 
+    /// Commits the `Turn`-scope grants for the validated `--add-dir` roots
+    /// (spec 316.2 §3.4). The bundle is built first and committed once, so a
+    /// refused root grants nothing at all; the frozen `add_dirs` slice the
+    /// gate reads stays the one authority on what this turn may reach.
+    fn commit_turn_grants(
+        &self,
+        session: SessionId,
+        binding: &SessionBinding,
+        build: &TurnBuild,
+        add_dirs: &[OneShotRoot],
+        scrubber: &SecretScrubber,
+    ) -> Result<(), DomainError> {
+        let turn_id = build.context.turn_id();
+        let now = self.runtime.clock.now();
+        let subject = rsia_protocol::security::SecuritySubject {
+            agent_id: binding.agent_id.clone(),
+            session_id: session,
+            turn_id: Some(turn_id),
+        };
+        let invalid = || {
+            domain(ErrorObject::from_code(
+                ErrorCode::InvalidParams,
+                "invalid params",
+            ))
+        };
+        let grants = crate::approval_grants::turn_grants_for_add_dirs(
+            turn_id,
+            &subject,
+            &binding.workspace_id,
+            build.context.cwd(),
+            rsia_protocol::security::Principal::User,
+            add_dirs,
+            now,
+        )
+        .map_err(|_| invalid())?;
+        self.runtime
+            .permissions
+            .ledger()
+            .commit_grants(&grants, now)
+            .map_err(|error| {
+                self.runtime.log.scrubbed(
+                    LogLevel::Warn,
+                    scrubber,
+                    &format!("turn.grant_rejected turn={turn_id} error={error}"),
+                );
+                invalid()
+            })?;
+        Ok(())
+    }
+
     /// Validate every `--add-dir` root against the creation-time path rules.
     ///
     /// A relative or missing path is `InvalidParams`; a protected target
@@ -1076,6 +1127,13 @@ impl TurnStartHandler {
             lease,
         } = started.into_parts();
         let turn_id = build.context.turn_id();
+        // `--add-dir` is Turn scope (spec 316.2 §3.4): one grant per validated
+        // root, committed as one bundle before the turn becomes durable. A
+        // refused bundle fails the whole turn start, so no root is granted
+        // half-way; the frozen `add_dirs` slice the gate reads is untouched.
+        if !add_dirs.is_empty() {
+            self.commit_turn_grants(session, &binding, &build, &add_dirs, &scrubber)?;
+        }
         for field in &stale {
             self.runtime.log.scrubbed(
                 LogLevel::Warn,
@@ -1583,6 +1641,9 @@ impl TurnStartHandler {
             }
             drop(lease);
             drop(registration);
+            // The turn's `Turn`-scope grants die with the turn: a normal
+            // finish, a cancel, an error and an estop all reach this line.
+            end_turn_grants(&runtime, turn_id, &scrubber);
             // A resident session that ended during this turn notifies now that
             // the turn is settled and its gate is free (spec 52.7 §3 rule 6).
             if let Some(notices) = runtime.shell_sessions.notices() {
@@ -1882,6 +1943,7 @@ impl TurnStartHandler {
         scrubber: &SecretScrubber,
         error_code: ErrorCode,
     ) -> Result<(), DomainError> {
+        end_turn_grants(&self.runtime, turn_id, scrubber);
         let stamp = match journal.append(SessionEvent::TurnEnd {
             turn_id,
             reason: TurnEndReason::Failed,
@@ -2001,6 +2063,25 @@ fn domain(error: ErrorObject) -> DomainError {
     match details {
         Some(details) => base.with_details(details),
         None => base,
+    }
+}
+
+/// Drops every `Turn`-scope grant of one finished turn (spec 316.2 §3.4).
+///
+/// The grants live exactly as long as the turn. A failure only warns: the turn
+/// is already over, and a leaked grant is bounded by its own turn id, which
+/// never runs again.
+fn end_turn_grants(runtime: &TurnRuntime, turn_id: TurnId, scrubber: &SecretScrubber) {
+    if let Err(error) = runtime
+        .permissions
+        .ledger()
+        .end_turn(turn_id, runtime.clock.now())
+    {
+        runtime.log.scrubbed(
+            LogLevel::Warn,
+            scrubber,
+            &format!("turn.grant_end_failed turn={turn_id} error={error}"),
+        );
     }
 }
 

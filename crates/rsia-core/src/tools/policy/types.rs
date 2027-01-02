@@ -332,6 +332,10 @@ pub enum ApprovalDenyReason {
     RouteFailed,
     /// The session already holds the maximum pending approvals.
     TooManyPending,
+    /// The emergency stop cancelled the prompt (spec 316.2 §3.2.4).
+    Estop,
+    /// A concurrent answer or a stale policy epoch won (spec 316.2 §3.2.4).
+    Conflict,
 }
 
 impl ApprovalDenyReason {
@@ -345,6 +349,8 @@ impl ApprovalDenyReason {
             Self::NoApprover => "no_approver",
             Self::RouteFailed => "route_failed",
             Self::TooManyPending => "too_many_pending",
+            Self::Estop => "estop",
+            Self::Conflict => "conflict",
         }
     }
 }

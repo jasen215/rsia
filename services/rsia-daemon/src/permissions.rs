@@ -20,12 +20,14 @@ use rsia_core::permissions::{
     SessionMemoryKey, is_expired, render_matcher, validate_rule,
 };
 use rsia_core::sandbox::proxy::NetworkTarget;
+use rsia_core::security::{GrantFilter, GrantLedger, LedgerError, SecurityPublication};
 use rsia_core::tools::policy::{ApprovalSuggestion, PermissionEvaluator};
 use rsia_extension::ToolId;
+use rsia_protocol::security::{GrantScope, Principal, RequestDigest, SecuritySubject};
 use rsia_protocol::{
-    ErrorCode, EventId, NotificationEnvelope, PermissionEffect as WireEffect, PermissionRuleId,
-    PermissionRuleView, PermissionScope as WireScope, PermissionsStatusView, RootMode,
-    RulesAddParams, SessionId, Timestamp, WorkspaceId,
+    ApprovalId, ErrorCode, EventId, GrantId, NotificationEnvelope, PermissionEffect as WireEffect,
+    PermissionRuleId, PermissionRuleView, PermissionScope as WireScope, PermissionsStatusView,
+    RootMode, RulesAddParams, SessionId, Timestamp, WorkspaceId,
 };
 use rsia_storage::permissions::{
     RuleEnvironmentOwned, RuleFileStore, RuleFileWrite, RuleStoreError,
@@ -42,6 +44,34 @@ const USER_FILE: &str = "permissions.toml";
 /// The maximum number of live session grants one approval root may hold
 /// (spec 142 §3.5).
 pub const SESSION_GRANT_LIMIT: usize = 256;
+
+/// The tombstone reason one `approval.rules.revoke { grant_id }` writes
+/// (spec 316.2 §3.2.4). A fixed word, so a reader can tell an operator revoke
+/// from a session clear.
+pub const REVOKED_BY_OPERATOR: &str = "revoked_by_operator";
+
+/// What the startup grant-migration diagnostic counted (spec 316.2 C8).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GrantMigrationReport {
+    /// Every static rule in the user file and the project files.
+    pub rules: usize,
+    /// Rules whose matcher a v1 grant expresses without loss.
+    pub mapped: usize,
+    /// Rules a v1 grant cannot express and that stay on their strictest
+    /// meaning.
+    pub conservative: usize,
+}
+
+impl GrantMigrationReport {
+    /// The one startup line.
+    #[must_use]
+    pub fn line(&self) -> String {
+        format!(
+            "security.grant_migration rules={} mapped={} conservative={} surfaces=fs,shell",
+            self.rules, self.mapped, self.conservative
+        )
+    }
+}
 
 /// A session-grant insertion was refused because its root is full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +218,10 @@ impl ApprovalMetrics {
 /// The process-wide rule service. One store, one generation counter.
 pub struct PermissionService {
     store: RuleFileStore,
+    /// The `<data_root>/workspaces` directory each project rule file lives in.
+    /// Kept beside the store so the startup diagnostic can count every project
+    /// file without a workspace list (spec 316.2 C8).
+    projects: PathBuf,
     env: RuleEnvironmentOwned,
     config: Option<Arc<ConfigService>>,
     log: Option<Arc<DaemonLog>>,
@@ -196,9 +230,9 @@ pub struct PermissionService {
     seen_warnings: Mutex<BTreeSet<(PathBuf, String)>>,
     /// Every live connection, attached once after startup built this service.
     connections: OnceLock<Arc<ConnectionSenders>>,
-    /// The in-memory session grants, bucketed by approval root
-    /// (spec 142 §3.5).
-    session_grants: Mutex<HashMap<SessionId, Vec<SessionGrant>>>,
+    /// The one process-wide grant ledger the session grants live in
+    /// (spec 316.2 §3.3). The 142 store it replaces had no other writer.
+    ledger: Arc<GrantLedger>,
     /// The in-memory session-memory entries, bucketed by approval root
     /// (spec 314.1 C3). They share [`SESSION_GRANT_LIMIT`] with the grants.
     session_memory: Mutex<HashMap<SessionId, Vec<SessionMemoryEntry>>>,
@@ -209,6 +243,10 @@ pub struct PermissionService {
     /// so a network grant never shows up in `status.session_grants` and never
     /// consumes [`SESSION_GRANT_LIMIT`] (spec 342 D3, D8).
     network_session_grants: Mutex<HashMap<SessionId, HashSet<NetworkTarget>>>,
+    /// The bounded display map of revoked grants the listing renders from
+    /// (spec 316.2 §3.2.4, D10). A display cache only: the ledger tombstone is
+    /// the authority.
+    revoked_grants: crate::approval_grants::RevokedGrantViews,
 }
 
 impl PermissionService {
@@ -248,9 +286,10 @@ impl PermissionService {
             home: home.or_else(|| std::env::var_os("HOME").map(PathBuf::from)),
             workspace_roots: Vec::new(),
         };
-        let store = RuleFileStore::new(data_root.join(USER_FILE), projects, env.clone());
+        let store = RuleFileStore::new(data_root.join(USER_FILE), projects.clone(), env.clone());
         Self {
             store,
+            projects,
             env,
             config,
             log: None,
@@ -258,9 +297,130 @@ impl PermissionService {
             seen_errors: Mutex::new(BTreeSet::new()),
             seen_warnings: Mutex::new(BTreeSet::new()),
             connections: OnceLock::new(),
-            session_grants: Mutex::new(HashMap::new()),
+            ledger: Arc::new(GrantLedger::new(Arc::new(SecurityPublication::new()))),
             session_memory: Mutex::new(HashMap::new()),
             network_session_grants: Mutex::new(HashMap::new()),
+            revoked_grants: crate::approval_grants::RevokedGrantViews::new(),
+        }
+    }
+
+    /// The same service over an existing ledger (spec 316.2 §3.3).
+    ///
+    /// Startup passes the one process-wide ledger the approval hub and the
+    /// permit store share, so a session grant and a one-shot permit never
+    /// live in two publications.
+    #[must_use]
+    pub fn with_ledger(mut self, ledger: Arc<GrantLedger>) -> Self {
+        self.ledger = ledger;
+        self
+    }
+
+    /// The ledger the session grants live in.
+    #[must_use]
+    pub fn ledger(&self) -> &Arc<GrantLedger> {
+        &self.ledger
+    }
+
+    /// Counts the static rules the grant migration sees: one `mapped` per
+    /// matcher a v1 grant expresses without loss, one `conservative` per
+    /// matcher it cannot (spec 316.2 §3.1, C8).
+    #[must_use]
+    pub fn grant_migration_report(&self) -> GrantMigrationReport {
+        let mut matchers: Vec<PermissionMatcher> = self
+            .snapshot(None)
+            .user
+            .iter()
+            .map(|rule| rule.matcher.clone())
+            .collect();
+        if let Ok(entries) = std::fs::read_dir(&self.projects) {
+            for entry in entries.flatten() {
+                if !entry.path().is_dir() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let Ok(workspace) = WorkspaceId::parse(&name) else {
+                    continue;
+                };
+                matchers.extend(
+                    self.snapshot(Some(workspace))
+                        .project
+                        .iter()
+                        .map(|rule| rule.matcher.clone()),
+                );
+            }
+        }
+        let mut report = GrantMigrationReport::default();
+        for matcher in &matchers {
+            match matcher {
+                PermissionMatcher::Path { .. } | PermissionMatcher::CommandPrefix { .. } => {
+                    report.mapped += 1;
+                }
+                PermissionMatcher::Tool { .. } => report.conservative += 1,
+            }
+        }
+        report.rules = matchers.len();
+        report
+    }
+
+    /// Writes the startup grant-migration line, and one warning per matcher
+    /// category a v1 grant cannot express (spec 316.2 C8, D11).
+    ///
+    /// The line carries counts only: a path, a command or a tool id never
+    /// reaches the log. The run is never blocked, and no rule file is written.
+    pub fn log_grant_migration(&self) {
+        let report = self.grant_migration_report();
+        let Some(log) = self.log.as_ref() else {
+            return;
+        };
+        log.line(&report.line());
+        if report.conservative > 0 {
+            log.warn(&format!(
+                "security.grant_migration_conservative matcher=tool count={} action=ask",
+                report.conservative
+            ));
+        }
+    }
+
+    /// The bounded display map of revoked grants (spec 316.2 §3.2.4).
+    #[must_use]
+    pub fn revoked_grants(&self) -> &crate::approval_grants::RevokedGrantViews {
+        &self.revoked_grants
+    }
+
+    /// Revoke one grant by id: the ledger drops it and keeps the tombstone,
+    /// the display map keeps its row (spec 316.2 §3.2.4).
+    ///
+    /// Returns whether the grant was live. An unknown id is not an error: the
+    /// caller reports `revoked: 0` and the ledger is untouched.
+    pub fn revoke_grant(&self, grant_id: rsia_protocol::GrantId) -> bool {
+        let now = Timestamp::from_millis(now_millis());
+        let live = self
+            .ledger
+            .active()
+            .grants
+            .iter()
+            .find(|grant| grant.id == grant_id)
+            .cloned();
+        match self.ledger.revoke(grant_id, REVOKED_BY_OPERATOR, now) {
+            Ok(rsia_core::security::RevokeOutcome::Revoked { tombstone, .. }) => {
+                if let Some(grant) = live.as_ref() {
+                    self.revoked_grants.record(grant, &tombstone);
+                }
+                self.refresh_session_gauge();
+                true
+            }
+            Ok(rsia_core::security::RevokeOutcome::NotFound) => false,
+            Err(error) => {
+                if let Some(log) = self.log.as_ref() {
+                    log.warn(&format!(
+                        "security.state_changed reason=grant_revoke_failed area=permissions code={}",
+                        ledger_error_code(&error)
+                    ));
+                }
+                false
+            }
         }
     }
 
@@ -394,13 +554,156 @@ impl PermissionService {
         }
     }
 
+    /// Record one session grant in the ledger (spec 316.2 §3.3).
+    ///
+    /// The matcher is mapped by [`crate::approval_grants::capability_for_matcher`];
+    /// a matcher the v1 grant cannot express writes nothing and returns
+    /// `Ok(None)`. Re-adding an equal grant returns the id the first add
+    /// produced, so a retried approval response is idempotent. A root already
+    /// holding [`SESSION_GRANT_LIMIT`] grants together with its session-memory
+    /// entries refuses the new one and records
+    /// `security.state_changed reason=session_grant_limit`; the caller then
+    /// fails the asking call closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionGrantLimit`] when the root is full or the ledger refuses
+    /// the grant.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one legacy grant names every frozen fact; a struct would only rename them"
+    )]
+    pub fn record_session_grant(
+        &self,
+        subject: &SecuritySubject,
+        approval_root: SessionId,
+        workspace: WorkspaceId,
+        cwd: PathBuf,
+        matcher: PermissionMatcher,
+        created_at: Timestamp,
+        source_approval_id: ApprovalId,
+    ) -> Result<Option<GrantId>, SessionGrantLimit> {
+        self.record_grant(
+            subject,
+            approval_root,
+            workspace,
+            cwd,
+            matcher,
+            created_at,
+            source_approval_id,
+            None,
+        )
+    }
+
+    /// Record the `remember=true` grant: the same mapping bound to the frozen
+    /// request digest (spec 316.2 §3.3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionGrantLimit`] under the same rules as
+    /// [`Self::record_session_grant`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one legacy grant names every frozen fact plus the frozen request digest"
+    )]
+    pub fn record_remember_grant(
+        &self,
+        subject: &SecuritySubject,
+        approval_root: SessionId,
+        workspace: WorkspaceId,
+        cwd: PathBuf,
+        matcher: PermissionMatcher,
+        created_at: Timestamp,
+        source_approval_id: ApprovalId,
+        digest: RequestDigest,
+    ) -> Result<Option<GrantId>, SessionGrantLimit> {
+        self.record_grant(
+            subject,
+            approval_root,
+            workspace,
+            cwd,
+            matcher,
+            created_at,
+            source_approval_id,
+            Some(digest),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one legacy grant names every frozen fact"
+    )]
+    fn record_grant(
+        &self,
+        subject: &SecuritySubject,
+        approval_root: SessionId,
+        workspace: WorkspaceId,
+        cwd: PathBuf,
+        matcher: PermissionMatcher,
+        created_at: Timestamp,
+        source_approval_id: ApprovalId,
+        digest: Option<RequestDigest>,
+    ) -> Result<Option<GrantId>, SessionGrantLimit> {
+        let keys = SessionGrantKey {
+            approval_root,
+            workspace: workspace.clone(),
+            cwd,
+            matcher: matcher.clone(),
+        };
+        let Some(mut grant) = crate::approval_grants::capability_for_matcher(
+            subject,
+            Principal::User,
+            &keys,
+            &matcher,
+            created_at,
+            source_approval_id,
+        ) else {
+            return Ok(None);
+        };
+        grant.constraints.exact_args_digest = digest;
+        if let Some(existing) = self
+            .session_grants(approval_root)
+            .into_iter()
+            .find(|existing| {
+                existing.key.workspace == workspace
+                    && existing.key.cwd == keys.cwd
+                    && existing.key.matcher == matcher
+            })
+        {
+            return Ok(Some(crate::approval_grants::grant_id_of(existing.rule_id)));
+        }
+        let held =
+            self.session_grant_count(approval_root) + self.session_memory_count(approval_root);
+        self.check_session_capacity(approval_root, &keys.cwd, held)?;
+        match self
+            .ledger
+            .commit_grants(std::slice::from_ref(&grant), created_at)
+        {
+            Ok(_) => {
+                self.refresh_session_gauge();
+                Ok(Some(grant.id))
+            }
+            Err(error) => {
+                if let Some(log) = self.log.as_ref() {
+                    log.warn(&format!(
+                        "security.state_changed reason=session_grant_ledger area=permissions \
+                         root={} code={}",
+                        approval_root,
+                        ledger_error_code(&error)
+                    ));
+                }
+                Err(SessionGrantLimit { approval_root })
+            }
+        }
+    }
+
     /// Record one in-memory session grant for `approval_root` (spec 142 §3.5).
     ///
-    /// Re-adding an equal `(cwd, matcher)` returns the id the first add
-    /// produced, so a retried approval response is idempotent. A root that
-    /// already holds [`SESSION_GRANT_LIMIT`] grants refuses the new one and
-    /// records `security.state_changed reason=session_grant_limit`; the caller
-    /// then fails the asking call closed.
+    /// Test-facing wrapper over [`Self::record_session_grant`]: it names a
+    /// placeholder subject and no approval, which is what a grant seeded before
+    /// the approval path existed looks like. A matcher the v1 grant cannot
+    /// express still yields an id here, because this wrapper only exists for
+    /// tests that seed the store directly.
     ///
     /// # Errors
     ///
@@ -413,36 +716,21 @@ impl PermissionService {
         matcher: PermissionMatcher,
         created_at: Timestamp,
     ) -> Result<PermissionRuleId, SessionGrantLimit> {
-        let mut store = self
-            .session_grants
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let memory = self
-            .session_memory
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let grants = store.entry(approval_root).or_default();
-        if let Some(existing) = grants
-            .iter()
-            .find(|grant| grant.key.cwd == cwd && grant.key.matcher == matcher)
-        {
-            return Ok(existing.rule_id);
-        }
-        let held = grants.len() + memory.get(&approval_root).map_or(0, Vec::len);
-        self.check_session_capacity(approval_root, &cwd, held)?;
-        let rule_id = PermissionRuleId::new();
-        grants.push(SessionGrant {
-            key: SessionGrantKey {
-                approval_root,
-                workspace,
-                cwd,
-                matcher,
-            },
-            rule_id,
+        let Some(subject) = crate::approval_grants::subject_for_root(approval_root) else {
+            return Err(SessionGrantLimit { approval_root });
+        };
+        match self.record_session_grant(
+            &subject,
+            approval_root,
+            workspace,
+            cwd,
+            matcher,
             created_at,
-        });
-        self.refresh_session_gauge(&store, &memory);
-        Ok(rule_id)
+            rsia_protocol::UlidId::from_ulid(ulid::Ulid::nil()),
+        )? {
+            Some(grant_id) => Ok(crate::approval_grants::rule_id_of(grant_id)),
+            None => Err(SessionGrantLimit { approval_root }),
+        }
     }
 
     /// Record one in-memory session-memory entry for `approval_root`
@@ -464,30 +752,30 @@ impl PermissionService {
         key: SessionMemoryKey,
         created_at: Timestamp,
     ) -> Result<PermissionRuleId, SessionGrantLimit> {
-        let store = self
-            .session_grants
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut memory = self
-            .session_memory
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entries = memory.entry(approval_root).or_default();
-        if let Some(existing) = entries.iter().find(|entry| entry.key == key) {
-            return Ok(existing.rule_id);
-        }
-        let held = entries.len() + store.get(&approval_root).map_or(0, Vec::len);
-        self.check_session_capacity(approval_root, &cwd, held)?;
-        let rule_id = PermissionRuleId::new();
-        entries.push(SessionMemoryEntry {
-            key,
-            approval_root,
-            workspace,
-            cwd,
-            rule_id,
-            created_at,
-        });
-        self.refresh_session_gauge(&store, &memory);
+        let rule_id = {
+            let mut memory = self
+                .session_memory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let held = memory.get(&approval_root).map_or(0, Vec::len)
+                + self.session_grant_count(approval_root);
+            let entries = memory.entry(approval_root).or_default();
+            if let Some(existing) = entries.iter().find(|entry| entry.key == key) {
+                return Ok(existing.rule_id);
+            }
+            self.check_session_capacity(approval_root, &cwd, held)?;
+            let rule_id = PermissionRuleId::new();
+            entries.push(SessionMemoryEntry {
+                key,
+                approval_root,
+                workspace,
+                cwd,
+                rule_id,
+                created_at,
+            });
+            rule_id
+        };
+        self.refresh_session_gauge();
         Ok(rule_id)
     }
 
@@ -516,16 +804,28 @@ impl PermissionService {
         Err(SessionGrantLimit { approval_root })
     }
 
-    /// Report both stores in the one gauge, because they share one limit.
-    fn refresh_session_gauge(
-        &self,
-        grants: &HashMap<SessionId, Vec<SessionGrant>>,
-        memory: &HashMap<SessionId, Vec<SessionMemoryEntry>>,
-    ) {
+    /// Report both stores in the one gauge, because they share one limit
+    /// (spec 316.2 §3.3).
+    fn refresh_session_gauge(&self) {
+        let memory = self
+            .session_memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let grants = self
+            .ledger
+            .grants_for(&GrantFilter::All)
+            .iter()
+            .filter(|grant| matches!(grant.scope, GrantScope::Session { .. }))
+            .count();
         self.metrics.set_session_grants(
-            count_grants(grants.values().map(Vec::len))
-                + count_grants(memory.values().map(Vec::len)),
+            count_grants(std::iter::once(grants)) + count_grants(memory.values().map(Vec::len)),
         );
+    }
+
+    /// How many ledger session grants `approval_root` holds.
+    #[must_use]
+    fn session_grant_count(&self, approval_root: SessionId) -> usize {
+        self.session_grants(approval_root).len()
     }
 
     /// The session-memory entry `approval_root` holds for `key`
@@ -556,15 +856,15 @@ impl PermissionService {
             .map_or(0, Vec::len)
     }
 
-    /// The live session grants `approval_root` holds.
+    /// The live session grants `approval_root` holds, derived from the ledger
+    /// (spec 316.2 §3.3).
     #[must_use]
     pub fn session_grants(&self, approval_root: SessionId) -> Vec<SessionGrant> {
-        self.session_grants
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&approval_root)
-            .cloned()
-            .unwrap_or_default()
+        self.ledger
+            .grants_for(&GrantFilter::ApprovalRoot(approval_root))
+            .iter()
+            .filter_map(crate::approval_grants::session_grant_from)
+            .collect()
     }
 
     /// Whether `approval_root` may record one more session grant.
@@ -574,19 +874,8 @@ impl PermissionService {
     /// session-memory entries count against the same limit (spec 314.1 C3).
     #[must_use]
     pub fn session_grant_has_capacity(&self, approval_root: SessionId) -> bool {
-        let grants = self
-            .session_grants
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&approval_root)
-            .map_or(0, Vec::len);
-        let memory = self
-            .session_memory
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&approval_root)
-            .map_or(0, Vec::len);
-        grants + memory < SESSION_GRANT_LIMIT
+        self.session_grant_count(approval_root) + self.session_memory_count(approval_root)
+            < SESSION_GRANT_LIMIT
     }
 
     /// Every live session grant recorded for `workspace`, oldest first.
@@ -596,15 +885,12 @@ impl PermissionService {
     /// was made in (spec 142 §3.5).
     #[must_use]
     pub fn session_grants_for_workspace(&self, workspace: WorkspaceId) -> Vec<SessionGrant> {
-        let store = self
-            .session_grants
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut grants: Vec<SessionGrant> = store
-            .values()
-            .flatten()
+        let mut grants: Vec<SessionGrant> = self
+            .ledger
+            .grants_for(&GrantFilter::Workspace(workspace.clone()))
+            .iter()
+            .filter_map(crate::approval_grants::session_grant_from)
             .filter(|grant| grant.key.workspace == workspace)
-            .cloned()
             .collect();
         grants.sort_by_key(|grant| (grant.created_at, grant.rule_id));
         grants
@@ -652,31 +938,41 @@ impl PermissionService {
     /// a clear, an estop, and a config re-apply revoke a network grant without
     /// any invalidation hook.
     pub fn clear_session_grants(&self, approval_root: Option<SessionId>) {
-        let mut store = self
-            .session_grants
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut memory = self
-            .session_memory
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut network = self
-            .network_session_grants
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match approval_root {
-            Some(root) => {
-                store.remove(&root);
-                memory.remove(&root);
-                network.remove(&root);
-            }
-            None => {
-                store.clear();
-                memory.clear();
-                network.clear();
+        {
+            let mut memory = self
+                .session_memory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut network = self
+                .network_session_grants
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match approval_root {
+                Some(root) => {
+                    memory.remove(&root);
+                    network.remove(&root);
+                }
+                None => {
+                    memory.clear();
+                    network.clear();
+                }
             }
         }
-        self.refresh_session_gauge(&store, &memory);
+        self.revoked_grants.clear(approval_root);
+        let now = Timestamp::from_millis(now_millis());
+        let cleared = match approval_root {
+            Some(root) => self.ledger.clear_session(root, now),
+            None => self.ledger.clear_all(now),
+        };
+        if let Err(error) = cleared
+            && let Some(log) = self.log.as_ref()
+        {
+            log.warn(&format!(
+                "security.state_changed reason=session_grant_clear_failed area=permissions code={}",
+                ledger_error_code(&error)
+            ));
+        }
+        self.refresh_session_gauge();
     }
 
     /// Validate one `rsia ask --add-dir` root.
@@ -956,15 +1252,10 @@ impl PermissionService {
         workspace: Option<WorkspaceId>,
         read_only_roots: &[PathBuf],
     ) -> PermissionsStatusView {
-        // The gauge is refreshed from the store here, so `security.status`
-        // always reports the live count even if a mutation path missed it.
-        self.metrics.set_session_grants(count_grants(
-            self.session_grants
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .values()
-                .map(Vec::len),
-        ));
+        // The gauge is refreshed from the ledger and the memory store here, so
+        // `security.status` always reports the live count even if a mutation
+        // path missed it (spec 316.2 §3.3).
+        self.refresh_session_gauge();
         let snapshot = self.snapshot(workspace);
         let active_rules = snapshot
             .user
@@ -1128,6 +1419,16 @@ impl PermissionEvaluator for TurnPermissionEvaluator {
 }
 
 /// The total number of grants across every root.
+/// The stable secret-free code of one ledger refusal, for a diagnostic line.
+fn ledger_error_code(error: &LedgerError) -> &'static str {
+    match error {
+        LedgerError::Rejected(reason) => reason.code(),
+        LedgerError::Conflict(_) => "conflict",
+        LedgerError::Capacity { .. } => "capacity",
+        LedgerError::EpochOverflow => "epoch_overflow",
+    }
+}
+
 fn count_grants(lengths: impl Iterator<Item = usize>) -> u64 {
     lengths.fold(0u64, |total, len| {
         total.saturating_add(u64::try_from(len).unwrap_or(u64::MAX))

@@ -79,6 +79,10 @@ fn absent_optional_fields_do_not_change_the_existing_bytes() {
         can_remember_session: None,
         display: None,
         execution: None,
+        request_digest: None,
+        snapshot_id: None,
+        policy_epoch: None,
+        surface: None,
     };
     let json = serde_json::to_value(payload).expect("payload serializes");
     assert!(json.get("suggestions").is_none());
@@ -340,5 +344,33 @@ fn rules_suggest_result_round_trips_without_summary() {
             .map(String::as_str)
             .collect();
         assert!(!keys.contains(&"summary"), "{candidate}");
+    }
+}
+
+#[test]
+fn a_grant_revoke_names_a_grant_and_nothing_else() {
+    use rsia_protocol::methods::Params;
+    use rsia_protocol::security::GrantId;
+
+    assert!(
+        RulesRevokeParams::FIELDS
+            .iter()
+            .any(|field| field.name == "grant_id")
+    );
+    let grant_id = GrantId::new();
+    let params: RulesRevokeParams = validate_params(&json!({"grant_id": grant_id}))
+        .expect("a grant id alone revokes that grant");
+    assert_eq!(params.grant_id, Some(grant_id));
+    for shape in [
+        json!({"grant_id": grant_id, "session": rsia_protocol::SessionId::new()}),
+        json!({"grant_id": grant_id, "rule_id": PermissionRuleId::new()}),
+        json!({"grant_id": grant_id, "scope": "project"}),
+        json!({"grant_id": grant_id, "all": true}),
+        json!({"grant_id": grant_id, "all": false}),
+    ] {
+        let error = validate_params::<RulesRevokeParams>(&shape)
+            .expect_err("a grant revoke names only a grant");
+        assert_eq!(error.code, ErrorCode::Validation_);
+        assert_eq!(error.message, "a grant revoke takes only a grant id");
     }
 }

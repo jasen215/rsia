@@ -9,6 +9,7 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::security::{ApprovalPrompt, ExecutionSurfaceId, PolicyEpoch, RequestDigest, SnapshotId};
 use crate::{
     ApprovalDecision, ApprovalId, ApprovalKind, DomainError, ErrorCode, SessionId, TaskId,
     Timestamp, ToolCallId, TurnId,
@@ -148,6 +149,19 @@ pub struct ApprovalRequestedPayload {
     /// Which executor would run the approved call (spec 268 §6.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<ApprovalExecutionView>,
+    /// The digest of the frozen request bundle this prompt asks about
+    /// (spec 316.2 §3.2.2). Absent when no prompt projection ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_digest: Option<RequestDigest>,
+    /// The policy snapshot the prompt was frozen against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<SnapshotId>,
+    /// The policy epoch of that snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_epoch: Option<PolicyEpoch>,
+    /// The execution surface that asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<ExecutionSurfaceId>,
 }
 
 /// The executor an approval would unlock, without its configuration.
@@ -166,6 +180,19 @@ pub struct ApprovalExecutionView {
 }
 
 impl ApprovalRequestedPayload {
+    /// Project the frozen prompt's identity onto this payload (spec 316.2
+    /// §3.2.2).
+    ///
+    /// Only the four identity fields move: the bundle, the display data and
+    /// the deadline stay where they already are, so a payload that never meets
+    /// a prompt keeps exactly the bytes older clients read.
+    pub fn apply_prompt(&mut self, prompt: &ApprovalPrompt) {
+        self.request_digest = Some(prompt.request_digest.clone());
+        self.snapshot_id = Some(prompt.snapshot_id);
+        self.policy_epoch = Some(prompt.policy_epoch);
+        self.surface = Some(prompt.surface.clone());
+    }
+
     /// Re-check the spec-45 tightening: a tool approval carries both ids.
     pub fn validate(&self) -> Result<(), DomainError> {
         if self.kind == ApprovalKind::Tool
@@ -188,10 +215,53 @@ impl ApprovalRequestedPayload {
     }
 }
 
+/// Why an approval reached a terminal state without a user answer
+/// (spec 316.2 §3.2.4).
+///
+/// The daemon writes one of the fixed line names below, but the type accepts
+/// any text: a newer daemon's reason must still render on an older client
+/// instead of failing to decode the whole notification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ApprovalTerminalReason(std::borrow::Cow<'static, str>);
+
+impl ApprovalTerminalReason {
+    /// The user denied the prompt.
+    pub const DENIED: Self = Self(std::borrow::Cow::Borrowed("denied"));
+    /// The approval deadline passed with no answer.
+    pub const TIMEOUT: Self = Self(std::borrow::Cow::Borrowed("timeout"));
+    /// The turn, session or caller went away.
+    pub const CANCELLED: Self = Self(std::borrow::Cow::Borrowed("cancelled"));
+    /// No approver surface was reachable.
+    pub const NO_APPROVER: Self = Self(std::borrow::Cow::Borrowed("no_approver"));
+    /// The approval route failed before the prompt reached anyone.
+    pub const ROUTE_FAILED: Self = Self(std::borrow::Cow::Borrowed("route_failed"));
+    /// The pending queue was full.
+    pub const TOO_MANY_PENDING: Self = Self(std::borrow::Cow::Borrowed("too_many_pending"));
+    /// The emergency stop cancelled the prompt.
+    pub const ESTOP: Self = Self(std::borrow::Cow::Borrowed("estop"));
+    /// A concurrent answer or a stale policy epoch won.
+    pub const CONFLICT: Self = Self(std::borrow::Cow::Borrowed("conflict"));
+
+    /// A reason named by the caller.
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(std::borrow::Cow::Owned(text.into()))
+    }
+
+    /// The wire text, which is also the audit word.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// The payload of `approval.decided`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalDecidedPayload {
     pub approval_id: ApprovalId,
     pub decision: ApprovalDecision,
     pub decided_by: ApprovalDecidedBy,
+    /// Set when the approval ended without a user answer (spec 316.2 §3.2.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_reason: Option<ApprovalTerminalReason>,
 }

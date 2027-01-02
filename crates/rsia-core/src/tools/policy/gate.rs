@@ -985,6 +985,7 @@ impl ToolGate {
                                 gid,
                             })
                         },
+                        approval: None,
                     };
 
                     let (outcome, user_reason) = self

@@ -531,6 +531,7 @@ pub async fn prepare_with_secrets(
         )
         .with_log(Arc::clone(&log)),
     );
+    permissions.log_grant_migration();
     if budget_total_defaulted(&published.deployment) {
         log.line("context.budget_default_changed total=none");
     }
@@ -667,6 +668,13 @@ pub async fn prepare_with_secrets(
                 ApprovalHub::new(
                     approval_router,
                     Arc::clone(&approval_sender) as Arc<dyn ApprovalSender>,
+                )
+                // The answers write their session grants into the same ledger
+                // the permission service reads, and issue one-shot permits
+                // into the one permit store (spec 316.2 §3.2.3).
+                .with_grants(
+                    Arc::clone(permissions.ledger()),
+                    Arc::new(rsia_core::security::PermitStore::new()),
                 )
                 .with_registry(Arc::clone(registry) as Arc<dyn Registry>),
             );

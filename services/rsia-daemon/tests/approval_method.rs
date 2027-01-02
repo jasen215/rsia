@@ -50,8 +50,10 @@ async fn client_capabilities_records_approval_and_respond_needs_a_session() {
         .unwrap_err();
     assert_eq!(error.code_enum(), ErrorCode::NotFound_);
 
-    // With a session but no pending approval, the answer is also not found.
-    let error = fixture
+    // With a session but no pending approval, the answer is a replay: the id
+    // already left the pending table, so nothing is written and the client
+    // learns the approval is over (spec 316.2 §3.2.3).
+    let ack = fixture
         .approval_respond_handler()
         .handle(
             json!({"approval_id": ApprovalId::new(), "decision": "allow"}),
@@ -59,8 +61,9 @@ async fn client_capabilities_records_approval_and_respond_needs_a_session() {
             &conn,
         )
         .await
-        .unwrap_err();
-    assert_eq!(error.code_enum(), ErrorCode::NotFound_);
+        .expect("an unknown approval id is a replay ack");
+    assert_eq!(ack["accepted"], true);
+    assert_eq!(ack["idempotent_replay"], true);
 }
 
 #[tokio::test]
@@ -285,10 +288,12 @@ async fn a_tool_deny_reason_reaches_the_waiting_resolution() {
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(keys.len(), 3, "{keys:?}");
+    assert_eq!(keys.len(), 4, "{keys:?}");
     assert!(keys.contains(&"approval_id"));
     assert!(keys.contains(&"decision"));
     assert!(keys.contains(&"decided_by"));
+    assert!(keys.contains(&"terminal_reason"));
+    assert_eq!(notice.params["payload"]["terminal_reason"], "denied");
     assert!(!notice.params["payload"].to_string().contains("only delete"));
 }
 
