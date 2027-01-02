@@ -4879,6 +4879,7 @@ dependencies = [
 name = "xtask"
 version = "0.1.12"
 dependencies = [
+ "regex",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
