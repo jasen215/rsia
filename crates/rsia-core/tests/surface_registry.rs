@@ -17,6 +17,8 @@ use rsia_protocol::security::{
 const FS_LIMITATION: &str = "in-process directory handles and path checks; no OS-level enforcement";
 const SHELL_DEPLOYMENT_BOUNDARY: &str = "boundary established by the deployment, not rsia";
 const SHELL_NO_KERNEL_POINT: &str = "no OS-kernel enforcement point selected";
+const SHELL_HOST_POSTURE: &str =
+    "local operator host posture: commands run as the daemon user without an OS sandbox";
 
 #[allow(clippy::too_many_arguments)]
 fn view(
@@ -89,7 +91,7 @@ fn shell_availability(enforcement: EnforcementView) -> AvailabilityStatus {
 
 #[test]
 fn the_v1_registry_lists_fs_and_shell_registered_and_the_thirteen_uncovered_rows() {
-    let reports = v1_surface_reports(None);
+    let reports = v1_surface_reports(None, false);
     assert_eq!(reports.len(), 15);
     let fs = row(&reports, ExecutionSurfaceId::FS);
     assert_eq!(fs.registration, RegistrationStatus::Registered);
@@ -130,13 +132,16 @@ fn the_v1_registry_lists_fs_and_shell_registered_and_the_thirteen_uncovered_rows
 
 #[test]
 fn the_v1_registry_is_sorted_and_excludes_proxy_and_isolation() {
-    let reports = v1_surface_reports(Some(&view(
-        SandboxBackendView::Seatbelt,
-        EnforcementView::Full,
-        EnforcementView::Full,
-        EnforcementView::Full,
-        EnforcementView::Full,
-    )));
+    let reports = v1_surface_reports(
+        Some(&view(
+            SandboxBackendView::Seatbelt,
+            EnforcementView::Full,
+            EnforcementView::Full,
+            EnforcementView::Full,
+            EnforcementView::Full,
+        )),
+        false,
+    );
     let ids: Vec<&str> = reports.iter().map(|report| report.id.0.as_str()).collect();
     assert_eq!(
         ids,
@@ -195,7 +200,7 @@ fn fs_is_available_probed_and_independent_of_the_sandbox_probe() {
         }
     }
     for sandbox in &views {
-        let reports = v1_surface_reports(sandbox.as_ref());
+        let reports = v1_surface_reports(sandbox.as_ref(), false);
         let fs = row(&reports, ExecutionSurfaceId::FS);
         assert_eq!(fs.registration, RegistrationStatus::Registered);
         assert_eq!(fs.availability, AvailabilityStatus::Available);
@@ -219,7 +224,7 @@ fn shell_availability_is_the_same_source_as_sandbox_enforcement() {
             EnforcementView::Unavailable,
         ] {
             let sandbox = view(selected, enforcement, enforcement, enforcement, enforcement);
-            let reports = v1_surface_reports(Some(&sandbox));
+            let reports = v1_surface_reports(Some(&sandbox), false);
             let shell = shell(&reports);
             assert_eq!(
                 shell.availability,
@@ -272,7 +277,7 @@ fn shell_is_enforced_only_with_an_os_kernel_point_and_all_required_dimensions_fu
         ] {
             for (files, network, sockets) in dimension_sets {
                 let sandbox = view(backend, enforcement, files, network, sockets);
-                let reports = v1_surface_reports(Some(&sandbox));
+                let reports = v1_surface_reports(Some(&sandbox), false);
                 let shell = shell(&reports);
                 let expected_enforced = matches!(
                     backend,
@@ -302,7 +307,7 @@ fn shell_is_enforced_only_with_an_os_kernel_point_and_all_required_dimensions_fu
             EnforcementView::Full,
         );
         full.dimensions.process = EnforcementView::Unavailable;
-        let reports = v1_surface_reports(Some(&full));
+        let reports = v1_surface_reports(Some(&full), false);
         assert_eq!(level(shell(&reports)), GuaranteeLevel::Enforced);
 
         let mut partial = view(
@@ -313,37 +318,46 @@ fn shell_is_enforced_only_with_an_os_kernel_point_and_all_required_dimensions_fu
             EnforcementView::Partial,
         );
         partial.dimensions.process = EnforcementView::Unavailable;
-        let reports = v1_surface_reports(Some(&partial));
+        let reports = v1_surface_reports(Some(&partial), false);
         assert_ne!(level(shell(&reports)), GuaranteeLevel::Enforced);
         partial.dimensions.process = EnforcementView::Full;
-        let reports = v1_surface_reports(Some(&partial));
+        let reports = v1_surface_reports(Some(&partial), false);
         assert_ne!(level(shell(&reports)), GuaranteeLevel::Enforced);
     }
 }
 
 #[test]
 fn the_shell_guarantee_is_not_derivable_from_enforcement_alone() {
-    let seatbelt = v1_surface_reports(Some(&view(
-        SandboxBackendView::Seatbelt,
-        EnforcementView::Full,
-        EnforcementView::Full,
-        EnforcementView::Full,
-        EnforcementView::Full,
-    )));
-    let docker = v1_surface_reports(Some(&view(
-        SandboxBackendView::DockerRuntime,
-        EnforcementView::Full,
-        EnforcementView::Full,
-        EnforcementView::Full,
-        EnforcementView::Full,
-    )));
-    let none = v1_surface_reports(Some(&view(
-        SandboxBackendView::None,
-        EnforcementView::Full,
-        EnforcementView::Full,
-        EnforcementView::Full,
-        EnforcementView::Full,
-    )));
+    let seatbelt = v1_surface_reports(
+        Some(&view(
+            SandboxBackendView::Seatbelt,
+            EnforcementView::Full,
+            EnforcementView::Full,
+            EnforcementView::Full,
+            EnforcementView::Full,
+        )),
+        false,
+    );
+    let docker = v1_surface_reports(
+        Some(&view(
+            SandboxBackendView::DockerRuntime,
+            EnforcementView::Full,
+            EnforcementView::Full,
+            EnforcementView::Full,
+            EnforcementView::Full,
+        )),
+        false,
+    );
+    let none = v1_surface_reports(
+        Some(&view(
+            SandboxBackendView::None,
+            EnforcementView::Full,
+            EnforcementView::Full,
+            EnforcementView::Full,
+            EnforcementView::Full,
+        )),
+        false,
+    );
     assert_eq!(level(shell(&seatbelt)), GuaranteeLevel::Enforced);
     assert_eq!(limitation(shell(&seatbelt)), None);
     assert_eq!(level(shell(&docker)), GuaranteeLevel::Declared);
@@ -379,7 +393,7 @@ fn every_v1_report_satisfies_the_legal_combination_table() {
         }
     }
     for sandbox in &views {
-        let reports = v1_surface_reports(sandbox.as_ref());
+        let reports = v1_surface_reports(sandbox.as_ref(), false);
         for report in &reports {
             assert!(report.combination_is_legal(), "{}: {report:?}", report.id.0);
             if report.availability == AvailabilityStatus::Partial {
@@ -413,7 +427,7 @@ fn the_v1_report_never_contains_unknown_values() {
         }
     }
     for sandbox in &views {
-        let reports = v1_surface_reports(sandbox.as_ref());
+        let reports = v1_surface_reports(sandbox.as_ref(), false);
         for report in &reports {
             assert_ne!(report.registration, RegistrationStatus::Unknown);
             assert_ne!(report.availability, AvailabilityStatus::Unknown);
@@ -430,7 +444,7 @@ fn the_v1_report_never_contains_unknown_values() {
 
 #[test]
 fn an_absent_sandbox_view_reports_shell_unavailable_declared_with_limitation() {
-    let reports = v1_surface_reports(None);
+    let reports = v1_surface_reports(None, false);
     let shell = shell(&reports);
     assert_eq!(shell.availability, AvailabilityStatus::Unavailable);
     assert_eq!(level(shell), GuaranteeLevel::Declared);
@@ -441,7 +455,7 @@ fn an_absent_sandbox_view_reports_shell_unavailable_declared_with_limitation() {
 
 #[test]
 fn the_v1_registry_ignores_writable_state_and_rejects_tampering() {
-    let base = v1_surface_reports(None);
+    let base = v1_surface_reports(None, false);
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("surfaces.json"),
@@ -456,16 +470,19 @@ fn the_v1_registry_ignores_writable_state_and_rejects_tampering() {
     )
     .unwrap();
 
-    let after = v1_surface_reports(None);
+    let after = v1_surface_reports(None, false);
     assert_eq!(after, base);
     validate_v1_registry(&after).unwrap();
-    validate_v1_registry(&v1_surface_reports(Some(&view(
-        SandboxBackendView::Seatbelt,
-        EnforcementView::Full,
-        EnforcementView::Full,
-        EnforcementView::Full,
-        EnforcementView::Full,
-    ))))
+    validate_v1_registry(&v1_surface_reports(
+        Some(&view(
+            SandboxBackendView::Seatbelt,
+            EnforcementView::Full,
+            EnforcementView::Full,
+            EnforcementView::Full,
+            EnforcementView::Full,
+        )),
+        false,
+    ))
     .unwrap();
 
     let mut flipped = base.clone();
@@ -537,7 +554,7 @@ fn a_partial_shell_reports_its_dimension_gap() {
         EnforcementView::Partial,
         EnforcementView::Partial,
     );
-    let reports = v1_surface_reports(Some(&sandbox));
+    let reports = v1_surface_reports(Some(&sandbox), false);
     let shell = shell(&reports);
     assert_eq!(shell.availability, AvailabilityStatus::Partial);
     assert_eq!(level(shell), GuaranteeLevel::Probed);
@@ -558,7 +575,7 @@ fn an_unprobed_shell_names_the_missing_probe() {
         EnforcementView::Unavailable,
     );
     unprobed.reasons = vec!["not_probed".to_owned(), "covers_shell_only".to_owned()];
-    let reports = v1_surface_reports(Some(&unprobed));
+    let reports = v1_surface_reports(Some(&unprobed), false);
     let shell_report = shell(&reports);
     assert_eq!(level(shell_report), GuaranteeLevel::Declared);
     assert_eq!(
@@ -572,7 +589,7 @@ fn an_unprobed_shell_names_the_missing_probe() {
         "auto_none".to_owned(),
         "covers_shell_only".to_owned(),
     ];
-    let reports = v1_surface_reports(Some(&pending));
+    let reports = v1_surface_reports(Some(&pending), false);
     assert_eq!(
         limitation(shell(&reports)),
         Some("no sandbox probe has run yet")
@@ -583,7 +600,7 @@ fn an_unprobed_shell_names_the_missing_probe() {
         "launcher_missing: bwrap".to_owned(),
         "covers_shell_only".to_owned(),
     ];
-    let reports = v1_surface_reports(Some(&failed));
+    let reports = v1_surface_reports(Some(&failed), false);
     assert_eq!(
         limitation(shell(&reports)),
         Some("sandbox backend unavailable")
@@ -595,7 +612,7 @@ fn an_unprobed_shell_names_the_missing_probe() {
         "selftest_failed: seatbelt".to_owned(),
         "covers_shell_only".to_owned(),
     ];
-    let reports = v1_surface_reports(Some(&failed_self_test));
+    let reports = v1_surface_reports(Some(&failed_self_test), false);
     assert_eq!(
         limitation(shell(&reports)),
         Some("sandbox backend unavailable")
@@ -611,7 +628,7 @@ fn a_docker_runtime_shell_is_declared_not_enforced() {
         EnforcementView::Full,
         EnforcementView::Full,
     );
-    let reports = v1_surface_reports(Some(&sandbox));
+    let reports = v1_surface_reports(Some(&sandbox), false);
     let shell = shell(&reports);
     assert_eq!(shell.availability, AvailabilityStatus::Available);
     assert_eq!(level(shell), GuaranteeLevel::Declared);
@@ -640,4 +657,55 @@ fn v1_registration_defaults_unknown_ids_to_unregistered() {
         v1_registration(&ExecutionSurfaceId("future_surface".to_owned())),
         RegistrationStatus::Unregistered
     );
+}
+
+#[test]
+fn a_host_posture_shell_reports_declared_and_never_enforced() {
+    let full = view(
+        SandboxBackendView::Seatbelt,
+        EnforcementView::Full,
+        EnforcementView::Full,
+        EnforcementView::Full,
+        EnforcementView::Full,
+    );
+    let host = v1_surface_reports(Some(&full), true);
+    assert_eq!(host.len(), 15);
+    let shell_row = shell(&host);
+    assert_eq!(shell_row.registration, RegistrationStatus::Registered);
+    assert_eq!(shell_row.availability, AvailabilityStatus::Available);
+    assert_eq!(level(shell_row), GuaranteeLevel::Declared);
+    assert_eq!(limitation(shell_row), Some(SHELL_HOST_POSTURE));
+    assert!(shell_row.combination_is_legal());
+    assert_eq!(
+        row(&host, ExecutionSurfaceId::FS),
+        row(
+            &v1_surface_reports(Some(&full), false),
+            ExecutionSurfaceId::FS
+        )
+    );
+    let uncovered = |reports: &[ExecutionSurfaceReport]| -> Vec<ExecutionSurfaceReport> {
+        reports
+            .iter()
+            .filter(|report| report.registration == RegistrationStatus::Unregistered)
+            .cloned()
+            .collect()
+    };
+    assert_eq!(uncovered(&host).len(), 13);
+    assert_eq!(
+        uncovered(&host),
+        uncovered(&v1_surface_reports(Some(&full), false))
+    );
+
+    let no_view = v1_surface_reports(None, true);
+    let shell_row = shell(&no_view);
+    assert_eq!(shell_row.availability, AvailabilityStatus::Available);
+    assert_eq!(level(shell_row), GuaranteeLevel::Declared);
+    assert_eq!(limitation(shell_row), Some(SHELL_HOST_POSTURE));
+    assert!(shell_row.combination_is_legal());
+
+    let sandboxed = v1_surface_reports(Some(&full), false);
+    let shell_row = shell(&sandboxed);
+    assert_eq!(shell_row.availability, AvailabilityStatus::Available);
+    assert_eq!(level(shell_row), GuaranteeLevel::Enforced);
+    assert_eq!(limitation(shell_row), None);
 }

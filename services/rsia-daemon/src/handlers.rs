@@ -383,7 +383,12 @@ impl Handler for SecurityStatusHandler {
             let stored = self.shared.estop.snapshot();
             let mut view = stored.state.status_view();
             view.sandbox = sandbox_view(&self.shared, conn);
-            let surfaces = v1_surface_reports(view.sandbox.as_ref());
+            // The local operator connection runs its turns on the host backend
+            // (`execution_view` reports `backend = "host"` for the same
+            // predicate), so the `shell` row must disclose the host posture's
+            // `Declared` guarantee rather than the sandbox-derived one
+            // (spec 317.2 §3.2).
+            let surfaces = v1_surface_reports(view.sandbox.as_ref(), conn.is_local_operator());
             view.surfaces = Some(surfaces);
             view.execution = Some(execution_view(&self.shared, conn));
             let profiles = self
