@@ -3,6 +3,7 @@ mod gc;
 mod metadata;
 mod test_expression;
 mod test_selection;
+mod test_targets;
 mod workflow;
 
 use std::path::{Path, PathBuf};
