@@ -9,6 +9,7 @@ license.workspace = true
 # Intentionally small: xtask must not depend on the crates it checks, and must
 # not pull in a runtime (spec 10 §5, spec 11 §6).
 [dependencies]
+regex.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 

@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::ExitCode;
 
+use crate::test_expression::{self, Expr};
+
 /// Every `#[ignore]` test in the workspace.
 ///
 /// Adding an ignored test is a deliberate loss of coverage, so it must be
@@ -58,19 +60,6 @@ pub struct Test {
     pub selected: bool,
 }
 
-/// One reference parsed out of the `naked` filter expression.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Term {
-    Binary {
-        package: Option<String>,
-        binary: String,
-    },
-    Test {
-        name: String,
-        regex: bool,
-    },
-}
-
 /// What a passing gate reports.
 #[derive(Debug)]
 pub struct Summary {
@@ -84,8 +73,10 @@ pub struct Summary {
 
 /// `cargo xtask check-test-selection --naked <expr> --stage1 <expr> --stage2 <expr>`.
 ///
-/// The stage expressions are passed in rather than re-derived here, so the
-/// gate validates exactly the filters `just test` runs.
+/// The stage expressions are passed in rather than re-derived here; the gate
+/// rejects a `--stage1` or `--stage2` that does not derive from `--naked`
+/// (spec 334.2 §2 rule 4), so the filters it validates are the ones `just
+/// test` runs.
 pub fn run(args: &[String]) -> ExitCode {
     let (naked, stage1_expression, stage2_expression) = match args {
         [naked_flag, naked, stage1_flag, stage1, stage2_flag, stage2]
@@ -102,6 +93,17 @@ pub fn run(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let expr = match test_expression::parse(naked) {
+        Ok(expr) => expr,
+        Err(error) => {
+            eprintln!("test-selection: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Some(error) = stage_derivation_error(naked, stage1_expression, stage2_expression) {
+        eprintln!("test-selection: {error}");
+        return ExitCode::from(1);
+    }
     let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() else {
         eprintln!("test-selection: cannot locate the workspace root");
         return ExitCode::from(1);
@@ -121,9 +123,8 @@ pub fn run(args: &[String]) -> ExitCode {
         }
     };
 
-    let terms = parse_terms(naked);
     let allowlist = allowed_ignored();
-    match check(&terms, &full, &stage1, &stage2, &allowlist) {
+    match check(&expr, &full, &stage1, &stage2, &allowlist) {
         Ok(summary) => {
             for duplicate in &summary.duplicates {
                 println!("test-selection: note: duplicate binary {duplicate}");
@@ -145,6 +146,24 @@ pub fn run(args: &[String]) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// `Some(message)` when `--stage1` / `--stage2` are not derived from
+/// `--naked` (spec 334.2 §2 rule 4).
+fn stage_derivation_error(naked: &str, stage1: &str, stage2: &str) -> Option<String> {
+    let strip = |value: &str| {
+        value
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+    };
+    let naked_stripped = strip(naked);
+    if strip(stage2) == naked_stripped && strip(stage1) == format!("not({naked_stripped})") {
+        return None;
+    }
+    Some(format!(
+        "--stage1/--stage2 must derive from --naked (stage2 == naked, stage1 == not (naked)): naked=`{naked}` stage1=`{stage1}` stage2=`{stage2}`"
+    ))
 }
 
 /// Run `cargo nextest list --workspace --message-format json`, optionally
@@ -231,93 +250,13 @@ pub fn parse_list(json: &str) -> Result<Vec<Suite>, String> {
     Ok(parsed)
 }
 
-/// Extract `binary(...)` and `test(...)` references from the `naked` filter.
-///
-/// Hand-written on purpose: the gate only needs these two predicates, and a
-/// general nextest-expression parser would be more code than the check.
-pub fn parse_terms(expression: &str) -> Vec<Term> {
-    let mut terms = Vec::new();
-    let mut cursor = 0;
-    while cursor < expression.len() {
-        let next_binary = expression[cursor..]
-            .find("binary(")
-            .map(|at| (cursor + at, true));
-        let next_test = expression[cursor..]
-            .find("test(")
-            .map(|at| (cursor + at, false));
-        let next = match (next_binary, next_test) {
-            (Some(binary), Some(test)) => {
-                if binary.0 <= test.0 {
-                    Some(binary)
-                } else {
-                    Some(test)
-                }
-            }
-            (Some(binary), None) => Some(binary),
-            (None, Some(test)) => Some(test),
-            (None, None) => None,
-        };
-        let Some((start, is_binary)) = next else {
-            break;
-        };
-        let open = start
-            + if is_binary {
-                "binary(".len()
-            } else {
-                "test(".len()
-            };
-
-        if !is_binary && expression[open..].starts_with('/') {
-            let rest = &expression[open + 1..];
-            let Some(end) = rest.find('/') else {
-                break;
-            };
-            terms.push(Term::Test {
-                name: rest[..end].to_owned(),
-                regex: true,
-            });
-            cursor = open + 1 + end + 1;
-            if expression[cursor..].starts_with(')') {
-                cursor += 1;
-            }
-            continue;
-        }
-
-        let Some(close) = expression[open..].find(')') else {
-            break;
-        };
-        let inner = expression[open..open + close].trim();
-        cursor = open + close + 1;
-        if is_binary {
-            terms.push(Term::Binary {
-                package: package_qualifier(&expression[..start]),
-                binary: inner.to_owned(),
-            });
-        } else {
-            terms.push(Term::Test {
-                name: inner.to_owned(),
-                regex: false,
-            });
-        }
-    }
-    terms
-}
-
-/// The package name in a `package(<name>) & ` prefix, if there is one.
-fn package_qualifier(prefix: &str) -> Option<String> {
-    let before_amp = prefix.trim_end().strip_suffix('&')?.trim_end();
-    let inner = before_amp.strip_suffix(')')?;
-    let open = inner.rfind("package(")?;
-    Some(inner[open + "package(".len()..].trim().to_owned())
-}
-
 fn ignore_key(package: &str, binary: &str, test: &str) -> String {
     format!("{package}/{binary}::{test}")
 }
 
 /// The ambiguity error for a bare `binary(...)` name shared by two packages.
 fn ambiguity_error(
-    package: Option<&String>,
+    package: Option<&str>,
     binary: &str,
     names: &BTreeMap<&str, BTreeSet<&str>>,
 ) -> Option<String> {
@@ -334,17 +273,18 @@ fn ambiguity_error(
     ))
 }
 
-/// The pure checks: names exist, duplicates are qualified, both phases cover
+/// The pure checks: every leaf is satisfiable in its conjunction scope
+/// (spec 334.2 §2 rules 1 and 2), duplicates are qualified, both phases cover
 /// every test binary, the phases partition the selected tests, and every
 /// ignored test is allowlisted.
 pub fn check(
-    terms: &[Term],
+    expr: &Expr,
     full: &[Suite],
     stage1: &[Suite],
     stage2: &[Suite],
     allowlist: &[&str],
 ) -> Result<Summary, Vec<String>> {
-    let mut errors = Vec::new();
+    let mut errors = test_expression::audit(expr, full);
     let tested: Vec<&Suite> = full
         .iter()
         .filter(|suite| !suite.tests.is_empty())
@@ -368,42 +308,9 @@ pub fn check(
         })
         .collect();
 
-    for term in terms {
-        match term {
-            Term::Binary { package, binary } => {
-                let exists = full.iter().any(|suite| {
-                    suite.binary == *binary
-                        && package
-                            .as_ref()
-                            .is_none_or(|package| suite.package == *package)
-                });
-                if !exists {
-                    match package {
-                        Some(package) => errors.push(format!(
-                            "no such test binary {package}::{binary}; check the spelling in the naked_* groups"
-                        )),
-                        None => errors.push(format!(
-                            "no such test binary {binary}; check the spelling in the naked_* groups"
-                        )),
-                    }
-                } else if let Some(error) = ambiguity_error(package.as_ref(), binary, &names) {
-                    errors.push(error);
-                }
-            }
-            Term::Test { name, regex } => {
-                if !regex
-                    && !tested.iter().any(|suite| {
-                        suite
-                            .tests
-                            .iter()
-                            .any(|test| test.name.contains(name.as_str()))
-                    })
-                {
-                    errors.push(format!(
-                        "no test name contains {name}; the filter went stale after a rename"
-                    ));
-                }
-            }
+    for term in test_expression::binary_terms(expr) {
+        if let Some(error) = ambiguity_error(term.package.as_deref(), &term.binary, &names) {
+            errors.push(error);
         }
     }
 
@@ -513,32 +420,62 @@ mod tests {
         }
     }
 
-    fn binary_term(binary: &str) -> Term {
-        Term::Binary {
-            package: None,
-            binary: binary.to_owned(),
+    fn naked(expr: &str) -> Expr {
+        test_expression::parse(expr).expect("valid expression")
+    }
+
+    #[test]
+    fn the_stage_expressions_must_derive_from_naked() {
+        let naked = "binary(a) or package(p) & test(/^x::/)";
+        assert_eq!(
+            stage_derivation_error(naked, &format!("not ({naked})"), naked),
+            None
+        );
+        assert_eq!(
+            stage_derivation_error(
+                naked,
+                "not ( binary(a) or package(p) & test(/^x::/) )",
+                " binary(a) or package(p) & test(/^x::/) ",
+            ),
+            None
+        );
+        for (stage1, stage2) in [
+            (format!("not ({naked})"), "binary(a)".to_owned()),
+            ("not (binary(a))".to_owned(), naked.to_owned()),
+            (naked.to_owned(), naked.to_owned()),
+            ("not ()".to_owned(), naked.to_owned()),
+        ] {
+            let message = stage_derivation_error(naked, &stage1, &stage2).expect("a mismatch");
+            assert!(message.contains(naked), "{message}");
+            assert!(message.contains(&stage1), "{message}");
+            assert!(message.contains(&stage2), "{message}");
         }
     }
 
     #[test]
-    fn parse_terms_reads_bare_qualified_and_regex_terms() {
-        let terms = parse_terms(
-            "(package(rsia-daemon) & binary(turn_context_acceptance)) or binary(sandbox_cache) or test(/^mcp::(host|http|oauth)::/)",
-        );
-        assert_eq!(
-            terms,
-            vec![
-                Term::Binary {
-                    package: Some("rsia-daemon".to_owned()),
-                    binary: "turn_context_acceptance".to_owned(),
-                },
-                binary_term("sandbox_cache"),
-                Term::Test {
-                    name: "^mcp::(host|http|oauth)::".to_owned(),
-                    regex: true,
-                },
-            ]
-        );
+    fn run_rejects_a_stage_that_is_not_derived_from_naked() {
+        let exit = run(&[
+            "--naked".to_owned(),
+            "binary(x)".to_owned(),
+            "--stage1".to_owned(),
+            "not (binary(x))".to_owned(),
+            "--stage2".to_owned(),
+            "binary(y)".to_owned(),
+        ]);
+        assert_eq!(exit, ExitCode::from(1));
+    }
+
+    #[test]
+    fn run_rejects_an_unparsable_naked_expression() {
+        let exit = run(&[
+            "--naked".to_owned(),
+            "test(=name)".to_owned(),
+            "--stage1".to_owned(),
+            "not (test(=name))".to_owned(),
+            "--stage2".to_owned(),
+            "test(=name)".to_owned(),
+        ]);
+        assert_eq!(exit, ExitCode::from(1));
     }
 
     #[test]
@@ -554,14 +491,14 @@ mod tests {
             suite("rsia-core", "sandbox_cache", &[("t", false, true)]),
             empty,
         ];
-        let term = binary_term("sandbox_runtime_linux");
-        assert!(check(&[term], &full, &full, &[], &[]).is_ok());
+        let expr = naked("binary(sandbox_runtime_linux)");
+        assert!(check(&expr, &full, &full, &[], &[]).is_ok());
     }
 
     #[test]
     fn an_unknown_binary_name_is_an_error() {
         let full = vec![suite("rsia-core", "sandbox_cache", &[("t", false, true)])];
-        let errors = check(&[binary_term("sadnbox_cache")], &full, &full, &[], &[]).unwrap_err();
+        let errors = check(&naked("binary(sadnbox_cache)"), &full, &full, &[], &[]).unwrap_err();
         assert!(
             errors.iter().any(|error| error.contains("sadnbox_cache")),
             "{errors:?}"
@@ -575,11 +512,8 @@ mod tests {
             "turn_context_acceptance",
             &[("t", false, true)],
         )];
-        let term = Term::Binary {
-            package: Some("rsia-storage".to_owned()),
-            binary: "turn_context_acceptance".to_owned(),
-        };
-        let errors = check(&[term], &full, &full, &[], &[]).unwrap_err();
+        let expr = naked("package(rsia-storage) & binary(turn_context_acceptance)");
+        let errors = check(&expr, &full, &full, &[], &[]).unwrap_err();
         assert!(
             errors.iter().any(|error| error.contains("rsia-storage")),
             "{errors:?}"
@@ -601,7 +535,7 @@ mod tests {
             ),
         ];
         let errors = check(
-            &[binary_term("turn_context_acceptance")],
+            &naked("binary(turn_context_acceptance)"),
             &full,
             &full,
             &[],
@@ -630,11 +564,8 @@ mod tests {
                 &[("t", false, true)],
             ),
         ];
-        let term = Term::Binary {
-            package: Some("rsia-daemon".to_owned()),
-            binary: "turn_context_acceptance".to_owned(),
-        };
-        assert!(check(&[term], &full, &full, &[], &[]).is_ok());
+        let expr = naked("package(rsia-daemon) & binary(turn_context_acceptance)");
+        assert!(check(&expr, &full, &full, &[], &[]).is_ok());
     }
 
     #[test]
@@ -644,11 +575,14 @@ mod tests {
             "sandbox_proxy",
             &[("delete_stops_the_sessions_proxy", false, true)],
         )];
-        let term = Term::Test {
-            name: "delete_stops_the_session_proxy".to_owned(),
-            regex: false,
-        };
-        let errors = check(&[term], &full, &full, &[], &[]).unwrap_err();
+        let errors = check(
+            &naked("test(delete_stops_the_session_proxy)"),
+            &full,
+            &full,
+            &[],
+            &[],
+        )
+        .unwrap_err();
         assert!(
             errors
                 .iter()
@@ -660,7 +594,7 @@ mod tests {
     #[test]
     fn every_binary_with_tests_must_run_in_one_stage() {
         let full = vec![suite("rsia-core", "sandbox_cache", &[("t", false, true)])];
-        let errors = check(&[], &full, &[], &[], &[]).unwrap_err();
+        let errors = check(&naked("test(t)"), &full, &[], &[], &[]).unwrap_err();
         assert!(
             errors
                 .iter()
@@ -678,7 +612,7 @@ mod tests {
         )];
         let stage1 = vec![suite("rsia-core", "sandbox_cache", &[("a", false, true)])];
         let stage2 = vec![suite("rsia-core", "sandbox_cache", &[("b", false, false)])];
-        let errors = check(&[], &full, &stage1, &stage2, &[]).unwrap_err();
+        let errors = check(&naked("test(a)"), &full, &stage1, &stage2, &[]).unwrap_err();
         assert!(
             errors.iter().any(|error| error.contains("partition")),
             "{errors:?}"
@@ -692,7 +626,7 @@ mod tests {
             "append_only_replay",
             &[("the_real", true, false)],
         )];
-        let errors = check(&[], &full, &[], &[], &[]).unwrap_err();
+        let errors = check(&naked("test(the_real)"), &full, &[], &[], &[]).unwrap_err();
         assert!(
             errors.iter().any(|error| error.contains("allowlist")),
             "{errors:?}"
@@ -707,7 +641,7 @@ mod tests {
             &[("the_real", true, false)],
         )];
         let allowlist = ["rsia-core/append_only_replay::the_real"];
-        assert!(check(&[], &full, &[], &[], &allowlist).is_ok());
+        assert!(check(&naked("test(the_real)"), &full, &[], &[], &allowlist).is_ok());
     }
 
     #[test]
@@ -721,7 +655,7 @@ mod tests {
             "rsia-core/append_only_replay::the_real",
             "rsia-core/append_only_replay::removed_test",
         ];
-        let errors = check(&[], &full, &[], &[], &allowlist).unwrap_err();
+        let errors = check(&naked("test(the_real)"), &full, &[], &[], &allowlist).unwrap_err();
         assert!(
             errors
                 .iter()

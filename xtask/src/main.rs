@@ -1,6 +1,7 @@
 mod boundary;
 mod gc;
 mod metadata;
+mod test_expression;
 mod test_selection;
 mod workflow;
 
