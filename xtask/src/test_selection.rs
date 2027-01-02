@@ -16,13 +16,13 @@ use crate::test_expression::{self, Expr};
 ///
 /// Adding an ignored test is a deliberate loss of coverage, so it must be
 /// listed here; the gate fails on anything unlisted. The key is
-/// `package/binary::test`.
+/// `package/<suite binary>::<module path>::<test>`.
 const ALLOWED_IGNORED: &[&str] = &[
-    "rsia-core/append_only_replay::the_real_87_2_session_keeps_the_original_goal_when_requested",
-    "rsia-core/turn_context_golden::print_golden",
-    "rsia-daemon/shell_user::the_deadline_ends_a_long_command",
-    "rsia-provider/real_endpoint::a_real_endpoint_answers_a_short_request",
-    "rsia-provider/secret_keychain::secret_keychain_real",
+    "rsia-core/rsia_core_suite::append_only_replay::the_real_87_2_session_keeps_the_original_goal_when_requested",
+    "rsia-core/rsia_core_suite::turn_context_golden::print_golden",
+    "rsia-daemon/rsia_daemon_suite::shell_user::the_deadline_ends_a_long_command",
+    "rsia-provider/rsia_provider_suite::real_endpoint::a_real_endpoint_answers_a_short_request",
+    "rsia-provider/rsia_provider_suite::secret_keychain::secret_keychain_real",
     "rsia-tui/rsia_tui::view::markdown::tests::perf_20kb_node_parses_within_frame_gate",
 ];
 

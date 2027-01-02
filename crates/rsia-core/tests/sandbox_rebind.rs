@@ -9,6 +9,7 @@
 //! succeeds once `rebind` mounts the root read-only.
 #![cfg(target_os = "macos")]
 
+#[path = "rsia_core_suite/support/mod.rs"]
 mod support;
 
 use rsia_core::permissions::ExternalRoot;

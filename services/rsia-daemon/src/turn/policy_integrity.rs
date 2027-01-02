@@ -941,7 +941,7 @@ mod tests {
     /// mapped to uid 0 inside the new user namespace and holds
     /// CAP_DAC_OVERRIDE. A mode-0o500 state directory is still writable there,
     /// so the two tests that inject a write failure that way have nothing to
-    /// observe and return early, as `crates/rsia-storage/tests/daemon_lock.rs`
+    /// observe and return early, as `crates/rsia-storage/tests/rsia_storage_suite/daemon_lock.rs`
     /// does.
     #[cfg(unix)]
     fn running_as_root() -> bool {

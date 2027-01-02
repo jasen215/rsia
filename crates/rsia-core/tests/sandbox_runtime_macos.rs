@@ -1,5 +1,6 @@
 #![allow(dead_code, unused_imports)]
 #![cfg(target_os = "macos")]
+#[path = "rsia_core_suite/support/mod.rs"]
 mod support;
 
 use rsia_core::sandbox::SandboxBackend;

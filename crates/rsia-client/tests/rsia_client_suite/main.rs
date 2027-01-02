@@ -1,0 +1,19 @@
+//! rsia-client integration tests, aggregated into one binary per package (spec 334.4).
+mod attachment;
+mod close;
+mod connect;
+mod dependencies;
+mod notify;
+mod request;
+mod resume_close;
+mod resume_connect;
+mod resume_events;
+mod resume_options;
+mod resume_pending;
+mod resume_reconnect;
+mod resume_replay;
+mod resume_request;
+mod resume_resync;
+mod resume_single_flight;
+mod support;
+mod transport_equivalence;
