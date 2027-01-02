@@ -1,10 +1,13 @@
-//! Top-level `tests/*.rs` files that no test target compiles (spec 334.3 §2).
+//! Test files that no test target compiles (spec 334.3 §2, 334.4 §6).
 //!
 //! A package that sets `autotests = false` stops compiling every top-level
 //! `tests/*.rs` file that no `[[test]]` target names and no test entry
-//! references, and `cargo nextest list` never reports it. This module reads
-//! `cargo metadata --no-deps` and the `tests/` directory of every package and
-//! reports those files.
+//! references, and `cargo nextest list` never reports it. A package whose tests
+//! were aggregated into `tests/<suite>/main.rs` has the same hole one level
+//! down: cargo discovers `main.rs` but not a sibling `tests/<suite>/foo.rs`
+//! that no `mod foo;` line declares. This module reads `cargo metadata
+//! --no-deps` and the `tests/` tree of every package and reports both kinds of
+//! unwired file.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -19,7 +22,18 @@ pub struct PackageTests {
     pub src_paths: Vec<PathBuf>,
 }
 
-/// One package's inputs to the orphan judgement (spec 334.3 §2).
+/// One aggregated suite's inputs to the unwired-file judgement (spec 334.4 §6).
+///
+/// `dir` is the suite directory name under `tests/`, `entry_text` is
+/// `tests/<dir>/main.rs`, and `files` are the `*.rs` files beside that entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuiteScan {
+    pub dir: String,
+    pub entry_text: String,
+    pub files: Vec<String>,
+}
+
+/// One package's inputs to the orphan judgement (spec 334.3 §2, 334.4 §6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageScan {
     pub package: String,
@@ -27,22 +41,34 @@ pub struct PackageScan {
     pub src_paths: Vec<PathBuf>,
     pub top_level: Vec<String>,
     pub entry_texts: Vec<String>,
+    pub suites: Vec<SuiteScan>,
 }
 
-/// A top-level test file that no target compiles.
+/// A test file that no target compiles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Violation {
     pub package: String,
+    /// The file relative to `tests/`: `orphan.rs`, or `<suite>/orphan.rs`.
     pub file: String,
 }
 
 impl fmt::Display for Violation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}: tests/{} is neither a test target nor wired into an entry; add `#[path = \"{}\"] mod <ident>;` to a test entry file, or declare a [[test]] target",
-            self.package, self.file, self.file
-        )
+        match self.file.split_once('/') {
+            Some((suite, file)) => write!(
+                f,
+                "{}: tests/{} is not declared by tests/{}/main.rs; add `mod {};` to that entry",
+                self.package,
+                self.file,
+                suite,
+                stem(file)
+            ),
+            None => write!(
+                f,
+                "{}: tests/{} is neither a test target nor wired into an entry; add `#[path = \"{}\"] mod <ident>;` to a test entry file, or declare a [[test]] target",
+                self.package, self.file, self.file
+            ),
+        }
     }
 }
 
@@ -119,10 +145,33 @@ pub fn wired(entry_text: &str, file_name: &str) -> bool {
     false
 }
 
+/// True when `entry_text` declares `stem` as a module of the suite:
+/// `mod <stem>;`, `pub mod <stem>;`, or the raw `mod r#<stem>;` form.
+///
+/// The declaration must be alone on its line and end with a semicolon, so a
+/// commented-out line or an inline `mod <stem> { … }` block does not count.
+#[must_use]
+pub fn declares(entry_text: &str, stem: &str) -> bool {
+    let raw = format!("r#{stem}");
+    entry_text.lines().any(|line| {
+        let rest = line.trim();
+        let rest = rest.strip_prefix("pub ").unwrap_or(rest);
+        let Some(rest) = rest.strip_prefix("mod ") else {
+            return false;
+        };
+        let Some(ident) = rest.strip_suffix(';') else {
+            return false;
+        };
+        let ident = ident.trim();
+        ident == stem || ident == raw
+    })
+}
+
 /// Files that no target compiles, sorted by package then file (spec 334.3 §3).
 ///
 /// A top-level file passes when it is itself a test target's `src_path`, or
-/// when one of this package's test entries wires it.
+/// when one of this package's test entries wires it. A file beside an aggregated
+/// suite entry passes when that entry declares it with a `mod` line.
 #[must_use]
 pub fn violations(scans: &[PackageScan]) -> Vec<Violation> {
     let mut violations = Vec::new();
@@ -139,6 +188,17 @@ pub fn violations(scans: &[PackageScan]) -> Vec<Violation> {
                 package: scan.package.clone(),
                 file: file.clone(),
             });
+        }
+        for suite in &scan.suites {
+            for file in &suite.files {
+                if declares(&suite.entry_text, stem(file)) {
+                    continue;
+                }
+                violations.push(Violation {
+                    package: scan.package.clone(),
+                    file: format!("{}/{}", suite.dir, file),
+                });
+            }
         }
     }
     violations.sort_by(|left, right| {
@@ -167,12 +227,14 @@ pub fn check(root: &Path) -> Result<Vec<Violation>, String> {
             })?;
             entry_texts.push(text);
         }
+        let suites = suite_scans(&package.tests_dir, root)?;
         scans.push(PackageScan {
             package: package.package,
             tests_dir: package.tests_dir,
             src_paths: package.src_paths,
             top_level,
             entry_texts,
+            suites,
         });
     }
     Ok(violations(&scans))
@@ -237,6 +299,57 @@ fn top_level_files(tests_dir: &Path, root: &Path) -> Result<Vec<String>, String>
     Ok(files)
 }
 
+/// The stem of an `*.rs` file name (`foo.rs` becomes `foo`).
+fn stem(file: &str) -> &str {
+    file.strip_suffix(".rs").unwrap_or(file)
+}
+
+/// Every aggregated suite under `tests_dir`: a directory holding `main.rs` is a
+/// cargo test target, and its sibling `*.rs` files are the modules it declares.
+fn suite_scans(tests_dir: &Path, root: &Path) -> Result<Vec<SuiteScan>, String> {
+    let entries = match std::fs::read_dir(tests_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!(
+                "failed to read `{}`: {error}",
+                display(root, tests_dir)
+            ));
+        }
+    };
+
+    let mut suites = Vec::new();
+    for entry in entries {
+        let entry = entry
+            .map_err(|error| format!("failed to read `{}`: {error}", display(root, tests_dir)))?;
+        let dir = entry.path();
+        let is_dir = entry
+            .file_type()
+            .map(|kind| kind.is_dir())
+            .map_err(|error| format!("failed to read `{}`: {error}", display(root, &dir)))?;
+        if !is_dir || !dir.join("main.rs").is_file() {
+            continue;
+        }
+        let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let entry_path = dir.join("main.rs");
+        let entry_text = std::fs::read_to_string(&entry_path)
+            .map_err(|error| format!("failed to read `{}`: {error}", display(root, &entry_path)))?;
+        let files = top_level_files(&dir, root)?
+            .into_iter()
+            .filter(|file| file != "main.rs")
+            .collect();
+        suites.push(SuiteScan {
+            dir: name.to_string(),
+            entry_text,
+            files,
+        });
+    }
+    suites.sort_by(|left, right| left.dir.cmp(&right.dir));
+    Ok(suites)
+}
+
 /// `path` relative to `root` when it is inside it, for error messages.
 fn display(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
@@ -265,7 +378,65 @@ mod tests {
             src_paths: src_paths.iter().map(PathBuf::from).collect(),
             top_level: top_level.iter().map(|file| (*file).to_string()).collect(),
             entry_texts: entry_texts.iter().map(|text| (*text).to_string()).collect(),
+            suites: Vec::new(),
         }
+    }
+
+    fn scan_suite(package: &str, dir: &str, entry_text: &str, files: &[&str]) -> PackageScan {
+        let mut scan = scan(package, &[], &[], &[]);
+        scan.suites.push(SuiteScan {
+            dir: dir.to_string(),
+            entry_text: entry_text.to_string(),
+            files: files.iter().map(|file| (*file).to_string()).collect(),
+        });
+        scan
+    }
+
+    #[test]
+    fn declares_accepts_a_plain_and_a_raw_module_line() {
+        assert!(declares("mod one;\n", "one"));
+        assert!(declares("pub mod one;\n", "one"));
+        assert!(declares("mod r#override;\n", "override"));
+    }
+
+    #[test]
+    fn declares_rejects_a_commented_or_inline_module() {
+        assert!(!declares("// mod one;\n", "one"));
+        assert!(!declares("mod one { }\n", "one"));
+        assert!(!declares("mod one; // later\n", "one"));
+        assert!(!declares("mod two;\n", "one"));
+    }
+
+    #[test]
+    fn violations_report_an_undeclared_suite_file() {
+        let violations = violations(&[scan_suite(
+            "alpha",
+            "alpha_suite",
+            "mod one;\n",
+            &["two.rs"],
+        )]);
+        assert_eq!(
+            violations,
+            vec![Violation {
+                package: "alpha".to_string(),
+                file: "alpha_suite/two.rs".to_string(),
+            }]
+        );
+        assert_eq!(
+            violations[0].to_string(),
+            "alpha: tests/alpha_suite/two.rs is not declared by tests/alpha_suite/main.rs; add `mod two;` to that entry"
+        );
+    }
+
+    #[test]
+    fn violations_accept_a_declared_suite_file() {
+        let violations = violations(&[scan_suite(
+            "alpha",
+            "alpha_suite",
+            "mod one;\nmod r#override;\n",
+            &["one.rs", "override.rs"],
+        )]);
+        assert!(violations.is_empty());
     }
 
     #[test]

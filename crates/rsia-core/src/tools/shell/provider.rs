@@ -347,7 +347,7 @@ mod tests {
 
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/support/recording_shell.rs"
+            "/tests/rsia_core_suite/support/recording_shell.rs"
         ));
     }
 
