@@ -21,10 +21,7 @@ fn mkdir_canonical(path: &Path) -> PathBuf {
 }
 
 fn make_posture(data_root: &Path, home: &Path, generation: u64) -> WorkspaceBoundExecution {
-    WorkspaceBoundExecution {
-        protected: PolicyPathSet::from_environment(data_root, home),
-        workspace_generation: generation,
-    }
+    make_posture_with_extra(data_root, home, generation, None)
 }
 
 fn make_writable(roots: &[PathBuf]) -> EffectiveWritableRoots {
@@ -515,4 +512,107 @@ fn worktree_metadata_outside_every_write_root_is_not_added_to_the_plan() {
         entry_for(&plan, &wt.join(".git")).map(|entry| entry.kind),
         Some(ProtectedKind::Node)
     );
+}
+
+fn make_posture_with_extra(
+    data_root: &Path,
+    home: &Path,
+    generation: u64,
+    extra: Option<&Path>,
+) -> WorkspaceBoundExecution {
+    let protected = PolicyPathSet::from_environment(data_root, home);
+    let protected = match extra {
+        Some(path) => protected.with_extra_protected_file(path.to_path_buf()),
+        None => protected,
+    };
+    WorkspaceBoundExecution {
+        protected,
+        workspace_generation: generation,
+    }
+}
+
+#[test]
+fn an_extra_protected_file_freezes_as_a_file_entry() {
+    let temp = TempDir::new().expect("temp");
+    let ws = mkdir_canonical(&temp.path().join("workspace"));
+    let data = mkdir_canonical(&temp.path().join("data"));
+    let home = mkdir_canonical(&temp.path().join("home"));
+    let debug = ws.join("target/debug");
+    std::fs::create_dir_all(&debug).expect("debug dir");
+    let binary = debug.join("rsia");
+    std::fs::write(&binary, b"binary").expect("binary");
+    let canonical = std::fs::canonicalize(&binary).expect("canonical binary");
+
+    let posture = make_posture_with_extra(&data, &home, 3, Some(&canonical));
+    let writable = make_writable(std::slice::from_ref(&ws));
+    let plan = freeze(&posture, &writable, &ToolCallId::new(), &[]).expect("freeze");
+
+    assert_eq!(
+        entry_for(&plan, &canonical).map(|entry| entry.kind),
+        Some(ProtectedKind::File)
+    );
+    assert!(entry_for(&plan, &debug.join("other")).is_none());
+    assert!(entry_for(&plan, &debug).is_none());
+    assert!(entry_for(&plan, &ws.join("target")).is_none());
+    assert_eq!(
+        plan.protected_fingerprint,
+        posture.protected.protected_fingerprint()
+    );
+}
+
+#[test]
+fn an_extra_protected_file_is_subtracted_by_a_target_approval() {
+    let temp = TempDir::new().expect("temp");
+    let ws = mkdir_canonical(&temp.path().join("workspace"));
+    let data = mkdir_canonical(&temp.path().join("data"));
+    let home = mkdir_canonical(&temp.path().join("home"));
+    std::fs::create_dir_all(ws.join("target/debug")).expect("debug dir");
+    let binary = ws.join("target/debug/rsia");
+    std::fs::write(&binary, b"binary").expect("binary");
+    let canonical = std::fs::canonicalize(&binary).expect("canonical binary");
+
+    let posture = make_posture_with_extra(&data, &home, 1, Some(&canonical));
+    let writable = make_writable(std::slice::from_ref(&ws));
+    let approved = vec![ApprovedPath {
+        path: canonical.to_string_lossy().into_owned(),
+        subtree: false,
+    }];
+    let plan = freeze(&posture, &writable, &ToolCallId::new(), &approved).expect("freeze");
+    assert!(entry_for(&plan, &canonical).is_none());
+    assert!(plan.approved.is_empty());
+}
+
+#[test]
+fn an_extra_protected_file_counts_toward_the_entry_budget() {
+    let temp = TempDir::new().expect("temp");
+    let data = mkdir_canonical(&temp.path().join("data"));
+    let home = mkdir_canonical(&temp.path().join("home"));
+    // 1 data-root entry + 6 per root + 4 per real `.git` directory + 5 per
+    // nested git directory: 1 + 6*83 + 4*2 + 5*1 == MAX_PROTECTED_ENTRIES.
+    let mut roots = Vec::with_capacity(83);
+    for index in 0..83 {
+        let dir = temp.path().join(format!("ws-{index}"));
+        std::fs::create_dir_all(&dir).expect("ws dir");
+        roots.push(dir);
+    }
+    for index in [0usize, 1] {
+        std::fs::create_dir_all(roots[index].join(".git")).expect(".git dir");
+    }
+    std::fs::create_dir_all(roots[0].join(".git/modules/sub")).expect("nested git dir");
+    let writable = make_writable(&roots);
+
+    let posture = make_posture(&data, &home, 1);
+    let full = freeze(&posture, &writable, &ToolCallId::new(), &[]).expect("full plan");
+    assert_eq!(
+        full.entries.len(),
+        MAX_PROTECTED_ENTRIES,
+        "the root count must land exactly on the budget"
+    );
+
+    let binary = mkdir_canonical(&temp.path().join("ws-2")).join("rsia");
+    std::fs::write(&binary, b"binary").expect("binary");
+    let with_extra = make_posture_with_extra(&data, &home, 1, Some(&binary));
+    let error = freeze(&with_extra, &writable, &ToolCallId::new(), &[])
+        .expect_err("one more protected file exceeds the budget");
+    assert_eq!(error, PlanError::BudgetExceeded);
 }

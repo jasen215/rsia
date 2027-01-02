@@ -499,6 +499,10 @@ pub(crate) struct DaemonSandboxAudit {
     pub(crate) session_id: SessionId,
     /// The user shell run that produced the audit, when there is no turn.
     pub(crate) run_id: Option<UserShellRunId>,
+    /// Whether this turn's writable roots contain the daemon binary
+    /// (spec 343 §3.3.2): a turn-level fact, appended to the agent turn's
+    /// `shell.audit` lines only.
+    pub(crate) policy_binary_allowance: bool,
 }
 
 /// The turn fields of an audit line.
@@ -616,7 +620,11 @@ impl ShellAuditSink for DaemonSandboxAudit {
     fn record(&self, event: ShellAuditEvent) {
         let turn = turn_fields(self.turn_id, self.run_id);
         let session = session_field(Some(self.session_id));
-        let line = shell_audit_line(&event, Some((&turn, &session)));
+        let line = shell_audit_line(
+            &event,
+            Some((&turn, &session)),
+            self.policy_binary_allowance,
+        );
         self.log.line(&line);
     }
 }
@@ -638,7 +646,7 @@ impl DaemonSessionLifecycleAudit {
 
 impl ShellAuditSink for DaemonSessionLifecycleAudit {
     fn record(&self, event: ShellAuditEvent) {
-        let line = shell_audit_line(&event, None);
+        let line = shell_audit_line(&event, None, false);
         self.log.line(&line);
     }
 }
@@ -648,7 +656,14 @@ impl ShellAuditSink for DaemonSessionLifecycleAudit {
 /// A `SessionLifecycle` event has no turn and names its owner as `session=`,
 /// whatever the sink's own scope; every other event keeps the sink's turn and
 /// session fields byte for byte (spec 52.5 §3 rule 7, spec 52.7 §3 rule 5).
-fn shell_audit_line(event: &ShellAuditEvent, scope: Option<(&str, &str)>) -> String {
+/// The turn's daemon-binary allowance, when set, appends one field at the tail
+/// of an agent turn's line and leaves every other line unchanged
+/// (spec 343 §3.3.2).
+fn shell_audit_line(
+    event: &ShellAuditEvent,
+    scope: Option<(&str, &str)>,
+    policy_binary_allowance: bool,
+) -> String {
     let generation = event
         .generation
         .map_or_else(|| "-".to_owned(), |value| value.to_string());
@@ -678,7 +693,7 @@ fn shell_audit_line(event: &ShellAuditEvent, scope: Option<(&str, &str)>) -> Str
     // `session=`, whatever the sink's own scope; every other event keeps the
     // sink's turn and session fields byte for byte (spec 52.5 §3 rule 7, spec
     // 52.7 §3 rule 5).
-    let (turn, session, lifecycle_fields) = match &event.session_lifecycle {
+    let (turn, session, lifecycle_fields, is_turn_line) = match &event.session_lifecycle {
         Some(lifecycle) => {
             // Only a `HandedOff` event carries the two owners and the
             // purpose, so every earlier lifecycle line stays byte for byte
@@ -710,15 +725,23 @@ fn shell_audit_line(event: &ShellAuditEvent, scope: Option<(&str, &str)>) -> Str
                         .map_or_else(|| "-".to_owned(), |value| value.to_string()),
                     lifecycle.cause.map_or("-", |cause| cause.as_str()),
                 ),
+                false,
             )
         }
         None => {
             let (turn, session) = scope.unwrap_or(("turn=-", "-"));
-            (turn, session, String::new())
+            (turn, session, String::new(), true)
         }
     };
+    // The allowance is a turn-level fact, so only an agent turn's line carries
+    // it (spec 343 §3.3.2).
+    let allowance = if policy_binary_allowance && is_turn_line {
+        " policy_binary_allowance=1"
+    } else {
+        ""
+    };
     format!(
-        "shell.audit kind={:?} {turn} session={session} origin={} backend={} isolation={} authorization={} roots_fingerprint={} generation={generation} approval={} started={} group_kill={} run_id={} level={} ruleset={} rule_ids={} fingerprint={} spill_path={spill_path} spill_bytes={spill_bytes} spill_failure={spill_failure}{write_fields}{lifecycle_fields}",
+        "shell.audit kind={:?} {turn} session={session} origin={} backend={} isolation={} authorization={} roots_fingerprint={} generation={generation} approval={} started={} group_kill={} run_id={} level={} ruleset={} rule_ids={} fingerprint={} spill_path={spill_path} spill_bytes={spill_bytes} spill_failure={spill_failure}{write_fields}{lifecycle_fields}{allowance}",
         event.kind,
         event.origin.as_str(),
         event.backend.as_str(),
@@ -1210,6 +1233,7 @@ mod tests {
             turn_id: Some(turn),
             session_id: session,
             run_id: None,
+            policy_binary_allowance: false,
         };
         let event = |spill| ShellAuditEvent {
             kind: ShellAuditKind::OutputSpill,
@@ -1297,6 +1321,7 @@ mod tests {
             turn_id: Some(turn),
             session_id: other,
             run_id: None,
+            policy_binary_allowance: false,
         };
         turn_sink.record(ShellAuditEvent::session_lifecycle(SessionLifecycleAudit {
             session: "ps-2".to_owned(),
@@ -1381,6 +1406,91 @@ mod tests {
                 " lifecycle_session=ps-3 lifecycle_owner={parent} lifecycle_action=handed_off lifecycle_source=- lifecycle_reason=- lifecycle_ttl_ms=- lifecycle_expires_at_ms=- lifecycle_cause=- lifecycle_from_owner={child} lifecycle_to_owner={parent} lifecycle_note=run the dev server"
             )),
             "{line}"
+        );
+    }
+
+    #[test]
+    fn shell_audit_line_appends_the_binary_allowance_only_when_set() {
+        use rsia_core::process::lifecycle::GroupKill;
+        use rsia_core::tools::shell::{
+            ApprovalDisclosure, ExecutionBackend, RiskLevel, SessionLifecycleAction,
+            SessionLifecycleAudit, ShellAuditEvent, ShellAuditKind, ShellAuditSink, ShellOrigin,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = std::sync::Arc::new(DaemonLog::open(dir.path()).unwrap());
+        let turn = TurnId::new();
+        let session = SessionId::new();
+        let sink = |allowance| super::DaemonSandboxAudit {
+            log: std::sync::Arc::clone(&log),
+            turn_id: Some(turn),
+            session_id: session,
+            run_id: None,
+            policy_binary_allowance: allowance,
+        };
+        let executed = || ShellAuditEvent {
+            kind: ShellAuditKind::Executed,
+            origin: ShellOrigin::Agent,
+            backend: ExecutionBackend::Host,
+            isolation: "none".into(),
+            approval: ApprovalDisclosure::NotRequired,
+            started: true,
+            group_kill: GroupKill::Ok,
+            policy_writes: Vec::new(),
+            run_id: None,
+            authorization: None,
+            roots_fingerprint: None,
+            generation: None,
+            level: RiskLevel::Low,
+            ruleset: "rsia.shell.risk.v6".into(),
+            rule_ids: Vec::new(),
+            fingerprint: "fp".into(),
+            spill: None,
+            session_write: None,
+            session_lifecycle: None,
+        };
+        sink(true).record(executed());
+        sink(false).record(executed());
+        sink(true).record(ShellAuditEvent::session_lifecycle(SessionLifecycleAudit {
+            session: "ps-1".to_owned(),
+            owner: session.to_string(),
+            action: SessionLifecycleAction::Terminated,
+            source: None,
+            reason: None,
+            ttl_ms: None,
+            expires_at_ms: None,
+            cause: None,
+            from_owner: None,
+            to_owner: None,
+            note: None,
+        }));
+        log.flush();
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        let lines: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("shell.audit kind="))
+            .collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(
+            lines[0]
+                .ends_with("spill_path=- spill_bytes=- spill_failure=- policy_binary_allowance=1"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].ends_with("spill_path=- spill_bytes=- spill_failure=-"),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            !lines[1].contains("policy_binary_allowance"),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            !lines[2].contains("policy_binary_allowance"),
+            "a lifecycle line never carries the turn allowance: {}",
+            lines[2]
         );
     }
 }

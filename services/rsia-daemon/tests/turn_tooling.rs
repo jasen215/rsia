@@ -3810,3 +3810,164 @@ async fn d07_a_refused_shell_call_keeps_its_refusal() {
         other => panic!("a denied shell call must keep its refusal, got {other:?}"),
     }
 }
+
+// --- 343: the daemon binary inside a writable root ---
+
+/// The canonical path of this test binary, used to place the real
+/// `current_exe()` inside a writable root (spec 343).
+fn canonical_exe() -> std::path::PathBuf {
+    std::fs::canonicalize(std::env::current_exe().expect("current exe")).expect("canonical exe")
+}
+
+#[tokio::test]
+async fn a_daemon_binary_inside_the_workspace_root_is_allowed_and_disclosed() {
+    let mut harness = Harness::shell_harness(false);
+    let exe = canonical_exe();
+    let exe_dir = exe.parent().expect("exe parent").to_path_buf();
+    harness.generation.roots = vec![WorkspaceRoot {
+        path: exe_dir.clone(),
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+    let inv = invocation(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({"argv": ["printf", "hi"], "cwd": exe_dir.to_string_lossy()}),
+    );
+    let outcome = tooling.invoke(&inv, &abort).await;
+    let result = match outcome {
+        ToolGateOutcome::Executed(result) => result,
+        other => panic!("expected Executed, got {other:?}"),
+    };
+    assert!(!result.is_error, "{}", result.output);
+    assert!(result.output.contains("hi"), "{}", result.output);
+
+    let log = daemon_log_text(&harness);
+    let executed = log
+        .lines()
+        .find(|line| line.contains("shell.audit kind=Executed"))
+        .unwrap_or_else(|| panic!("an Executed line: {log}"));
+    assert!(executed.contains("started=true"), "{executed}");
+    assert!(
+        executed.ends_with("policy_binary_allowance=1"),
+        "{executed}"
+    );
+    let disclosure: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("policy.binary_in_writable_root"))
+        .collect();
+    assert_eq!(disclosure.len(), 1, "{log}");
+    assert!(
+        disclosure[0].contains(&format!(
+            "policy.binary_in_writable_root binary={}",
+            exe.display()
+        )),
+        "{}",
+        disclosure[0]
+    );
+}
+
+#[tokio::test]
+async fn a_turn_whose_workspace_excludes_the_binary_keeps_its_audit_line_unchanged() {
+    let harness = Harness::shell_harness(false);
+    let workspace = harness.workspace();
+    let tooling = harness.build().await.expect("tooling builds");
+    let ctx = harness.fixture.build.context.as_ref();
+    let abort = AbortCell::new();
+    let inv = invocation(
+        &tooling,
+        ctx,
+        "shell_exec",
+        json!({"argv": ["printf", "hi"], "cwd": workspace.to_string_lossy()}),
+    );
+    let outcome = tooling.invoke(&inv, &abort).await;
+    let result = match outcome {
+        ToolGateOutcome::Executed(result) => result,
+        other => panic!("expected Executed, got {other:?}"),
+    };
+    assert!(!result.is_error, "{}", result.output);
+    let log = daemon_log_text(&harness);
+    let executed = log
+        .lines()
+        .find(|line| line.contains("shell.audit kind=Executed"))
+        .unwrap_or_else(|| panic!("an Executed line: {log}"));
+    assert!(!executed.contains("policy_binary_allowance"), "{executed}");
+    assert!(!log.contains("policy.binary_in_writable_root"), "{log}");
+}
+
+#[tokio::test]
+async fn two_turns_in_one_process_disclose_only_the_workspace_with_the_binary() {
+    let mut harness = Harness::shell_harness(false);
+    let workspace = harness.workspace();
+    let exe_dir = canonical_exe().parent().expect("exe parent").to_path_buf();
+
+    harness.generation.roots = vec![WorkspaceRoot {
+        path: exe_dir.clone(),
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    {
+        let tooling = harness.build().await.expect("tooling builds");
+        let ctx = harness.fixture.build.context.as_ref();
+        let abort = AbortCell::new();
+        let inv = invocation(
+            &tooling,
+            ctx,
+            "shell_exec",
+            json!({"argv": ["printf", "inside"], "cwd": exe_dir.to_string_lossy()}),
+        );
+        match tooling.invoke(&inv, &abort).await {
+            ToolGateOutcome::Executed(result) => assert!(!result.is_error, "{}", result.output),
+            other => panic!("expected Executed, got {other:?}"),
+        }
+    }
+
+    harness.generation.roots = vec![WorkspaceRoot {
+        path: workspace.clone(),
+        mode: RootMode::Rw,
+        primary: true,
+    }];
+    {
+        let tooling = harness.build().await.expect("tooling builds");
+        let ctx = harness.fixture.build.context.as_ref();
+        let abort = AbortCell::new();
+        let inv = invocation(
+            &tooling,
+            ctx,
+            "shell_exec",
+            json!({"argv": ["printf", "outside"], "cwd": workspace.to_string_lossy()}),
+        );
+        match tooling.invoke(&inv, &abort).await {
+            ToolGateOutcome::Executed(result) => assert!(!result.is_error, "{}", result.output),
+            other => panic!("expected Executed, got {other:?}"),
+        }
+    }
+
+    let log = daemon_log_text(&harness);
+    let executed: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("shell.audit kind=Executed"))
+        .collect();
+    assert_eq!(executed.len(), 2, "{log}");
+    assert!(
+        executed[0].ends_with("policy_binary_allowance=1"),
+        "{}",
+        executed[0]
+    );
+    assert!(
+        !executed[1].contains("policy_binary_allowance"),
+        "{}",
+        executed[1]
+    );
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.contains("policy.binary_in_writable_root"))
+            .count(),
+        1,
+        "{log}"
+    );
+}

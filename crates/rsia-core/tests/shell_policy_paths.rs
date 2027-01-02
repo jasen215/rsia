@@ -343,3 +343,91 @@ fn the_integrity_check_receives_the_evaluable_writable_roots() {
         "the private temp is not a store root"
     );
 }
+
+#[test]
+fn an_extra_protected_file_is_protected_exactly_and_not_by_subtree() {
+    let temp = tempfile::tempdir().expect("temp");
+    let workspace = temp.path().join("workspace");
+    let debug = workspace.join("target/debug");
+    std::fs::create_dir_all(&debug).expect("debug dir");
+    let binary = debug.join("rsia");
+    std::fs::write(&binary, b"binary").expect("binary");
+    let canonical = std::fs::canonicalize(&binary).expect("canonical binary");
+    let workspace = std::fs::canonicalize(&workspace).expect("canonical workspace");
+    let set = set(&temp).with_extra_protected_file(canonical.clone());
+    let write_roots = [workspace.clone()];
+    assert!(set.protects(&canonical, &write_roots));
+    assert!(
+        !set.protects(&debug.join("other"), &write_roots),
+        "a sibling of the extra file stays ordinary"
+    );
+    assert!(
+        !set.protects(&debug, &write_roots),
+        "the parent directory is not covered"
+    );
+    assert!(
+        !set.protects(&workspace.join("target"), &write_roots),
+        "the ancestor directory is not covered"
+    );
+}
+
+#[test]
+fn an_extra_protected_file_is_not_a_policy_write_path() {
+    let temp = tempfile::tempdir().expect("temp");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let binary = workspace.join("rsia");
+    std::fs::write(&binary, b"binary").expect("binary");
+    let canonical = std::fs::canonicalize(&binary).expect("canonical binary");
+    let set = set(&temp).with_extra_protected_file(canonical.clone());
+    assert_eq!(
+        set.extra_protected_files(),
+        std::slice::from_ref(&canonical)
+    );
+    assert!(
+        !set.roots().contains(&canonical),
+        "the extra file is not a policy root"
+    );
+    assert_eq!(
+        set.classifies(&canonical, Access::Write),
+        PolicyPathKind::NotPolicy
+    );
+}
+
+#[test]
+fn the_protected_fingerprint_covers_extra_protected_files_only_when_present() {
+    let temp = tempfile::tempdir().expect("temp");
+    let empty = set(&temp);
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let binary = workspace.join("rsia");
+    std::fs::write(&binary, b"binary").expect("binary");
+    let canonical = std::fs::canonicalize(&binary).expect("canonical binary");
+    let with_extra = empty.clone().with_extra_protected_file(canonical.clone());
+    let roots: Vec<String> = empty
+        .roots()
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    let digest = |material: serde_json::Value| {
+        rsia_core::context::blob_of(rsia_core::context::canonical_json(&material).as_bytes())
+            .as_str()
+            .to_owned()
+    };
+    let base = digest(serde_json::json!({
+        "roots": roots,
+        "project_protected_files": PROJECT_PROTECTED_FILES,
+        "project_protected_dirs": PROJECT_PROTECTED_DIRS,
+        "git_dir_protected_entries": GIT_DIR_PROTECTED_ENTRIES,
+    }));
+    assert_eq!(empty.protected_fingerprint(), base);
+    let with_key = digest(serde_json::json!({
+        "roots": roots,
+        "project_protected_files": PROJECT_PROTECTED_FILES,
+        "project_protected_dirs": PROJECT_PROTECTED_DIRS,
+        "git_dir_protected_entries": GIT_DIR_PROTECTED_ENTRIES,
+        "extra_protected_files": [canonical.to_string_lossy().into_owned()],
+    }));
+    assert_eq!(with_extra.protected_fingerprint(), with_key);
+    assert_ne!(with_extra.protected_fingerprint(), base);
+}

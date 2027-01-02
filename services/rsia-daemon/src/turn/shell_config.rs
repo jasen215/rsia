@@ -45,6 +45,9 @@ pub(super) struct ShellSetup<'a> {
     pub(super) execution: ExecutionBackend,
     pub(super) workspace_bound: Option<WorkspaceBoundExecution>,
     pub(super) policy_paths: PolicyPathSet,
+    /// The writable snapshot the shell mounts, resolved once by the turn
+    /// (spec 343 §3.3.2).
+    pub(super) writable: EffectiveWritableRoots,
     pub(super) spill_dir: Option<PathBuf>,
     /// Whether `shell.session` is in this turn's visible tool set
     /// (spec 52.4 §3 rule 7).
@@ -83,14 +86,21 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
         execution,
         workspace_bound,
         policy_paths,
+        writable,
         spill_dir,
         session_visible,
     } = setup;
+    // The turn-level binary allowance is a property of the protected set:
+    // `build_turn_tooling` adds the daemon binary when it lies inside a
+    // writable root (spec 343 §3.3.2). The daemon binary is the only extra
+    // protected file a turn adds today.
+    let policy_binary_allowance = !policy_paths.extra_protected_files().is_empty();
     let audit = Arc::new(DaemonSandboxAudit {
         log: Arc::clone(deps.log),
         turn_id: Some(context.turn_id()),
         session_id: context.session_id(),
         run_id: None,
+        policy_binary_allowance,
     });
     let sandbox_audit: Arc<dyn SandboxAuditSink> = Arc::clone(&audit) as Arc<dyn SandboxAuditSink>;
     // The route is frozen before the proxy is prepared because the approval
@@ -126,25 +136,18 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
     } else {
         None
     };
-    let baseline = EffectiveWritableRoots::resolve(
-        roots,
-        mode,
-        &deps.sandbox.config().extra_write_paths,
-        &[],
-        None,
-    );
     let (session, executor, handle, writable) = if execution == ExecutionBackend::Host {
         let executor: Arc<dyn CommandExecutor> = Arc::new(HostExecutor::new(
             SIGTERM_GRACE_MS,
             deps.host_processes.map(Arc::clone),
         ));
-        (None, executor, None, baseline)
+        (None, executor, None, writable)
     } else {
         prepare_sandbox(SandboxPrep {
             service: deps.sandbox,
             roots,
             mode,
-            writable: baseline,
+            writable,
             audit: sandbox_audit,
             log: Arc::clone(deps.log),
             context: executor_audit.clone(),
@@ -353,6 +356,7 @@ impl HandoffParents for DaemonHandoffParents {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use super::{ShellSetup, build};
@@ -522,6 +526,27 @@ mod tests {
         session_visible: bool,
         local_operator: bool,
     ) -> Harness {
+        harness_with_protected(
+            temp,
+            execution,
+            deployment_toml,
+            session_visible,
+            local_operator,
+            None,
+        )
+        .await
+    }
+
+    /// [`harness_options`] with an optional extra protected file on the turn's
+    /// policy path set (spec 343 §3.3.2).
+    async fn harness_with_protected(
+        temp: &tempfile::TempDir,
+        execution: ExecutionBackend,
+        deployment_toml: &str,
+        session_visible: bool,
+        local_operator: bool,
+        extra_protected: Option<PathBuf>,
+    ) -> Harness {
         let ws = temp.path().join("ws");
         std::fs::create_dir_all(&ws).expect("ws");
         let data_root = temp.path().join("data");
@@ -637,6 +662,10 @@ mod tests {
             client_env: None,
         };
         let policy_paths = PolicyPathSet::from_environment(&data_root, &data_root);
+        let policy_paths = match extra_protected {
+            Some(path) => policy_paths.with_extra_protected_file(path),
+            None => policy_paths,
+        };
         let shell = build(ShellSetup {
             deps: &deps,
             context: &ctx,
@@ -646,6 +675,13 @@ mod tests {
             execution,
             workspace_bound: None,
             policy_paths,
+            writable: EffectiveWritableRoots::resolve(
+                &roots,
+                SandboxMode::WorkspaceWrite,
+                &[],
+                &[],
+                None,
+            ),
             spill_dir: None,
             session_visible,
         })
@@ -745,6 +781,60 @@ mod tests {
         assert_eq!(expected_policy.writable.fingerprint, expected.fingerprint);
         assert_eq!(expected_policy.writable.private_temp, expected.private_temp);
         let _ = shell.hook;
+    }
+
+    /// Runs one harmless `shell.exec` in `harness` and returns its `Executed`
+    /// audit line.
+    async fn executed_audit_line(harness: &Harness) -> String {
+        let call_id = ToolCallId::new();
+        let call = ToolCall::new(
+            call_id,
+            ToolId::new("shell.exec").expect("tool id"),
+            serde_json::json!({ "argv": ["touch", "ok.txt"] }),
+        );
+        let limits = Limits::new(5_000, 64 * 1024);
+        let cancel = CancelToken::new();
+        let call_ctx = CallCtx::new(Some(harness.ctx.turn_id()), Some(call_id), &limits, &cancel);
+        let effective_roots = EffectiveRoots::default();
+        let _ = harness
+            .shell
+            .provider
+            .invoke_with_roots(call, &call_ctx, &effective_roots)
+            .await;
+        harness.log.flush();
+        let log_text = std::fs::read_to_string(harness.log.path()).expect("read daemon log");
+        log_text
+            .lines()
+            .find(|line| line.contains("shell.audit kind=Executed"))
+            .unwrap_or_else(|| panic!("an executed audit line: {log_text}"))
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn the_turn_audit_reports_the_binary_allowance_when_the_protected_set_carries_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let extra = temp.path().join("extra-binary");
+        std::fs::write(&extra, b"binary").expect("extra binary");
+        let canonical = std::fs::canonicalize(&extra).expect("canonical extra binary");
+        let harness = harness_with_protected(
+            &temp,
+            ExecutionBackend::Host,
+            "schema = \"1\"",
+            true,
+            false,
+            Some(canonical),
+        )
+        .await;
+        let executed = executed_audit_line(&harness).await;
+        assert!(
+            executed.ends_with("spill_failure=- policy_binary_allowance=1"),
+            "{executed}"
+        );
+
+        let plain = tempfile::tempdir().expect("tempdir");
+        let harness = harness_with(&plain, ExecutionBackend::Host).await;
+        let executed = executed_audit_line(&harness).await;
+        assert!(!executed.contains("policy_binary_allowance"), "{executed}");
     }
 
     #[tokio::test]
