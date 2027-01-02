@@ -126,7 +126,8 @@ pub struct PermissionRequestOutput {
 /// `None` means the rule layer already covered every entry, so nothing was
 /// asked. `Some(Once)` acknowledges this answer without granting anything, so
 /// it carries no `scope`. `Project` and `User` are unreachable for this tool
-/// (`rememberable=false` rejects them) and map to `acknowledged`.
+/// (`rememberable=false` rejects them) and map to `acknowledged`; the inbound
+/// `Unknown` fallback does the same, since it grants nothing.
 #[must_use]
 pub fn render_output(
     approval: Option<ApprovalGrantScope>,
@@ -135,9 +136,12 @@ pub fn render_output(
     let (status, scope) = match approval {
         None => ("already_granted", None),
         Some(ApprovalGrantScope::Session) => ("granted", Some("session")),
-        Some(ApprovalGrantScope::Once | ApprovalGrantScope::Project | ApprovalGrantScope::User) => {
-            ("acknowledged", None)
-        }
+        Some(
+            ApprovalGrantScope::Once
+            | ApprovalGrantScope::Project
+            | ApprovalGrantScope::User
+            | ApprovalGrantScope::Unknown,
+        ) => ("acknowledged", None),
     };
     PermissionRequestOutput {
         status,

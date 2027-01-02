@@ -757,12 +757,14 @@ async fn session_grants_list_by_root_or_workspace_and_revoke_by_root() {
 }
 
 #[tokio::test]
-async fn a_read_only_rule_file_splits_the_failure_by_mount_need() {
-    let mut fixture = Fixture::new(vec![]);
+async fn a_read_only_rule_file_fails_every_answer_closed() {
+    let fixture = Fixture::new(vec![]);
     let conn = accepting_conn(&fixture).await;
     write_project_rule_file(&fixture);
 
-    // A command rule needs no mount: the call is allowed once with a notice.
+    // A rule write that fails ends the answer as denied, whether or not the
+    // call would have needed a mount: the grant is uncertain and the call
+    // fails closed (spec 316.2 §3.2.3).
     let (approval_id, pending) =
         begin_pending(&fixture, meta(vec![command_suggestion(&["cargo", "test"])])).await;
     respond(
@@ -775,17 +777,9 @@ async fn a_read_only_rule_file_splits_the_failure_by_mount_need() {
     )
     .await
     .expect("the allow is accepted");
-    assert!(matches!(
+    assert_eq!(
         pending.await.expect("the wait resolves"),
-        ApprovalOutcome::Allowed { .. }
-    ));
-    let notice = next_method(&mut fixture.inbound, "notice.appended").await;
-    assert!(
-        notice.params["payload"]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("could not save the rule")),
-        "{}",
-        notice.params
+        ApprovalOutcome::Denied(ApprovalDenyReason::Denied)
     );
     assert!(!snapshot_has_command(&fixture, &["cargo", "test"]));
 
@@ -813,7 +807,7 @@ async fn a_read_only_rule_file_splits_the_failure_by_mount_need() {
     .expect("the allow is accepted");
     assert_eq!(
         pending.await.expect("the wait resolves"),
-        ApprovalOutcome::Denied(ApprovalDenyReason::RouteFailed)
+        ApprovalOutcome::Denied(ApprovalDenyReason::Denied)
     );
 }
 
@@ -985,7 +979,7 @@ async fn an_old_client_remember_true_still_uses_the_exact_argument_cache() {
 }
 
 #[tokio::test]
-async fn external_remember_true_alone_returns_validation() {
+async fn external_remember_true_alone_fails_closed() {
     let fixture = Fixture::new(vec![]);
     let outside = tempfile::Builder::new()
         .prefix("rsia-outside-")
@@ -1000,19 +994,21 @@ async fn external_remember_true_alone_returns_validation() {
     )
     .await;
 
-    let error = respond(&fixture, &conn, approval_id, "allow", None, true)
+    // An external path cannot use the session cache: the answer fails closed
+    // instead of returning a retryable validation error (spec 316.2 §3.2.3).
+    let ack = respond(&fixture, &conn, approval_id, "allow", None, true)
         .await
-        .expect_err("an external path cannot use the session cache");
-    assert_eq!(error.code_enum(), ErrorCode::Validation_);
+        .expect("the answer is accepted and fails closed");
+    assert_eq!(ack["accepted"], json!(true));
     assert_eq!(
         fixture.approvals.broker().pending_count(fixture.session),
-        1,
-        "the invalid answer leaves the approval pending"
+        0,
+        "a refused answer leaves no pending approval"
     );
-    respond(&fixture, &conn, approval_id, "deny", None, false)
-        .await
-        .expect("a denial cleans up");
-    let _ = pending.await;
+    assert_eq!(
+        pending.await.expect("the wait resolves"),
+        ApprovalOutcome::Denied(ApprovalDenyReason::Denied)
+    );
 }
 
 /// `grant=project` is the explicit durable grant: it writes the project rule.
@@ -1118,19 +1114,21 @@ async fn grant_with_remember_or_scope_returns_validation_and_leaves_it_pending()
 
 /// A session grant needs a suggestion to record; otherwise it changes nothing.
 #[tokio::test]
-async fn session_grant_without_a_suggestion_is_validation_and_writes_nothing() {
+async fn session_grant_without_a_suggestion_fails_closed_and_writes_nothing() {
     let fixture = Fixture::new(vec![]);
     let conn = accepting_conn(&fixture).await;
     let (approval_id, _pending) = begin_pending(&fixture, meta(Vec::new())).await;
 
-    let error = respond_grant(&fixture, &conn, approval_id, "session")
+    // A session grant needs a suggestion: without one the answer fails closed
+    // and records nothing (spec 316.2 §3.2.3).
+    let ack = respond_grant(&fixture, &conn, approval_id, "session")
         .await
-        .expect_err("a session grant needs a suggestion");
-    assert_eq!(error.code_enum(), ErrorCode::Validation_);
+        .expect("the answer is accepted and fails closed");
+    assert_eq!(ack["accepted"], json!(true));
     assert_eq!(
         fixture.approvals.broker().pending_count(fixture.session),
-        1,
-        "the refused answer leaves the approval pending"
+        0,
+        "a refused answer leaves no pending approval"
     );
     assert!(
         fixture
@@ -1140,9 +1138,6 @@ async fn session_grant_without_a_suggestion_is_validation_and_writes_nothing() {
             .is_empty(),
         "nothing was recorded"
     );
-    respond(&fixture, &conn, approval_id, "deny", None, false)
-        .await
-        .expect("a denial cleans up");
 }
 
 #[tokio::test]
@@ -1166,7 +1161,7 @@ async fn scope_rejects_a_verdict_the_gate_refused_to_remember() {
     meta.rememberable = false;
     let (approval_id, pending) = begin_pending(&fixture, meta).await;
 
-    let error = respond(
+    let ack = respond(
         &fixture,
         &conn,
         approval_id,
@@ -1175,18 +1170,18 @@ async fn scope_rejects_a_verdict_the_gate_refused_to_remember() {
         false,
     )
     .await
-    .expect_err("a non-rememberable verdict cannot persist a rule");
-    assert_eq!(error.code_enum(), ErrorCode::Validation_);
+    .expect("the answer is accepted and fails closed");
+    assert_eq!(ack["accepted"], json!(true));
     assert!(!project_permissions(&fixture, fixture.workspace.clone()).exists());
     assert_eq!(
         fixture.approvals.broker().pending_count(fixture.session),
-        1,
-        "the rejected answer leaves the approval pending"
+        0,
+        "a refused answer leaves no pending approval"
     );
-    respond(&fixture, &conn, approval_id, "deny", None, false)
-        .await
-        .expect("a denial cleans up");
-    let _ = pending.await;
+    assert_eq!(
+        pending.await.expect("the wait resolves"),
+        ApprovalOutcome::Denied(ApprovalDenyReason::Denied)
+    );
 }
 
 #[tokio::test]
@@ -1196,18 +1191,18 @@ async fn scope_requires_an_exact_suggestion_scope_match() {
     let (approval_id, pending) =
         begin_pending(&fixture, meta(vec![command_suggestion(&["cargo", "test"])])).await;
 
-    let error = respond(&fixture, &conn, approval_id, "allow", Some("user"), false)
+    let ack = respond(&fixture, &conn, approval_id, "allow", Some("user"), false)
         .await
-        .expect_err("a project suggestion cannot become a user rule");
-    assert_eq!(error.code_enum(), ErrorCode::Validation_);
+        .expect("the answer is accepted and fails closed");
+    assert_eq!(ack["accepted"], json!(true));
     assert!(
         !fixture.paths.root.join("permissions.toml").exists(),
         "no user rule file was written"
     );
-    respond(&fixture, &conn, approval_id, "deny", None, false)
-        .await
-        .expect("a denial cleans up");
-    let _ = pending.await;
+    assert_eq!(
+        pending.await.expect("the wait resolves"),
+        ApprovalOutcome::Denied(ApprovalDenyReason::Denied)
+    );
 }
 
 #[tokio::test]

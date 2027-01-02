@@ -290,7 +290,11 @@ impl Params for SecurityResumeParams {
 
 /// The scope an `allow` writes its grant to (spec 70 approval noise
 /// containment).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+///
+/// An unknown scope decodes to [`Self::Unknown`] so the daemon can refuse it
+/// with a validation error instead of failing to decode the whole request
+/// (spec 316.2 §3.2.2). The fallback is inbound only: it has no wire name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalGrantScope {
     /// This call only.
@@ -302,6 +306,34 @@ pub enum ApprovalGrantScope {
     Project,
     /// A persistent user-wide rule.
     User,
+    /// A scope this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ApprovalGrantScope {
+    /// The wire name of a scope; `None` for the inbound-only fallback.
+    #[must_use]
+    pub fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Once => Some("once"),
+            Self::Session => Some("session"),
+            Self::Project => Some("project"),
+            Self::User => Some("user"),
+            Self::Unknown => None,
+        }
+    }
+}
+
+impl Serialize for ApprovalGrantScope {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.as_str() {
+            Some(name) => serializer.serialize_str(name),
+            None => Err(serde::ser::Error::custom(
+                "the fallback grant scope is inbound only",
+            )),
+        }
+    }
 }
 
 /// `approval.respond`.

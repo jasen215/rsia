@@ -403,6 +403,7 @@ pub fn fixture() -> (ApprovalBroker, Arc<RecordingSender>, SessionId, AgentId) {
 pub fn pending_request(session: SessionId, agent: AgentId) -> ApprovalRequest {
     ApprovalRequest {
         approval_id: ApprovalId::new(),
+        approval: None,
         history: ApprovalHistoryFacts::new(session),
         session_id: session,
         root_session: session,
@@ -463,6 +464,7 @@ pub fn network_request(
 ) -> ApprovalRequest {
     ApprovalRequest {
         approval_id: ApprovalId::new(),
+        approval: None,
         history: ApprovalHistoryFacts {
             session_id: session,
             key: None,

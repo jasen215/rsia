@@ -14,8 +14,8 @@ use rsia_core::permissions::{
 use rsia_core::tools::policy::{
     ApprovalBroker, ApprovalCache, ApprovalDenyReason, ApprovalGrant, ApprovalHistoryFacts,
     ApprovalNotice, ApprovalRequestMeta, ApprovalRoute, ApprovalRouter, ApprovalSender,
-    ApprovalSuggestion, ApprovalTarget, ChannelApprovalDelivery, DenialBreaker, RespondError,
-    Responded, Responder, RouteError,
+    ApprovalSuggestion, ApprovalTarget, ChannelApprovalDelivery, ClaimError, Claimed,
+    DenialBreaker, RespondError, Responded, Responder, RouteError,
 };
 use rsia_protocol::{
     Ack, ApprovalDecidedPayload, ApprovalDecision, ApprovalGrantScope, ApprovalId, ApprovalKind,
@@ -31,10 +31,25 @@ use crate::approval_history::{self, ApprovalEvent};
 use crate::channel::settings::peer_hash;
 use crate::connection::ConnectionSenders;
 use crate::log::{DaemonLog, DropCounter, DropKey};
-use crate::permissions::{PermError, SESSION_GRANT_LIMIT};
+use crate::permissions::PermError;
 use crate::router::{ConnectionContext, Handler, HandlerFuture, RequestMeta};
 use crate::turn::TurnRuntime;
 use rsia_storage::registry::Registry;
+
+/// The fallible `approval.audit` sink (spec 316.2 §3.2.3).
+///
+/// The daemon log is drop-counting and has no synchronous failure surface, so
+/// the production sink always answers `Ok(())`. Tests inject a refusing sink to
+/// cover the fail-closed audit branch.
+pub trait RespondAudit: Send + Sync {
+    /// Writes one audit line.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the line could not be recorded; the answer then
+    /// fails closed and rolls its grant back.
+    fn line(&self, text: &str) -> Result<(), std::io::Error>;
+}
 
 /// The process-wide approval state shared by the method layer and the turn loop.
 pub struct ApprovalHub {
@@ -42,6 +57,13 @@ pub struct ApprovalHub {
     router: Arc<ApprovalRouter>,
     cache: Arc<ApprovalCache>,
     breaker: Arc<DenialBreaker>,
+    /// The grant ledger answers write their session grants into (spec 316.2
+    /// §3.2.3). Startup hands the same instance to the permission service.
+    grants: Arc<rsia_core::security::GrantLedger>,
+    /// The one-shot permit store an `once` answer issues into.
+    permits: Arc<rsia_core::security::PermitStore>,
+    /// An installed audit sink; `None` writes through the runtime log.
+    respond_audit: Option<Arc<dyn RespondAudit>>,
     /// Installed once the registry exists, so a channel command can name the
     /// agent that owns the answer.
     registry: OnceLock<Arc<dyn Registry>>,
@@ -60,8 +82,51 @@ impl ApprovalHub {
             // for one turn.
             cache: Arc::new(ApprovalCache::new()),
             breaker: Arc::new(DenialBreaker::new()),
+            grants: Arc::new(rsia_core::security::GrantLedger::new(Arc::new(
+                rsia_core::security::SecurityPublication::new(),
+            ))),
+            permits: Arc::new(rsia_core::security::PermitStore::new()),
+            respond_audit: None,
             registry: OnceLock::new(),
         }
+    }
+
+    /// The same hub over an existing grant ledger and permit store
+    /// (spec 316.2 §3.2.3).
+    #[must_use]
+    pub fn with_grants(
+        mut self,
+        grants: Arc<rsia_core::security::GrantLedger>,
+        permits: Arc<rsia_core::security::PermitStore>,
+    ) -> Self {
+        self.grants = grants;
+        self.permits = permits;
+        self
+    }
+
+    /// The same hub writing `approval.audit` lines through `audit`.
+    #[must_use]
+    pub fn with_respond_audit(mut self, audit: Arc<dyn RespondAudit>) -> Self {
+        self.respond_audit = Some(audit);
+        self
+    }
+
+    /// The grant ledger answers write into.
+    #[must_use]
+    pub fn grants(&self) -> &Arc<rsia_core::security::GrantLedger> {
+        &self.grants
+    }
+
+    /// The one-shot permit store an `once` answer issues into.
+    #[must_use]
+    pub fn permits(&self) -> &Arc<rsia_core::security::PermitStore> {
+        &self.permits
+    }
+
+    /// The installed audit sink, when a test installed one.
+    #[must_use]
+    pub fn respond_audit(&self) -> Option<&Arc<dyn RespondAudit>> {
+        self.respond_audit.as_ref()
     }
 
     /// Install the registry a channel-side answer resolves its agent from.
@@ -439,6 +504,10 @@ impl Handler for ApprovalRespondHandler {
         conn: &'a ConnectionContext,
     ) -> HandlerFuture<'a> {
         Box::pin(async move {
+            // ① The rejected-grant word is read from the raw params before
+            // decoding, because the inbound fallback scope keeps no text
+            // (spec 316.2 §3.2.3).
+            let grant_word = grant_rejected_word(&params);
             let params: ApprovalRespondParams =
                 serde_json::from_value(params).map_err(|_| crate::turn::invalid_params())?;
 
@@ -463,34 +532,6 @@ impl Handler for ApprovalRespondHandler {
                 .session_binding(session)
                 .map_err(|error| ErrorObject::from(DomainError::from(error)))?;
 
-            let responder = Responder {
-                session_id: session,
-                agent_id: binding.agent_id,
-            };
-            // The metadata is frozen when the approval is registered, so a rule
-            // written for another approval cannot change this one's matcher.
-            let Some(meta) = self
-                .runtime
-                .approvals
-                .broker()
-                .pending_meta(responder.clone(), params.approval_id)
-            else {
-                return Err(ErrorObject::from_code(
-                    ErrorCode::NotFound_,
-                    "approval not found",
-                ));
-            };
-            let Some(history) = self
-                .runtime
-                .approvals
-                .broker()
-                .pending_history(responder.clone(), params.approval_id)
-            else {
-                return Err(ErrorObject::from_code(
-                    ErrorCode::NotFound_,
-                    "approval not found",
-                ));
-            };
             let grant_fields_set = usize::from(params.grant.is_some())
                 + usize::from(params.remember == Some(true))
                 + usize::from(params.scope.is_some());
@@ -504,11 +545,56 @@ impl Handler for ApprovalRespondHandler {
             // audit reader can tell who decided what (spec 268 §6.2).
             self.runtime.log.line(&format!(
                 "approval.audit event=respond request_id={} approver=session:{} agent={}",
-                params.approval_id, responder.session_id, responder.agent_id
+                params.approval_id, session, binding.agent_id
             ));
 
-            let workspace = Some(binding.workspace_id.clone());
+            let responder = Responder {
+                session_id: session,
+                agent_id: binding.agent_id,
+            };
+            // ③ Claim before committing anything: an id that already left the
+            // pending table is a replay, and a grant is only written while the
+            // answer owns the entry (spec 316.2 §3.2.3).
+            let claimed = match self
+                .runtime
+                .approvals
+                .broker()
+                .claim(responder, params.approval_id)
+            {
+                Ok(claimed) => claimed,
+                Err(ClaimError::NotFound) => {
+                    return serde_json::to_value(Ack {
+                        accepted: true,
+                        idempotent_replay: true,
+                    })
+                    .map_err(|_| crate::turn::internal());
+                }
+                Err(ClaimError::NotOwned) => {
+                    return Err(ErrorObject::from_code(
+                        ErrorCode::NotFound_,
+                        "approval not found",
+                    ));
+                }
+            };
+            let txn = AnswerTxn {
+                handler: self,
+                claimed,
+                grant_word,
+                permit: None,
+                grants: Vec::new(),
+                rule: None,
+            };
+
+            // ④ The plan and its capability gates.
             let plan = match (params.grant, params.remember == Some(true), params.scope) {
+                (Some(ApprovalGrantScope::Unknown), _, _) => {
+                    txn.deny_rejected("once")?;
+                    return serde_json::to_value(Ack {
+                        accepted: true,
+                        idempotent_replay: false,
+                    })
+                    .map_err(|_| crate::turn::internal());
+                }
                 (Some(ApprovalGrantScope::Once), _, _) => GrantPlan::Once,
                 (Some(ApprovalGrantScope::Session), _, _) => GrantPlan::Session,
                 (Some(ApprovalGrantScope::Project), _, _) => GrantPlan::Rule(WireScope::Project),
@@ -517,76 +603,17 @@ impl Handler for ApprovalRespondHandler {
                 (None, _, Some(scope)) => GrantPlan::Rule(scope),
                 (None, _, None) => GrantPlan::Once,
             };
-            // A network approval has no rule, no path, and no cwd: its only
-            // answers are one host once or the whole host for the session
-            // (spec 45.5 §3.3).
-            let kind = self
-                .runtime
-                .approvals
-                .broker()
-                .pending_kind(responder.clone(), params.approval_id)
-                .unwrap_or(ApprovalKind::Tool);
-            let outcome = if kind == ApprovalKind::Network {
-                self.respond_network(
-                    responder,
-                    params.approval_id,
-                    params.decision,
-                    params.grant,
-                    params.remember,
-                    params.scope,
-                    &history,
-                )
+            let workspace = binding.workspace_id.clone();
+            let outcome = if txn.claimed.kind() == ApprovalKind::Network {
+                txn.answer_network(params.decision, params.grant, params.remember, params.scope)
             } else {
                 match params.decision {
-                    rsia_protocol::ApprovalDecision::Deny => {
-                        self.respond(self.runtime.approvals.broker().respond_deny_with_reason(
-                            responder.clone(),
-                            params.approval_id,
-                            params.reason,
-                        ))?;
-                        self.audit(
-                            params.approval_id,
-                            &history,
-                            "deny",
-                            "-",
-                            "-",
-                            "skipped",
-                            "-",
-                            "-",
-                        );
-                        self.record_decision(
-                            params.approval_id,
-                            &history,
-                            ApprovalStatus::Denied,
-                            Some("denied"),
-                            &meta,
-                        );
-                        Ok(())
-                    }
+                    rsia_protocol::ApprovalDecision::Deny => txn.deny_user(params.reason),
                     rsia_protocol::ApprovalDecision::Allow => match plan {
-                        GrantPlan::Once => {
-                            self.allow_once(responder.clone(), params.approval_id, &meta, &history)
-                        }
-                        GrantPlan::Session => self.allow_session(
-                            responder.clone(),
-                            params.approval_id,
-                            session,
-                            binding.workspace_id.clone(),
-                            &meta,
-                            &history,
-                        ),
-                        GrantPlan::Remember => {
-                            self.allow_remember(responder, params.approval_id, &meta, &history)
-                        }
-                        GrantPlan::Rule(scope) => self.allow_with_scope(
-                            responder,
-                            params.approval_id,
-                            session,
-                            workspace,
-                            scope,
-                            &meta,
-                            &history,
-                        ),
+                        GrantPlan::Once => txn.allow_once(),
+                        GrantPlan::Session => txn.allow_session(session, workspace),
+                        GrantPlan::Remember => txn.allow_remember(session, workspace),
+                        GrantPlan::Rule(scope) => txn.allow_with_scope(session, workspace, scope),
                     },
                 }
             };
@@ -601,493 +628,41 @@ impl Handler for ApprovalRespondHandler {
 }
 
 impl ApprovalRespondHandler {
-    /// A network answer: `deny`, `once`, or `session`, and nothing else.
-    #[allow(clippy::too_many_arguments)] // The wire facts are distinct, not interchangeable.
-    fn respond_network(
-        &self,
-        responder: Responder,
-        approval_id: rsia_protocol::ApprovalId,
-        decision: ApprovalDecision,
-        grant_scope: Option<ApprovalGrantScope>,
-        remember: Option<bool>,
-        scope: Option<WireScope>,
-        history: &ApprovalHistoryFacts,
-    ) -> Result<(), ErrorObject> {
-        match decision {
-            ApprovalDecision::Deny => {
-                self.respond(self.runtime.approvals.broker().respond_grant(
-                    responder,
-                    approval_id,
-                    ApprovalDecision::Deny,
-                    ApprovalGrant::default(),
-                ))?;
-                self.audit(approval_id, history, "deny", "-", "-", "skipped", "-", "-");
-                Ok(())
-            }
-            ApprovalDecision::Allow => {
-                let plan = network_grant_plan(grant_scope, remember, scope).map_err(|()| {
-                    ErrorObject::from_code(
-                        ErrorCode::Validation_,
-                        "a network approval only offers once or session",
-                    )
-                })?;
-                let grant = ApprovalGrant {
-                    session: plan == NetworkGrantPlan::Session,
-                    scope: if plan == NetworkGrantPlan::Session {
-                        ApprovalGrantScope::Session
-                    } else {
-                        ApprovalGrantScope::Once
-                    },
-                    ..ApprovalGrant::default()
-                };
-                self.respond(self.runtime.approvals.broker().respond_grant(
-                    responder,
-                    approval_id,
-                    ApprovalDecision::Allow,
-                    grant,
-                ))?;
-                self.audit(
-                    approval_id,
-                    history,
-                    "allow",
-                    "-",
-                    "-",
-                    "skipped",
-                    "-",
-                    if plan == NetworkGrantPlan::Session {
-                        "session"
-                    } else {
-                        "once"
-                    },
-                );
-                Ok(())
-            }
-        }
-    }
-
-    /// Commits one broker answer, mapping the ownership failure onto the wire.
-    fn respond(
-        &self,
-        result: Result<rsia_core::tools::policy::Responded, RespondError>,
-    ) -> Result<(), ErrorObject> {
-        result.map(|_| ()).map_err(|RespondError::NotFound| {
-            ErrorObject::from_code(ErrorCode::NotFound_, "approval not found")
-        })
-    }
-
-    /// `a` or `allow + scope`: persist the offered rule, then allow.
-    #[allow(clippy::too_many_arguments)] // The wire facts are distinct, not interchangeable.
-    fn allow_with_scope(
-        &self,
-        responder: Responder,
-        approval_id: rsia_protocol::ApprovalId,
-        session: SessionId,
-        workspace: Option<WorkspaceId>,
-        scope: WireScope,
-        meta: &ApprovalRequestMeta,
-        history: &ApprovalHistoryFacts,
-    ) -> Result<(), ErrorObject> {
-        // A client that invents `scope` cannot promote a verdict the gate
-        // refused to remember. The persisted rule and the approval must agree.
-        if !meta.rememberable || !meta.rule_resolvable {
-            return Err(ErrorObject::from_code(
-                ErrorCode::Validation_,
-                "this approval does not offer a rememberable rule",
-            ));
-        }
-        // The requested layer must be the layer the suggestion named. Falling
-        // back would let `scope=user` widen a project suggestion to every
-        // workspace.
-        let Some(suggestion) = meta
-            .suggestions
-            .iter()
-            .find(|suggestion| wire_scope(suggestion.scope) == scope)
-        else {
-            return Err(ErrorObject::from_code(
-                ErrorCode::Validation_,
-                "this approval offers no rule at the requested scope",
-            ));
-        };
-        match persist_offered_rule(&self.runtime, session, workspace, scope, meta, suggestion) {
-            Ok((rule, one_shot)) => {
-                // The rule is written after this turn's pre-approval snapshot
-                // was taken, so the invocation that asked still needs its mount
-                // to run. The same roots the rule would grant are mounted for
-                // exactly this call (spec 45.2 §4.4).
-                self.respond(self.runtime.approvals.broker().respond_grant(
-                    responder.clone(),
-                    approval_id,
-                    rsia_protocol::ApprovalDecision::Allow,
-                    ApprovalGrant {
-                        remember: false,
-                        session: false,
-                        one_shot: one_shot.clone(),
-                        scope: match scope {
-                            WireScope::Project => ApprovalGrantScope::Project,
-                            WireScope::User => ApprovalGrantScope::User,
-                        },
-                    },
-                ))?;
-                // The notice names the rule that was actually stored: a read
-                // file rule widens to its parent directory for the sandbox
-                // fallback, so the suggestion's file text would name a rule
-                // that does not exist (spec 45.2 §3.7).
-                let summary = rsia_core::permissions::suggestion_summary(&rule.matcher);
-                self.append_notice(
-                    session,
-                    &format!("allowed {summary}; rsia permissions revoke last"),
-                );
-                self.broadcast_permissions_changed();
-                self.audit(
-                    approval_id,
-                    history,
-                    "allow",
-                    scope_name(scope),
-                    &rule.id.to_string(),
-                    "ok",
-                    &render_one_shot(&one_shot),
-                    scope_name(scope),
-                );
-                self.record_decision(approval_id, history, ApprovalStatus::Approved, None, meta);
-                Ok(())
-            }
-            Err(error) => {
-                let mount_needed = matches!(suggestion.matcher, PermissionMatcher::Path { .. });
-                if mount_needed {
-                    // Without the rule the invocation has no external mount, so
-                    // promising a one-shot allow would execute outside the
-                    // boundary. Fail closed instead.
-                    self.respond(self.runtime.approvals.broker().respond_denied(
-                        responder,
-                        approval_id,
-                        ApprovalDenyReason::RouteFailed,
-                    ))?;
-                    self.audit(
-                        approval_id,
-                        history,
-                        "allow",
-                        scope_name(scope),
-                        "-",
-                        "failed",
-                        "-",
-                        scope_name(scope),
-                    );
-                } else {
-                    self.respond(self.runtime.approvals.broker().respond_grant(
-                        responder,
-                        approval_id,
-                        rsia_protocol::ApprovalDecision::Allow,
-                        ApprovalGrant {
-                            remember: false,
-                            session: false,
-                            one_shot: Vec::new(),
-                            scope: ApprovalGrantScope::Once,
-                        },
-                    ))?;
-                    self.append_notice(
-                        session,
-                        "could not save the rule; this call is allowed once",
-                    );
-                    self.audit(
-                        approval_id,
-                        history,
-                        "allow",
-                        scope_name(scope),
-                        "-",
-                        "failed",
-                        "-",
-                        scope_name(scope),
-                    );
-                    self.record_decision(
-                        approval_id,
-                        history,
-                        ApprovalStatus::Approved,
-                        None,
-                        meta,
-                    );
-                }
-                if matches!(error, PermError::Io(_)) {
-                    self.runtime.log.warn(&format!(
-                        "approval.rule_write_failed session={session} error={error:?}"
-                    ));
-                }
-                Ok(())
-            }
-        }
-    }
-
-    /// `session`: record an in-memory grant for this approval root and allow
-    /// the asking call. A full store fails the call closed (spec 142 §3.5).
-    fn allow_session(
-        &self,
-        responder: Responder,
-        approval_id: rsia_protocol::ApprovalId,
-        session: SessionId,
-        workspace: WorkspaceId,
-        meta: &ApprovalRequestMeta,
-        history: &ApprovalHistoryFacts,
-    ) -> Result<(), ErrorObject> {
-        if !meta.session_rememberable {
-            return Err(ErrorObject::from_code(
-                ErrorCode::Validation_,
-                "this approval cannot be granted for the session",
-            ));
-        }
-        // A card that carries a session-memory key remembers the narrow
-        // decision itself; it offers no matcher to turn into a grant
-        // (spec 314.1 §3.2).
-        if let Some(key) = self
-            .runtime
-            .approvals
-            .broker()
-            .pending_session_key(responder.clone(), approval_id)
-        {
-            let Some(cwd) = self
-                .runtime
-                .approvals
-                .broker()
-                .pending_cwd(responder.clone(), approval_id)
-            else {
-                return Err(ErrorObject::from_code(
-                    ErrorCode::NotFound_,
-                    "approval not found",
-                ));
-            };
-            if self
-                .runtime
-                .permissions
-                .add_session_memory(session, workspace, cwd, key, self.runtime.clock.now())
-                .is_err()
-            {
-                return self.fail_session(responder, approval_id, history);
-            }
-            return self.grant_session(responder, approval_id, meta, history);
-        }
-        let Some(first) = meta.suggestions.first() else {
-            return Err(ErrorObject::from_code(
-                ErrorCode::Validation_,
-                "this approval offers no session rule",
-            ));
-        };
-        // A batched path request records every path entry (spec 305
-        // §3.2.4). A card naming any other matcher keeps its old answer: the
-        // first suggestion is the one session rule it offered.
-        let all_path = meta
-            .suggestions
-            .iter()
-            .all(|suggestion| matches!(suggestion.matcher, PermissionMatcher::Path { .. }));
-        let suggestions: Vec<&ApprovalSuggestion> = if all_path {
-            meta.suggestions.iter().collect()
-        } else {
-            vec![first]
-        };
-        let Some(cwd) = self
-            .runtime
-            .approvals
-            .broker()
-            .pending_cwd(responder.clone(), approval_id)
-        else {
-            return Err(ErrorObject::from_code(
-                ErrorCode::NotFound_,
-                "approval not found",
-            ));
-        };
-        // Batch capacity precheck (spec 305 §3.3.3): only new unique
-        // `(cwd, matcher)` keys take a slot, so an overlapped batch fits the
-        // same limit the store enforces and a refused batch lands nothing.
-        let existing = self.runtime.permissions.session_grants(session);
-        let mut fresh: Vec<&PermissionMatcher> = Vec::new();
-        for suggestion in &suggestions {
-            let known = existing
-                .iter()
-                .any(|grant| grant.key.cwd == cwd && grant.key.matcher == suggestion.matcher)
-                || fresh.contains(&&suggestion.matcher);
-            if !known {
-                fresh.push(&suggestion.matcher);
-            }
-        }
-        if existing.len() + fresh.len() > SESSION_GRANT_LIMIT {
-            return self.fail_session(responder, approval_id, history);
-        }
-        for suggestion in &suggestions {
-            // The store is idempotent on `(cwd, matcher)`, so a repeated entry
-            // keeps its original rule id and creation time.
-            if self
-                .runtime
-                .permissions
-                .add_session_grant(
-                    session,
-                    workspace.clone(),
-                    cwd.clone(),
-                    suggestion.matcher.clone(),
-                    self.runtime.clock.now(),
-                )
-                .is_err()
-            {
-                // The precheck covers the whole batch; a refusal here still
-                // fails closed, and the grants already written are the subset
-                // the approver chose.
-                return self.fail_session(responder, approval_id, history);
-            }
-        }
-        self.grant_session(responder, approval_id, meta, history)
-    }
-
-    /// Allows the asking call after the session grant (or the session-memory
-    /// entry) landed: the same one-shot roots, response, audit and decision
-    /// record for both answers.
-    fn grant_session(
-        &self,
-        responder: Responder,
-        approval_id: rsia_protocol::ApprovalId,
-        meta: &ApprovalRequestMeta,
-        history: &ApprovalHistoryFacts,
-    ) -> Result<(), ErrorObject> {
-        // The grant was added after this turn's pre-approval snapshot, so the
-        // asking call still needs the same one-shot roots.
-        let one_shot = one_shot_roots(&self.runtime, meta);
-        self.respond(self.runtime.approvals.broker().respond_grant(
-            responder.clone(),
-            approval_id,
-            rsia_protocol::ApprovalDecision::Allow,
-            ApprovalGrant {
-                remember: false,
-                session: false,
-                one_shot: one_shot.clone(),
-                scope: ApprovalGrantScope::Session,
-            },
-        ))?;
-        self.audit(
-            approval_id,
-            history,
-            "allow",
-            "session",
-            "-",
-            "ok",
-            &render_one_shot(&one_shot),
-            "session",
-        );
-        self.record_decision(approval_id, history, ApprovalStatus::Approved, None, meta);
-        Ok(())
-    }
-
-    /// Ends a session grant the store refused: the call has no authority to
-    /// run, so it fails closed rather than falling back to a prompt.
-    fn fail_session(
-        &self,
-        responder: Responder,
-        approval_id: rsia_protocol::ApprovalId,
-        history: &ApprovalHistoryFacts,
-    ) -> Result<(), ErrorObject> {
-        self.respond(self.runtime.approvals.broker().respond_denied(
-            responder,
-            approval_id,
-            ApprovalDenyReason::RouteFailed,
-        ))?;
-        self.audit(
-            approval_id,
-            history,
-            "allow",
-            "session",
-            "-",
-            "session_grant_limit",
-            "-",
-            "session",
-        );
-        Ok(())
-    }
-
-    /// Legacy `remember=true`: the session exact-argument cache, never a rule.
-    fn allow_remember(
-        &self,
-        responder: Responder,
-        approval_id: rsia_protocol::ApprovalId,
-        meta: &ApprovalRequestMeta,
-        history: &ApprovalHistoryFacts,
-    ) -> Result<(), ErrorObject> {
-        if meta
-            .suggestions
-            .iter()
-            .any(|suggestion| matches!(suggestion.matcher, PermissionMatcher::Path { .. }))
-        {
-            return Err(ErrorObject::from_code(
-                ErrorCode::Validation_,
-                "an external path cannot be remembered by the session cache",
-            ));
-        }
-        self.respond(self.runtime.approvals.broker().respond_grant(
-            responder,
-            approval_id,
-            rsia_protocol::ApprovalDecision::Allow,
-            ApprovalGrant {
-                remember: true,
-                session: false,
-                one_shot: Vec::new(),
-                scope: ApprovalGrantScope::Once,
-            },
-        ))?;
-        self.audit(approval_id, history, "allow", "-", "-", "skipped", "-", "-");
-        self.record_decision(approval_id, history, ApprovalStatus::Approved, None, meta);
-        Ok(())
-    }
-
-    /// `o`: allow once, mounting path suggestions for exactly this invocation.
-    fn allow_once(
-        &self,
-        responder: Responder,
-        approval_id: rsia_protocol::ApprovalId,
-        meta: &ApprovalRequestMeta,
-        history: &ApprovalHistoryFacts,
-    ) -> Result<(), ErrorObject> {
-        let one_shot = one_shot_roots(&self.runtime, meta);
-        self.respond(self.runtime.approvals.broker().respond_grant(
-            responder,
-            approval_id,
-            rsia_protocol::ApprovalDecision::Allow,
-            ApprovalGrant {
-                remember: false,
-                session: false,
-                one_shot: one_shot.clone(),
-                scope: ApprovalGrantScope::Once,
-            },
-        ))?;
-        let rendered = render_one_shot(&one_shot);
-        self.audit(
-            approval_id,
-            history,
-            "allow",
-            "-",
-            "-",
-            "skipped",
-            &rendered,
-            "once",
-        );
-        self.record_decision(approval_id, history, ApprovalStatus::Approved, None, meta);
-        Ok(())
-    }
-
-    /// One audit line; never the raw arguments or command text.
-    #[allow(clippy::too_many_arguments)] // The frozen audit facts are distinct.
+    /// One audit line, through the injectable sink when one is installed.
+    ///
+    /// Returns an error when the sink refuses the line, so the answer can fail
+    /// closed and roll back what it committed (spec 316.2 §3.2.3).
     fn audit(
         &self,
         approval_id: rsia_protocol::ApprovalId,
         history: &ApprovalHistoryFacts,
-        decision: &str,
-        scope: &str,
-        rule: &str,
-        write: &str,
-        one_shot: &str,
-        grant: &str,
-    ) {
+        row: AuditRow<'_>,
+    ) -> Result<(), std::io::Error> {
         let key = history
             .key
             .as_ref()
             .map_or_else(|| "-".to_owned(), |key| key.hex());
         let target = approval_target_fields(history);
-        self.runtime.log.line(&format!(
-            "approval.audit event=decided approval={approval_id} key={key} decision={decision} \
-             scope={scope} rule={rule} write={write} one_shot={one_shot} grant={grant}{target}"
-        ));
+        let rejected = row
+            .grant_rejected
+            .map_or_else(String::new, |word| format!(" grant_rejected={word}"));
+        let uncertain = if row.grant_uncertain {
+            " grant_uncertain=1"
+        } else {
+            ""
+        };
+        let line = format!(
+            "approval.audit event=decided approval={approval_id} key={key} decision={} \
+             scope={} rule={} write={} one_shot={} grant={}{rejected}{uncertain}{target}",
+            row.decision, row.scope, row.rule, row.write, row.one_shot, row.grant
+        );
+        match self.runtime.approvals.respond_audit() {
+            Some(sink) => sink.line(&line),
+            None => {
+                self.runtime.log.line(&line);
+                Ok(())
+            }
+        }
     }
 
     /// Append the terminal approval event after a decision was recorded.
@@ -1150,6 +725,643 @@ impl ApprovalRespondHandler {
         self.runtime
             .connections
             .broadcast(envelope.to_notification());
+    }
+}
+
+/// One `approval.audit event=decided` row (spec 316.2 §3.2.3).
+struct AuditRow<'r> {
+    decision: &'r str,
+    scope: &'r str,
+    rule: &'r str,
+    write: &'r str,
+    one_shot: &'r str,
+    grant: &'r str,
+    grant_rejected: Option<&'r str>,
+    grant_uncertain: bool,
+}
+
+impl<'r> AuditRow<'r> {
+    /// A row that names no rule, no one-shot root and no grant.
+    fn bare(decision: &'r str, write: &'r str) -> Self {
+        Self {
+            decision,
+            scope: "-",
+            rule: "-",
+            write,
+            one_shot: "-",
+            grant: "-",
+            grant_rejected: None,
+            grant_uncertain: false,
+        }
+    }
+}
+
+/// The `grant` word an answer named, for the audit line of a refused one
+/// (spec 316.2 §3.2.3): printable ASCII only and at most 32 bytes.
+fn grant_rejected_word(params: &Value) -> Option<String> {
+    let raw = params.get("grant")?;
+    let Some(text) = raw.as_str() else {
+        return Some("invalid".to_owned());
+    };
+    let cleaned: String = text
+        .chars()
+        .filter(char::is_ascii_graphic)
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        Some("invalid".to_owned())
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// One answer in flight: the claim plus everything it already committed, so a
+/// later failure rolls exactly that back and never more (spec 316.2 §3.2.3).
+struct AnswerTxn<'a> {
+    handler: &'a ApprovalRespondHandler,
+    claimed: Claimed,
+    /// The raw `grant` wire word the answer named, when it named one.
+    grant_word: Option<String>,
+    /// The permit this answer issued, if any.
+    permit: Option<rsia_protocol::security::RequestId>,
+    /// The ledger grants this answer wrote.
+    grants: Vec<rsia_protocol::GrantId>,
+    /// The L2 rule this answer wrote.
+    rule: Option<(Option<WorkspaceId>, rsia_protocol::PermissionRuleId)>,
+}
+
+impl AnswerTxn<'_> {
+    fn approval_id(&self) -> rsia_protocol::ApprovalId {
+        self.claimed.approval_id()
+    }
+
+    fn history(&self) -> ApprovalHistoryFacts {
+        self.claimed.history().clone()
+    }
+
+    fn meta(&self) -> ApprovalRequestMeta {
+        self.claimed.meta().clone()
+    }
+
+    fn freeze(&self) -> Option<rsia_core::tools::policy::ApprovalFreeze> {
+        self.claimed.approval().cloned()
+    }
+
+    fn now(&self) -> rsia_protocol::Timestamp {
+        self.handler.runtime.clock.now()
+    }
+
+    /// The subject a grant is recorded under: the asking agent and session.
+    fn subject(&self) -> rsia_protocol::security::SecuritySubject {
+        rsia_protocol::security::SecuritySubject {
+            agent_id: self.claimed.agent_id(),
+            session_id: self.claimed.history().session_id,
+            turn_id: None,
+        }
+    }
+
+    /// Rolls back everything this answer committed (never the claim itself).
+    fn rollback(&mut self) -> bool {
+        let now = self.now();
+        let mut rule_failed = false;
+        if let Some(request_id) = self.permit.take() {
+            self.handler.runtime.approvals.permits().revoke(&request_id);
+        }
+        for grant_id in self.grants.drain(..) {
+            // The grants this answer wrote live in the permission service's
+            // ledger, so the rollback names the same instance (spec 316.2
+            // §3.2.3).
+            if self
+                .handler
+                .runtime
+                .permissions
+                .ledger()
+                .revoke(grant_id, "answer_rollback", now)
+                .is_err()
+            {
+                rule_failed = true;
+            }
+        }
+        if let Some((workspace, rule_id)) = self.rule.take()
+            && self
+                .handler
+                .runtime
+                .permissions
+                .revoke(workspace, Some(rule_id), None, false)
+                .is_err()
+        {
+            rule_failed = true;
+        }
+        rule_failed
+    }
+
+    /// Publishes an allow after its grant landed: one audit line, then one
+    /// `approval.decided`. A refused audit line rolls the commit back and ends
+    /// the approval as denied (spec 316.2 §3.2.3).
+    fn publish_allow(
+        mut self,
+        grant: ApprovalGrant,
+        row: AuditRow<'_>,
+        status: ApprovalStatus,
+        record: bool,
+    ) -> Result<(), ErrorObject> {
+        let approval_id = self.approval_id();
+        let history = self.history();
+        let meta = self.meta();
+        if self.handler.audit(approval_id, &history, row).is_err() {
+            let rule_failed = self.rollback();
+            let row = AuditRow {
+                grant_uncertain: rule_failed,
+                grant_rejected: self.grant_word.as_deref(),
+                ..AuditRow::bare("allow", "audit_failed")
+            };
+            let _ = self.handler.audit(approval_id, &history, row);
+            self.handler.runtime.approvals.broker().finish(
+                self.claimed,
+                ApprovalDecision::Deny,
+                ApprovalGrant::default(),
+                ApprovalDenyReason::Denied,
+                None,
+            );
+            self.handler.record_decision(
+                approval_id,
+                &history,
+                ApprovalStatus::Denied,
+                Some("denied"),
+                &meta,
+            );
+            return Ok(());
+        }
+        self.handler.runtime.approvals.broker().finish(
+            self.claimed,
+            ApprovalDecision::Allow,
+            grant,
+            ApprovalDenyReason::Denied,
+            None,
+        );
+        // A network approval has no session event: its approver owns both
+        // network events (spec 45.5).
+        if record {
+            self.handler
+                .record_decision(approval_id, &history, status, None, &meta);
+        }
+        Ok(())
+    }
+
+    /// Ends an answer that failed closed after it committed something.
+    fn deny_after_commit(
+        mut self,
+        deny_reason: ApprovalDenyReason,
+        write: &str,
+        grant_uncertain: bool,
+    ) -> Result<(), ErrorObject> {
+        let rule_failed = self.rollback();
+        let approval_id = self.approval_id();
+        let history = self.history();
+        let meta = self.meta();
+        let row = AuditRow {
+            grant_uncertain: grant_uncertain || rule_failed,
+            grant_rejected: self.grant_word.as_deref(),
+            ..AuditRow::bare("allow", write)
+        };
+        let _ = self.handler.audit(approval_id, &history, row);
+        self.handler.runtime.approvals.broker().finish(
+            self.claimed,
+            ApprovalDecision::Deny,
+            ApprovalGrant::default(),
+            deny_reason,
+            None,
+        );
+        self.handler.record_decision(
+            approval_id,
+            &history,
+            ApprovalStatus::Denied,
+            Some(deny_reason.as_str()),
+            &meta,
+        );
+        Ok(())
+    }
+
+    /// Ends an answer refused before anything was committed: an unknown grant
+    /// word or a failed capability gate. There is nothing to roll back; the
+    /// entry is denied and audited with the word the request named
+    /// (spec 316.2 §3.2.3).
+    fn deny_refused(self, grant: &str, rejected: Option<&str>) -> Result<(), ErrorObject> {
+        let approval_id = self.approval_id();
+        let history = self.history();
+        let meta = self.meta();
+        let row = AuditRow {
+            grant,
+            grant_rejected: rejected,
+            ..AuditRow::bare("deny", "skipped")
+        };
+        let _ = self.handler.audit(approval_id, &history, row);
+        self.handler.runtime.approvals.broker().finish(
+            self.claimed,
+            ApprovalDecision::Deny,
+            ApprovalGrant::default(),
+            ApprovalDenyReason::Denied,
+            None,
+        );
+        self.handler.record_decision(
+            approval_id,
+            &history,
+            ApprovalStatus::Denied,
+            Some("denied"),
+            &meta,
+        );
+        Ok(())
+    }
+
+    /// Ends an answer whose `grant` this build does not know: fail closed and
+    /// audit the raw wire word, never the fallback token (spec 316.2 §3.2.3).
+    fn deny_rejected(self, grant: &str) -> Result<(), ErrorObject> {
+        let word = self.grant_word.clone();
+        self.deny_refused(grant, word.as_deref())
+    }
+
+    /// Ends an answer refused by a capability gate, auditing the word the
+    /// request named (spec 316.2 §3.2.3).
+    fn deny_gate(self, rejected: &str) -> Result<(), ErrorObject> {
+        self.deny_refused("-", Some(rejected))
+    }
+
+    /// A user denial.
+    fn deny_user(self, user_reason: Option<String>) -> Result<(), ErrorObject> {
+        let approval_id = self.approval_id();
+        let history = self.history();
+        let meta = self.meta();
+        let _ = self
+            .handler
+            .audit(approval_id, &history, AuditRow::bare("deny", "skipped"));
+        self.handler.runtime.approvals.broker().finish(
+            self.claimed,
+            ApprovalDecision::Deny,
+            ApprovalGrant::default(),
+            ApprovalDenyReason::Denied,
+            user_reason,
+        );
+        self.handler.record_decision(
+            approval_id,
+            &history,
+            ApprovalStatus::Denied,
+            Some("denied"),
+            &meta,
+        );
+        Ok(())
+    }
+
+    /// A network answer: `deny`, `once`, or `session`, and nothing else.
+    fn answer_network(
+        self,
+        decision: ApprovalDecision,
+        grant_scope: Option<ApprovalGrantScope>,
+        remember: Option<bool>,
+        scope: Option<WireScope>,
+    ) -> Result<(), ErrorObject> {
+        if decision == ApprovalDecision::Deny {
+            return self.deny_user(None);
+        }
+        let plan = match network_grant_plan(grant_scope, remember, scope) {
+            Ok(plan) => plan,
+            Err(()) => return self.deny_gate(network_rejected_word(grant_scope, remember, scope)),
+        };
+        let grant = ApprovalGrant {
+            session: plan == NetworkGrantPlan::Session,
+            scope: if plan == NetworkGrantPlan::Session {
+                ApprovalGrantScope::Session
+            } else {
+                ApprovalGrantScope::Once
+            },
+            ..ApprovalGrant::default()
+        };
+        let grant_word = if plan == NetworkGrantPlan::Session {
+            "session"
+        } else {
+            "once"
+        };
+        let row = AuditRow {
+            grant: grant_word,
+            ..AuditRow::bare("allow", "skipped")
+        };
+        self.publish_allow(grant, row, ApprovalStatus::Approved, false)
+    }
+
+    /// `o`: allow once. With a frozen prompt the answer issues one permit bound
+    /// to the request facts; without one it keeps the legacy allow (spec 316.2
+    /// §3.2.3, D9).
+    fn allow_once(mut self) -> Result<(), ErrorObject> {
+        let meta = self.meta();
+        let one_shot = one_shot_roots(&self.handler.runtime, &meta);
+        if let Some(freeze) = self.freeze() {
+            let permit = rsia_protocol::security::OneShotPermit {
+                approval_id: self.approval_id(),
+                request_id: freeze.prompt.request_id,
+                request_digest: freeze.prompt.request_digest.clone(),
+                policy_digest: freeze.policy_digest.clone(),
+                snapshot_id: freeze.prompt.snapshot_id,
+                expires_at: self.claimed.deadline(self.now()),
+                state: rsia_protocol::security::PermitState::Issued,
+            };
+            if self
+                .handler
+                .runtime
+                .approvals
+                .permits()
+                .issue(permit, self.now())
+                .is_err()
+            {
+                return self.deny_after_commit(ApprovalDenyReason::Denied, "permit_failed", false);
+            }
+            self.permit = Some(freeze.prompt.request_id);
+        }
+        let rendered = render_one_shot(&one_shot);
+        let row = AuditRow {
+            one_shot: &rendered,
+            grant: "once",
+            ..AuditRow::bare("allow", "skipped")
+        };
+        let grant = ApprovalGrant {
+            remember: false,
+            session: false,
+            one_shot,
+            scope: ApprovalGrantScope::Once,
+        };
+        self.publish_allow(grant, row, ApprovalStatus::Approved, true)
+    }
+
+    /// `s`: record one ledger session grant per offered matcher and allow the
+    /// asking call (spec 316.2 §3.2.3).
+    fn allow_session(
+        mut self,
+        session: SessionId,
+        workspace: WorkspaceId,
+    ) -> Result<(), ErrorObject> {
+        let meta = self.meta();
+        if !meta.session_rememberable {
+            return self.deny_gate("session");
+        }
+        let now = self.now();
+        let late = self.claimed.abandoned();
+        // A card that carries a session-memory key remembers the narrow
+        // decision itself; it offers no matcher to turn into a grant
+        // (spec 314.1 §3.2).
+        if let Some(key) = self.claimed.session_key().cloned() {
+            let cwd = self.claimed.cwd().to_path_buf();
+            if self
+                .handler
+                .runtime
+                .permissions
+                .add_session_memory(session, workspace, cwd, key, now)
+                .is_err()
+            {
+                return self.deny_after_commit(
+                    ApprovalDenyReason::RouteFailed,
+                    "session_grant_limit",
+                    false,
+                );
+            }
+            let one_shot = one_shot_roots(&self.handler.runtime, &meta);
+            let rendered = render_one_shot(&one_shot);
+            let row = AuditRow {
+                scope: "session",
+                one_shot: &rendered,
+                grant: "session",
+                ..AuditRow::bare("allow", "ok")
+            };
+            let grant = ApprovalGrant {
+                remember: false,
+                session: false,
+                one_shot,
+                scope: ApprovalGrantScope::Session,
+            };
+            return self.publish_allow(grant, row, ApprovalStatus::Approved, true);
+        }
+        let Some(first) = meta.suggestions.first().cloned() else {
+            return self.deny_gate("session");
+        };
+        // A batched path request records every path entry (spec 305 §3.2.4).
+        let all_path = meta
+            .suggestions
+            .iter()
+            .all(|suggestion| matches!(suggestion.matcher, PermissionMatcher::Path { .. }));
+        let suggestions: Vec<ApprovalSuggestion> = if all_path {
+            meta.suggestions.clone()
+        } else {
+            vec![first]
+        };
+        let cwd = self.claimed.cwd().to_path_buf();
+        let subject = self.subject();
+        for suggestion in &suggestions {
+            match self.handler.runtime.permissions.record_session_grant(
+                &subject,
+                session,
+                workspace.clone(),
+                cwd.clone(),
+                suggestion.matcher.clone(),
+                now,
+                self.approval_id(),
+            ) {
+                Ok(Some(grant_id)) => self.grants.push(grant_id),
+                Ok(None) => {
+                    // A matcher the v1 grant vocabulary cannot express writes
+                    // nothing: the answer fails closed rather than widening.
+                    return self.deny_after_commit(
+                        ApprovalDenyReason::RouteFailed,
+                        "unmappable",
+                        false,
+                    );
+                }
+                Err(_) => {
+                    return self.deny_after_commit(
+                        ApprovalDenyReason::RouteFailed,
+                        "session_grant_limit",
+                        false,
+                    );
+                }
+            }
+        }
+        let one_shot = one_shot_roots(&self.handler.runtime, &meta);
+        let rendered = render_one_shot(&one_shot);
+        let write = if late { "skipped" } else { "ok" };
+        let row = AuditRow {
+            scope: "session",
+            one_shot: &rendered,
+            grant: if late { "late" } else { "session" },
+            ..AuditRow::bare("allow", write)
+        };
+        let grant = ApprovalGrant {
+            remember: false,
+            session: false,
+            one_shot,
+            scope: ApprovalGrantScope::Session,
+        };
+        self.publish_allow(grant, row, ApprovalStatus::Approved, true)
+    }
+
+    /// Legacy `remember=true`: the session exact-argument cache. With a frozen
+    /// prompt it also writes the digest-bound session grant and indexes the
+    /// cache entry to it (spec 316.2 §3.3, D9).
+    fn allow_remember(
+        mut self,
+        session: SessionId,
+        workspace: WorkspaceId,
+    ) -> Result<(), ErrorObject> {
+        let meta = self.meta();
+        if !meta.rememberable {
+            return self.deny_gate("remember");
+        }
+        if meta
+            .suggestions
+            .iter()
+            .any(|suggestion| matches!(suggestion.matcher, PermissionMatcher::Path { .. }))
+        {
+            return self.deny_gate("remember");
+        }
+        let mut grant_word = "-";
+        if let Some(freeze) = self.freeze() {
+            let Some(first) = meta.suggestions.first().cloned() else {
+                return self.deny_gate("remember");
+            };
+            let cwd = self.claimed.cwd().to_path_buf();
+            let subject = self.subject();
+            match self.handler.runtime.permissions.record_remember_grant(
+                &subject,
+                session,
+                workspace,
+                cwd,
+                first.matcher.clone(),
+                self.now(),
+                self.approval_id(),
+                freeze.prompt.request_digest.clone(),
+            ) {
+                Ok(Some(grant_id)) => self.grants.push(grant_id),
+                Ok(None) => {}
+                Err(_) => {
+                    return self.deny_after_commit(
+                        ApprovalDenyReason::RouteFailed,
+                        "session_grant_limit",
+                        false,
+                    );
+                }
+            }
+            grant_word = "session";
+        }
+        let row = AuditRow {
+            grant: grant_word,
+            ..AuditRow::bare("allow", "skipped")
+        };
+        let grant = ApprovalGrant {
+            remember: true,
+            session: false,
+            one_shot: Vec::new(),
+            scope: ApprovalGrantScope::Once,
+        };
+        self.publish_allow(grant, row, ApprovalStatus::Approved, true)
+    }
+
+    /// `a` or `allow + scope`: persist the offered rule, then allow.
+    fn allow_with_scope(
+        mut self,
+        session: SessionId,
+        workspace: WorkspaceId,
+        scope: WireScope,
+    ) -> Result<(), ErrorObject> {
+        let meta = self.meta();
+        let rejected = scope_name(scope);
+        let late = self.claimed.abandoned();
+        // A client that invents `scope` cannot promote a verdict the gate
+        // refused to remember. The persisted rule and the approval must agree.
+        if !meta.rememberable || !meta.rule_resolvable {
+            return self.deny_gate(rejected);
+        }
+        let Some(suggestion) = meta
+            .suggestions
+            .iter()
+            .find(|suggestion| wire_scope(suggestion.scope) == scope)
+            .cloned()
+        else {
+            return self.deny_gate(rejected);
+        };
+        if late {
+            // A late answer cannot authorize future operations: it records the
+            // followup and writes no L2 rule (spec 316.2 §3.2.3).
+            let row = AuditRow {
+                scope: rejected,
+                grant: "late",
+                ..AuditRow::bare("allow", "skipped")
+            };
+            let grant = ApprovalGrant {
+                remember: false,
+                session: false,
+                one_shot: Vec::new(),
+                scope: ApprovalGrantScope::Once,
+            };
+            return self.publish_allow(grant, row, ApprovalStatus::Approved, true);
+        }
+        let workspace_opt = Some(workspace.clone());
+        match persist_offered_rule(
+            &self.handler.runtime,
+            session,
+            workspace_opt.clone(),
+            scope,
+            &meta,
+            &suggestion,
+        ) {
+            Ok((rule, one_shot)) => {
+                self.rule = Some((workspace_opt, rule.id));
+                let summary = rsia_core::permissions::suggestion_summary(&rule.matcher);
+                self.handler.append_notice(
+                    session,
+                    &format!("allowed {summary}; rsia permissions revoke last"),
+                );
+                self.handler.broadcast_permissions_changed();
+                let rule_id = rule.id.to_string();
+                let rendered = render_one_shot(&one_shot);
+                let row = AuditRow {
+                    scope: rejected,
+                    rule: &rule_id,
+                    one_shot: &rendered,
+                    grant: rejected,
+                    ..AuditRow::bare("allow", "ok")
+                };
+                let grant = ApprovalGrant {
+                    remember: false,
+                    session: false,
+                    one_shot,
+                    scope: match scope {
+                        WireScope::Project => ApprovalGrantScope::Project,
+                        WireScope::User => ApprovalGrantScope::User,
+                    },
+                };
+                self.publish_allow(grant, row, ApprovalStatus::Approved, true)
+            }
+            Err(_) => {
+                self.handler.runtime.log.warn(&format!(
+                    "approval.rule_write_failed session={session} scope={rejected}"
+                ));
+                self.deny_after_commit(ApprovalDenyReason::Denied, "failed", true)
+            }
+        }
+    }
+}
+
+/// The wire word a refused network answer is audited under (spec 316.2
+/// §3.2.3).
+fn network_rejected_word(
+    grant: Option<ApprovalGrantScope>,
+    remember: Option<bool>,
+    scope: Option<WireScope>,
+) -> &'static str {
+    match (grant, remember == Some(true), scope) {
+        (Some(ApprovalGrantScope::Project), _, _) => "project",
+        (Some(ApprovalGrantScope::User), _, _) => "user",
+        (Some(ApprovalGrantScope::Session), true, _)
+        | (Some(ApprovalGrantScope::Session), _, Some(_)) => "session",
+        (_, true, _) => "remember",
+        (_, _, Some(WireScope::Project)) => "project",
+        (_, _, Some(WireScope::User)) => "user",
+        _ => "invalid",
     }
 }
 
@@ -1413,20 +1625,6 @@ fn rules_list_result(
     }
 }
 
-/// One wire view per live session grant.
-fn session_grant_views(grants: Vec<rsia_core::permissions::SessionGrant>) -> Vec<SessionGrantView> {
-    grants
-        .into_iter()
-        .map(|grant| SessionGrantView {
-            rule_id: grant.rule_id,
-            session_id: grant.key.approval_root,
-            summary: rsia_core::permissions::render_matcher(&grant.key.matcher),
-            matcher: crate::permissions::wire_matcher(&grant.key.matcher),
-            created_at: grant.created_at,
-        })
-        .collect()
-}
-
 /// `approval.rules.list`.
 pub struct RulesListHandler {
     runtime: Arc<TurnRuntime>,
@@ -1451,24 +1649,23 @@ impl Handler for RulesListHandler {
             let params: RulesListParams =
                 serde_json::from_value(params).map_err(|_| crate::turn::invalid_params())?;
             let (_session, workspace) = attached_workspace(&self.runtime, conn)?;
-            let grants = match params.session {
-                Some(root) => self.runtime.permissions.session_grants(root),
-                None => self
-                    .runtime
-                    .permissions
-                    .session_grants_for_workspace(workspace.clone()),
+            let scope = match params.session {
+                Some(root) => crate::approval_grants::GrantListScope::Root(root),
+                None => crate::approval_grants::GrantListScope::Workspace(workspace.clone()),
             };
+            let grants = crate::approval_grants::session_grant_views(
+                self.runtime.permissions.ledger(),
+                self.runtime.permissions.revoked_grants(),
+                &scope,
+                self.runtime.clock.now(),
+            );
             let read_only = read_only_roots(&self.runtime, workspace.clone());
             let (snapshot, rules) =
                 self.runtime
                     .permissions
                     .list(Some(workspace.clone()), params.scope, &read_only);
-            serde_json::to_value(rules_list_result(
-                &snapshot,
-                rules,
-                session_grant_views(grants),
-            ))
-            .map_err(|_| crate::turn::internal())
+            serde_json::to_value(rules_list_result(&snapshot, rules, grants))
+                .map_err(|_| crate::turn::internal())
         })
     }
 }
@@ -1537,13 +1734,25 @@ impl Handler for RulesRevokeHandler {
             let params: RulesRevokeParams =
                 serde_json::from_value(params).map_err(|_| crate::turn::invalid_params())?;
             let (_session, workspace) = attached_workspace(&self.runtime, conn)?;
-            let revoked = if let Some(root) = params.session {
+            let revoked = if let Some(grant_id) = params.grant_id {
+                // One grant revoke names the ledger grant itself: the ledger
+                // drops it and keeps the tombstone, the listing keeps its row,
+                // and the exact-argument cache entry it covered goes with it
+                // (spec 316.2 §3.2.4). An unknown id is `revoked: 0`, not an
+                // error.
+                let revoked = self.runtime.permissions.revoke_grant(grant_id);
+                if revoked {
+                    self.runtime.approvals.cache().revoke_grant(grant_id);
+                }
+                u32::from(revoked)
+            } else if let Some(root) = params.session {
                 // A session revoke drops the root's whole in-memory grant list
                 // and its session-memory entries with it; no rule file is
                 // touched (spec 302 §2.1 item 7).
                 let removed = self.runtime.permissions.session_grants(root).len()
                     + self.runtime.permissions.session_memory_count(root);
                 self.runtime.permissions.clear_session_grants(Some(root));
+                self.runtime.approvals.cache().clear_session(root);
                 u32::try_from(removed).unwrap_or(u32::MAX)
             } else {
                 self.runtime

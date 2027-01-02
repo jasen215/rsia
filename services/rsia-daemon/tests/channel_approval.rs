@@ -547,6 +547,10 @@ fn payload(id: ApprovalId) -> ApprovalRequestedPayload {
             target: "/Users/x/secret".to_string(),
         }),
         execution: None,
+        request_digest: None,
+        snapshot_id: None,
+        policy_epoch: None,
+        surface: None,
     }
 }
 
@@ -806,6 +810,7 @@ fn channel_approval_sender_delivers_a_channel_route_through_the_service() {
             approval_id: id,
             decision: ApprovalDecision::Deny,
             decided_by: ApprovalDecidedBy::System,
+            terminal_reason: None,
         },
     );
     let rows = harness.rows();
@@ -1084,6 +1089,7 @@ async fn decided_by_user_closes_the_card_as_expired() {
             approval_id: id,
             decision: ApprovalDecision::Allow,
             decided_by: ApprovalDecidedBy::User,
+            terminal_reason: None,
         },
     );
     wait_for_updates(&adapter, 1).await;
@@ -1120,6 +1126,7 @@ async fn a_system_deny_closes_the_card_grey_as_expired() {
             approval_id: id,
             decision: ApprovalDecision::Deny,
             decided_by: ApprovalDecidedBy::System,
+            terminal_reason: None,
         },
     );
     wait_for_updates(&adapter, 1).await;
@@ -1228,6 +1235,7 @@ fn decided_without_a_runtime_falls_back_to_text() {
             approval_id: id,
             decision: ApprovalDecision::Allow,
             decided_by: ApprovalDecidedBy::System,
+            terminal_reason: None,
         },
     );
     let rows = harness.rows();
@@ -1357,6 +1365,7 @@ fn approval_request(
     let binding = harness.binding_of(session);
     ApprovalRequest {
         approval_id: rsia_protocol::ApprovalId::new(),
+        approval: None,
         history: rsia_core::tools::policy::ApprovalHistoryFacts::new(session),
         session_id: session,
         root_session: session,
@@ -1697,6 +1706,7 @@ async fn degraded_channel_fails_closed() {
     let session = SessionId::new();
     let request = ApprovalRequest {
         approval_id: rsia_protocol::ApprovalId::new(),
+        approval: None,
         history: rsia_core::tools::policy::ApprovalHistoryFacts::new(session),
         session_id: session,
         root_session: session,

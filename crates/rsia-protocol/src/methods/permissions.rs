@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::methods::common::Field;
 use crate::methods::params::Params;
-use crate::{DomainError, ErrorCode, PermissionRuleId, SessionId, Timestamp};
+use crate::{ApprovalId, DomainError, ErrorCode, PermissionRuleId, SessionId, Timestamp};
 
 /// Where a persistent rule lives (spec 45.2 §3.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -108,6 +108,18 @@ pub struct RulesListResult {
     pub session_grants: Vec<SessionGrantView>,
 }
 
+/// Whether a session grant is still usable (spec 316.2 §3.2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionGrantState {
+    /// Usable until it expires or is revoked.
+    Active,
+    /// Revoked by a user or a policy change.
+    Revoked,
+    /// Past its expiry.
+    Expired,
+}
+
 /// One live session grant as the wire reports it (spec 142 §3.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionGrantView {
@@ -119,6 +131,25 @@ pub struct SessionGrantView {
     /// A secret-free one-line rendering of the matcher, filled by the daemon.
     pub summary: String,
     pub created_at: Timestamp,
+    /// The ledger grant id, when the daemon derives this view from a ledger
+    /// grant (spec 316.2 §3.2.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<crate::GrantId>,
+    /// Whether the grant is active, revoked or expired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<SessionGrantState>,
+    /// When the grant stops applying, when it has an expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+    /// The approval that granted it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_approval_id: Option<ApprovalId>,
+    /// Why the grant was revoked, when it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_reason: Option<String>,
+    /// When the grant was revoked, when it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<Timestamp>,
 }
 
 /// `approval.rules.add`.
@@ -172,6 +203,9 @@ pub struct RulesRevokeParams {
     /// Revoke every session grant of this approval root instead of a rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionId>,
+    /// Revoke exactly this ledger grant (spec 316.2 §3.2.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<crate::GrantId>,
 }
 
 impl Params for RulesRevokeParams {
@@ -192,9 +226,28 @@ impl Params for RulesRevokeParams {
             name: "session",
             required: false,
         },
+        Field {
+            name: "grant_id",
+            required: false,
+        },
     ];
 
     fn validate(&self) -> Result<(), DomainError> {
+        // A grant revoke names one grant and nothing else: a second selector
+        // would leave the daemon guessing which of the two the caller meant.
+        if self.grant_id.is_some() {
+            if self.session.is_some()
+                || self.rule_id.is_some()
+                || self.scope.is_some()
+                || self.all.is_some()
+            {
+                return Err(DomainError::new(
+                    ErrorCode::Validation_,
+                    "a grant revoke takes only a grant id",
+                ));
+            }
+            return Ok(());
+        }
         // A session revoke clears the whole root, so it names no rule and must
         // say `all: true` explicitly rather than relying on an implicit default.
         if self.session.is_some() {

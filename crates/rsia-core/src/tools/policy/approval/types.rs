@@ -124,6 +124,22 @@ impl ApprovalHistoryFacts {
     }
 }
 
+/// The frozen prompt and policy facts one approval carries (spec 316.2
+/// §3.2.2).
+///
+/// The gate attaches it when the policy pipeline is active; `None` means no
+/// prompt was frozen, and the answer then follows the legacy path without a
+/// permit or a digest-bound grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalFreeze {
+    /// The human-facing projection of the pending approval.
+    pub prompt: rsia_protocol::security::ApprovalPrompt,
+    /// The digest of the policy that asked.
+    pub policy_digest: rsia_protocol::security::PolicyDigest,
+    /// Whether every rule that produced this ask is grantable.
+    pub grantable: bool,
+}
+
 /// The frozen inputs for one pending approval (spec 45 §3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalRequest {
@@ -164,6 +180,9 @@ pub struct ApprovalRequest {
     pub session_key: Option<SessionMemoryKey>,
     /// The executor this decision unlocks (spec 268 §6.1-§6.2).
     pub execution: Option<rsia_protocol::ApprovalExecutionView>,
+    /// The frozen prompt the gate attached, when the policy pipeline asked
+    /// (spec 316.2 §3.2.2). `None` keeps the legacy payload bytes.
+    pub approval: Option<ApprovalFreeze>,
 }
 
 /// The answer an approver (or the system) finally reaches.

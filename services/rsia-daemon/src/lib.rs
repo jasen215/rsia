@@ -11,6 +11,7 @@ pub mod agent;
 pub mod agent_create;
 pub mod announce;
 pub mod approval;
+pub mod approval_grants;
 mod approval_history;
 pub mod attachment;
 pub mod attachment_hub;

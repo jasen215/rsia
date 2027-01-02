@@ -677,7 +677,13 @@ fn a_01_grant_scope_defaults_to_once_and_keeps_its_wire_names() {
         serde_json::to_string(&ApprovalGrantScope::Session).unwrap(),
         "\"session\""
     );
-    assert!(serde_json::from_str::<ApprovalGrantScope>("\"turn\"").is_err());
+    // An unknown scope decodes to the inbound-only fallback so the daemon can
+    // refuse it with the approval id in hand (spec 316.2 §3.2.2).
+    assert_eq!(
+        serde_json::from_str::<ApprovalGrantScope>("\"turn\"").unwrap(),
+        ApprovalGrantScope::Unknown
+    );
+    assert!(serde_json::to_string(&ApprovalGrantScope::Unknown).is_err());
 }
 
 #[test]

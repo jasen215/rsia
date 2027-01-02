@@ -1593,6 +1593,7 @@ impl Fixture {
 pub fn pending_request(session: SessionId, agent: AgentId) -> ApprovalRequest {
     ApprovalRequest {
         approval_id: rsia_protocol::ApprovalId::new(),
+        approval: None,
         history: ApprovalHistoryFacts::new(session),
         session_id: session,
         root_session: session,
