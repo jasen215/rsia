@@ -119,8 +119,9 @@ pub fn parse(json: &str) -> Result<WorkspaceGraph, ParseError> {
     Ok(WorkspaceGraph { members, deps })
 }
 
-/// Runs `cargo metadata --format-version 1 --no-deps` in the current directory.
-pub fn load() -> Result<WorkspaceGraph, LoadError> {
+/// Runs `cargo metadata --format-version 1 --no-deps` in the current directory
+/// and returns its stdout.
+pub fn load_json() -> Result<String, LoadError> {
     let output = std::process::Command::new("cargo")
         .args(["metadata", "--format-version", "1", "--no-deps"])
         .output()
@@ -132,7 +133,12 @@ pub fn load() -> Result<WorkspaceGraph, LoadError> {
         });
     }
 
-    let json = String::from_utf8_lossy(&output.stdout);
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Runs `cargo metadata --format-version 1 --no-deps` in the current directory.
+pub fn load() -> Result<WorkspaceGraph, LoadError> {
+    let json = load_json()?;
     parse(&json).map_err(LoadError::Parse)
 }
 
@@ -145,7 +151,7 @@ pub fn load_file(path: &Path) -> Result<WorkspaceGraph, LoadError> {
     parse(&text).map_err(LoadError::Parse)
 }
 
-fn as_array<'a>(value: &'a Value, key: &'static str) -> Result<&'a [Value], ParseError> {
+pub(crate) fn as_array<'a>(value: &'a Value, key: &'static str) -> Result<&'a [Value], ParseError> {
     match value.get(key) {
         None => Err(ParseError::MissingField(key)),
         Some(Value::Array(items)) => Ok(items.as_slice()),
@@ -153,7 +159,11 @@ fn as_array<'a>(value: &'a Value, key: &'static str) -> Result<&'a [Value], Pars
     }
 }
 
-fn as_str<'a>(value: &'a Value, key: &str, path: &'static str) -> Result<&'a str, ParseError> {
+pub(crate) fn as_str<'a>(
+    value: &'a Value,
+    key: &str,
+    path: &'static str,
+) -> Result<&'a str, ParseError> {
     match value.get(key) {
         None => Err(ParseError::MissingField(path)),
         Some(Value::String(text)) => Ok(text.as_str()),
@@ -161,7 +171,7 @@ fn as_str<'a>(value: &'a Value, key: &str, path: &'static str) -> Result<&'a str
     }
 }
 
-fn invalid_shape(path: &str, expected: &'static str) -> ParseError {
+pub(crate) fn invalid_shape(path: &str, expected: &'static str) -> ParseError {
     ParseError::InvalidShape {
         path: path.to_string(),
         expected,

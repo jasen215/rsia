@@ -77,6 +77,11 @@ pub struct Summary {
 /// rejects a `--stage1` or `--stage2` that does not derive from `--naked`
 /// (spec 334.2 §2 rule 4), so the filters it validates are the ones `just
 /// test` runs.
+///
+/// Before the three `cargo nextest list` runs it rejects every top-level
+/// `tests/*.rs` file that no test target compiles (spec 334.3 §2), so a file
+/// that `autotests = false` left out of the list fails the gate instead of
+/// silently running nowhere.
 pub fn run(args: &[String]) -> ExitCode {
     let (naked, stage1_expression, stage2_expression) = match args {
         [naked_flag, naked, stage1_flag, stage1, stage2_flag, stage2]
@@ -108,6 +113,20 @@ pub fn run(args: &[String]) -> ExitCode {
         eprintln!("test-selection: cannot locate the workspace root");
         return ExitCode::from(1);
     };
+
+    match crate::test_targets::check(root) {
+        Ok(violations) if violations.is_empty() => {}
+        Ok(violations) => {
+            for violation in &violations {
+                eprintln!("test-selection: {violation}");
+            }
+            return ExitCode::from(1);
+        }
+        Err(error) => {
+            eprintln!("test-selection: {error}");
+            return ExitCode::from(1);
+        }
+    }
 
     let lists = (|| {
         let full = nextest_list(root, None)?;
