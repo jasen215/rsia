@@ -261,6 +261,7 @@ fn method_names_match_the_spec_table_in_order() {
         "approval.rules.add",
         "approval.rules.revoke",
         "approval.rules.suggest",
+        "approval.baseline.confirm",
         "audit.query",
         "skills.list",
         "channel.status",

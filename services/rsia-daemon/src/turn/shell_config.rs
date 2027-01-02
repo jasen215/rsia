@@ -115,15 +115,13 @@ pub(super) async fn build(setup: ShellSetup<'_>) -> BuiltShell {
         proxy_denied_notified: Arc::new(AtomicBool::new(false)),
     };
     let origin = ShellOrigin::Agent;
-    let home = deps
-        .permissions
-        .home()
-        .unwrap_or_else(|| deps.permissions.data_root());
+    let home = deps.permissions.home_or_data_root();
     let policy_integrity: Option<Arc<dyn rsia_core::tools::shell::PolicyIntegrity>> =
         Some(super::policy_integrity::DaemonPolicyIntegrity::shared(
             deps.permissions.data_root(),
-            home,
+            &home,
             deps.log,
+            deps.permissions.policy_baseline_reconfirm(),
         ));
     let protected_seed = if execution == ExecutionBackend::Process {
         workspace_bound.as_ref().map(|posture| HandleProtected {

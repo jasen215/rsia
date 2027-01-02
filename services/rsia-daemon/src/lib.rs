@@ -75,8 +75,8 @@ pub use announce::{
     replay_notification,
 };
 pub use approval::{
-    ApprovalHub, ApprovalRespondHandler, DaemonApprovalSender, RulesAddHandler, RulesListHandler,
-    RulesRevokeHandler,
+    ApprovalHub, ApprovalRespondHandler, BaselineConfirmHandler, DaemonApprovalSender,
+    RulesAddHandler, RulesListHandler, RulesRevokeHandler,
 };
 pub use attachment_hub::{ATTACHMENT_QUEUE_CAPACITY, Attachment, AttachmentHub, CloseReason};
 pub use attachment_replay::{

@@ -1875,6 +1875,56 @@ async fn ac14_a_gitignored_delete_still_asks_and_notes_the_hint() {
     let _ = next_method(&mut fixture, "turn.finished").await;
 }
 
+#[tokio::test]
+async fn confirm_baseline_refuses_when_the_switch_is_off() {
+    let config = format!(
+        "{}\n[permissions]\npolicy_baseline_reconfirm = false\n",
+        support::method_fixture::pinned_config("m1")
+    );
+    let fixture = Fixture::with_config(Vec::new(), config);
+    assert!(!fixture.runtime.permissions.policy_baseline_reconfirm());
+    let error = fixture
+        .runtime
+        .permissions
+        .confirm_baseline(&fixture.runtime.log)
+        .expect_err("the switch is off");
+    let error = error.into_error();
+    assert_eq!(error.code, ErrorCode::Conflict_);
+    assert!(
+        error.message.contains("policy_baseline_reconfirm"),
+        "{}",
+        error.message
+    );
+}
+
+#[tokio::test]
+async fn the_baseline_confirm_handler_is_local_only() {
+    let fixture = Fixture::new(Vec::new());
+    let handler = rsia_daemon::BaselineConfirmHandler::new(std::sync::Arc::clone(&fixture.runtime));
+    let error = handler
+        .handle(json!({}), &RequestMeta::default(), &fixture.bare_conn())
+        .await
+        .expect_err("a remote connection cannot confirm the baseline");
+    assert_eq!(error.code_enum(), ErrorCode::Forbidden);
+    let local = RequestMeta {
+        local_operator: true,
+        ..RequestMeta::default()
+    };
+    let value = handler
+        .handle(
+            json!({}),
+            &local,
+            &fixture.bare_conn().with_local_operator(),
+        )
+        .await
+        .expect("the local operator confirms");
+    assert_eq!(value["generation"], 1, "{value}");
+    assert!(
+        value["files"].as_u64().is_some_and(|files| files >= 1),
+        "{value}"
+    );
+}
+
 fn git_available() -> bool {
     std::process::Command::new("git")
         .arg("--version")

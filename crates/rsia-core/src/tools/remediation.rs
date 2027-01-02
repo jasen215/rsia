@@ -37,6 +37,14 @@ pub(crate) const SESSION_ESCALATE_REMEDIATION: &str = "To widen the sandbox, clo
 session and resend the command with shell.exec and escalate; the retry asks the user for \
 approval.";
 
+/// A policy file changed against the accepted baseline: the operator confirms
+/// the new baseline or restores the file (spec 325 §3.2).
+pub(crate) const POLICY_CHANGED_REMEDIATION: &str = "Ask the operator to run rsia permissions confirm to accept the changed policy files, or restore them, then retry.";
+
+/// The policy baseline could not be checked (spec 325 §3.2).
+pub(crate) const POLICY_UNAVAILABLE_REMEDIATION: &str =
+    "Report the policy check failure to the operator; do not retry.";
+
 /// The next step after a sticky shell boundary could not be read
 /// (spec 52.6 §3 rule 2): the shell was terminated, and the next call starts
 /// from a clean one.

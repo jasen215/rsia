@@ -397,6 +397,53 @@ fn a_permissions_value_outside_its_closed_set_is_config_invalid() {
 }
 
 #[test]
+fn the_policy_baseline_reconfirm_switch_defaults_on() {
+    let dir = tempfile::tempdir().unwrap();
+    for text in [
+        "",
+        "[permissions]\n",
+        "[permissions]\nworkspace_write = \"ask\"\n",
+        "[permissions]\npolicy_baseline_reconfirm = true\n",
+    ] {
+        std::fs::write(dir.path().join("config.toml"), text).unwrap();
+        let deployment = rsia_core::config::load_deployment(dir.path()).unwrap();
+        assert!(
+            deployment
+                .permissions
+                .unwrap_or_default()
+                .policy_baseline_reconfirm,
+            "{text:?}"
+        );
+    }
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[permissions]\npolicy_baseline_reconfirm = false\n",
+    )
+    .unwrap();
+    let deployment = rsia_core::config::load_deployment(dir.path()).unwrap();
+    assert!(
+        !deployment
+            .permissions
+            .expect("the table is present")
+            .policy_baseline_reconfirm
+    );
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[permissions]\npolicy_baseline_reconfirm = \"yes\"\n",
+    )
+    .unwrap();
+    let error = rsia_core::config::load_deployment(dir.path()).unwrap_err();
+    assert_eq!(error.code, rsia_protocol::ErrorCode::ConfigInvalid);
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[permissions]\nunknown_key = 1\n",
+    )
+    .unwrap();
+    let error = rsia_core::config::load_deployment(dir.path()).unwrap_err();
+    assert_eq!(error.code, rsia_protocol::ErrorCode::ConfigInvalid);
+}
+
+#[test]
 fn supported_levels_parse_and_default_to_none() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(

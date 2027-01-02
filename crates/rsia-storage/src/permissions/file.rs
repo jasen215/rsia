@@ -77,6 +77,20 @@ pub enum RuleStoreError {
     Io { path: PathBuf, detail: String },
 }
 
+/// The bytes one rule-file write published (spec 325 §3.3.2).
+///
+/// The digest covers exactly the bytes written, so a caller that accepts the
+/// write into a baseline does not read the file back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleFileWrite {
+    /// The canonical path of the file that was written.
+    pub path: PathBuf,
+    /// Size in bytes of the bytes written.
+    pub size: u64,
+    /// Lowercase hex SHA-256 of the bytes written.
+    pub digest: String,
+}
+
 /// The rule file store for one data root.
 #[derive(Debug)]
 pub struct RuleFileStore {
@@ -158,6 +172,7 @@ impl RuleFileStore {
         rule: PermissionRule,
     ) -> Result<PermissionSnapshot, RuleStoreError> {
         self.add_with_roots(scope, project, rule, &[])
+            .map(|(snapshot, _written)| snapshot)
     }
 
     /// [`Self::add`] validated against the project's live workspace roots.
@@ -166,6 +181,9 @@ impl RuleFileStore {
     /// `PERMISSIONS.toml`) real: a write rule that would cover one of them is
     /// refused at creation. A caller that does not know the roots keeps the
     /// name-only check.
+    ///
+    /// Returns the snapshot and the bytes the write published
+    /// (spec 325 §3.3.2).
     ///
     /// # Errors
     ///
@@ -176,7 +194,7 @@ impl RuleFileStore {
         project: Option<WorkspaceId>,
         rule: PermissionRule,
         workspace_roots: &[PathBuf],
-    ) -> Result<PermissionSnapshot, RuleStoreError> {
+    ) -> Result<(PermissionSnapshot, RuleFileWrite), RuleStoreError> {
         let path = self.path_for(scope, project.clone())?;
         let borrowed = self.env.as_borrowed();
         let env = RuleEnvironment {
@@ -189,7 +207,7 @@ impl RuleFileStore {
                 detail: error.to_string(),
             })?;
 
-        self.with_lock(&path, || {
+        let written = self.with_lock(&path, || {
             let mut rules = self.read_for_write(&path)?;
             let entry = PermissionRule {
                 id: rule.id,
@@ -213,10 +231,11 @@ impl RuleFileStore {
             self.persist(&path, &rules)
         })?;
 
-        Ok(self.load(project))
+        Ok((self.load(project), written))
     }
 
-    /// Remove one rule id from one scope. Returns whether a rule was removed.
+    /// Remove one rule id from one scope. Returns the bytes the write published,
+    /// or `None` when no rule matched.
     ///
     /// # Errors
     ///
@@ -227,22 +246,21 @@ impl RuleFileStore {
         scope: PermissionScope,
         project: Option<WorkspaceId>,
         id: PermissionRuleId,
-    ) -> Result<bool, RuleStoreError> {
+    ) -> Result<Option<RuleFileWrite>, RuleStoreError> {
         let path = self.path_for(scope, project)?;
-        let removed = self.with_lock(&path, || {
+        self.with_lock(&path, || {
             let mut rules = self.read_for_write(&path)?;
             let before = rules.len();
             rules.retain(|rule| rule.id != id);
             if rules.len() == before {
-                return Ok(false);
+                return Ok(None);
             }
-            self.persist(&path, &rules)?;
-            Ok(true)
-        })?;
-        Ok(removed)
+            self.persist(&path, &rules).map(Some)
+        })
     }
 
-    /// Remove every rule in one scope. Returns the number removed.
+    /// Remove every rule in one scope. Returns the number removed and the bytes
+    /// the write published, if any.
     ///
     /// # Errors
     ///
@@ -252,17 +270,17 @@ impl RuleFileStore {
         &self,
         scope: PermissionScope,
         project: Option<WorkspaceId>,
-    ) -> Result<u32, RuleStoreError> {
+    ) -> Result<(u32, Option<RuleFileWrite>), RuleStoreError> {
         let path = self.path_for(scope, project)?;
         self.with_lock(&path, || {
             let mut rules = self.read_for_write(&path)?;
             let removed = u32::try_from(rules.len()).unwrap_or(u32::MAX);
             if removed == 0 {
-                return Ok(0);
+                return Ok((0, None));
             }
             rules.clear();
-            self.persist(&path, &rules)?;
-            Ok(removed)
+            let written = self.persist(&path, &rules)?;
+            Ok((removed, Some(written)))
         })
     }
 
@@ -334,7 +352,13 @@ impl RuleFileStore {
     }
 
     /// Publish `rules` with a revision one greater than the file's current one.
-    fn persist(&self, path: &Path, rules: &[PermissionRule]) -> Result<(), RuleStoreError> {
+    ///
+    /// Returns the bytes it wrote (spec 325 §3.3.2).
+    fn persist(
+        &self,
+        path: &Path,
+        rules: &[PermissionRule],
+    ) -> Result<RuleFileWrite, RuleStoreError> {
         let revision = self.current_revision(path)? + 1;
         let wire = RuleFileWire {
             schema: SCHEMA.to_owned(),
@@ -346,7 +370,8 @@ impl RuleFileStore {
             path: path.to_path_buf(),
             detail: error.to_string(),
         })?;
-        PlatformFs::write_atomic(path, text.as_bytes()).map_err(|error| RuleStoreError::Io {
+        let bytes = text.as_bytes();
+        PlatformFs::write_atomic(path, bytes).map_err(|error| RuleStoreError::Io {
             path: path.to_path_buf(),
             detail: error.to_string(),
         })?;
@@ -372,7 +397,21 @@ impl RuleFileStore {
             },
         );
         self.bump_generation();
-        Ok(())
+        Ok(RuleFileWrite {
+            path: fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+            size: bytes.len() as u64,
+            digest: rsia_core::security::integrity::hex_digest(bytes),
+        })
+    }
+
+    /// Drops the parsed-file cache so the next load reads the files again
+    /// (spec 325 §3.4.3).
+    ///
+    /// The cache is keyed on `(mtime, length)`, so a rewrite that keeps both
+    /// would otherwise stay invisible.
+    pub fn invalidate_cache(&self) {
+        self.cache().clear();
+        self.bump_generation();
     }
 
     /// The revision of the file on disk, or zero when it is missing.

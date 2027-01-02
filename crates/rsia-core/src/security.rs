@@ -17,8 +17,9 @@ pub use evaluate::{EvaluationInput, RuleDecision, RuleDenyOrigin, evaluate, perm
 pub use grant::grant_covers;
 pub use integrity::{
     AnchorComparison, AnchorFile, AnchorRead, AnchorRecord, IntegrityInputs, PathIdentity,
-    PlacementError, VerifiedInput, anchor_file_for_path, anchor_path, compare_anchor,
-    optional_rule_files, read_anchor, revalidate, verify_optional, verify_placement,
+    PlacementError, SOURCE_CONFIRM, VerifiedInput, anchor_file_for_path, anchor_path,
+    compare_anchor, optional_rule_files, read_anchor, record_path, revalidate, verify_optional,
+    verify_placement,
 };
 pub use ledger::{
     GrantFilter, GrantLedger, GrantRejected, LedgerCommit, LedgerError, RevocationTombstone,

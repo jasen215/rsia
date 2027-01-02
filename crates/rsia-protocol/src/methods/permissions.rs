@@ -231,6 +231,18 @@ pub struct RulesRevokeResult {
     pub revoked: u32,
 }
 
+/// The result of `approval.baseline.confirm` (spec 325 §3.4.4).
+///
+/// `files` is how many files the accepted record now holds and `generation` is
+/// the generation it carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaselineConfirmResult {
+    /// The number of files in the accepted record.
+    pub files: u64,
+    /// The generation the accepted record carries.
+    pub generation: u64,
+}
+
 /// The default look-back window for `approval.rules.suggest` (spec 307 §2.1).
 pub const DEFAULT_SUGGEST_DAYS: u32 = 30;
 /// The default minimum approval count for a suggestion candidate.

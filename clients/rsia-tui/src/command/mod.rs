@@ -20,10 +20,10 @@ use rsia_client::permissions::{
 use rsia_client::{ClientError, ResumeStatus};
 use rsia_command::ParsedCommand;
 use rsia_protocol::{
-    AgentId, ClientId, ConfigModelsParams, ConfigStatusView, Cursor, EFFORT_LEVELS, ErrorCode,
-    ModelCatalogView, Page, PermissionRuleView, RulesListResult, RulesRevokeResult,
-    RulesSuggestResult, SessionCreateParams, SessionHandle, SessionId, SessionListParams,
-    SessionSummary, WorkspaceTrust,
+    AgentId, BaselineConfirmResult, ClientId, ConfigModelsParams, ConfigStatusView, Cursor,
+    EFFORT_LEVELS, ErrorCode, ModelCatalogView, Page, PermissionRuleView, RulesListResult,
+    RulesRevokeResult, RulesSuggestResult, SessionCreateParams, SessionHandle, SessionId,
+    SessionListParams, SessionSummary, WorkspaceTrust,
 };
 use rsia_ui_model::{UiBlock, UiNodeKind};
 use serde_json::{Value, json};
@@ -369,6 +369,14 @@ async fn execute_permissions(
                 lines: candidate_rows(&result, "/permissions"),
                 anchor_seq: None,
             }))
+        }
+        PermissionsRequest::Confirm => {
+            let result: BaselineConfirmResult = serde_json::from_value(value).map_err(|error| {
+                CommandError::Unavailable(format!("permissions failed: {error}"))
+            })?;
+            Ok(CommandEffect::Notice(
+                rsia_client::permissions::confirmed_row(result.files, result.generation),
+            ))
         }
     }
 }

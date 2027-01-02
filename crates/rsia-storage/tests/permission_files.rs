@@ -552,23 +552,120 @@ fn revoke_removes_one_rule_and_revoke_all_clears_the_scope() {
             .store
             .revoke(PermissionScope::User, None, first.user[0].id)
             .unwrap()
+            .is_some()
     );
     assert_eq!(fixture.store.load(None).user.len(), 1);
     assert!(
-        !fixture
+        fixture
             .store
             .revoke(PermissionScope::User, None, first.user[0].id)
             .unwrap()
+            .is_none()
     );
 
-    assert_eq!(
-        fixture
-            .store
-            .revoke_all(PermissionScope::User, None)
-            .unwrap(),
-        1
-    );
+    let (removed, written) = fixture
+        .store
+        .revoke_all(PermissionScope::User, None)
+        .unwrap();
+    assert_eq!(removed, 1);
+    assert!(written.is_some(), "emptying the file reports what it wrote");
     assert!(fixture.store.load(None).user.is_empty());
+}
+
+#[test]
+fn a_rule_write_reports_the_bytes_it_wrote() {
+    let fixture = fixture();
+    let (_snapshot, written) = fixture
+        .store
+        .add_with_roots(
+            PermissionScope::User,
+            None,
+            rule_command(&["one"]),
+            &fixture.env.workspace_roots,
+        )
+        .unwrap();
+    assert_eq!(
+        written.path,
+        fs::canonicalize(fixture.store.user_path()).unwrap()
+    );
+    let bytes = fs::read(&written.path).unwrap();
+    assert_eq!(written.size, bytes.len() as u64);
+    assert_eq!(
+        written.digest,
+        rsia_core::security::integrity::hex_digest(&bytes)
+    );
+
+    let added = fixture
+        .store
+        .add(PermissionScope::User, None, rule_command(&["two"]))
+        .unwrap();
+    let revoked = fixture
+        .store
+        .revoke(PermissionScope::User, None, added.user[0].id)
+        .unwrap()
+        .expect("a revoke reports the bytes it wrote");
+    assert_eq!(
+        revoked.digest,
+        rsia_core::security::integrity::hex_digest(&fs::read(&revoked.path).unwrap())
+    );
+    let (count, written) = fixture
+        .store
+        .revoke_all(PermissionScope::User, None)
+        .unwrap();
+    assert_eq!(count, 1);
+    let written = written.expect("a revoke of all reports the bytes it wrote");
+    assert_eq!(
+        written.digest,
+        rsia_core::security::integrity::hex_digest(&fs::read(&written.path).unwrap())
+    );
+    let (count, written) = fixture
+        .store
+        .revoke_all(PermissionScope::User, None)
+        .unwrap();
+    assert_eq!(count, 0);
+    assert!(written.is_none(), "an empty scope writes nothing");
+}
+
+#[test]
+fn invalidate_cache_drops_a_stale_rule_file() {
+    let fixture = fixture();
+    fixture
+        .store
+        .add(PermissionScope::User, None, rule_command(&["one"]))
+        .unwrap();
+    let before = fixture.store.load(None);
+    assert_eq!(before.user.len(), 1);
+    let path = fixture.store.user_path();
+    let original = fs::read(&path).unwrap();
+    // Rewrite the file outside the store with the same length and, where the
+    // platform allows it, the same modification time, so only the cache can
+    // tell the difference.
+    let text = String::from_utf8(original.clone()).unwrap();
+    let edited = text.replace("one", "two");
+    assert_eq!(edited.len(), text.len());
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&path, edited.as_bytes()).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let stale = fixture.store.load(None);
+    assert_eq!(
+        stale.generation, before.generation,
+        "the cache still answers"
+    );
+    fixture.store.invalidate_cache();
+    let fresh = fixture.store.load(None);
+    assert!(
+        fresh
+            .user
+            .iter()
+            .any(|rule| rule.matcher != before.user[0].matcher),
+        "the reload sees the rewritten rule: {fresh:?}"
+    );
+    assert!(fresh.generation > before.generation);
 }
 
 #[test]

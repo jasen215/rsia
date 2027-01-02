@@ -34,8 +34,8 @@ use super::params::{
     WorkspaceTrustSetParams, canonical_params, canonical_result,
 };
 use super::permissions::{
-    PermissionRuleView, RulesAddParams, RulesListParams, RulesListResult, RulesRevokeParams,
-    RulesRevokeResult, RulesSuggestParams, RulesSuggestResult,
+    BaselineConfirmResult, PermissionRuleView, RulesAddParams, RulesListParams, RulesListResult,
+    RulesRevokeParams, RulesRevokeResult, RulesSuggestParams, RulesSuggestResult,
 };
 use super::shell::{
     ShellUserCancelParams, ShellUserCancelView, ShellUserExecParams, ShellUserExecView,
@@ -443,6 +443,14 @@ impl Method {
             "RulesSuggestParams",
             RulesSuggestResult,
             "RulesSuggestResult"
+        ),
+        method!(
+            "approval.baseline.confirm",
+            Command,
+            NoParams,
+            "NoParams",
+            BaselineConfirmResult,
+            "BaselineConfirmResult"
         ),
         method!(
             "audit.query",

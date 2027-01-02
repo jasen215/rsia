@@ -667,6 +667,16 @@ fn shell_audit_line(
     let generation = event
         .generation
         .map_or_else(|| "-".to_owned(), |value| value.to_string());
+    // The accepted-baseline generation and the paths a policy change reported
+    // (spec 325 §3.5.1). A line with neither keeps the two columns as `-`.
+    let policy_writes = if event.policy_writes.is_empty() {
+        "-".to_owned()
+    } else {
+        event.policy_writes.join(",")
+    };
+    let policy_baseline_gen = event
+        .policy_baseline_gen
+        .map_or_else(|| "-".to_owned(), |value| value.to_string());
     let (spill_path, spill_bytes, spill_failure) = match &event.spill {
         Some(SpillAudit::Saved(saved)) => (saved.path.as_str(), Some(saved.bytes), "-"),
         Some(SpillAudit::Failed { kind }) => ("-", None, kind.as_str()),
@@ -741,7 +751,7 @@ fn shell_audit_line(
         ""
     };
     format!(
-        "shell.audit kind={:?} {turn} session={session} origin={} backend={} isolation={} authorization={} roots_fingerprint={} generation={generation} approval={} started={} group_kill={} run_id={} level={} ruleset={} rule_ids={} fingerprint={} spill_path={spill_path} spill_bytes={spill_bytes} spill_failure={spill_failure}{write_fields}{lifecycle_fields}{allowance}",
+        "shell.audit kind={:?} {turn} session={session} origin={} backend={} isolation={} authorization={} roots_fingerprint={} generation={generation} approval={} started={} group_kill={} run_id={} level={} ruleset={} rule_ids={} policy_writes={policy_writes} policy_baseline_gen={policy_baseline_gen} fingerprint={} spill_path={spill_path} spill_bytes={spill_bytes} spill_failure={spill_failure}{write_fields}{lifecycle_fields}{allowance}",
         event.kind,
         event.origin.as_str(),
         event.backend.as_str(),
@@ -1217,6 +1227,61 @@ mod tests {
     }
 
     #[test]
+    fn shell_audit_line_carries_policy_writes_and_baseline_gen() {
+        use rsia_core::process::lifecycle::GroupKill;
+        use rsia_core::tools::shell::{
+            ApprovalDisclosure, ExecutionBackend, RiskLevel, ShellAuditEvent, ShellAuditKind,
+            ShellOrigin,
+        };
+
+        let event = |policy_writes: Vec<String>, policy_baseline_gen| ShellAuditEvent {
+            kind: ShellAuditKind::PolicyChanged,
+            origin: ShellOrigin::Agent,
+            backend: ExecutionBackend::Host,
+            isolation: "none".into(),
+            approval: ApprovalDisclosure::NotRequired,
+            started: false,
+            group_kill: GroupKill::Ok,
+            policy_writes,
+            run_id: None,
+            authorization: None,
+            roots_fingerprint: None,
+            generation: Some(4),
+            policy_baseline_gen,
+            level: RiskLevel::Low,
+            ruleset: "rsia.shell.risk.v4".into(),
+            rule_ids: vec!["shell.policy.changed".into()],
+            fingerprint: "fp".into(),
+            spill: None,
+            session_write: None,
+            session_lifecycle: None,
+        };
+        let scope = Some(("turn=t1", "session=s1"));
+        let changed = super::shell_audit_line(
+            &event(vec!["/data/config.toml".into()], Some(7)),
+            scope,
+            false,
+        );
+        assert!(
+            changed.contains(
+                "generation=4 approval=not_required started=false group_kill=ok run_id=- level=low ruleset=rsia.shell.risk.v4 rule_ids=shell.policy.changed policy_writes=/data/config.toml policy_baseline_gen=7 fingerprint=fp"
+            ),
+            "{changed}"
+        );
+        let plain = super::shell_audit_line(&event(Vec::new(), None), scope, false);
+        assert!(
+            plain.contains(
+                "rule_ids=shell.policy.changed policy_writes=- policy_baseline_gen=- fingerprint=fp"
+            ),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("generation=4 "),
+            "the container generation stays the workspace posture: {plain}"
+        );
+    }
+
+    #[test]
     fn shell_audit_line_appends_the_spill_columns() {
         use rsia_core::process::lifecycle::GroupKill;
         use rsia_core::tools::shell::{
@@ -1248,6 +1313,7 @@ mod tests {
             authorization: None,
             roots_fingerprint: None,
             generation: None,
+            policy_baseline_gen: None,
             level: RiskLevel::Low,
             ruleset: "rsia.shell.risk.v4".into(),
             rule_ids: Vec::new(),
@@ -1441,6 +1507,7 @@ mod tests {
             authorization: None,
             roots_fingerprint: None,
             generation: None,
+            policy_baseline_gen: None,
             level: RiskLevel::Low,
             ruleset: "rsia.shell.risk.v6".into(),
             rule_ids: Vec::new(),

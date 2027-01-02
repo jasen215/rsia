@@ -200,6 +200,7 @@ fn audit_event(spill: Option<SpillAudit>) -> ShellAuditEvent {
         authorization: None,
         roots_fingerprint: None,
         generation: None,
+        policy_baseline_gen: None,
         level: RiskLevel::Low,
         ruleset: "rsia.shell.risk.v4".into(),
         rule_ids: Vec::new(),

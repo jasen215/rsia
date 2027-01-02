@@ -365,6 +365,7 @@ impl ShellSessionProvider {
             authorization: None,
             roots_fingerprint: None,
             generation: None,
+            policy_baseline_gen: None,
             level: RiskLevel::Confirm,
             ruleset: "rsia.shell.session.v1".to_owned(),
             rule_ids: vec!["shell.session.write".to_owned()],

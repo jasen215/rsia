@@ -10,7 +10,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use crate::security::integrity::hex_digest;
+use crate::permissions::CREDENTIAL_PATHS;
+use crate::security::integrity::{hex_digest, optional_rule_files};
 
 use super::types::{Access, CommandPolicy};
 
@@ -53,6 +54,28 @@ pub const HOME_POLICY_PATHS: &[&str] = &[
     ".rsia",
 ];
 
+/// Names and subtrees the baseline skips (spec 325 §3.1.5).
+///
+/// The baseline covers credential files and rule files, not the state a
+/// normal tool rewrites: an ssh connection writes `known_hosts`, a `docker
+/// buildx build` writes its own activity files, and gpg writes lock and agent
+/// socket entries. A trailing `/` names a directory whose whole subtree is
+/// skipped; any other entry is a file-name pattern with at most one `*`.
+/// Exclusion only narrows the baseline: [`PolicyPathSet::from_environment`]
+/// still classifies every excluded path as a write-protected policy path.
+pub const BASELINE_VOLATILE_EXCLUDES: &[&str] = &[
+    "known_hosts*",
+    "*.pub",
+    "*.lock",
+    "random_seed",
+    "S.*",
+    "buildx/",
+    "cache/",
+    "http-cache/",
+    "logs/",
+    "analytics/",
+];
+
 /// Whether a path decides execution policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PolicyPathKind {
@@ -70,6 +93,8 @@ pub struct PolicyPathSet {
     project_roots: Vec<PathBuf>,
     /// Extra canonical files protected as exact write targets (spec 343 §3.2).
     extra_protected_files: Vec<PathBuf>,
+    /// Whether the walk applies [`BASELINE_VOLATILE_EXCLUDES`] (spec 325 §3.1.5).
+    volatile_excludes: bool,
 }
 
 impl PolicyPathSet {
@@ -87,17 +112,44 @@ impl PolicyPathSet {
             roots,
             project_roots: Vec::new(),
             extra_protected_files: Vec::new(),
+            volatile_excludes: false,
         }
     }
 
-    /// Builds the baseline set: the rule files that decide authorization.
+    /// Builds the baseline set: the credential files and rule files that decide
+    /// authorization (spec 325 §3.1.5).
     ///
-    /// The data root also holds session state and audit logs that every turn
-    /// writes, so baselining the whole root would report the daemon's own
-    /// writes as tampering. This set names the user rule file and each
-    /// project rule file instead.
+    /// The set is `CREDENTIAL_PATHS` ∪ `optional_rule_files(data_root)`, minus
+    /// [`BASELINE_VOLATILE_EXCLUDES`]. A root that does not exist yet is still
+    /// resolved, so a file created under it after the freeze is reported as a
+    /// change on the next check (spec 325 §3.1.6). The caller resolves the set
+    /// on every check instead of freezing it.
     #[must_use]
     pub fn baseline_from_environment(data_root: &Path, home: &Path) -> Self {
+        let mut roots = Vec::new();
+        for relative in CREDENTIAL_PATHS {
+            push_resolved(&mut roots, &home.join(relative));
+        }
+        for path in optional_rule_files(data_root) {
+            push_resolved(&mut roots, &path);
+        }
+        roots.sort();
+        roots.dedup();
+        Self {
+            roots,
+            project_roots: Vec::new(),
+            extra_protected_files: Vec::new(),
+            volatile_excludes: true,
+        }
+    }
+
+    /// Builds the 315.4 baseline set, kept for the closed state
+    /// (`[permissions].policy_baseline_reconfirm = false`, spec 325 §3.6.2).
+    ///
+    /// It walks `HOME_POLICY_PATHS` and enumerates project rule files
+    /// recursively, without the volatile-file exclusions.
+    #[must_use]
+    pub fn legacy_baseline_from_environment(data_root: &Path, home: &Path) -> Self {
         let mut roots = Vec::new();
         push_canonical(&mut roots, &data_root.join("permissions.toml"));
         let mut project_roots = Vec::new();
@@ -121,6 +173,7 @@ impl PolicyPathSet {
             roots,
             project_roots,
             extra_protected_files: Vec::new(),
+            volatile_excludes: false,
         }
     }
 
@@ -179,9 +232,38 @@ impl PolicyPathSet {
             .to_owned()
     }
 
-    /// Fingerprints every file below every root.
+    /// Every file below every root, with the metadata a fingerprint needs.
+    fn walk(&self) -> io::Result<BTreeMap<PathBuf, FileMetadata>> {
+        let mut files = BTreeMap::new();
+        let mut visited = BTreeSet::new();
+        for root in &self.roots {
+            collect_files(
+                root,
+                None,
+                self.volatile_excludes,
+                &mut visited,
+                0,
+                &mut files,
+            )?;
+        }
+        for root in &self.project_roots {
+            collect_files(
+                root,
+                Some(PROJECT_RULE_FILE),
+                self.volatile_excludes,
+                &mut visited,
+                0,
+                &mut files,
+            )?;
+        }
+        Ok(files)
+    }
+
+    /// Fingerprints every file below every root, hashing each file every time.
     ///
-    /// A missing root is skipped; a root that exists but cannot be read is an
+    /// There is no digest cache: a same-size rewrite that keeps the
+    /// modification time is still judged by content (spec 325 §3.1.2). A
+    /// missing root is skipped; a root that exists but cannot be read is an
     /// error, because a baseline that silently omits files proves nothing.
     ///
     /// # Errors
@@ -189,15 +271,20 @@ impl PolicyPathSet {
     /// Returns the filesystem error when a root or one of its files cannot be
     /// read.
     pub fn fingerprints(&self) -> io::Result<Vec<PolicyFingerprint>> {
-        self.fingerprints_reusing(&[])
+        let files = self.walk()?;
+        let mut out = Vec::with_capacity(files.len());
+        for (path, metadata) in files {
+            out.push(fingerprint_file(&path, &metadata)?);
+        }
+        out.sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(out)
     }
 
     /// Fingerprints every file, reusing a baseline digest when size and
     /// modification time still match.
     ///
-    /// A steady-state check therefore reads metadata only; a changed file is
-    /// hashed. A path whose metadata changed but whose bytes did not (a touch)
-    /// still produces the baseline digest and is not reported as a change.
+    /// Only the closed state uses this (spec 325 §3.6.2): the 325 baseline
+    /// recomputes every digest through [`Self::fingerprints`].
     ///
     /// # Errors
     ///
@@ -211,14 +298,7 @@ impl PolicyPathSet {
             .iter()
             .map(|entry| (entry.path.as_path(), entry))
             .collect();
-        let mut files = BTreeMap::new();
-        let mut visited = BTreeSet::new();
-        for root in &self.roots {
-            collect_files(root, None, &mut visited, 0, &mut files)?;
-        }
-        for root in &self.project_roots {
-            collect_files(root, Some(PROJECT_RULE_FILE), &mut visited, 0, &mut files)?;
-        }
+        let files = self.walk()?;
         let mut out = Vec::with_capacity(files.len());
         for (path, metadata) in files {
             if let Some(known) = previous.get(path.as_path())
@@ -429,6 +509,61 @@ fn push_canonical(roots: &mut Vec<PathBuf>, path: &Path) {
     }
 }
 
+/// Pushes `path` resolved as far as it exists.
+///
+/// A root that does not exist yet stays in the set, so a file created under it
+/// after the freeze is reported as new on the next check (spec 325 §3.1.6).
+fn push_resolved(roots: &mut Vec<PathBuf>, path: &Path) {
+    if let Some(resolved) = resolve_root(path) {
+        roots.push(resolved);
+    }
+}
+
+/// Canonicalizes the longest existing ancestor of `path` and re-joins the rest.
+fn resolve_root(path: &Path) -> Option<PathBuf> {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return Some(canonical);
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(current) {
+            let mut out = canonical;
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        let name = current.file_name()?.to_os_string();
+        tail.push(name);
+        current = current.parent()?;
+    }
+}
+
+fn is_excluded_dir(name: &str) -> bool {
+    BASELINE_VOLATILE_EXCLUDES
+        .iter()
+        .any(|entry| entry.strip_suffix('/') == Some(name))
+}
+
+fn is_excluded_file(name: &str) -> bool {
+    BASELINE_VOLATILE_EXCLUDES
+        .iter()
+        .any(|entry| !entry.ends_with('/') && glob_matches(entry, name))
+}
+
+/// Matches a file name against a pattern with at most one `*`.
+fn glob_matches(pattern: &str, name: &str) -> bool {
+    match pattern.split_once('*') {
+        Some((prefix, suffix)) => {
+            name.len() >= prefix.len() + suffix.len()
+                && name.starts_with(prefix)
+                && name.ends_with(suffix)
+        }
+        None => pattern == name,
+    }
+}
+
 /// Resolves `path` as far as it exists, so a new file below a policy root is
 /// still recognized while a symlink escape resolves to its real target.
 fn canonical_target(path: &Path) -> Option<PathBuf> {
@@ -441,7 +576,10 @@ fn canonical_target(path: &Path) -> Option<PathBuf> {
 }
 
 /// One path fingerprint reduced to what the audit may record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Equality covers `(path, size, digest)` only; `modified_ms` is kept for
+/// diagnostics and never decides a change (spec 325 §3.1.2).
+#[derive(Debug, Clone)]
 pub struct PolicyFingerprint {
     /// The path.
     pub path: PathBuf,
@@ -452,6 +590,14 @@ pub struct PolicyFingerprint {
     /// Last modification time in milliseconds since the Unix epoch.
     pub modified_ms: u128,
 }
+
+impl PartialEq for PolicyFingerprint {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.size == other.size && self.digest == other.digest
+    }
+}
+
+impl Eq for PolicyFingerprint {}
 
 /// A file's metadata while the walk runs.
 #[derive(Debug, Clone, Copy)]
@@ -468,6 +614,7 @@ struct FileMetadata {
 fn collect_files(
     path: &Path,
     name: Option<&str>,
+    excludes: bool,
     visited: &mut BTreeSet<PathBuf>,
     depth: usize,
     out: &mut BTreeMap<PathBuf, FileMetadata>,
@@ -480,14 +627,19 @@ fn collect_files(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
+    let file_name = path.file_name().map(|name| name.to_string_lossy());
     if metadata.is_file() {
         let keep = name.is_none_or(|name| path.file_name().is_some_and(|file| file == name));
-        if keep {
+        let excluded = excludes && file_name.as_deref().is_some_and(is_excluded_file);
+        if keep && !excluded {
             out.insert(path.to_path_buf(), metadata_of(&metadata));
         }
         return Ok(());
     }
     if !metadata.is_dir() {
+        return Ok(());
+    }
+    if excludes && file_name.as_deref().is_some_and(is_excluded_dir) {
         return Ok(());
     }
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -499,7 +651,7 @@ fn collect_files(
         .collect::<io::Result<_>>()?;
     entries.sort();
     for entry in entries {
-        collect_files(&entry, name, visited, depth + 1, out)?;
+        collect_files(&entry, name, excludes, visited, depth + 1, out)?;
     }
     Ok(())
 }
@@ -526,10 +678,34 @@ fn fingerprint_file(path: &Path, metadata: &FileMetadata) -> io::Result<PolicyFi
 }
 
 /// Differs `current` from `baseline`, including removed files.
+///
+/// A path is unchanged when `(path, size, digest)` match; a metadata-only
+/// rewrite is not a change (spec 325 §3.1.2). Removed files keep an empty
+/// digest.
 #[must_use]
 pub fn changed_fingerprints(
     baseline: &[PolicyFingerprint],
     current: Vec<PolicyFingerprint>,
+) -> Vec<PolicyFingerprint> {
+    diff_fingerprints(baseline, current, |previous, entry| previous == entry)
+}
+
+/// [`changed_fingerprints`] under the 315.4 rule, where a metadata change also
+/// counts as a change. Only the closed state uses it (spec 325 §3.6.2).
+#[must_use]
+pub fn legacy_changed_fingerprints(
+    baseline: &[PolicyFingerprint],
+    current: Vec<PolicyFingerprint>,
+) -> Vec<PolicyFingerprint> {
+    diff_fingerprints(baseline, current, |previous, entry| {
+        previous == entry && previous.modified_ms == entry.modified_ms
+    })
+}
+
+fn diff_fingerprints(
+    baseline: &[PolicyFingerprint],
+    current: Vec<PolicyFingerprint>,
+    equal: impl Fn(&PolicyFingerprint, &PolicyFingerprint) -> bool,
 ) -> Vec<PolicyFingerprint> {
     let mut by_path: BTreeMap<&Path, &PolicyFingerprint> = baseline
         .iter()
@@ -538,7 +714,7 @@ pub fn changed_fingerprints(
     let mut changed = Vec::new();
     for entry in &current {
         match by_path.remove(entry.path.as_path()) {
-            Some(previous) if previous == entry => {}
+            Some(previous) if equal(previous, entry) => {}
             _ => changed.push(entry.clone()),
         }
     }
@@ -572,6 +748,12 @@ pub trait PolicyIntegrity: Send + Sync {
     /// `writable_roots` is what this call may write: a policy store path that
     /// resolves inside one of them is refused (spec 315.4 §3.1).
     fn check(&self, writable_roots: &[PathBuf]) -> PolicyIntegrityState;
+
+    /// The accepted baseline generation, when the checker keeps one
+    /// (spec 325 §3.5.1); `None` for a checker without a record.
+    fn baseline_generation(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// The roots one shell call may write, for the policy integrity check.

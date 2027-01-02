@@ -734,7 +734,13 @@ pub(crate) enum PermissionsTree {
     Revoke(PermissionsRevokeArgs),
     /// suggest rules from approval history
     Suggest(PermissionsSuggestArgs),
+    /// accept the current policy files as the new baseline
+    Confirm(PermissionsConfirmArgs),
 }
+
+/// `permissions confirm`: the credential paths and the rule files.
+#[derive(Debug, clap::Args)]
+pub(crate) struct PermissionsConfirmArgs {}
 
 /// `permissions list [--scope project|user] [--session <id>]`.
 #[derive(Debug, clap::Args)]

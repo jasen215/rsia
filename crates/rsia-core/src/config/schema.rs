@@ -818,17 +818,35 @@ impl DeploymentConfig {
     }
 }
 
-/// The `[permissions]` table: the two gate defaults (spec 45.2 §3.11).
+/// The `[permissions]` table: the two gate defaults and the baseline switch
+/// (spec 45.2 §3.11, spec 325 §3.6).
 ///
 /// `workspace_write` accepts `auto` or `ask`; `external` accepts `ask` or
 /// `deny`. Every other value is a `ConfigInvalid` at load.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+///
+/// `policy_baseline_reconfirm` defaults to `true`: a changed policy file fails
+/// closed until the operator confirms a new baseline. `false` keeps the earlier
+/// judgement, where an unrecoverable baseline is an empty change list
+/// (spec 325 §3.6.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct PermissionsTable {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_write: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external: Option<String>,
+    #[serde(default = "default_true")]
+    pub policy_baseline_reconfirm: bool,
+}
+
+impl Default for PermissionsTable {
+    fn default() -> Self {
+        Self {
+            workspace_write: None,
+            external: None,
+            policy_baseline_reconfirm: true,
+        }
+    }
 }
 
 impl PermissionsTable {

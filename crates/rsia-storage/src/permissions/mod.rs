@@ -11,4 +11,4 @@
 
 mod file;
 
-pub use file::{RuleEnvironmentOwned, RuleFileStore, RuleStoreError};
+pub use file::{RuleEnvironmentOwned, RuleFileStore, RuleFileWrite, RuleStoreError};

@@ -19,11 +19,11 @@ use rsia_core::tools::policy::{
 };
 use rsia_protocol::{
     Ack, ApprovalDecidedPayload, ApprovalDecision, ApprovalGrantScope, ApprovalId, ApprovalKind,
-    ApprovalRequestedPayload, ApprovalRespondParams, ApprovalStatus, Capability, ChannelId,
-    DomainError, ErrorCode, ErrorObject, EventId, NotificationEnvelope, PeerId, PermissionRuleView,
-    PermissionScope as WireScope, ProtocolVersion, RootMode, RuleFileErrorView, RulesAddParams,
-    RulesListParams, RulesListResult, RulesRevokeParams, RulesRevokeResult, SessionEvent,
-    SessionGrantView, SessionId, WorkspaceId,
+    ApprovalRequestedPayload, ApprovalRespondParams, ApprovalStatus, BaselineConfirmResult,
+    Capability, ChannelId, DomainError, ErrorCode, ErrorObject, EventId, NotificationEnvelope,
+    PeerId, PermissionRuleView, PermissionScope as WireScope, ProtocolVersion, RootMode,
+    RuleFileErrorView, RulesAddParams, RulesListParams, RulesListResult, RulesRevokeParams,
+    RulesRevokeResult, SessionEvent, SessionGrantView, SessionId, WorkspaceId,
 };
 use serde_json::Value;
 
@@ -1560,6 +1560,51 @@ impl Handler for RulesRevokeHandler {
                 .connections
                 .broadcast(permission_changed_envelope(&self.runtime));
             serde_json::to_value(RulesRevokeResult { revoked }).map_err(|_| crate::turn::internal())
+        })
+    }
+}
+
+/// `approval.baseline.confirm`: accepts the current policy files as the new
+/// baseline (spec 325 §3.4).
+pub struct BaselineConfirmHandler {
+    runtime: Arc<TurnRuntime>,
+}
+
+impl BaselineConfirmHandler {
+    /// A handler over one process's turn runtime.
+    #[must_use]
+    pub fn new(runtime: Arc<TurnRuntime>) -> Self {
+        Self { runtime }
+    }
+}
+
+impl Handler for BaselineConfirmHandler {
+    fn handle<'a>(
+        &'a self,
+        _params: Value,
+        meta: &'a RequestMeta,
+        _conn: &'a ConnectionContext,
+    ) -> HandlerFuture<'a> {
+        Box::pin(async move {
+            // The files the baseline covers are the operator's own credentials
+            // and the rule files, so only the same-uid local socket may accept
+            // them (spec 325 §3.4.2).
+            if !meta.local_operator {
+                return Err(ErrorObject::from_code(
+                    ErrorCode::Forbidden,
+                    "policy baseline confirmation is local-only",
+                ));
+            }
+            let outcome = self
+                .runtime
+                .permissions
+                .confirm_baseline(&self.runtime.log)
+                .map_err(|error| ErrorObject::from(error.into_error()))?;
+            serde_json::to_value(BaselineConfirmResult {
+                files: outcome.files,
+                generation: outcome.generation,
+            })
+            .map_err(|_| crate::turn::internal())
         })
     }
 }

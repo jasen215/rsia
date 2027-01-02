@@ -111,10 +111,16 @@ pub async fn execute_user_shell(
     // A user shell is the operator's own action: a moved baseline is recorded,
     // not turned into a refusal. The next agent call fails closed on the same
     // change.
-    if let Some(changed) = super::tool::changed_policy_paths(
+    if let Some(change) = super::tool::changed_policy_paths(
         config.policy_integrity.as_deref(),
         &super::policy_paths::evaluable_writable_roots(&policy),
     ) {
+        let (paths, rule_id) = match change {
+            super::tool::PolicyBaselineChange::Changed { paths } => (paths, "shell.policy.changed"),
+            super::tool::PolicyBaselineChange::Unavailable { .. } => {
+                (Vec::new(), "shell.policy.unavailable")
+            }
+        };
         config.audit.record(ShellAuditEvent {
             kind: ShellAuditKind::PolicyChanged,
             origin: config.origin,
@@ -123,14 +129,18 @@ pub async fn execute_user_shell(
             approval: super::audit::ApprovalDisclosure::NotRequired,
             started: false,
             group_kill: crate::process::lifecycle::GroupKill::Unobserved,
-            policy_writes: changed,
+            policy_writes: paths,
             run_id: None,
             authorization: None,
             roots_fingerprint: None,
             generation: None,
+            policy_baseline_gen: config
+                .policy_integrity
+                .as_ref()
+                .and_then(|integrity| integrity.baseline_generation()),
             level: super::types::RiskLevel::Deny,
             ruleset: RULESET_CURRENT.to_owned(),
-            rule_ids: vec!["shell.policy.changed".to_owned()],
+            rule_ids: vec![rule_id.to_owned()],
             fingerprint: fingerprint(&request, &config.cwd, RULESET_CURRENT, &writable),
             spill: None,
             session_write: None,
@@ -153,6 +163,7 @@ pub async fn execute_user_shell(
                 authorization: None,
                 roots_fingerprint: None,
                 generation: None,
+                policy_baseline_gen: None,
                 level: verdict.level,
                 ruleset: verdict.ruleset.clone(),
                 rule_ids: verdict.rule_ids(),
@@ -196,6 +207,10 @@ pub async fn execute_user_shell(
         authorization: None,
         roots_fingerprint: None,
         generation: None,
+        policy_baseline_gen: config
+            .policy_integrity
+            .as_ref()
+            .and_then(|integrity| integrity.baseline_generation()),
         level: plan.verdict.level,
         ruleset: plan.verdict.ruleset.clone(),
         rule_ids: plan.verdict.rule_ids(),
@@ -297,7 +312,7 @@ fn map_exec_error(error: &ShellError) -> &'static str {
         ShellError::Spawn { .. } => "spawn_failed",
         ShellError::Io { .. } | ShellError::Internal { .. } => "internal_error",
         ShellError::Forbidden { .. } => "forbidden",
-        ShellError::PolicyChanged => "policy_changed",
+        ShellError::PolicyChanged { .. } => "policy_changed",
         ShellError::InvalidParams { .. }
         | ShellError::Blocked { .. }
         | ShellError::ApprovalDenied

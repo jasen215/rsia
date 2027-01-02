@@ -725,6 +725,12 @@ impl Router {
                 )),
             );
             methods.insert(
+                "approval.baseline.confirm",
+                Arc::new(crate::approval::BaselineConfirmHandler::new(Arc::clone(
+                    turn,
+                ))),
+            );
+            methods.insert(
                 "shell.user_exec",
                 Arc::new(crate::shell_user::UserShellExecHandler::new(Arc::clone(
                     turn,

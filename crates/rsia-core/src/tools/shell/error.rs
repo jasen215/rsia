@@ -9,7 +9,10 @@ use rsia_protocol::{ErrorCode, ToolCallId};
 use serde_json::json;
 
 use crate::tools::policy::ToolFailure;
-use crate::tools::remediation::{CANNOT_WIDEN_REMEDIATION, HARDLINE_REMEDIATION};
+use crate::tools::remediation::{
+    CANNOT_WIDEN_REMEDIATION, HARDLINE_REMEDIATION, POLICY_CHANGED_REMEDIATION,
+    POLICY_UNAVAILABLE_REMEDIATION,
+};
 
 use super::containment::is_hardline;
 use super::types::RiskVerdict;
@@ -39,8 +42,14 @@ pub enum ShellError {
     /// (spec 52.12 §2.1): `code`, `details`, and `message` delegate to the
     /// inner refusal unchanged, and the rendered failure carries sentence C.
     EscalationUnavailable(Box<ShellError>),
-    /// The policy baseline changed since this turn started.
-    PolicyChanged,
+    /// The policy baseline changed since it was last accepted, or could not be
+    /// checked (spec 325 §3.2).
+    PolicyChanged {
+        /// The changed, added or removed policy paths.
+        paths: Vec<String>,
+        /// Why the baseline could not be checked; `None` for a change.
+        unavailable: Option<String>,
+    },
     /// An approval was required and denied.
     ApprovalDenied,
     /// No sandbox backend could enforce isolation.
@@ -90,7 +99,7 @@ impl ShellError {
         match self {
             Self::InvalidParams { .. } => ErrorCode::InvalidParams,
             Self::Blocked { .. } => ErrorCode::CommandBlocked,
-            Self::Forbidden { .. } | Self::PolicyChanged => ErrorCode::Forbidden,
+            Self::Forbidden { .. } | Self::PolicyChanged { .. } => ErrorCode::Forbidden,
             Self::EscalationUnavailable(inner) => inner.code(),
             Self::ApprovalDenied => ErrorCode::ApprovalDenied,
             Self::SandboxUnavailable { .. } | Self::ExecutionBackendUnavailable { .. } => {
@@ -130,7 +139,12 @@ impl ShellError {
             }
             Self::SandboxProxyUnavailable => json!({ "reason": "proxy_unavailable" }),
             Self::SandboxProxyFailure => json!({ "reason": "proxy_failure" }),
-            Self::PolicyChanged => json!({ "reason": "policy_changed", "started": false }),
+            Self::PolicyChanged { paths, unavailable } => json!({
+                "reason": "policy_changed",
+                "started": false,
+                "paths": paths,
+                "unavailable": unavailable.is_some(),
+            }),
             Self::ApprovalDenied => json!({ "reason": "denied", "started": false }),
             Self::SandboxUnavailable { diagnosis } => json!({
                 "class": diagnosis.class.as_str(),
@@ -158,7 +172,10 @@ impl ShellError {
             ),
             Self::Forbidden { message } => message.clone(),
             Self::EscalationUnavailable(inner) => inner.message(),
-            Self::PolicyChanged => "policy files changed since the turn started".to_owned(),
+            Self::PolicyChanged { unavailable, .. } => match unavailable {
+                Some(reason) => format!("policy files could not be checked: {reason}"),
+                None => "policy files changed since the last confirmed baseline".to_owned(),
+            },
             Self::Spawn { detail } => format!("failed to start the command: {detail}"),
             Self::Io { detail } => format!("command I/O failed: {detail}"),
             Self::Internal { detail } => format!("internal error: {detail}"),
@@ -178,6 +195,13 @@ impl ShellError {
     pub fn into_tool_result(self, tool_call_id: ToolCallId) -> ToolResult {
         let remediation = match &self {
             Self::EscalationUnavailable(_) => Some(CANNOT_WIDEN_REMEDIATION),
+            Self::PolicyChanged {
+                unavailable: None, ..
+            } => Some(POLICY_CHANGED_REMEDIATION),
+            Self::PolicyChanged {
+                unavailable: Some(_),
+                ..
+            } => Some(POLICY_UNAVAILABLE_REMEDIATION),
             Self::Blocked { verdict }
                 if verdict
                     .findings

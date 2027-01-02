@@ -122,19 +122,17 @@ pub(crate) async fn session_shell_config(
     let shell_audit: Arc<dyn ShellAuditSink> = Arc::clone(&audit) as Arc<dyn ShellAuditSink>;
     let execution = ExecutionBackend::Host;
     let origin = ShellOrigin::UserShell;
-    let home = runtime
-        .permissions
-        .home()
-        .unwrap_or_else(|| runtime.permissions.data_root());
+    let home = runtime.permissions.home_or_data_root();
     let policy_paths = rsia_core::tools::shell::PolicyPathSet::from_environment(
         runtime.permissions.data_root(),
-        home,
+        &home,
     );
     let policy_integrity: Option<Arc<dyn rsia_core::tools::shell::PolicyIntegrity>> = Some(
         crate::turn::policy_integrity::DaemonPolicyIntegrity::shared(
             runtime.permissions.data_root(),
-            home,
+            &home,
             &runtime.log,
+            runtime.permissions.policy_baseline_reconfirm(),
         ),
     );
     let config = ShellToolConfig {
