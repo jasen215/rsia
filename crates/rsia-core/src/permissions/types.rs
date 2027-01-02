@@ -118,7 +118,10 @@ pub struct OneShotRoot {
 }
 
 /// Which boundary a classified path belongs to (spec 45.2 §3.3).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Hash` is part of an exact-call session-memory key (spec 302 §2.1 item 1):
+/// the same target can belong to a different boundary between calls.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PathClass {
     /// Inside a workspace root; the root's mode is the hard upper bound.
     Workspace { root: PathBuf, mode: RootMode },

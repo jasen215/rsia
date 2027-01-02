@@ -2693,8 +2693,73 @@ fn run_git_session_gate(
     ctx: Arc<rsia_core::context::turn_context::TurnContext>,
     remember_git_session: bool,
 ) -> GitSessionGateRun {
+    let seeds: Vec<SessionSeed> = memory.iter().copied().map(SessionSeed::Git).collect();
+    run_session_gate(SessionGateCase {
+        command,
+        memory: &seeds,
+        rule,
+        always_ask,
+        approval_policy,
+        ctx,
+        remember_git_session,
+        ..SessionGateCase::default()
+    })
+}
+
+/// One seeded session-memory entry (spec 314.1 §3.1, spec 302 §2.1 item 1).
+enum SessionSeed {
+    /// A git network key over the canonical workspace.
+    Git(rsia_core::permissions::GitNetworkSubcommand),
+    /// The key the hook derives for this command, git first and exact-call
+    /// second, over the same classified targets the gate passes in.
+    Derived,
+}
+
+/// One `run_session_gate` call: the command, the seeded memory entries, and
+/// the policy bits that decide whether `s` may appear (spec 302 §3.1).
+struct SessionGateCase<'a> {
+    command: &'a str,
+    memory: &'a [SessionSeed],
+    rule: Option<PermissionRule>,
+    always_ask: Vec<String>,
+    approval_policy: ApprovalPolicy,
+    ctx: Arc<rsia_core::context::turn_context::TurnContext>,
+    remember_git_session: bool,
+    add_dirs: &'a [rsia_core::permissions::OneShotRoot],
+    /// Sandbox capabilities for the hook; `None` keeps the fixture's own.
+    capabilities: Option<SandboxCapabilities>,
+}
+
+impl Default for SessionGateCase<'_> {
+    fn default() -> Self {
+        Self {
+            command: "",
+            memory: &[],
+            rule: None,
+            always_ask: Vec::new(),
+            approval_policy: ApprovalPolicy::Ask,
+            ctx: turn_context(),
+            remember_git_session: true,
+            add_dirs: &[],
+            capabilities: None,
+        }
+    }
+}
+
+fn run_session_gate(case: SessionGateCase<'_>) -> GitSessionGateRun {
+    let SessionGateCase {
+        command,
+        memory,
+        rule,
+        always_ask,
+        approval_policy,
+        ctx,
+        remember_git_session,
+        add_dirs,
+        capabilities,
+    } = case;
     let fixture = fixture();
-    let config = ShellToolConfig {
+    let mut config = ShellToolConfig {
         sticky: None,
         session_policy: None,
         sessions: None,
@@ -2714,6 +2779,9 @@ fn run_git_session_gate(
         policy_integrity: None,
         spill_dir: None,
     };
+    if let Some(capabilities) = capabilities {
+        config.policy.capabilities = capabilities;
+    }
     let hook = ShellPolicyHook::from_config(&config);
     let precondition = ShellPreExecution::from_config(&config);
     let workspace_roots = vec![WorkspaceRoot {
@@ -2725,19 +2793,41 @@ fn run_git_session_gate(
     let repo = std::fs::canonicalize(&fixture.rw).expect("a canonical workspace");
     let entries: Vec<rsia_core::permissions::SessionMemoryEntry> = memory
         .iter()
-        .map(|subcommand| rsia_core::permissions::SessionMemoryEntry {
-            key: rsia_core::permissions::SessionMemoryKey::ShellGit(
-                rsia_core::permissions::ShellGitSessionKey {
-                    tool_id: ToolId::new("shell.exec").unwrap(),
-                    repo: repo.clone(),
-                    subcommand: *subcommand,
-                },
-            ),
-            approval_root: ctx.session_id(),
-            workspace: ctx.workspace_id(),
-            cwd: repo.clone(),
-            rule_id: PermissionRuleId::new(),
-            created_at: Timestamp::from_millis(1),
+        .map(|seed| {
+            let key = match seed {
+                SessionSeed::Git(subcommand) => rsia_core::permissions::SessionMemoryKey::ShellGit(
+                    rsia_core::permissions::ShellGitSessionKey {
+                        tool_id: ToolId::new("shell.exec").unwrap(),
+                        repo: repo.clone(),
+                        subcommand: *subcommand,
+                    },
+                ),
+                SessionSeed::Derived => {
+                    // The gate classifies the call's targets and passes them to
+                    // the hook, so the seed is derived the same way; a seed
+                    // that derives nothing would make the case vacuous.
+                    let call = call(json!({ "command": command }));
+                    let roots = rsia_core::permissions::EffectiveRoots {
+                        workspace: workspace_roots.clone(),
+                        external: Vec::new(),
+                        one_shot: add_dirs.to_vec(),
+                    };
+                    let facts = hook.hook_facts(&call, &ctx, &roots);
+                    let classified = paths
+                        .classify(&facts.paths, &ctx)
+                        .expect("the fixture paths classify");
+                    hook.session_grant_key(&call, &ctx, &classified)
+                        .expect("a derived seed command derives a session-memory key")
+                }
+            };
+            rsia_core::permissions::SessionMemoryEntry {
+                key,
+                approval_root: ctx.session_id(),
+                workspace: ctx.workspace_id(),
+                cwd: repo.clone(),
+                rule_id: PermissionRuleId::new(),
+                created_at: Timestamp::from_millis(1),
+            }
         })
         .collect();
     let snapshot = PermissionSnapshot {
@@ -2788,7 +2878,7 @@ fn run_git_session_gate(
         dispatch_budget: None,
         permissions: Some(&permissions),
         workspace_roots: &workspace_roots,
-        add_dirs: &[],
+        add_dirs,
         full_disk_read: false,
     };
     let spec = spec();
@@ -3010,4 +3100,260 @@ fn git_step_four_ask_offers_s_only_with_a_key() {
         turn_context(),
         true
     ));
+}
+
+/// AC-1: an unknown-class one-segment call offers `s` without a suggestion,
+/// and an answered `s` lets the identical call run without a prompt
+/// (spec 302 §2.1 items 2-5).
+#[test]
+fn an_unknown_program_offers_s_and_the_second_call_runs_without_a_prompt() {
+    let run = run_session_gate(SessionGateCase {
+        command: "gh api repos/foo/bar",
+        ..SessionGateCase::default()
+    });
+    let requests = run.sender.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1, "the first call must ask");
+    let payload = &requests[0].1;
+    assert_eq!(payload.can_remember_session, Some(true));
+    assert_eq!(payload.can_remember, Some(false));
+    assert!(payload.suggestions.is_empty());
+    drop(requests);
+
+    let run = run_session_gate(SessionGateCase {
+        command: "gh api repos/foo/bar",
+        memory: &[SessionSeed::Derived],
+        ..SessionGateCase::default()
+    });
+    assert!(
+        matches!(run.outcome, ToolGateOutcome::Executed(_)),
+        "{:?}",
+        run.outcome
+    );
+    assert_eq!(run.dispatch.calls(), 1);
+    assert!(
+        run.sender.requests.lock().unwrap().is_empty(),
+        "the same call must not prompt again"
+    );
+    let allowed = run.observer.allowed_lines();
+    assert_eq!(allowed.len(), 1, "{allowed:?}");
+    assert_eq!(allowed[0].0, "shell_session_exact");
+    assert_eq!(allowed[0].1, "session");
+}
+
+/// AC-3: the allow table is fail-closed. A verdict whose rule ids are outside
+/// it offers no `s`, and a seeded exact-call entry never suppresses it.
+#[test]
+fn the_exact_key_allow_table_fails_closed() {
+    // `python3 -c` asks only under host capabilities, where its verdict is
+    // `shell.risk.interpreter` (spec 302 §4 item 2); `rm -rf` is destructive,
+    // `git push` is a git network subcommand outside the git key's own shapes,
+    // and `npm test` runs under the default sandbox.
+    let refusals = [
+        ("rm -rf src", None),
+        ("git push origin", None),
+        ("npm test", None),
+        ("python3 -c 'print(1)'", Some(SandboxCapabilities::host())),
+    ];
+    for (command, capabilities) in refusals {
+        let run = run_session_gate(SessionGateCase {
+            command,
+            capabilities,
+            ..SessionGateCase::default()
+        });
+        let requests = run.sender.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "{command}");
+        assert_ne!(
+            requests[0].1.can_remember_session,
+            Some(true),
+            "{command} must not offer s"
+        );
+        drop(requests);
+
+        let run = run_session_gate(SessionGateCase {
+            command,
+            memory: &[SessionSeed::Derived],
+            capabilities,
+            ..SessionGateCase::default()
+        });
+        assert_eq!(
+            run.sender.requests.lock().unwrap().len(),
+            1,
+            "{command} must still ask with a derived entry"
+        );
+    }
+    // The git network key is not in the table either, but spec 314.1 keeps it
+    // out of the table on purpose, so a seeded git entry still suppresses.
+    let run = run_session_gate(SessionGateCase {
+        command: "git fetch origin",
+        memory: &[SessionSeed::Derived],
+        ..SessionGateCase::default()
+    });
+    assert_eq!(run.dispatch.calls(), 1);
+    let allowed = run.observer.allowed_lines();
+    assert_eq!(allowed[0].0, "shell_git_session_memory");
+}
+
+/// AC-3 and spec 302 §4 item 5: a hit suppresses one `Ask` and nothing else. A
+/// call the verdict no longer asks about runs on its own record, not as a
+/// session-memory hit.
+#[test]
+fn a_seeded_entry_does_not_suppress_a_call_that_never_asks() {
+    let run = run_session_gate(SessionGateCase {
+        command: "ls",
+        memory: &[SessionSeed::Derived],
+        ..SessionGateCase::default()
+    });
+    assert!(matches!(run.outcome, ToolGateOutcome::Executed(_)));
+    assert!(run.sender.requests.lock().unwrap().is_empty());
+    let allowed = run.observer.allowed_lines();
+    assert!(
+        allowed.is_empty(),
+        "a call that never asks records no session-memory line: {allowed:?}"
+    );
+}
+
+/// AC-2 (gate side): a `--add-dir` root is a fact of this turn, so it does not
+/// enter the key (spec 302 §2.1 item 3).
+#[test]
+fn a_one_shot_root_does_not_change_the_exact_session_key() {
+    let add_dirs = [rsia_core::permissions::OneShotRoot {
+        path: PathBuf::from("/tmp"),
+        mode: RootMode::Rw,
+    }];
+    let run = run_session_gate(SessionGateCase {
+        command: "gh api repos/foo/bar",
+        memory: &[SessionSeed::Derived],
+        add_dirs: &add_dirs,
+        ..SessionGateCase::default()
+    });
+    assert_eq!(run.dispatch.calls(), 1);
+    assert!(
+        run.sender.requests.lock().unwrap().is_empty(),
+        "a one-shot root must not change the key"
+    );
+    assert_eq!(run.observer.allowed_lines()[0].0, "shell_session_exact");
+}
+
+/// AC-3: a user `Ask` rule, a rule `Ask`, `always_ask`, `Always`, `Never`, and
+/// a non-local turn all keep `s` off the card and never let a seeded entry
+/// suppress (spec 302 §1.3 item 4, §3.1).
+#[test]
+fn a_rule_ask_and_always_ask_never_offer_s() {
+    let ask_rule = |scope: PermissionScope| {
+        Some(PermissionRule {
+            id: PermissionRuleId::new(),
+            effect: PermissionEffect::Ask,
+            matcher: PermissionMatcher::CommandPrefix {
+                argv: vec!["gh".to_owned(), "api".to_owned()],
+            },
+            scope,
+            created_at: Timestamp::from_millis(1),
+            created_by: RuleAuthor::User,
+            source_session: None,
+            expires_at: None,
+        })
+    };
+    /// One call shape that must never host a session option (spec 302 §3.1).
+    struct Refusal {
+        label: &'static str,
+        ctx: Arc<rsia_core::context::turn_context::TurnContext>,
+        rule: Option<PermissionRule>,
+        always_ask: Vec<String>,
+        policy: ApprovalPolicy,
+    }
+    let refusals = vec![
+        Refusal {
+            label: "user ask",
+            ctx: turn_context(),
+            rule: ask_rule(PermissionScope::User),
+            always_ask: Vec::new(),
+            policy: ApprovalPolicy::Ask,
+        },
+        Refusal {
+            label: "project ask",
+            ctx: turn_context(),
+            rule: ask_rule(PermissionScope::Project),
+            always_ask: Vec::new(),
+            policy: ApprovalPolicy::Ask,
+        },
+        Refusal {
+            label: "always_ask",
+            ctx: turn_context(),
+            rule: None,
+            always_ask: vec!["shell.exec".to_owned()],
+            policy: ApprovalPolicy::Ask,
+        },
+        Refusal {
+            label: "always preset",
+            ctx: turn_context(),
+            rule: None,
+            always_ask: Vec::new(),
+            policy: ApprovalPolicy::Always,
+        },
+        Refusal {
+            label: "never preset",
+            ctx: turn_context(),
+            rule: None,
+            always_ask: Vec::new(),
+            policy: ApprovalPolicy::Never,
+        },
+        Refusal {
+            label: "non-local",
+            ctx: support::policy::context_without_local_operator(),
+            rule: None,
+            always_ask: Vec::new(),
+            policy: ApprovalPolicy::Ask,
+        },
+    ];
+    for Refusal {
+        label,
+        ctx,
+        rule,
+        always_ask,
+        policy,
+    } in refusals
+    {
+        let run = run_session_gate(SessionGateCase {
+            command: "gh api repos/foo/bar",
+            rule: rule.clone(),
+            always_ask: always_ask.clone(),
+            approval_policy: policy,
+            ctx: Arc::clone(&ctx),
+            ..SessionGateCase::default()
+        });
+        let requests = run.sender.requests.lock().unwrap();
+        if let Some(payload) = requests.first() {
+            assert_ne!(
+                payload.1.can_remember_session,
+                Some(true),
+                "{label} must not offer s"
+            );
+        }
+        drop(requests);
+
+        let run = run_session_gate(SessionGateCase {
+            command: "gh api repos/foo/bar",
+            memory: &[SessionSeed::Derived],
+            rule,
+            always_ask,
+            approval_policy: policy,
+            ctx,
+            ..SessionGateCase::default()
+        });
+        // A seeded entry must not suppress the call: it still prompts, or the
+        // verdict refuses it outright.
+        let requests = run.sender.requests.lock().unwrap();
+        assert!(
+            !requests.is_empty() || matches!(run.outcome, ToolGateOutcome::Failed(_)),
+            "{label} ran without a prompt on a seeded entry: {:?}",
+            run.outcome
+        );
+        for payload in requests.iter() {
+            assert_ne!(
+                payload.1.can_remember_session,
+                Some(true),
+                "{label} must not offer s"
+            );
+        }
+    }
 }

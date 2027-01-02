@@ -13,10 +13,10 @@ use rsia_protocol::{ApprovalPolicy, PermissionRuleId, SessionId, Timestamp};
 use crate::context::turn_context::TurnContext;
 use crate::domain::WorkspaceRoot;
 use crate::permissions::{
-    ApprovalAsk, BoundaryReason, CanonicalTarget, ClassifiedPath, DenialKind, EffectiveRoots,
-    ExternalRoot, MatchSubject, OneShotRoot, PathAccess, PathClass, PermissionDecision,
-    PermissionDefaults, PermissionEffect, PermissionFacts, PermissionSnapshot, RiskKind,
-    SessionGrant, SessionMemoryKey, best_match_iter, evaluate, roots::canonical_workspace_roots,
+    BoundaryReason, CanonicalTarget, ClassifiedPath, DenialKind, EffectiveRoots, ExternalRoot,
+    MatchSubject, OneShotRoot, PathAccess, PathClass, PermissionDecision, PermissionDefaults,
+    PermissionEffect, PermissionFacts, PermissionSnapshot, RiskKind, SessionGrant,
+    SessionMemoryKey, best_match_iter, evaluate, roots::canonical_workspace_roots,
     roots::external_roots_against, session_grant_roots, suggest_path,
 };
 use crate::tools::remediation::{
@@ -51,6 +51,14 @@ const FORCE_WRITE_CODE: &str = "force_write";
 
 /// The approval reason code 45's side-effect fallback reports.
 const SIDE_EFFECT_CODE: &str = "side_effect";
+
+/// The `approval.allowed` reason a git session-memory hit records
+/// (spec 314.1 §3.2).
+const SHELL_GIT_SESSION_MEMORY: &str = "shell_git_session_memory";
+
+/// The `approval.allowed` reason an exact-call session-memory hit records
+/// (spec 302 §2.1 item 5).
+const SHELL_SESSION_EXACT: &str = "shell_session_exact";
 
 /// The rule-layer seam: the current rule snapshot and the `[permissions]`
 /// defaults (spec 45.2 §3.11).
@@ -330,7 +338,13 @@ impl ToolGate {
         // A `--add-dir` root is a temporary workspace root for this one turn:
         // it authorizes the calls without a prompt, and its mode stays the hard
         // upper bound (spec 45.2 §3.4). The same roots are mounted below.
+        // A session-memory key names the targets before that temporary root:
+        // the root is a fact of this turn, not of the call (spec 302 §2.1
+        // item 3). Cloned only when a one-shot root exists, because
+        // `with_one_shot_roots` returns the same list otherwise.
+        let key_classified = (!deps.add_dirs.is_empty()).then(|| classified.clone());
         let classified = with_one_shot_roots(classified, deps.add_dirs);
+        let key_classified = key_classified.as_deref().unwrap_or(&classified);
 
         deps.preconditions
             .check_with_roots(&inv.call, inv.spec, inv.ctx, &roots)
@@ -375,12 +389,12 @@ impl ToolGate {
         // the session option. An `Ask` decision carries the resolver's own
         // answer, which withholds it when a user `Ask` owns the call.
         let mut session_grantable = true;
+        let force_write = matches!(
+            &verdict.need,
+            ApprovalNeed::Required { reason, .. } if reason.code == FORCE_WRITE_CODE
+        );
         let (requirement, rule_resolvable, suggestions, matched_rule) = match deps.permissions {
             Some(permissions) => {
-                let force_write = matches!(
-                    &verdict.need,
-                    ApprovalNeed::Required { reason, .. } if reason.code == FORCE_WRITE_CODE
-                );
                 let risk_kinds = unlockable_risk_kinds(&verdict);
                 let rule_facts = PermissionFacts {
                     tool_id: &inv.spec.id,
@@ -401,7 +415,27 @@ impl ToolGate {
                     require_all_targets: inv.spec.id.as_str()
                         == crate::tools::PERMISSION_REQUEST_ID,
                 };
-                match evaluate(&rule_facts, &snapshot, permissions.defaults()) {
+                let decision = evaluate(&rule_facts, &snapshot, permissions.defaults());
+                // The session-memory key of this call, accepted once for both
+                // the `Ask` and the `FallThrough` arm (spec 302 §2.1 item 4):
+                // a key is offered as `s` on the card and travels to the
+                // approver's answer, and a hit consumes it here instead. It is
+                // derived only when the call may ask, because the hook
+                // evaluates the call again to build it.
+                let session_key_candidate = matches!(
+                    decision,
+                    PermissionDecision::Ask(_) | PermissionDecision::FallThrough
+                )
+                .then(|| {
+                    accept_session_key(
+                        deps.hook
+                            .session_grant_key(&inv.call, inv.ctx, key_classified),
+                        &facts.rule_ids,
+                        force_write,
+                    )
+                })
+                .flatten();
+                match decision {
                     PermissionDecision::Deny(denied) => {
                         return Err(match denied.kind {
                             DenialKind::SensitiveNameOutsideWorkspace { matched, kind } => {
@@ -436,54 +470,49 @@ impl ToolGate {
                         });
                     }
                     PermissionDecision::Ask(ask) => {
-                        let unlockable = !unlockable_risk_kinds(&verdict).is_empty();
+                        let unlockable = !risk_kinds.is_empty();
                         // A user-scope `Ask` rule owns the call (spec 142 §3.5):
                         // the suppression never beats it, and the card offers
-                        // no `s`. Only a step-4 ask can be suppressed, so the
-                        // question is asked for those alone.
-                        let user_ask = unlockable
+                        // no `s`. Without a key neither the suppression nor the
+                        // offer reads the answer, so the rule scan is skipped.
+                        let user_ask = session_key_candidate.is_some()
                             && user_ask_rule_matches(
                                 &snapshot,
                                 &inv.spec.id,
                                 &verdict,
                                 &classified,
                             );
-                        let key = deps.hook.session_grant_key(&inv.call, inv.ctx);
-                        let remembered = key.as_ref().and_then(|key| {
-                            remembered_git_session(deps, inv, &ask, key, unlockable, user_ask)
-                        });
-                        if let Some(rule_id) = remembered {
-                            allowed_emitted = true;
-                            emit_allowed(
+                        let remembered = session_key_candidate.as_ref().and_then(|key| {
+                            remembered_session(
                                 deps,
                                 inv,
-                                facts.containment.as_ref(),
-                                "shell_git_session_memory",
-                                "session",
-                                rule_id,
-                            );
-                            session_grantable = false;
-                            (
-                                ApprovalRequirement::NotRequired {
-                                    rememberable: false,
+                                key,
+                                SessionFacts {
+                                    rule_owned: ask.rule_id.is_some(),
+                                    unlockable,
+                                    user_ask,
+                                    force_write,
                                 },
-                                false,
-                                Vec::new(),
-                                None,
                             )
+                        });
+                        if let Some(hit) = remembered {
+                            allowed_emitted = true;
+                            session_grantable = false;
+                            session_memory_outcome(deps, inv, facts.containment.as_ref(), hit)
                         } else {
                             // Step 4 pins `session_grantable` to false (spec
                             // 45.2 §3.3); a derivable key makes `s` available
                             // again without touching the resolver (spec 314.1
                             // §3.2).
-                            let offer_key = unlockable
-                                && !user_ask
-                                && key.is_some()
-                                && inv.ctx.local_operator()
-                                && inv.policy.approval_policy != ApprovalPolicy::Never;
+                            let offer_key = session_key_candidate.is_some()
+                                && session_option_eligible(inv, user_ask, ask.rule_id.is_some());
                             session_grantable = ask.session_grantable || offer_key;
                             session_key_offered = offer_key;
-                            session_key = offer_key.then_some(key).flatten();
+                            session_key = if offer_key {
+                                session_key_candidate.clone()
+                            } else {
+                                None
+                            };
                             (
                                 ApprovalRequirement::Required {
                                     reason: ask.reason,
@@ -538,7 +567,58 @@ impl ToolGate {
                         );
                         let (requirement, resolvable, suggestions) =
                             fallthrough_meta(requirement, inv.spec, &verdict);
-                        (requirement, resolvable, suggestions, None)
+                        // A step 7 verdict is the shape the exact-call key
+                        // covers most: no rule claimed the call, so the card
+                        // can offer `s` and a hit suppresses the same call
+                        // (spec 302 §2.1 item 5). Only an `Ask` is suppressed
+                        // (spec 302 §4 item 5): a call the verdict no longer
+                        // requires keeps its own record, such as a `contained`
+                        // line, and its `rememberable` flag.
+                        let asks = matches!(requirement, ApprovalRequirement::Required { .. });
+                        let user_ask = asks
+                            && session_key_candidate.is_some()
+                            && user_ask_rule_matches(
+                                &snapshot,
+                                &inv.spec.id,
+                                &verdict,
+                                &classified,
+                            );
+                        let unlockable = !risk_kinds.is_empty();
+                        let remembered = if asks {
+                            session_key_candidate.as_ref().and_then(|key| {
+                                remembered_session(
+                                    deps,
+                                    inv,
+                                    key,
+                                    SessionFacts {
+                                        rule_owned: false,
+                                        unlockable,
+                                        user_ask,
+                                        force_write,
+                                    },
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(hit) = remembered {
+                            allowed_emitted = true;
+                            session_grantable = false;
+                            session_memory_outcome(deps, inv, facts.containment.as_ref(), hit)
+                        } else {
+                            // A call that never prompts has no approval
+                            // surface, so it is offered no `s` either.
+                            let offer_key = asks
+                                && session_key_candidate.is_some()
+                                && session_option_eligible(inv, user_ask, false);
+                            session_key_offered = offer_key;
+                            session_key = if offer_key {
+                                session_key_candidate.clone()
+                            } else {
+                                None
+                            };
+                            (requirement, resolvable, suggestions, None)
+                        }
                     }
                 }
             }
@@ -1244,38 +1324,138 @@ fn merge_external_roots(mounts: &mut Vec<ExternalRoot>, extra: Vec<ExternalRoot>
     }
 }
 
-/// The session-memory entry that lets this `Ask` run without a prompt
-/// (spec 314.1 §3.2).
+/// The facts of one call the session option turns on (spec 302 §2.1 item 5).
+#[derive(Clone, Copy)]
+struct SessionFacts {
+    /// A rule `Ask` owns the call, so `s` would not be honoured.
+    rule_owned: bool,
+    /// The `Ask` carries step 4's unlockable risk (spec 314.1 AC-2).
+    unlockable: bool,
+    /// A user-scope `Ask` rule owns the call (spec 142 §3.5).
+    user_ask: bool,
+    /// The verdict is a forced write, which always asks.
+    force_write: bool,
+}
+
+/// The session-memory entry that lets this call run without a prompt
+/// (spec 314.1 §3.2, spec 302 §2.1 item 5).
 ///
-/// Every condition must hold: the `Ask` carries step 4's unlockable risk, no
-/// `always_ask` or `Always` preset claimed the call, no `Ask` rule owns it, the
-/// local operator started the turn under a policy that never stops asking, and
-/// the approval root already holds an entry for the key derived for this call.
-/// A `Deny` never reaches here: step 0-2 returns it before the prompt.
-fn remembered_git_session(
+/// Every condition must hold: the session option is eligible for this call, no
+/// forced write, a git key covers only a step-4 `Ask` while an exact-call key
+/// covers any `Ask` the gate accepted it for, and the approval root already
+/// holds an entry for the key derived for this call. A `Deny` never reaches
+/// here: step 0-2 returns it before the prompt.
+fn remembered_session(
     deps: &GateDeps<'_>,
     inv: &ToolInvocation<'_>,
-    ask: &ApprovalAsk,
     key: &SessionMemoryKey,
-    unlockable: bool,
-    user_ask: bool,
-) -> Option<PermissionRuleId> {
-    if !unlockable || user_ask || ask.rule_id.is_some() {
+    facts: SessionFacts,
+) -> Option<(PermissionRuleId, &'static str)> {
+    if facts.force_write || !session_option_eligible(inv, facts.user_ask, facts.rule_owned) {
         return None;
     }
-    if inv.policy.asks_always(&inv.spec.id)
-        || matches!(
+    // The git key has always covered step 4 alone (spec 314.1 AC-2).
+    if matches!(key, SessionMemoryKey::ShellGit(_)) && !facts.unlockable {
+        return None;
+    }
+    let rule_id = deps
+        .permissions?
+        .session_memory_grant(inv.policy.approval_root, key)?;
+    Some((rule_id, session_memory_reason(key)))
+}
+
+/// The gate outcome for a call a session-memory entry let through
+/// (spec 314.1 §3.2, spec 302 §2.1 item 5): the audit line names the entry and
+/// the prompt never appears.
+fn session_memory_outcome(
+    deps: &GateDeps<'_>,
+    inv: &ToolInvocation<'_>,
+    containment: Option<&Containment>,
+    hit: (PermissionRuleId, &'static str),
+) -> (
+    ApprovalRequirement,
+    bool,
+    Vec<ApprovalSuggestion>,
+    Option<PermissionRuleId>,
+) {
+    let (rule_id, reason) = hit;
+    emit_allowed(deps, inv, containment, reason, "session", rule_id);
+    (
+        ApprovalRequirement::NotRequired {
+            rememberable: false,
+        },
+        false,
+        Vec::new(),
+        None,
+    )
+}
+
+/// Whether the session option may be offered on, and honoured for, this call
+/// (spec 302 §2.1 item 5, §3.1).
+///
+/// The card offers `s` exactly when answering it would suppress the next
+/// identical call, so the offer and the suppression call this one predicate:
+/// no user-scope `Ask` owns the call, no rule `Ask` owns it, the operator did
+/// not pin the tool to `always_ask`, the approval policy still asks, and the
+/// turn is the local operator's.
+fn session_option_eligible(inv: &ToolInvocation<'_>, user_ask: bool, rule_owned: bool) -> bool {
+    !user_ask
+        && !rule_owned
+        && !inv.policy.asks_always(&inv.spec.id)
+        && !matches!(
             inv.policy.approval_policy,
             ApprovalPolicy::Always | ApprovalPolicy::Never
         )
-    {
-        return None;
+        && inv.ctx.local_operator()
+}
+
+/// The `approval.allowed` reason a session-memory hit records, per key kind
+/// (spec 314.1 §3.2, spec 302 §2.1 item 5).
+fn session_memory_reason(key: &SessionMemoryKey) -> &'static str {
+    match key {
+        SessionMemoryKey::ShellGit(_) => SHELL_GIT_SESSION_MEMORY,
+        SessionMemoryKey::ShellExact(_) => SHELL_SESSION_EXACT,
     }
-    if !inv.ctx.local_operator() {
-        return None;
+}
+
+/// The rule ids an exact-call session-memory key may cover (spec 302 §2.1
+/// item 4).
+///
+/// Fail-closed: a verdict that adds a new rule id is not covered until this
+/// table names it, so no second list has to be kept in sync with the
+/// classifier.
+const SESSION_KEY_ALLOW_RULE_IDS: [&str; 4] = [
+    "shell.risk.unknown",
+    "shell.risk.read_only",
+    "shell.risk.in_place_edit",
+    "shell.risk.write_target",
+];
+
+/// The session-memory key the gate accepts for this call (spec 302 §2.1
+/// item 4).
+///
+/// A git network key is taken as the hook derived it (spec 314.1). An
+/// exact-call key is accepted only for a verdict whose rule ids are all in
+/// [`SESSION_KEY_ALLOW_RULE_IDS`], and never for a forced write, so the
+/// interpreter payload, the protected path write, and every step-4 risk keep
+/// asking.
+fn accept_session_key(
+    key: Option<SessionMemoryKey>,
+    rule_ids: &[String],
+    force_write: bool,
+) -> Option<SessionMemoryKey> {
+    let key = key?;
+    match &key {
+        SessionMemoryKey::ShellGit(_) => Some(key),
+        SessionMemoryKey::ShellExact(_) => {
+            let covered = !force_write
+                && !rule_ids.is_empty()
+                && rule_ids
+                    .iter()
+                    .all(|id| SESSION_KEY_ALLOW_RULE_IDS.contains(&id.as_str()));
+            covered.then_some(key)
+        }
     }
-    deps.permissions?
-        .session_memory_grant(inv.policy.approval_root, key)
 }
 
 /// Whether a user-scope `Ask` rule matches this call (spec 142 §3.5).
@@ -1370,7 +1550,41 @@ fn turn_deadline_for(turn_timeout_ms: u64, now: Timestamp) -> Option<Timestamp> 
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use crate::permissions::ShellExactSessionKey;
+
     use super::*;
+
+    /// The exact-call allow table is fail-closed: an off-table or empty rule
+    /// id set, and a forced write, are refused (spec 302 §2.1 item 4).
+    #[test]
+    fn the_exact_key_allow_table_is_fail_closed() {
+        let exact = |ids: &[&str], force_write: bool| {
+            let key = Some(SessionMemoryKey::ShellExact(ShellExactSessionKey::new(
+                rsia_extension::ToolId::new("shell.exec").expect("a tool id"),
+                vec!["gh".to_owned()],
+                PathBuf::from("/work"),
+                Vec::new(),
+            )));
+            let rule_ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+            accept_session_key(key, &rule_ids, force_write)
+        };
+        assert!(exact(&["shell.risk.unknown"], false).is_some());
+        assert!(exact(&["shell.risk.read_only", "shell.risk.write_target"], false).is_some());
+        for off_table in [
+            &[][..],
+            &["shell.risk.interpreter"][..],
+            &["shell.path.protected"][..],
+            &["shell.risk.bounded_write"][..],
+            &["shell.risk.destructive"][..],
+            &["shell.risk.unknown", "shell.risk.network"][..],
+        ] {
+            assert!(exact(off_table, false).is_none(), "{off_table:?}");
+        }
+        // A forced write always asks, whatever the rule ids say.
+        assert!(exact(&["shell.risk.unknown"], true).is_none());
+    }
 
     #[test]
     fn a_non_rule_resolvable_shell_hook_maps_to_step_four() {

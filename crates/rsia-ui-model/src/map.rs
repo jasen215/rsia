@@ -1046,7 +1046,10 @@ fn approval_options(
             tone: Some(InteractionTone::Danger),
         },
     ];
-    let label = project_label.unwrap_or_else(|| "Always allow".to_owned());
+    let label = project_label.as_deref().unwrap_or("Always allow");
+    // A session choice with no suggestion remembers the exact call, so its
+    // label must not read as a persistent rule (spec 302 §2.1 item 8).
+    let session_label = project_label.as_deref().unwrap_or("Allow for this session");
     // The label is the server's rule summary, so the row names the exact
     // matcher the option will store (spec 45.2 §3.9).
     let mut insert_at = 1;
@@ -1055,7 +1058,7 @@ fn approval_options(
             insert_at,
             InteractionOption {
                 id: "always_allow".into(),
-                label: label.clone(),
+                label: label.to_owned(),
                 tone: None,
             },
         );
@@ -1066,7 +1069,7 @@ fn approval_options(
             insert_at,
             InteractionOption {
                 id: "allow_session".into(),
-                label,
+                label: session_label.to_owned(),
                 tone: None,
             },
         );

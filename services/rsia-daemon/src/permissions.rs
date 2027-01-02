@@ -507,6 +507,17 @@ impl PermissionService {
             .map(|entry| entry.rule_id)
     }
 
+    /// How many session-memory entries `approval_root` holds (spec 302 §2.1
+    /// item 7).
+    #[must_use]
+    pub fn session_memory_count(&self, approval_root: SessionId) -> usize {
+        self.session_memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&approval_root)
+            .map_or(0, Vec::len)
+    }
+
     /// The live session grants `approval_root` holds.
     #[must_use]
     pub fn session_grants(&self, approval_root: SessionId) -> Vec<SessionGrant> {

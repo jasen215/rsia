@@ -2221,28 +2221,25 @@ async fn a_network_decided_line_without_a_port_is_unchanged() {
 /// The `s` answer on a card that carries a session-memory key stores the
 /// narrow entry in the memory store: no matcher grant, no rule file, and the
 /// entry answers only its own repository and subcommand.
-#[tokio::test]
-async fn a_session_answer_on_a_git_card_records_session_memory() {
-    use rsia_core::permissions::{GitNetworkSubcommand, SessionMemoryKey, ShellGitSessionKey};
-    let fixture = Fixture::new(vec![]);
-    let conn = accepting_conn(&fixture).await;
+/// Opens one approval whose card carries `key` and answers `s` (spec 314.1
+/// §3.2, spec 302 §2.1 item 6).
+async fn answer_session_on_key_card(
+    fixture: &Fixture,
+    conn: &ConnectionContext,
+    cwd: PathBuf,
+    key: rsia_core::permissions::SessionMemoryKey,
+) -> ApprovalOutcome {
     fixture
         .approvals
         .router()
         .register_approver(fixture.session, 1);
-    let repo = PathBuf::from("/work/repo");
-    let key = SessionMemoryKey::ShellGit(ShellGitSessionKey {
-        tool_id: ToolId::new("shell.exec").unwrap(),
-        repo: repo.clone(),
-        subcommand: GitNetworkSubcommand::Fetch,
-    });
     let request = ApprovalRequest {
         meta: ApprovalRequestMeta {
             session_rememberable: true,
             ..ApprovalRequestMeta::default()
         },
-        cwd: repo.clone(),
-        session_key: Some(key.clone()),
+        cwd,
+        session_key: Some(key),
         ..pending_request(fixture.session, fixture.agent.clone())
     };
     let broker = Arc::clone(fixture.approvals.broker());
@@ -2271,11 +2268,25 @@ async fn a_session_answer_on_a_git_card_records_session_memory() {
     .await
     .expect("the approval registers");
 
-    respond_grant(&fixture, &conn, approval_id, "session")
+    respond_grant(fixture, conn, approval_id, "session")
         .await
         .expect("the session answer is accepted");
+    pending.await.expect("the wait resolves")
+}
+
+#[tokio::test]
+async fn a_session_answer_on_a_git_card_records_session_memory() {
+    use rsia_core::permissions::{GitNetworkSubcommand, SessionMemoryKey, ShellGitSessionKey};
+    let fixture = Fixture::new(vec![]);
+    let conn = accepting_conn(&fixture).await;
+    let repo = PathBuf::from("/work/repo");
+    let key = SessionMemoryKey::ShellGit(ShellGitSessionKey {
+        tool_id: ToolId::new("shell.exec").unwrap(),
+        repo: repo.clone(),
+        subcommand: GitNetworkSubcommand::Fetch,
+    });
     assert!(matches!(
-        pending.await.expect("the wait resolves"),
+        answer_session_on_key_card(&fixture, &conn, repo.clone(), key.clone()).await,
         ApprovalOutcome::Allowed { .. }
     ));
     assert!(
@@ -2330,6 +2341,152 @@ async fn a_session_answer_on_a_git_card_records_session_memory() {
             .permissions
             .session_memory_grant(SessionId::new(), &key)
             .is_none()
+    );
+}
+
+/// AC-1 (daemon side): an answered `s` on a card with an exact-call key
+/// records a session-memory entry and no matcher grant (spec 302 §2.1 item 6).
+#[tokio::test]
+async fn answering_s_on_an_unknown_program_card_records_a_memory_entry() {
+    use rsia_core::permissions::{
+        PathAccess, PathClass, SessionMemoryKey, ShellExactSessionKey, ShellExactTarget,
+    };
+    let fixture = Fixture::new(vec![]);
+    let conn = accepting_conn(&fixture).await;
+    let exact = |argv: &[&str], cwd: &str, targets: Vec<ShellExactTarget>| {
+        SessionMemoryKey::ShellExact(ShellExactSessionKey::new(
+            ToolId::new("shell.exec").unwrap(),
+            argv.iter().map(|word| (*word).to_owned()).collect(),
+            PathBuf::from(cwd),
+            targets,
+        ))
+    };
+    let cwd = PathBuf::from("/work/repo");
+    let key = exact(&["gh", "api", "repos/foo/bar"], "/work/repo", Vec::new());
+    assert!(matches!(
+        answer_session_on_key_card(&fixture, &conn, cwd.clone(), key.clone()).await,
+        ApprovalOutcome::Allowed { .. }
+    ));
+    assert!(
+        fixture
+            .runtime
+            .permissions
+            .session_memory_grant(fixture.session, &key)
+            .is_some(),
+        "the exact-call memory entry is recorded"
+    );
+    assert!(
+        fixture
+            .runtime
+            .permissions
+            .session_grants(fixture.session)
+            .is_empty(),
+        "no matcher grant is created for a memory card"
+    );
+    assert!(
+        !snapshot_has_command(&fixture, &["gh", "api"]),
+        "no rule is written for a memory card"
+    );
+    // The entry is narrow: another argv, cwd, or target misses it.
+    let other_argv = exact(&["gh", "api", "repos/foo/baz"], "/work/repo", Vec::new());
+    let other_cwd = exact(&["gh", "api", "repos/foo/bar"], "/work/other", Vec::new());
+    let with_target = exact(
+        &["gh", "api", "repos/foo/bar"],
+        "/work/repo",
+        vec![ShellExactTarget {
+            canonical: PathBuf::from("/ext/a"),
+            access: PathAccess::Read,
+            class: PathClass::External,
+            escalated: false,
+        }],
+    );
+    for other in [other_argv, other_cwd, with_target] {
+        assert!(
+            fixture
+                .runtime
+                .permissions
+                .session_memory_grant(fixture.session, &other)
+                .is_none(),
+            "a different exact call must not hit the entry"
+        );
+    }
+}
+
+/// AC-4: `approval.rules.revoke --session` clears both in-memory buckets and
+/// reports the memory entries in `revoked` (spec 302 §2.1 item 7).
+#[tokio::test]
+async fn session_revoke_counts_and_clears_memory_entries() {
+    use rsia_core::permissions::{SessionMemoryKey, ShellExactSessionKey};
+    let fixture = Fixture::new(vec![]);
+    let conn = accepting_conn(&fixture).await;
+    for index in 0..2 {
+        fixture
+            .runtime
+            .permissions
+            .add_session_grant(
+                fixture.session,
+                fixture.workspace.clone(),
+                PathBuf::from("/work/fill"),
+                session_matcher(&[&format!("fill-{index}")]),
+                Timestamp::from_millis(1),
+            )
+            .expect("the store has room");
+    }
+    for index in 0..3 {
+        let key = SessionMemoryKey::ShellExact(ShellExactSessionKey::new(
+            ToolId::new("shell.exec").unwrap(),
+            vec!["gh".to_owned(), format!("api{index}")],
+            PathBuf::from("/work/repo"),
+            Vec::new(),
+        ));
+        fixture
+            .runtime
+            .permissions
+            .add_session_memory(
+                fixture.session,
+                fixture.workspace.clone(),
+                PathBuf::from("/work/repo"),
+                key,
+                Timestamp::from_millis(2),
+            )
+            .expect("the store has room");
+    }
+    assert_eq!(
+        fixture
+            .runtime
+            .permissions
+            .session_memory_count(fixture.session),
+        3
+    );
+    let router = rsia_daemon::Router::from_catalog(fixture.shared(true));
+    let result = router
+        .dispatch(
+            "approval.rules.revoke",
+            json!({"session": fixture.session, "all": true}),
+            &conn,
+        )
+        .await
+        .expect("the router serves a session revoke");
+    assert_eq!(result["revoked"], 5, "{result}");
+    assert!(
+        fixture
+            .runtime
+            .permissions
+            .session_grants(fixture.session)
+            .is_empty()
+    );
+    assert_eq!(
+        fixture
+            .runtime
+            .permissions
+            .session_memory_count(fixture.session),
+        0
+    );
+    assert!(
+        fixture
+            .runtime
+            .permissions
+            .session_grant_has_capacity(fixture.session)
     );
 }
 

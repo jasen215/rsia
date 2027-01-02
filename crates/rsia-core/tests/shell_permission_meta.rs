@@ -7,20 +7,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rsia_core::permissions::{
-    EffectiveRoots, ExternalDefault, GitNetworkSubcommand, PermissionDecision, PermissionDefaults,
-    PermissionEffect, PermissionFacts, PermissionMatcher, PermissionRule, PermissionScope,
-    PermissionSnapshot, RiskKind, RuleAuthor, SessionMemoryKey, ShellGitSessionKey,
-    WorkspaceWriteDefault, evaluate,
+    ClassifiedPath, EffectiveRoots, ExternalDefault, GitNetworkSubcommand, PathClass,
+    PermissionDecision, PermissionDefaults, PermissionEffect, PermissionFacts, PermissionMatcher,
+    PermissionRule, PermissionScope, PermissionSnapshot, RiskKind, RuleAuthor, SessionMemoryKey,
+    ShellGitSessionKey, WorkspaceWriteDefault, evaluate,
 };
 use rsia_core::tools::policy::{
-    ApprovalContext, ApprovalNeed, ApprovalRequestMeta, ToolPolicyHook,
+    Access, ApprovalContext, ApprovalNeed, ApprovalRequestMeta, PathCheck, ToolPolicyHook,
 };
 use rsia_core::tools::shell::{
     Launch, Plan, RiskFinding, RiskLevel, RiskVerdict, SandboxCapabilities, ShellPolicyHook,
     ShellToolConfig, Unwrapped, UnwrappedKind, approval_meta,
 };
 use rsia_extension::{ToolCall, ToolId};
-use rsia_protocol::{ApprovalPolicy, PermissionRuleId, Timestamp, ToolCallId};
+use rsia_protocol::{ApprovalPolicy, PermissionRuleId, RootMode, Timestamp, ToolCallId};
 use serde_json::json;
 use support::policy::turn_context;
 use support::shell::{RecordingAudit, RecordingExecutor, fixture, redaction};
@@ -840,7 +840,7 @@ fn an_opaque_script_finding_is_never_rememberable_or_rule_resolvable() {
 }
 
 fn session_key(hook: &ShellPolicyHook, command: &str) -> Option<SessionMemoryKey> {
-    hook.session_grant_key(&call(json!({ "command": command })), &turn_context())
+    hook.session_grant_key(&call(json!({ "command": command })), &turn_context(), &[])
 }
 
 fn git_key(repo: PathBuf, subcommand: GitNetworkSubcommand) -> Option<SessionMemoryKey> {
@@ -914,6 +914,29 @@ fn git_forms_outside_the_session_memory_key_fail_closed() {
         "echo hi && git fetch origin",
         "sh -c 'git fetch origin'",
     ] {
+        // None of these is a git network session-memory key (spec 314.1
+        // AC-3). Since spec 302 a one-segment form may still derive an
+        // exact-call key; whether that key is remembered is the gate's
+        // decision (spec 302 §2.1 item 4), not the hook's.
+        assert!(
+            !matches!(
+                session_key(&hook, line),
+                Some(SessionMemoryKey::ShellGit(_))
+            ),
+            "{line} must not derive a git session-memory key"
+        );
+    }
+    // A line that is not one program segment, or an opaque script, derives no
+    // key of either kind (spec 302 §2.1 item 2). `sh -c '<script>'` is one
+    // program segment whose argv carries the script, so it may derive an
+    // exact-call key; the assertion above holds it to no git key.
+    for line in [
+        "git fetch origin && git log",
+        "git fetch origin ; git log",
+        "git fetch origin &",
+        "echo hi && git fetch origin",
+        "echo ( b )",
+    ] {
         assert_eq!(session_key(&hook, line), None, "{line}");
     }
 }
@@ -923,9 +946,197 @@ fn a_disabled_or_cron_hook_derives_no_session_memory_key() {
     let (mut disabled, _temp) = config();
     disabled.remember_git_session = false;
     let hook = ShellPolicyHook::from_config(&disabled);
-    assert_eq!(session_key(&hook, "git fetch origin"), None);
+    // The switch turns the git memory off; a one-segment form may still
+    // derive an exact-call key, which the gate rejects for a git network
+    // subcommand (spec 302 §2.1 item 4).
+    assert!(!matches!(
+        session_key(&hook, "git fetch origin"),
+        Some(SessionMemoryKey::ShellGit(_))
+    ));
     let (mut cron, _temp) = config();
     cron.origin = rsia_core::tools::shell::ShellOrigin::Cron;
     let hook = ShellPolicyHook::from_config(&cron);
     assert_eq!(session_key(&hook, "git fetch origin"), None);
+}
+
+fn exact_classified(
+    canonical: &std::path::Path,
+    access: Access,
+    class: PathClass,
+    escalated: bool,
+) -> ClassifiedPath {
+    ClassifiedPath {
+        check: PathCheck {
+            path: canonical.display().to_string(),
+            access,
+            escalated,
+        },
+        canonical: canonical.to_path_buf(),
+        class,
+    }
+}
+
+fn exact_key(
+    hook: &ShellPolicyHook,
+    command: &str,
+    classified: &[ClassifiedPath],
+) -> Option<SessionMemoryKey> {
+    hook.session_grant_key(
+        &call(json!({ "command": command })),
+        &turn_context(),
+        classified,
+    )
+}
+
+/// AC-2 (key side): the exact-call key is the frozen argv, the canonical
+/// effective cwd, and the classified path targets (spec 302 §2.1 items 1-2).
+#[test]
+fn an_exact_session_key_is_the_argv_cwd_and_targets() {
+    let (config, temp) = config();
+    let cwd = std::fs::canonicalize(&config.cwd).expect("the fixture cwd");
+    let hook = ShellPolicyHook::from_config(&config);
+    let external = exact_classified(
+        std::path::Path::new("/ext/a"),
+        Access::Read,
+        PathClass::External,
+        false,
+    );
+    let inside = exact_classified(
+        &cwd.join("a"),
+        Access::Write,
+        PathClass::Workspace {
+            root: cwd.clone(),
+            mode: RootMode::Rw,
+        },
+        false,
+    );
+    let one = [external.clone()];
+
+    let exact = exact_key(&hook, "gh api repos/foo/bar", &one);
+    let Some(SessionMemoryKey::ShellExact(key)) = &exact else {
+        panic!("an unknown one-segment program derives an exact key: {exact:?}");
+    };
+    assert_eq!(key.argv, ["gh", "api", "repos/foo/bar"]);
+    assert_eq!(key.cwd, cwd);
+    assert_eq!(key.targets.len(), 1);
+    assert_eq!(exact, exact_key(&hook, "gh api repos/foo/bar", &one));
+
+    // Every fact the key names is part of its identity.
+    assert_ne!(
+        exact,
+        exact_key(&hook, "gh api repos/foo/baz", &one),
+        "argv"
+    );
+    let moved = exact_classified(
+        std::path::Path::new("/ext/b"),
+        Access::Read,
+        PathClass::External,
+        false,
+    );
+    assert_ne!(
+        exact,
+        exact_key(&hook, "gh api repos/foo/bar", &[moved]),
+        "target canonical"
+    );
+    let widened = exact_classified(
+        std::path::Path::new("/ext/a"),
+        Access::Read,
+        PathClass::Workspace {
+            root: cwd.clone(),
+            mode: RootMode::Rw,
+        },
+        false,
+    );
+    assert_ne!(
+        exact,
+        exact_key(&hook, "gh api repos/foo/bar", &[widened]),
+        "target class"
+    );
+    let write = exact_classified(
+        std::path::Path::new("/ext/a"),
+        Access::Write,
+        PathClass::External,
+        false,
+    );
+    assert_ne!(
+        exact,
+        exact_key(&hook, "gh api repos/foo/bar", &[write]),
+        "target access"
+    );
+    let escalated = exact_classified(
+        std::path::Path::new("/ext/a"),
+        Access::Read,
+        PathClass::External,
+        true,
+    );
+    assert_ne!(
+        exact,
+        exact_key(&hook, "gh api repos/foo/bar", &[escalated]),
+        "target escalation"
+    );
+    assert_ne!(
+        exact,
+        exact_key(
+            &hook,
+            "gh api repos/foo/bar",
+            &[external.clone(), inside.clone()]
+        ),
+        "targets"
+    );
+
+    // Targets are a set: order and repeats do not change the key.
+    assert_eq!(
+        exact_key(
+            &hook,
+            "gh api repos/foo/bar",
+            &[inside.clone(), external.clone(), external.clone()]
+        ),
+        exact_key(
+            &hook,
+            "gh api repos/foo/bar",
+            &[external.clone(), inside.clone()]
+        ),
+    );
+
+    // A different effective cwd is a different key.
+    std::fs::create_dir_all(cwd.join("sub")).expect("a subdirectory");
+    let mut moved_config = config.clone();
+    moved_config.cwd = cwd.join("sub");
+    let moved_hook = ShellPolicyHook::from_config(&moved_config);
+    assert_ne!(
+        exact,
+        exact_key(&moved_hook, "gh api repos/foo/bar", &one),
+        "cwd"
+    );
+    // The key holds the canonical effective cwd, so a symlinked spelling of
+    // the same directory is the same call (spec 302 §2.1 item 2).
+    let link = temp.path().join("cwd-link");
+    std::os::unix::fs::symlink(&cwd, &link).expect("a symlink to the workspace");
+    let mut linked_config = config.clone();
+    linked_config.cwd = link;
+    let linked_hook = ShellPolicyHook::from_config(&linked_config);
+    assert_eq!(exact_key(&linked_hook, "gh api repos/foo/bar", &one), exact);
+
+    // One program segment with no background `&` only.
+    for line in ["gh api repos/foo/bar && echo hi", "gh api repos/foo/bar &"] {
+        assert_eq!(exact_key(&hook, line, &one), None, "{line}");
+    }
+    // An opaque script has no grant projection to key on (spec 338 C4).
+    assert_eq!(exact_key(&hook, "echo ( b )", &one), None, "opaque script");
+    // `sh -c '<script>'` is one program segment whose argv carries the script,
+    // so it derives a key that changes with the script.
+    let wrapped = exact_key(&hook, "sh -c 'gh api repos/foo/bar'", &one);
+    assert!(wrapped.is_some());
+    assert_ne!(
+        wrapped,
+        exact_key(&hook, "sh -c 'gh api repos/foo/baz'", &one)
+    );
+}
+
+#[test]
+fn a_cron_call_derives_no_exact_session_key() {
+    let (mut cron, _temp) = config();
+    cron.origin = rsia_core::tools::shell::ShellOrigin::Cron;
+    let hook = ShellPolicyHook::from_config(&cron);
+    assert_eq!(exact_key(&hook, "gh api repos/foo/bar", &[]), None);
 }

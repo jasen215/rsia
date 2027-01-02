@@ -1660,7 +1660,7 @@ fn a_known_cli_offers_a_prefix_session_grant() {
 }
 
 #[test]
-fn an_off_table_or_web_known_cli_has_no_session_grant() {
+fn an_off_table_or_web_known_cli_has_no_suggestion() {
     let abort = AbortCell::new();
     let (deps, _temp) = known_cli_deps(default_defaults(), Vec::new());
     for argv in [
@@ -1684,7 +1684,10 @@ fn an_off_table_or_web_known_cli_has_no_session_grant() {
         );
         assert!(pre.rule_resolvable, "{argv:?}");
         assert!(pre.suggestions.is_empty(), "{argv:?}");
-        assert!(!pre.session_rememberable, "{argv:?}");
+        // The card offers no `a` (302.1, unchanged), but the unknown-class
+        // verdict now carries an exact-call session-memory key, so `s` is
+        // offered without a suggestion (spec 302 §4 item 1).
+        assert!(pre.session_rememberable, "{argv:?}");
     }
 }
 
