@@ -74,7 +74,7 @@ async fn the_reported_shell_surface_matches_the_reported_sandbox_view() {
     let view: SecurityStatusView = serde_json::from_value(value.clone()).expect("status decodes");
     assert_eq!(
         view.surfaces,
-        Some(v1_surface_reports(view.sandbox.as_ref())),
+        Some(v1_surface_reports(view.sandbox.as_ref(), false)),
         "{value}"
     );
     let surfaces = view.surfaces.expect("surfaces");
@@ -105,6 +105,43 @@ async fn the_reported_shell_surface_matches_the_reported_sandbox_view() {
         }
     }
     for row in &surfaces {
+        assert!(row.combination_is_legal(), "{row:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_local_operator_connection_reports_the_shell_surface_as_declared() {
+    let fixture = Fixture::new(vec![]);
+    let shared = fixture.shared(false);
+    let conn = fixture.conn().with_local_operator();
+    let value = rsia_daemon::Router::from_catalog(Arc::clone(&shared))
+        .dispatch("security.status", json!({}), &conn)
+        .await
+        .expect("security.status");
+    let surfaces = value["surfaces"].as_array().expect("surfaces array");
+    assert_eq!(surfaces.len(), 15, "{value}");
+    let shell = surfaces
+        .iter()
+        .find(|row| row["id"] == "shell")
+        .expect("shell row");
+    assert_eq!(shell["registration"], "registered", "{value}");
+    assert_eq!(shell["availability"], "available", "{value}");
+    assert_eq!(shell["guarantee"]["level"], "declared", "{value}");
+    assert!(
+        shell["guarantee"]["limitation"]
+            .as_str()
+            .is_some_and(|limitation| !limitation.is_empty()),
+        "{value}"
+    );
+    let fs = surfaces
+        .iter()
+        .find(|row| row["id"] == "fs")
+        .expect("fs row");
+    assert_eq!(fs["guarantee"]["level"], "probed", "{value}");
+    assert_eq!(value["execution"]["backend"], "host", "{value}");
+    assert!(value.get("policy").is_none(), "{value}");
+    let view: SecurityStatusView = serde_json::from_value(value).expect("status decodes");
+    for row in view.surfaces.expect("surfaces") {
         assert!(row.combination_is_legal(), "{row:?}");
     }
 }

@@ -34,15 +34,31 @@ const SHELL_NO_KERNEL_POINT: &str = "no OS-kernel enforcement point selected";
 /// Doctor's `sandbox_detail` carries the same sentence for `docker_runtime`;
 /// the CLI does not depend on `rsia-core`, so keep the two in sync.
 const SHELL_DEPLOYMENT_BOUNDARY: &str = "boundary established by the deployment, not rsia";
+/// Display-only reason the `shell` surface is in the local operator host
+/// posture: the turn runs as the daemon's own user without an OS sandbox
+/// (spec 317.2 §3.2). This is a deployment posture, never a failure fallback;
+/// the row may only claim `GuaranteeLevel::Declared`, never `Enforced`.
+const SHELL_HOST_POSTURE: &str =
+    "local operator host posture: commands run as the daemon user without an OS sandbox";
 /// The daemon-level v1 surface reports, sorted by `ExecutionSurfaceId`
 /// ascending.
+///
+/// `host_posture` is true for the same-uid local operator connection whose
+/// turns run on the `Host` backend (`ExecutionBackend::Host`): the `shell` row
+/// then reports `Declared` with the host-posture limitation instead of the
+/// sandbox-derived guarantee (spec 317.2 §3.2). The caller passes the same
+/// predicate it reports as `execution.backend = "host"`, so the report and the
+/// execution view stay one source. Every other caller passes `false`.
 #[must_use]
-pub fn v1_surface_reports(sandbox: Option<&SandboxStatusView>) -> Vec<ExecutionSurfaceReport> {
+pub fn v1_surface_reports(
+    sandbox: Option<&SandboxStatusView>,
+    host_posture: bool,
+) -> Vec<ExecutionSurfaceReport> {
     let mut reports = Vec::with_capacity(
         ExecutionSurfaceId::V1_REGISTERED.len() + ExecutionSurfaceId::V1_UNCOVERED.len(),
     );
     reports.push(fs_report());
-    reports.push(shell_report(sandbox));
+    reports.push(shell_report(sandbox, host_posture));
     for id in ExecutionSurfaceId::V1_UNCOVERED {
         reports.push(ExecutionSurfaceReport {
             id: ExecutionSurfaceId((*id).to_owned()),
@@ -81,18 +97,22 @@ fn fs_report() -> ExecutionSurfaceReport {
     }
 }
 
-fn shell_report(sandbox: Option<&SandboxStatusView>) -> ExecutionSurfaceReport {
-    let (availability, guarantee) = match sandbox {
-        None => (
-            AvailabilityStatus::Unavailable,
-            BackendGuarantee {
-                level: GuaranteeLevel::Declared,
-                limitation: Some(SHELL_STATUS_MISSING.to_owned()),
-            },
-        ),
-        Some(view) => {
-            let availability = shell_availability(view.enforcement);
-            (availability, shell_guarantee(view, availability))
+fn shell_report(sandbox: Option<&SandboxStatusView>, host_posture: bool) -> ExecutionSurfaceReport {
+    let (availability, guarantee) = if host_posture {
+        // The local operator host posture is a deployment posture, not a
+        // failure fallback: the surface is usable, and it guarantees nothing
+        // beyond what the host itself does.
+        (AvailabilityStatus::Available, declared(SHELL_HOST_POSTURE))
+    } else {
+        match sandbox {
+            None => (
+                AvailabilityStatus::Unavailable,
+                declared(SHELL_STATUS_MISSING),
+            ),
+            Some(view) => {
+                let availability = shell_availability(view.enforcement);
+                (availability, shell_guarantee(view, availability))
+            }
         }
     };
     let id = ExecutionSurfaceId(ExecutionSurfaceId::SHELL.to_owned());
@@ -102,6 +122,15 @@ fn shell_report(sandbox: Option<&SandboxStatusView>) -> ExecutionSurfaceReport {
         availability,
         guarantee: Some(guarantee),
         uncovered_reason: None,
+    }
+}
+
+/// A `Declared` guarantee: no enforcement point is claimed, so the row always
+/// carries the reason it cannot claim one (spec 318 §3.1).
+fn declared(limitation: &str) -> BackendGuarantee {
+    BackendGuarantee {
+        level: GuaranteeLevel::Declared,
+        limitation: Some(limitation.to_owned()),
     }
 }
 
@@ -122,16 +151,10 @@ fn shell_guarantee(view: &SandboxStatusView, availability: AvailabilityStatus) -
         } else {
             SHELL_UNAVAILABLE
         };
-        return BackendGuarantee {
-            level: GuaranteeLevel::Declared,
-            limitation: Some(limitation.to_owned()),
-        };
+        return declared(limitation);
     }
     if view.selected == SandboxBackendView::DockerRuntime {
-        return BackendGuarantee {
-            level: GuaranteeLevel::Declared,
-            limitation: Some(SHELL_DEPLOYMENT_BOUNDARY.to_owned()),
-        };
+        return declared(SHELL_DEPLOYMENT_BOUNDARY);
     }
     let kernel_point = kernel_enforcement_point(view.selected);
     let gaps = required_dimension_gaps(&view.dimensions);
