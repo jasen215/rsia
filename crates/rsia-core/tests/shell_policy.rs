@@ -2621,9 +2621,10 @@ fn a_merge_with_a_substitution_is_not_a_bounded_write() {
         );
     }
 
-    // The lexer lifts an unquoted substitution out of the words, so the argv
-    // `classify_script` sees is the plain bounded-write form; the script flag
-    // is what keeps it out of that row.
+    // The lexer lifts an unquoted substitution out of the words, so `git merge
+    // --ff-only origin/main$(printf ' --no-ff')` reaches `classify_script` as
+    // the plain bounded-write argv below; the script flag is what keeps it out
+    // of that row.
     let lifted = [
         "merge".to_owned(),
         "--ff-only".to_owned(),
@@ -2650,6 +2651,7 @@ fn a_merge_with_a_substitution_is_not_a_bounded_write() {
     for line in [
         "git merge --ff-only $(printf -- -s) origin/main",
         "git merge --ff-only \"$(printf x)\"",
+        "git merge --ff-only origin/main$(printf ' --no-ff')",
     ] {
         let plan = evaluate(&command_request(line), &policy, &rw, None)
             .unwrap_or_else(|error| panic!("{line} must not be denied: {error:?}"));
