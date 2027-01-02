@@ -19,7 +19,7 @@ pub use integrity::{
     AnchorComparison, AnchorFile, AnchorRead, AnchorRecord, IntegrityInputs, PathIdentity,
     PlacementError, SOURCE_CONFIRM, VerifiedInput, anchor_file_for_path, anchor_path,
     compare_anchor, optional_rule_files, read_anchor, record_path, revalidate, verify_optional,
-    verify_placement,
+    verify_placement, walked_record_path,
 };
 pub use ledger::{
     GrantFilter, GrantLedger, GrantRejected, LedgerCommit, LedgerError, RevocationTombstone,

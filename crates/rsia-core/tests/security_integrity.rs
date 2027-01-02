@@ -8,7 +8,7 @@ use rsia_core::security::integrity::{
     ANCHOR_SCHEMA_V1, AnchorComparison, AnchorFile, AnchorRead, AnchorRecord, IntegrityInputs,
     PlacementError, SOURCE_BOOTSTRAP, SOURCE_CONFIRM, anchor_file_for_path, anchor_path,
     compare_anchor, optional_rule_files, read_anchor, record_path, revalidate, verify_optional,
-    verify_placement,
+    verify_placement, walked_record_path,
 };
 
 struct Store {
@@ -424,4 +424,74 @@ fn a09_a_record_path_is_the_canonical_slash_form() {
             record_path(&store.config)
         );
     }
+}
+
+#[test]
+fn a07_a_rewrite_keeps_fields_this_build_does_not_know() {
+    let store = store();
+    let written = serde_json::json!({
+        "schema": ANCHOR_SCHEMA_V1,
+        "files": [],
+        "future": { "nested": [1, 2] },
+        "note": "keep",
+    });
+    fs::write(&store.anchor, written.to_string()).expect("write the record");
+    let AnchorRead::Present(read) = read_anchor(&store.anchor) else {
+        panic!("a record with unknown fields still reads");
+    };
+    let value = serde_json::to_value(&read).expect("encode");
+    assert_eq!(value["future"], serde_json::json!({"nested": [1, 2]}));
+    assert_eq!(value["note"], serde_json::json!("keep"));
+    assert_eq!(value["schema"], serde_json::json!(ANCHOR_SCHEMA_V1));
+    assert!(value["files"].is_array(), "{value}");
+
+    write_record(&store.anchor, &read);
+    let AnchorRead::Present(again) = read_anchor(&store.anchor) else {
+        panic!("the rewritten record reads back");
+    };
+    assert_eq!(again, read);
+    let value = serde_json::to_value(&again).expect("encode again");
+    assert_eq!(value["future"], serde_json::json!({"nested": [1, 2]}));
+    assert_eq!(value["note"], serde_json::json!("keep"));
+
+    let plain = AnchorRecord::new(0, 0, SOURCE_BOOTSTRAP, Vec::new());
+    assert_eq!(
+        serde_json::to_string(&plain).expect("encode a plain record"),
+        r#"{"schema":1,"generation":0,"accepted_at":0,"source":"bootstrap","files":[]}"#,
+        "an empty unknown-field set adds no keys"
+    );
+
+    let mut replacement = AnchorRecord::new(7, 1_700_000_000_001, SOURCE_CONFIRM, Vec::new());
+    let fresh = serde_json::to_value(&replacement).expect("encode the replacement");
+    assert!(
+        fresh["future"].is_null(),
+        "a new record starts with no extras"
+    );
+    replacement.keep_unknown_fields_from(&read);
+    let carried = serde_json::to_value(&replacement).expect("encode the carried record");
+    assert_eq!(carried["future"], serde_json::json!({"nested": [1, 2]}));
+    assert_eq!(carried["note"], serde_json::json!("keep"));
+    assert_eq!(carried["generation"], serde_json::json!(7));
+}
+
+#[cfg(unix)]
+#[test]
+fn a10_a_walked_record_path_keeps_the_walk_spelling() {
+    let store = store();
+    let target = store._root.path().join("credential-target");
+    fs::write(&target, "secret").expect("a credential target");
+    let link = store.data_root.join("credential-link");
+    std::os::unix::fs::symlink(&target, &link).expect("a credential symlink");
+    let walked = walked_record_path(&link);
+    assert_eq!(walked, link.to_string_lossy());
+    assert_eq!(
+        record_path(&link),
+        record_path(&target),
+        "the resolving form names the target"
+    );
+    assert_ne!(
+        walked,
+        record_path(&link),
+        "the walk spelling is not resolved"
+    );
 }

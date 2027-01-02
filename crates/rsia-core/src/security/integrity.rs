@@ -6,6 +6,7 @@
 //! root, and it captures the identity a later check revalidates. It does not
 //! claim OS isolation.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -352,8 +353,10 @@ pub struct AnchorFile {
 /// The accepted-baseline anchor record (spec 315.4 §3.1, 325.1 §3.1.1).
 ///
 /// `schema` and `files` are required; the other fields only serve diagnostics
-/// and are defaulted so an older record keeps reading.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// and are defaulted so an older record keeps reading. Fields a newer build
+/// wrote are kept on rewrite (spec 325.1 §3.1.5), so a rolled-back build does
+/// not erase them; an empty set adds no keys to the encoding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnchorRecord {
     /// Record schema; only [`ANCHOR_SCHEMA_V1`] is read.
     pub schema: u32,
@@ -363,11 +366,14 @@ pub struct AnchorRecord {
     /// When the baseline was accepted, Unix milliseconds.
     #[serde(default)]
     pub accepted_at: u64,
-    /// Which path accepted it: `bootstrap` or `authoritative_write`.
+    /// Which path accepted it: `bootstrap`, `authoritative_write` or `confirm`.
     #[serde(default)]
     pub source: String,
     /// The complete accepted file set, sorted by path.
     pub files: Vec<AnchorFile>,
+    /// Fields this build does not know, written back unchanged.
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl AnchorRecord {
@@ -386,12 +392,22 @@ impl AnchorRecord {
             accepted_at,
             source: source.to_owned(),
             files,
+            extra: BTreeMap::new(),
         }
+    }
+
+    /// Copies the fields this build does not know from the record being
+    /// replaced (spec 325.1 §3.1.5).
+    ///
+    /// A rewrite is a read-modify-write: a rolled-back build must not erase
+    /// the fields a newer build wrote, so an acceptance carries them over.
+    pub fn keep_unknown_fields_from(&mut self, previous: &Self) {
+        self.extra = previous.extra.clone();
     }
 }
 
 /// What reading the anchor record found (spec 315.4 §3.1, 325.1 §3.3.4).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AnchorRead {
     /// The record does not exist: a first run.
     Absent,
@@ -528,6 +544,18 @@ pub fn hex_digest(bytes: &[u8]) -> String {
 pub fn record_path(path: &Path) -> String {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     unify(&canonical)
+}
+
+/// The anchor record's form of a path the policy-baseline walk produced
+/// (spec 325.1 §3.1.1).
+///
+/// The walk starts at a canonical root and joins entry names, so the path is
+/// absolute already. It is not resolved again: a credential file that is a
+/// symbolic link keeps the spelling its own walk reports, so the start-up
+/// baseline taken from the record names it the same way as a later walk.
+#[must_use]
+pub fn walked_record_path(path: &Path) -> String {
+    unify(path)
 }
 
 fn unify(path: &Path) -> String {
