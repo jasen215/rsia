@@ -1,10 +1,12 @@
 //! 315.3 purity: repeatable reads for a fixed clock and no ambient effects.
 //! Covers P-01 and P-02 from the implementation plan.
 
+mod security_purity_support;
 mod security_snapshot_support;
 
 use rsia_core::security::SecurityPublication;
 use rsia_protocol::security::{PolicyEpoch, PolicyNarrowingReason};
+use security_purity_support::assert_no_ambient_effects;
 use security_snapshot_support::*;
 
 const PUBLISH_SOURCE: &str = include_str!("../src/security/publish.rs");
@@ -62,30 +64,5 @@ fn snapshot_fields_are_repeatable_for_a_fixed_clock() {
 
 #[test]
 fn publication_module_reads_no_clock_fs_env_network() {
-    let forbidden = [
-        "std::time",
-        "std::fs",
-        "std::env",
-        "std::net",
-        "std::process",
-        "std::thread",
-        "SystemTime",
-        "Instant",
-        "rand",
-        "unsafe",
-        "read_to_string",
-        "fs::",
-        "env::",
-        "net::",
-        "File::",
-        "Command::",
-        "Utc",
-        "Local::now",
-    ];
-    for pattern in forbidden {
-        assert!(
-            !PUBLISH_SOURCE.contains(pattern),
-            "publish.rs contains forbidden ambient effect pattern {pattern:?}"
-        );
-    }
+    assert_no_ambient_effects(&[("publish.rs", PUBLISH_SOURCE)]);
 }
