@@ -630,6 +630,10 @@ fn git_merge_ff_only_matrix() {
         &["merge", "--ff-only", "--allow-unrelated-histories", "x"][..],
         &["merge", "--ff-only", "origin/main*"][..],
         &["merge", "--ff-only", "*"][..],
+        &["merge", "--ff-only", "{--no-ff,origin/main}"][..],
+        &["merge", "--ff-only", "origin/main?"][..],
+        &["merge", "--ff-only", "origin/[a-z]"][..],
+        &["merge", "--ff-only", "origin\\main"][..],
     ] {
         let (level, findings) = classify_program("git", &argv_of(argv));
         assert_eq!(level, RiskLevel::Confirm, "{argv:?}");

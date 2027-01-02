@@ -438,6 +438,33 @@ fn an_rw_read_and_a_low_bounded_shell_write_do_not_ask() {
 }
 
 #[test]
+fn a_read_only_cat_file_and_a_fast_forward_merge_do_not_ask() {
+    let abort = AbortCell::new();
+    let (deps, _temp) = rule_layer_deps(default_defaults());
+    for command in ["git cat-file -t HEAD", "git merge --ff-only origin/main"] {
+        let pre = deps
+            .pre_approval(&shell_text_invocation(command), &abort)
+            .unwrap();
+        assert!(
+            matches!(pre.requirement, ApprovalRequirement::NotRequired { .. }),
+            "{command}"
+        );
+    }
+    // Any other merge form and the driver flag keep asking, so the assertions
+    // above cannot pass by grading every merge as a bounded write or every
+    // cat-file as read-only.
+    for command in ["git merge origin/main", "git cat-file --textconv HEAD:file"] {
+        let pre = deps
+            .pre_approval(&shell_text_invocation(command), &abort)
+            .unwrap();
+        assert!(
+            matches!(pre.requirement, ApprovalRequirement::Required { .. }),
+            "{command}"
+        );
+    }
+}
+
+#[test]
 fn an_agent_write_into_the_data_root_is_path_escaped() {
     let deps = base_deps();
     let abort = AbortCell::new();
